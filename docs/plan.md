@@ -40,9 +40,13 @@ docs/               # plan, design proposals and ADRs
 examples/           # fixture apps (counter, assets, wasm)
 ```
 
+A crate is created when its first real content exists: `korvid` landed in M0;
+`runner` and `cli` land with the CLI milestone.
+
 Dependencies: Slag at
-`rev = "3d84375db69728565047fac4bbea8c20cd7720bc"`, GPUI `0.3` via
-`gpui_platform`, Rust `1.100.1` ([ADR 009](adr/0009-runtime-stack.md)).
+`rev = "3d84375db69728565047fac4bbea8c20cd7720bc"`, GPUI `0.3` through the
+per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-runtime-stack.md),
+[ADR 010](adr/0010-direct-gpui-platform-backends.md)).
 
 ## Decisions (accepted)
 
@@ -57,6 +61,7 @@ Dependencies: Slag at
 | [007](adr/0007-snapshot-format-v1.md) | Snapshot format v1: 64-byte footer and payload table |
 | [008](adr/0008-shared-runner-layout.md) | Basic and full modes share one runner/snapshot layout |
 | [009](adr/0009-runtime-stack.md) | Runtime stack: Slag pin, GPUI 0.3 and workspace boundaries |
+| [010](adr/0010-direct-gpui-platform-backends.md) | GPUI backends are selected per target, not through `gpui_platform` |
 
 ## Remaining open questions
 
@@ -86,3 +91,12 @@ Dependencies: Slag at
 | 4 | Bindings M2: assets, `img`/`svg`, canvas, error reporting, headless test renderer, API surface + `tsc` checks. |
 | 5 | CLI full mode: generated host crate, `HostBuilder`, Cargo build caching, user host crate example. |
 | 6 | Rich apps (M3): text input/IME, accessibility, virtualization, animations, actions/keymaps, DevTools; CLI `test` and cross-target matrix. |
+
+**Status (2026-12-27):** M0 is done and M1 is next. `crates/korvid` implements
+the M0 spike: the host/prelude split, the full `Style` method surface,
+`div`/`hFlex`/`vFlex`/`text`/`h`, `useState`, keyed components, `onClick`, the
+`openWindow` promise, the job pump and console routing. The rest of
+`types/korvid.d.ts` is M1/M2 work: the other hooks, `Entity`, contexts, state
+styles (`hover`/`active`/`focus`/`groupHover`), focus/key/scroll events,
+`img`/`svg`/`canvas`, assets and the remaining `App`/`Window` methods.
+`crates/runner` and `crates/cli` are still to land with the CLI milestone.

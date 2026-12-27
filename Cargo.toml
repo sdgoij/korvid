@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = ["crates/korvid"]
+# A plain `cargo build` or `cargo run` at the root targets the bindings crate.
+# Commands that must cover everything pass `--workspace`, as the Justfile does.
+# `runner` and `cli` join when their first real code lands (docs/plan.md).
+default-members = ["crates/korvid"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# The JS engine pin (ADR 009).
+slag = { git = "https://github.com/sdgoij/slag", rev = "3d84375db69728565047fac4bbea8c20cd7720bc" }
+
+# GPUI 0.3. The platform backend crates are selected per target instead of
+# through `gpui_platform`: that crate's web backend pins `unicode-properties
+# =0.1.3`, which conflicts with Slag's `unicode` crate (`^0.1.4`) at
+# resolution time even on desktop targets (ADR 010). The display and text
+# features are still named explicitly: GPUI compiles them to no-ops or omits
+# text otherwise.
+gpui = "0.3"
+gpui_platform_windows = "0.3"
+gpui_platform_macos = { version = "0.3", features = ["font-kit"] }
+gpui_platform_linux = { version = "0.3", features = ["wayland", "x11"] }
+
+# Window options and element descriptions cross the JS boundary as JSON.
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+
+[workspace.lints.rust]
+# A GUI host has no reason to own raw memory. A boundary that needs `unsafe`
+# is an ADR with a module-level allow and a `SAFETY:` note per call.
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# Ratchet, not a resting place. Both are warnings now so a new call site is
+# visible in review.
+unwrap_used = "warn"
+expect_used = "warn"

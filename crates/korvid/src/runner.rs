@@ -1,0 +1,242 @@
+//! Launching a Korvid app: the source bundle, its validation and the GPUI
+//! application entry point.
+
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use gpui::Platform;
+use slag::JsModule;
+use thiserror::Error;
+
+use crate::host::Shared;
+use crate::paths;
+
+/// How a file's bytes are read when imported as a module (ADR 007).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    /// JavaScript source, parsed as a module.
+    Js,
+    /// JSON, exposed as a default export.
+    Json,
+    /// UTF-8 text, exposed as a default export string.
+    Text,
+    /// Raw bytes, exposed as a default export `Uint8Array`.
+    Bytes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFile {
+    pub path: String,
+    pub kind: FileKind,
+    pub bytes: Vec<u8>,
+}
+
+/// The in-memory files an app is made of. The CLI's snapshot loader and the
+/// tests both build one of these and hand it to [`run`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Bundle {
+    entry: String,
+    files: Vec<SourceFile>,
+}
+
+impl Bundle {
+    pub fn new(entry: impl Into<String>) -> Self {
+        Self {
+            entry: entry.into(),
+            files: Vec::new(),
+        }
+    }
+
+    /// Add a JavaScript module.
+    pub fn add_source(mut self, path: impl Into<String>, source: impl Into<String>) -> Self {
+        self.files.push(SourceFile {
+            path: path.into(),
+            kind: FileKind::Js,
+            bytes: source.into().into_bytes(),
+        });
+        self
+    }
+
+    /// Add a file with an explicit module kind.
+    pub fn add_file(mut self, path: impl Into<String>, kind: FileKind, bytes: impl Into<Vec<u8>>) -> Self {
+        self.files.push(SourceFile {
+            path: path.into(),
+            kind,
+            bytes: bytes.into(),
+        });
+        self
+    }
+
+    pub fn entry(&self) -> &str {
+        &self.entry
+    }
+
+    pub fn files(&self) -> &[SourceFile] {
+        &self.files
+    }
+
+    /// Reject a bundle the host cannot load: non-canonical paths, duplicates,
+    /// or an entry that is missing or not JavaScript.
+    fn validate(&self) -> Result<(), RunnerError> {
+        if !paths::is_canonical_bundle_path(&self.entry) {
+            return Err(RunnerError::InvalidBundle(format!(
+                "entry path `{}` is not a project-relative canonical path",
+                self.entry
+            )));
+        }
+        let mut seen = HashSet::new();
+        let mut entry_found = false;
+        for file in &self.files {
+            if !paths::is_canonical_bundle_path(&file.path) {
+                return Err(RunnerError::InvalidBundle(format!(
+                    "path `{}` is not a project-relative canonical path",
+                    file.path
+                )));
+            }
+            if !seen.insert(file.path.as_str()) {
+                return Err(RunnerError::InvalidBundle(format!(
+                    "path `{}` appears more than once",
+                    file.path
+                )));
+            }
+            if file.path == self.entry {
+                if file.kind != FileKind::Js {
+                    return Err(RunnerError::InvalidBundle(format!(
+                        "entry `{}` must be a JavaScript module",
+                        self.entry
+                    )));
+                }
+                entry_found = true;
+            }
+        }
+        if !entry_found {
+            return Err(RunnerError::InvalidBundle(format!(
+                "entry `{}` is not in the bundle",
+                self.entry
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum RunnerError {
+    #[error("invalid bundle: {0}")]
+    InvalidBundle(String),
+    #[error("korvid runtime: {0}")]
+    Engine(String),
+    #[error("{0}")]
+    Entry(String),
+    #[error("{0}")]
+    Startup(String),
+}
+
+/// Run a Korvid app in a new GPUI application. Blocks until the last window
+/// closes or the app quits; startup failures are returned after the loop ends.
+pub fn run(bundle: Bundle) -> Result<(), RunnerError> {
+    run_with(gpui::Application::with_platform(platform(false)?), bundle)
+}
+
+/// The GPUI backend for the host target (ADR 010).
+fn platform(headless: bool) -> Result<Rc<dyn Platform>, RunnerError> {
+    #[cfg(target_os = "windows")]
+    {
+        let platform = gpui_platform_windows::WindowsPlatform::new(headless)
+            .map_err(|error| RunnerError::Engine(format!("Windows platform initialization failed: {error:#}")))?;
+        Ok(Rc::new(platform))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Rc::new(gpui_platform_macos::MacPlatform::new(headless)))
+    }
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        Ok(gpui_platform_linux::current_platform(headless))
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd"
+    )))]
+    {
+        let _ = headless;
+        Err(RunnerError::Engine(
+            "this target has no GPUI platform backend".to_owned(),
+        ))
+    }
+}
+
+pub(crate) fn run_with(application: gpui::Application, bundle: Bundle) -> Result<(), RunnerError> {
+    bundle.validate()?;
+    let (shared, entry_module): (Shared, JsModule) = Shared::prepare(&bundle)?;
+    let shared_for_run = shared.clone();
+    application.run(move |cx| {
+        shared_for_run.launch(cx, entry_module);
+    });
+    match shared.take_fatal() {
+        Some(message) => Err(RunnerError::Startup(message)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn invalid(result: Result<(), RunnerError>) -> RunnerError {
+        match result {
+            Ok(()) => panic!("expected the bundle to be rejected"),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn rejects_an_entry_that_is_not_in_the_bundle() {
+        let error = invalid(
+            Bundle::new("src/main.js")
+                .add_source("src/other.js", "export default function main() {}")
+                .validate(),
+        );
+        assert!(matches!(error, RunnerError::InvalidBundle(_)));
+        assert!(error.to_string().contains("src/main.js"));
+    }
+
+    #[test]
+    fn rejects_a_non_java_script_entry() {
+        let error = invalid(
+            Bundle::new("src/main.json")
+                .add_file("src/main.json", FileKind::Json, b"{}".to_vec())
+                .validate(),
+        );
+        assert!(error.to_string().contains("JavaScript module"));
+    }
+
+    #[test]
+    fn rejects_duplicate_and_non_canonical_paths() {
+        let error = invalid(
+            Bundle::new("src/main.js")
+                .add_source("src/main.js", "")
+                .add_source("src/main.js", "")
+                .validate(),
+        );
+        assert!(error.to_string().contains("appears more than once"));
+        let error = invalid(Bundle::new("../main.js").add_source("../main.js", "").validate());
+        assert!(error.to_string().contains("canonical path"));
+        let error = invalid(
+            Bundle::new("src/main.js")
+                .add_source("src/main.js", "")
+                .add_source("src/../other.js", "")
+                .validate(),
+        );
+        assert!(error.to_string().contains("src/../other.js"));
+    }
+
+    #[test]
+    fn accepts_a_well_formed_bundle() {
+        let bundle = Bundle::new("src/main.js")
+            .add_source("src/main.js", "export default function main() {}")
+            .add_file("src/data.json", FileKind::Json, b"{}".to_vec());
+        assert!(bundle.validate().is_ok());
+    }
+}

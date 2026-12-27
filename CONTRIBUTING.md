@@ -23,12 +23,10 @@ pass while one in a crate you never opened fails. Run what CI runs, all of it,
 before claiming anything is green.
 
 The `Justfile` is the one place to look for commands. `.github/workflows/ci.yml`
-(when it lands with the first workspace milestone) is the truth; if the two
-disagree, CI wins. A pre-commit hook is a floor, not a substitute.
+is the truth; if the two disagree, CI wins. A pre-commit hook is a floor, not a
+substitute.
 
-The Cargo workspace is created by the first implementation milestone (M0,
-`docs/plan.md`). Until then a cargo recipe failing because no workspace exists
-is a scaffold gap, not permission to skip the gate once code exists.
+
 
 ## Change workflow
 
@@ -84,8 +82,9 @@ and build packages (as GPUI's own CI does): `build-essential`,
 `libfontconfig-dev`, `libwayland-dev`, `libx11-xcb-dev`, `libxcb-randr0-dev`,
 `libxcb-xfixes0-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`. On macOS the
 `font-kit` feature is required or GPUI draws no text; both this project and CI
-name it. `gpui_platform` compiles no display backend unless `wayland` and `x11`
-are named and otherwise starts headless without saying so.
+name it. The per-target `gpui_platform_*` backend crates (ADR 010) compile no
+display backend unless `wayland` and `x11` are named and otherwise start
+headless without saying so.
 
 ## Test layers
 
@@ -246,9 +245,10 @@ tests pass.
 ### Dependencies and workspace
 
 - **Slag is pinned** to
-  `rev = "3d84375db69728565047fac4bbea8c20cd7720bc"`; **GPUI is `0.3`** via
-  `gpui_platform` (with `wayland`/`x11` on Linux and `font-kit` on macOS);
-  **Rust is pinned to `1.100.1`** in `rust-toolchain.toml` (ADR 009).
+  `rev = "3d84375db69728565047fac4bbea8c20cd7720bc"`; **GPUI is `0.3`** through
+  the per-target `gpui_platform_*` backend crates (with `wayland`/`x11` on Linux
+  and `font-kit` on macOS; ADR 010); **Rust is pinned to `1.100.1`** in
+  `rust-toolchain.toml` (ADR 009).
 - **`unsafe` is forbidden workspace-wide.** A boundary that needs it is an ADR
   with a module-level allow and a `SAFETY:` note per call.
 - **The crate ring is the architecture** (ADR 009): `korvid` owns the host,
@@ -295,6 +295,8 @@ explains what changed and why.
 
 - Examples: `feat(bindings): add async openWindow`, `fix(cli): reject snapshot
   checksum mismatch`, `docs(adr): accept snapshot format v1`.
+- Titles use keywords and real names (`Slag`, `korvid`, `prelude`, `openWindow`),
+  not plan identifiers such as `M0`, `M1` or `Phase 2`.
 - Write each body paragraph as one unwrapped line. Do not hard-wrap at a
   column; blank lines are the only meaningful breaks.
 - Code, tests, ADR and documentation updates are **one** commit. Never split

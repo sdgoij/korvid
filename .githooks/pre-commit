@@ -17,8 +17,7 @@ fi
 echo "pre-commit: cargo fmt --all --check"
 cargo fmt --all --check
 
-# The workspace lands with M0; until then cargo fmt above fails loudly, which
-# is the honest scaffold state.
+# A broken or missing workspace fails loudly here rather than being skipped.
 if ! command -v tsc >/dev/null 2>&1; then
     echo "pre-commit: tsc is not installed; skipping the type check" >&2
     echo "pre-commit: install it with 'npm install -g typescript'" >&2

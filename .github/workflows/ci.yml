@@ -1,0 +1,72 @@
+name: korvid
+
+# One pipeline, one file. `just gate` is the gate a contributor runs locally
+# and the gate every job below runs; if the two disagree, this file wins.
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-15-intel: the arm64 pool is usually saturated; the backend is
+        # the same on both architectures.
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v7
+      # `rustup show` reads rust-toolchain.toml, so the repository pin is the
+      # toolchain CI uses; there is no second version to keep in sync.
+      - name: Install the pinned toolchain
+        run: rustup show
+      # GPUI's Linux backend links fontconfig, X11 and Wayland.
+      - name: Install the Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libfontconfig-dev libwayland-dev libx11-xcb-dev \
+            libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Set up the MSVC environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      # rustc's MSVC lookup can fall back to the first `link.exe` on PATH, and
+      # Git for Windows ships a GNU `link.exe` under that name. Name the real
+      # linker explicitly so every cargo invocation uses it.
+      - name: Point rustc at the MSVC linker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cl = (Get-Command cl.exe -CommandType Application | Select-Object -First 1).Source
+          $link = Join-Path (Split-Path $cl) 'link.exe'
+          if (-not (Test-Path $link)) { throw "no MSVC link.exe beside $cl" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$link" >> $env:GITHUB_ENV
+      - uses: Swatinem/rust-cache@v2
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: "1.59.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+      - name: Install TypeScript
+        run: npm install -g typescript@5.7.3
+      - name: Run the gate
+        run: just gate

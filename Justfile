@@ -1,12 +1,7 @@
 # Korvid developer tasks.
 #
 # One place for the commands in CONTRIBUTING.md. `.github/workflows/ci.yml`
-# (landing with the first workspace milestone) runs the same recipes; if the
-# two disagree, CI is the truth.
-#
-# The Cargo workspace is created by the first implementation milestone (M0,
-# docs/plan.md). Until then the cargo recipes fail as a scaffold gap; the gate
-# contract starts applying the moment crates exist.
+# runs the same recipes; if the two disagree, CI is the truth.
 #
 #   just            list what is here
 #   just gate       everything CI runs, before committing

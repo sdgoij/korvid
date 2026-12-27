@@ -1,0 +1,15 @@
+//! Korvid: GPUI bindings for the Slag JavaScript engine.
+//!
+//! The crate owns the Slag host, the built-in `"korvid"` JS module (the
+//! prelude), element conversion, event dispatch, the job pump and the runner
+//! runtime. The JS API contract is `types/korvid.d.ts` at the repository root.
+
+mod convert;
+mod host;
+mod options;
+mod paths;
+mod view;
+
+pub mod runner;
+
+pub use runner::{Bundle, FileKind, RunnerError, SourceFile, run};

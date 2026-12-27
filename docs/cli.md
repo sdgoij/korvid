@@ -206,7 +206,8 @@ The runner binary is a thin main over the `korvid` crate
    - the capability policy from the manifest (`fs` global on/off/rooted through
      `Context::install_fs_in`, argv through `install_process_argv`);
    - `console` callbacks routed to stdout/stderr.
-5. **Launch GPUI** (`gpui_platform::application().run(|cx| { ... })`), connect
+5. **Launch GPUI** (`gpui::Application::with_platform(...).run(|cx| { ... })`
+   over the target's `gpui_platform_*` backend crate, [ADR 010](adr/0010-direct-gpui-platform-backends.md)), connect
    the host state to the live app, compile/instantiate/evaluate the entry
    module, and invoke its `main` export with the JS `App` context.
 6. **Pump** Slag jobs and timers alongside GPUI's event loop (same mechanism as
@@ -220,8 +221,8 @@ only the runner bytes are platform-specific.
 
 ### Runners embedded at CLI build time
 
-`runner` is a normal Rust binary depending on `korvid`, `gpui` and
-`gpui_platform`. Building the CLI with runners looks like the `pietrs` approach,
+`runner` is a normal Rust binary depending on `korvid`, `gpui` and the target's
+`gpui_platform_*` backend crate ([ADR 010](adr/0010-direct-gpui-platform-backends.md)). Building the CLI with runners looks like the `pietrs` approach,
 with one difference: the runner is a multi-crate `cargo` build, not a single
 `rustc` invocation, so the heavy compilation happens before the CLI build.
 

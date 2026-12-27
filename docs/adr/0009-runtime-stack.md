@@ -19,10 +19,12 @@ first implementation milestone.
   `{ git = "https://github.com/sdgoij/slag", rev = "3d84375db69728565047fac4bbea8c20cd7720bc" }`.
   Changing the rev is a deliberate dependency change with a reason in the
   commit (and a test run against the embedding API it touches).
-- **GPUI** is `0.3.0` (via `gpui_platform::application()`). On Linux the
-  `wayland` and `x11` features are named explicitly, and on macOS `font-kit` is
-  named, because GPUI compiles those backends to no-ops or omits text without
-  them.
+- **GPUI** is `0.3.0`. On Linux the `wayland` and `x11` features are named
+  explicitly, and on macOS `font-kit` is named, because GPUI compiles those
+  backends to no-ops or omits text without them. ADR 010 selects the
+  per-target `gpui_platform_*` backend crates directly instead of the
+  `gpui_platform` selector, whose web backend conflicts with Slag's
+  `unicode-properties` requirement at resolution time.
 - **Rust** is pinned to `1.100.1` in `rust-toolchain.toml` (`rustfmt` and
   `clippy` included, minimal profile). GPUI 0.3 requires this generation of the
   toolchain (`std::ops::DropGuard` stabilised); bumping the pin follows a GPUI
@@ -73,4 +75,6 @@ first implementation milestone.
 
 ## Amendment log
 
-None.
+- 2026-12-27: The GPUI platform selection changed from `gpui_platform` to the
+  per-target backend crates; see ADR 010. The dependency pins and workspace
+  boundaries above are unchanged.

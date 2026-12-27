@@ -15,6 +15,7 @@ and what was rejected.
 | [007](0007-snapshot-format-v1.md) | Snapshot format v1: 64-byte footer and payload table |
 | [008](0008-shared-runner-layout.md) | Basic and full modes share one runner/snapshot layout |
 | [009](0009-runtime-stack.md) | Runtime stack: Slag pin, GPUI 0.3 and workspace boundaries |
+| [010](0010-direct-gpui-platform-backends.md) | GPUI backends are selected per target, not through `gpui_platform` |
 
 A superseded ADR stays in the tree with its status changed; the replacement
 names it. Do not silently edit an accepted decision: write the new one and link
