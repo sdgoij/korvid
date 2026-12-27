@@ -1,0 +1,125 @@
+# Korvid
+
+Korvid builds desktop applications with [GPUI](https://gpui.rs/) and
+JavaScript, running on the [Slag](https://github.com/sdgoij/slag) engine. The
+`korvid` tool packages a project's JS, WebAssembly and assets into a single
+executable whose UI is rendered natively by GPUI.
+
+The name is intentionally decoupled from Slag ([ADR 001](docs/adr/0001-name-korvid.md)).
+
+## What is in the box
+
+- **Bindings** (`crates/korvid`, the `"korvid"` ES module): a chained builder
+  API for flex layout and styling, GPUI interaction states, pointer/key/focus
+  events, component-local hooks, contexts, auto-tracked shared entities, async
+  `openWindow`, native single-line text input with IME and clipboard support,
+  images, SVG and canvas painting, ARIA accessibility properties and a
+  virtualized `uniformList`. The contract is
+  [`types/korvid.d.ts`](types/korvid.d.ts).
+- **CLI** (`korvid`): `init`, `check`, `build`, `run`, `dev`, `test`, `doctor`
+  and `clean` over a strict `korvid.toml` manifest. `korvid build` produces
+  `dist/<name>` by appending the target-independent snapshot payload to a
+  runner binary, so iterating on JavaScript never rebuilds Rust.
+- **Two build modes**: `basic` embeds prebuilt runners at CLI build time and
+  needs no Rust toolchain; `full` builds a generated host crate with Cargo so
+  the project can bring its own Rust through `HostBuilder`.
+- **Headless tests**: `korvid test` runs `*.test.js` modules on the real host
+  and prelude through the built-in `"korvid/test"` module, with no display
+  required.
+
+## Quick start
+
+```sh
+korvid init my-app
+cd my-app
+korvid dev
+```
+
+`korvid init` scaffolds `korvid.toml`, `src/main.js`, `korvid.d.ts` and
+`tsconfig.json`. A minimal app looks like this:
+
+```js
+import { div, rgb, useState } from "korvid";
+
+function Counter() {
+  const [count, setCount] = useState(0);
+  return div()
+    .flex()
+    .flexCol()
+    .gap(8)
+    .p(16)
+    .child(`Count: ${count}`)
+    .child(
+      div()
+        .id("increment")
+        .bg(rgb(0x4f46e5))
+        .rounded(6)
+        .px(12)
+        .py(6)
+        .cursorPointer()
+        .child("Increment")
+        .onClick(() => setCount((n) => n + 1)),
+    );
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Counter", width: 400, height: 300 }, Counter);
+}
+```
+
+`korvid build` writes the executable to `dist/<name>`:
+`korvid build` uses the manifest mode, `korvid build --mode full` builds the
+host crate with Cargo, and `korvid run -- --flag` forwards arguments to the
+app as `process.argv`.
+
+## Workspace
+
+| Path | Holds |
+|---|---|
+| `crates/korvid` | Bindings library: host bootstrap, JS prelude, conversion, dispatch, `HostBuilder`, runner runtime |
+| `crates/runner` | Thin binary over `korvid::runner::run_default()` used as the prebuilt runner |
+| `crates/cli` | The `korvid` binary: manifest, snapshot encode/decode, basic/full build, dev and test workflows |
+| `types/korvid.d.ts` | The JS API contract (source of truth for the bindings) |
+| `docs/` | Plan, design docs and the accepted [ADRs](docs/adr/README.md) |
+| `examples/` | Fixture apps: `counter`, `assets`, `input`, `list`, `host` |
+
+Design details live in [`docs/bindings.md`](docs/bindings.md) (bindings),
+[`docs/cli.md`](docs/cli.md) (manifest, snapshot format, CLI) and
+[`docs/plan.md`](docs/plan.md) (milestones, remaining questions).
+
+## Building and testing
+
+The workspace pins Rust in `rust-toolchain.toml` (see
+[`CONTRIBUTING.md`](CONTRIBUTING.md) for the Linux build packages). GPUI is
+`0.3`, Slag is pinned by revision, and all workspace commands live in the
+`Justfile`:
+
+```sh
+just gate        # fmt, clippy, cargo-deny, strict tsc, workspace tests, doc tests
+just fast        # fmt, clippy, types, tests — the inner loop
+cargo build -p cli
+cargo test --workspace
+```
+
+`just gate` is what CI runs. The `dist/` and `target/` directories are build
+outputs and are not tracked.
+
+## Status
+
+Korvid is pre-1.0 and both deliverables are usable today: the bindings cover
+styling, components and hooks, entities and contexts, events and focus, text
+input, assets and canvas, accessibility and virtualized lists; the CLI covers
+basic and full builds, `dev`, `check` and headless JS tests, with `examples/`
+as fixtures exercised in CI. Remaining work and open questions are tracked in
+[`docs/plan.md`](docs/plan.md).
+
+## Contributing
+
+Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before changing code; it is the
+working agreement for the gates, tests, invariants and commit rules.
+[`AGENTS.md`](AGENTS.md) points to it.
+
+## License
+
+Dual-licensed under either of Apache License, Version 2.0 or the MIT License,
+at your option. See [`LICENSE.md`](LICENSE.md).
