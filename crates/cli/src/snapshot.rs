@@ -1,0 +1,390 @@
+//! Snapshot format v1 encoding (ADR 007): the payload, the 64-byte footer and
+//! the `[runner][payload][footer]` artifact.
+//!
+//! The runtime decoder lives in `korvid::snapshot`; both sides implement the
+//! layout from the ADR independently and the conformance tests round-trip the
+//! CLI's bytes through the runner's decoder.
+
+use serde::Serialize;
+use thiserror::Error;
+
+use crate::manifest::FsSetting;
+use crate::project::{FileEntry, Project};
+
+pub const FOOTER_LEN: usize = 64;
+pub const FORMAT_VERSION: u32 = 1;
+pub const PAYLOAD_MAGIC: &[u8; 16] = b"KORVID-PAYLOAD\0\0";
+pub const FOOTER_MAGIC: &[u8; 16] = b"KORVID-SNAP\0\0\0\0\0";
+/// The JS bindings API version declared in `types/korvid.d.ts`.
+pub const API_VERSION: (u16, u16) = (0, 1);
+/// The CLI and `korvid` crate version recorded in the manifest.
+pub const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The pinned Slag revision recorded in the manifest for diagnostics (ADR 009).
+pub const SLAG_REV: &str = "3d84375db69728565047fac4bbea8c20cd7720bc";
+
+const HEADER_LEN: usize = 16 + 4 + 4 + 4;
+
+#[derive(Debug, Error)]
+pub enum SnapshotError {
+    #[error("too many files for a snapshot: {0} (the table stores a u32)")]
+    TooManyFiles(usize),
+    #[error("snapshot path `{path}` is too long ({len} bytes; the table stores a u32)")]
+    PathTooLong { path: String, len: usize },
+    #[error("snapshot path `{path}` is not a canonical project-relative path")]
+    InvalidPath { path: String },
+    #[error("the snapshot payload is too large")]
+    TooLarge,
+    #[error("cannot serialize the snapshot manifest: {0}")]
+    Manifest(String),
+}
+
+#[derive(Serialize)]
+struct ManifestJson<'a> {
+    name: &'a str,
+    version: &'a str,
+    entry: &'a str,
+    capabilities: CapabilitiesJson<'a>,
+    build: BuildJson<'a>,
+}
+
+#[derive(Serialize)]
+struct CapabilitiesJson<'a> {
+    fs: FsJson<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum FsJson<'a> {
+    Bool(bool),
+    Root(&'a str),
+}
+
+#[derive(Serialize)]
+struct BuildJson<'a> {
+    cli: &'a str,
+    slag_rev: &'a str,
+    target: &'a str,
+}
+
+fn align8(value: usize) -> Option<usize> {
+    value.checked_add(7).map(|rounded| rounded & !7)
+}
+
+/// FNV-1a 64-bit, as named by ADR 007.
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Encode the payload: header, manifest JSON, sorted file table and 8-byte
+/// aligned file bytes.
+pub fn encode_payload(project: &Project, target: &str) -> Result<Vec<u8>, SnapshotError> {
+    let manifest = ManifestJson {
+        name: &project.manifest.package.name,
+        version: &project.manifest.package.version,
+        entry: &project.manifest.package.entry,
+        capabilities: CapabilitiesJson {
+            fs: match &project.manifest.capabilities.fs {
+                FsSetting::Full => FsJson::Bool(true),
+                FsSetting::Disabled => FsJson::Bool(false),
+                FsSetting::Rooted(root) => FsJson::Root(root),
+            },
+        },
+        build: BuildJson {
+            cli: CLI_VERSION,
+            slag_rev: SLAG_REV,
+            target,
+        },
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest).map_err(|error| SnapshotError::Manifest(error.to_string()))?;
+
+    let mut files: Vec<&FileEntry> = project.files.iter().collect();
+    files.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
+    let file_count = u32::try_from(files.len()).map_err(|_| SnapshotError::TooManyFiles(files.len()))?;
+    let manifest_len = u32::try_from(manifest_bytes.len()).map_err(|_| SnapshotError::TooLarge)?;
+
+    let mut table_len = 0usize;
+    for file in &files {
+        if file.bytes.len() > usize::MAX / 2 {
+            return Err(SnapshotError::TooLarge);
+        }
+        let path_len = u32::try_from(file.path.len()).map_err(|_| SnapshotError::PathTooLong {
+            path: file.path.clone(),
+            len: file.path.len(),
+        })?;
+        table_len = table_len
+            .checked_add(4 + path_len as usize + 20)
+            .ok_or(SnapshotError::TooLarge)?;
+    }
+    let first_offset = HEADER_LEN
+        .checked_add(manifest_bytes.len())
+        .and_then(|len| len.checked_add(table_len))
+        .and_then(align8)
+        .ok_or(SnapshotError::TooLarge)?;
+
+    let mut offsets: Vec<(u64, u64)> = Vec::with_capacity(files.len());
+    let mut cursor = first_offset;
+    for file in &files {
+        let offset = u64::try_from(cursor).map_err(|_| SnapshotError::TooLarge)?;
+        let size = u64::try_from(file.bytes.len()).map_err(|_| SnapshotError::TooLarge)?;
+        offsets.push((offset, size));
+        cursor = cursor
+            .checked_add(file.bytes.len())
+            .and_then(align8)
+            .ok_or(SnapshotError::TooLarge)?;
+    }
+
+    let mut payload = Vec::with_capacity(cursor.min(usize::MAX - 1));
+    payload.extend_from_slice(PAYLOAD_MAGIC);
+    payload.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    payload.extend_from_slice(&file_count.to_le_bytes());
+    payload.extend_from_slice(&manifest_len.to_le_bytes());
+    payload.extend_from_slice(&manifest_bytes);
+    for (file, (offset, size)) in files.iter().zip(&offsets) {
+        let path_len = u32::try_from(file.path.len()).map_err(|_| SnapshotError::PathTooLong {
+            path: file.path.clone(),
+            len: file.path.len(),
+        })?;
+        payload.extend_from_slice(&path_len.to_le_bytes());
+        payload.extend_from_slice(file.path.as_bytes());
+        payload.push(file.kind.code());
+        payload.push(0);
+        payload.extend_from_slice(&[0, 0]);
+        payload.extend_from_slice(&offset.to_le_bytes());
+        payload.extend_from_slice(&size.to_le_bytes());
+    }
+    while payload.len() < first_offset {
+        payload.push(0);
+    }
+    for (index, file) in files.iter().enumerate() {
+        if payload.len() as u64 != offsets[index].0 {
+            return Err(SnapshotError::TooLarge);
+        }
+        payload.extend_from_slice(&file.bytes);
+        if index + 1 < files.len() {
+            let next = align8(payload.len()).ok_or(SnapshotError::TooLarge)?;
+            while payload.len() < next {
+                payload.push(0);
+            }
+        }
+    }
+    Ok(payload)
+}
+
+/// Encode the 64-byte footer around a payload: magic, format, API version,
+/// payload length and checksum, with the reserved tail zeroed.
+pub fn encode_footer(payload: &[u8]) -> Result<[u8; FOOTER_LEN], SnapshotError> {
+    let payload_len = u64::try_from(payload.len()).map_err(|_| SnapshotError::TooLarge)?;
+    let mut footer = [0u8; FOOTER_LEN];
+    footer[0..16].copy_from_slice(FOOTER_MAGIC);
+    footer[16..20].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    // bytes 20..24: flags = 0
+    footer[24..26].copy_from_slice(&API_VERSION.0.to_le_bytes());
+    footer[26..28].copy_from_slice(&API_VERSION.1.to_le_bytes());
+    footer[28..36].copy_from_slice(&payload_len.to_le_bytes());
+    footer[36..44].copy_from_slice(&fnv1a64(payload).to_le_bytes());
+    Ok(footer)
+}
+
+/// Encode `[payload][footer]` (no runner prefix).
+pub fn encode_snapshot(project: &Project, target: &str) -> Result<Vec<u8>, SnapshotError> {
+    let payload = encode_payload(project, target)?;
+    let footer = encode_footer(&payload)?;
+    let mut bytes = payload;
+    bytes.extend_from_slice(&footer);
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::Manifest;
+    use crate::project::FileKind;
+    use std::path::PathBuf;
+
+    fn project() -> Project {
+        let manifest = match Manifest::parse(
+            "[package]\nname = \"demo\"\nversion = \"0.2.0\"\nentry = \"src/main.js\"\n[capabilities]\nfs = \"data\"\n",
+        ) {
+            Ok(manifest) => manifest,
+            Err(error) => panic!("fixture manifest: {error}"),
+        };
+        Project {
+            root: PathBuf::from("."),
+            manifest,
+            files: vec![
+                FileEntry {
+                    path: "src/main.js".to_owned(),
+                    kind: FileKind::Js,
+                    bytes: b"export default function main() {}".to_vec(),
+                },
+                FileEntry {
+                    path: "assets/note.txt".to_owned(),
+                    kind: FileKind::Bytes,
+                    bytes: b"hello".to_vec(),
+                },
+                FileEntry {
+                    path: "src/data.json".to_owned(),
+                    kind: FileKind::Json,
+                    bytes: b"{\"a\":1}".to_vec(),
+                },
+            ],
+        }
+    }
+
+    fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
+    }
+
+    fn u64_at(bytes: &[u8], offset: usize) -> u64 {
+        u64::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ])
+    }
+
+    #[test]
+    fn api_version_and_slag_rev_match_their_sources() {
+        let dts = include_str!("../../../types/korvid.d.ts");
+        let marker = format!("API version: {}.{}", API_VERSION.0, API_VERSION.1);
+        assert!(dts.contains(&marker), "types/korvid.d.ts is missing `{marker}`");
+        let cargo = include_str!("../../../Cargo.toml");
+        let pinned = format!("rev = \"{SLAG_REV}\"");
+        assert!(cargo.contains(&pinned), "workspace Cargo.toml is missing `{pinned}`");
+    }
+
+    #[test]
+    fn writes_the_adr_007_header_table_offsets_and_footer() {
+        let payload = match encode_payload(&project(), "x86_64-unknown-linux-gnu") {
+            Ok(payload) => payload,
+            Err(error) => panic!("encode failed: {error}"),
+        };
+        assert_eq!(&payload[0..16], PAYLOAD_MAGIC);
+        assert_eq!(u32_at(&payload, 16), FORMAT_VERSION);
+        assert_eq!(u32_at(&payload, 20), 3, "file count");
+        let manifest_len = u32_at(&payload, 24) as usize;
+        let manifest: serde_json::Value = match serde_json::from_slice(&payload[28..28 + manifest_len]) {
+            Ok(manifest) => manifest,
+            Err(error) => panic!("manifest is not JSON: {error}"),
+        };
+        assert_eq!(manifest["name"], "demo");
+        assert_eq!(manifest["version"], "0.2.0");
+        assert_eq!(manifest["entry"], "src/main.js");
+        assert_eq!(manifest["capabilities"]["fs"], "data");
+        assert_eq!(manifest["build"]["cli"], CLI_VERSION);
+        assert_eq!(manifest["build"]["slag_rev"], SLAG_REV);
+        assert_eq!(manifest["build"]["target"], "x86_64-unknown-linux-gnu");
+        assert_eq!(
+            manifest
+                .as_object()
+                .map(|object| object.keys().cloned().collect::<Vec<_>>()),
+            Some(vec![
+                "name".to_owned(),
+                "version".to_owned(),
+                "entry".to_owned(),
+                "capabilities".to_owned(),
+                "build".to_owned()
+            ]),
+            "manifest key order is deterministic"
+        );
+
+        // Table entries are sorted by path: assets/note.txt, src/data.json, src/main.js.
+        let table_start = 28 + manifest_len;
+        let mut cursor = table_start;
+        let mut paths = Vec::new();
+        let mut entries = Vec::new();
+        for _ in 0..3 {
+            let path_len = u32_at(&payload, cursor) as usize;
+            cursor += 4;
+            let path = String::from_utf8_lossy(&payload[cursor..cursor + path_len]).into_owned();
+            cursor += path_len;
+            let kind = payload[cursor];
+            assert_eq!(payload[cursor + 1], 0, "flags");
+            assert_eq!(&payload[cursor + 2..cursor + 4], &[0, 0], "reserved");
+            let offset = u64_at(&payload, cursor + 4);
+            let size = u64_at(&payload, cursor + 12);
+            cursor += 20;
+            paths.push(path);
+            entries.push((kind, offset, size));
+        }
+        assert_eq!(paths, vec!["assets/note.txt", "src/data.json", "src/main.js"]);
+        assert_eq!(entries[0].0, 4, "txt is bytes");
+        assert_eq!(entries[1].0, 2, "json");
+        assert_eq!(entries[2].0, 1, "js");
+        let first_offset = align8(cursor).unwrap_or(0);
+        assert_eq!(entries[0].1 as usize, first_offset);
+        assert_eq!(entries[0].2, 5);
+        assert_eq!(
+            entries[1].1 as usize,
+            align8(first_offset + 5).unwrap_or(0),
+            "each file starts 8-byte aligned"
+        );
+        assert_eq!(
+            &payload[entries[0].1 as usize..(entries[0].1 + entries[0].2) as usize],
+            b"hello"
+        );
+        assert_eq!(
+            &payload[entries[2].1 as usize..(entries[2].1 + entries[2].2) as usize],
+            b"export default function main() {}"
+        );
+
+        let footer = match encode_footer(&payload) {
+            Ok(footer) => footer,
+            Err(error) => panic!("footer failed: {error}"),
+        };
+        assert_eq!(&footer[0..16], FOOTER_MAGIC);
+        assert_eq!(u32_at(&footer, 16), FORMAT_VERSION);
+        assert_eq!(u32_at(&footer, 20), 0, "flags");
+        assert_eq!(u16::from_le_bytes([footer[24], footer[25]]), API_VERSION.0);
+        assert_eq!(u16::from_le_bytes([footer[26], footer[27]]), API_VERSION.1);
+        assert_eq!(u64_at(&footer, 28) as usize, payload.len());
+        assert_eq!(u64_at(&footer, 36), fnv1a64(&payload));
+        assert_eq!(&footer[44..64], &[0u8; 20]);
+
+        let again = match encode_payload(&project(), "x86_64-unknown-linux-gnu") {
+            Ok(payload) => payload,
+            Err(error) => panic!("encode failed: {error}"),
+        };
+        assert_eq!(payload, again, "identical inputs give identical payloads");
+    }
+
+    #[test]
+    fn fnv1a64_matches_known_vectors() {
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn encodes_disabled_and_full_fs_capabilities() {
+        let mut with_disabled = project();
+        with_disabled.manifest.capabilities.fs = FsSetting::Disabled;
+        let payload = match encode_payload(&with_disabled, "t") {
+            Ok(payload) => payload,
+            Err(error) => panic!("encode failed: {error}"),
+        };
+        let manifest_len = u32_at(&payload, 24) as usize;
+        assert!(
+            String::from_utf8_lossy(&payload[28..28 + manifest_len]).contains("\"fs\":false"),
+            "disabled fs capability is serialized as false"
+        );
+        let mut with_full = project();
+        with_full.manifest.capabilities.fs = FsSetting::Full;
+        let payload = match encode_payload(&with_full, "t") {
+            Ok(payload) => payload,
+            Err(error) => panic!("encode failed: {error}"),
+        };
+        let manifest_len = u32_at(&payload, 24) as usize;
+        assert!(String::from_utf8_lossy(&payload[28..28 + manifest_len]).contains("\"fs\":true"));
+    }
+}

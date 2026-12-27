@@ -1,0 +1,381 @@
+//! Loading a Korvid project: manifest, include globs, collected files and the
+//! entry check.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use thiserror::Error;
+
+use crate::glob::Pattern;
+use crate::manifest::{FsSetting, Manifest, ManifestError};
+
+/// The module kind recorded in the snapshot file table (ADR 007).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileKind {
+    Js,
+    Json,
+    Text,
+    Bytes,
+}
+
+impl FileKind {
+    /// Map a file extension to the default snapshot kind (docs/cli.md table).
+    pub fn from_path(path: &str) -> Self {
+        let extension = Path::new(path)
+            .extension()
+            .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        match extension.as_str() {
+            "js" | "mjs" => FileKind::Js,
+            "json" => FileKind::Json,
+            _ => FileKind::Bytes,
+        }
+    }
+
+    /// The file table's kind byte: 1=js, 2=json, 3=text, 4=bytes.
+    pub fn code(self) -> u8 {
+        match self {
+            FileKind::Js => 1,
+            FileKind::Json => 2,
+            FileKind::Text => 3,
+            FileKind::Bytes => 4,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FileKind::Js => "js",
+            FileKind::Json => "json",
+            FileKind::Text => "text",
+            FileKind::Bytes => "bytes",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEntry {
+    pub path: String,
+    pub kind: FileKind,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Project {
+    pub root: PathBuf,
+    pub manifest: Manifest,
+    /// Files matched by `build.include`, sorted by path.
+    pub files: Vec<FileEntry>,
+}
+
+#[derive(Debug, Error)]
+pub enum ProjectError {
+    #[error(transparent)]
+    Manifest(#[from] ManifestError),
+    #[error("cannot read `{path}`: {source}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot walk `{path}`: {reason}")]
+    Walk { path: PathBuf, reason: String },
+    #[error("include glob `{pattern}` matched no files")]
+    EmptyGlob { pattern: String },
+    #[error("entry `{entry}` is not in the snapshot (include globs: {globs})")]
+    MissingEntry { entry: String, globs: String },
+    #[error("entry `{entry}` is not a JavaScript module (kind `{kind}`)")]
+    EntryNotJs { entry: String, kind: &'static str },
+}
+
+impl Project {
+    /// Load `korvid.toml`, validate it and collect the included files.
+    pub fn load(root: &Path) -> Result<Self, ProjectError> {
+        let manifest = Manifest::load(root)?;
+        let files = collect_files(root, &manifest)?;
+        match files.iter().find(|file| file.path == manifest.package.entry) {
+            None => {
+                return Err(ProjectError::MissingEntry {
+                    entry: manifest.package.entry.clone(),
+                    globs: manifest.build.include.join(", "),
+                });
+            }
+            Some(file) if file.kind != FileKind::Js => {
+                return Err(ProjectError::EntryNotJs {
+                    entry: manifest.package.entry.clone(),
+                    kind: file.kind.name(),
+                });
+            }
+            Some(_) => {}
+        }
+        Ok(Self {
+            root: root.to_path_buf(),
+            manifest,
+            files,
+        })
+    }
+
+    pub fn entry(&self) -> &str {
+        &self.manifest.package.entry
+    }
+
+    /// The manifest's `fs` capability setting.
+    pub fn fs(&self) -> &FsSetting {
+        &self.manifest.capabilities.fs
+    }
+}
+
+fn collect_files(root: &Path, manifest: &Manifest) -> Result<Vec<FileEntry>, ProjectError> {
+    let patterns: Vec<Pattern> = manifest
+        .build
+        .include
+        .iter()
+        .map(|source| Pattern::parse(source))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| ProjectError::Manifest(ManifestError::Invalid(error.to_string())))?;
+    let mut matched = vec![false; patterns.len()];
+    let mut files: BTreeMap<String, FileEntry> = BTreeMap::new();
+    let mut prefix: Vec<String> = Vec::new();
+    walk(root, &mut prefix, &patterns, &mut matched, &mut files)?;
+    for (index, pattern) in patterns.iter().enumerate() {
+        if !matched[index] {
+            return Err(ProjectError::EmptyGlob {
+                pattern: pattern.source().to_owned(),
+            });
+        }
+    }
+    Ok(files.into_values().collect())
+}
+
+fn walk(
+    directory: &Path,
+    prefix: &mut Vec<String>,
+    patterns: &[Pattern],
+    matched: &mut [bool],
+    files: &mut BTreeMap<String, FileEntry>,
+) -> Result<(), ProjectError> {
+    let reader = std::fs::read_dir(directory).map_err(|source| ProjectError::Read {
+        path: directory.to_path_buf(),
+        source,
+    })?;
+    let mut entries: Vec<std::fs::DirEntry> = Vec::new();
+    for entry in reader {
+        let entry = entry.map_err(|source| ProjectError::Read {
+            path: directory.to_path_buf(),
+            source,
+        })?;
+        entries.push(entry);
+    }
+    entries.sort_by_key(|entry| entry.file_name());
+
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|source| ProjectError::Read {
+            path: path.clone(),
+            source,
+        })?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let name = match entry.file_name().to_str() {
+            Some(name) => name.to_owned(),
+            None => {
+                return Err(ProjectError::Walk {
+                    path,
+                    reason: "path is not valid UTF-8".to_owned(),
+                });
+            }
+        };
+        prefix.push(name);
+        if file_type.is_dir() {
+            let skip = matches!(prefix.last().map(String::as_str), Some(".git" | "target" | "dist"));
+            let segments: Vec<&str> = prefix.iter().map(String::as_str).collect();
+            if !skip && patterns.iter().any(|pattern| pattern.may_match_under(&segments)) {
+                walk(&path, prefix, patterns, matched, files)?;
+            }
+            prefix.pop();
+            continue;
+        }
+        if file_type.is_file() {
+            let relative = prefix.join("/");
+            let mut any_match = false;
+            for (index, pattern) in patterns.iter().enumerate() {
+                if pattern.matches(&relative) {
+                    matched[index] = true;
+                    any_match = true;
+                }
+            }
+            if any_match {
+                let bytes = std::fs::read(&path).map_err(|source| ProjectError::Read {
+                    path: path.clone(),
+                    source,
+                })?;
+                let kind = FileKind::from_path(&relative);
+                files.insert(
+                    relative.clone(),
+                    FileEntry {
+                        path: relative,
+                        kind,
+                        bytes,
+                    },
+                );
+            }
+        }
+        prefix.pop();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::MANIFEST_FILE;
+
+    fn project(files: &[(&str, &[u8])], manifest: &str) -> Result<tempfile::TempDir, String> {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => return Err(format!("temp dir: {error}")),
+        };
+        if let Err(error) = std::fs::write(dir.path().join(MANIFEST_FILE), manifest) {
+            return Err(format!("write manifest: {error}"));
+        }
+        for (path, bytes) in files {
+            let target = dir.path().join(path);
+            if let Some(parent) = target.parent()
+                && let Err(error) = std::fs::create_dir_all(parent)
+            {
+                return Err(format!("create dir: {error}"));
+            }
+            if let Err(error) = std::fs::write(&target, bytes) {
+                return Err(format!("write {path}: {error}"));
+            }
+        }
+        Ok(dir)
+    }
+
+    const MANIFEST: &str = "[package]\nname = \"demo\"\n";
+
+    #[test]
+    fn collects_default_includes_in_sorted_order_and_maps_kinds() {
+        let dir = match project(
+            &[
+                ("src/main.js", b"export default function main() {}"),
+                ("src/lib/util.mjs", b"export const x = 1;"),
+                ("src/data.json", b"{}"),
+                ("assets/logo.png", b"png"),
+                ("assets/icon.svg", b"<svg/>"),
+                ("README.md", b"readme"),
+                ("target/korvid/cache", b"ignored"),
+                ("dist/old.js", b"ignored"),
+            ],
+            MANIFEST,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let loaded = match Project::load(dir.path()) {
+            Ok(project) => project,
+            Err(error) => panic!("load failed: {error}"),
+        };
+        let paths: Vec<&str> = loaded.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "assets/icon.svg",
+                "assets/logo.png",
+                "src/data.json",
+                "src/lib/util.mjs",
+                "src/main.js"
+            ]
+        );
+        assert_eq!(loaded.entry(), "src/main.js");
+        assert_eq!(loaded.files[2].kind, FileKind::Json);
+        assert_eq!(loaded.files[3].kind, FileKind::Js);
+        assert_eq!(loaded.files[4].kind, FileKind::Js);
+        assert_eq!(loaded.files[0].kind, FileKind::Bytes);
+        assert_eq!(loaded.files[0].kind.code(), 4);
+    }
+
+    #[test]
+    fn custom_includes_can_exclude_assets_but_must_match_entry() {
+        let dir = match project(
+            &[
+                ("src/main.js", b""),
+                ("assets/logo.png", b"png"),
+                ("extra/data.json", b"{}"),
+            ],
+            "[package]\nname = \"demo\"\n[build]\ninclude = [\"src/**\", \"extra/*.json\"]\n",
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let loaded = match Project::load(dir.path()) {
+            Ok(project) => project,
+            Err(error) => panic!("load failed: {error}"),
+        };
+        let paths: Vec<&str> = loaded.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, vec!["extra/data.json", "src/main.js"]);
+
+        let dir = match project(
+            &[("src/main.js", b""), ("assets/logo.png", b"png")],
+            "[package]\nname = \"demo\"\n[build]\ninclude = [\"assets/**\"]\n",
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let error = match Project::load(dir.path()) {
+            Ok(_) => panic!("an entry outside the include globs must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("is not in the snapshot"), "{error}");
+    }
+
+    #[test]
+    fn reports_empty_globs_missing_and_non_js_entries() {
+        let dir = match project(&[("src/main.js", b"")], "[package]\nname = \"demo\"\n") {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let error = match Project::load(dir.path()) {
+            Ok(_) => panic!("the default assets glob must match nothing here"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("include glob `assets/**` matched no files"),
+            "{error}"
+        );
+
+        let src_only = "[package]\nname = \"demo\"\n[build]\ninclude = [\"src/**\"]\n";
+        let dir = match project(&[("src/main.txt", b"")], src_only) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let error = match Project::load(dir.path()) {
+            Ok(_) => panic!("a missing entry must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("src/main.js"), "{error}");
+
+        let dir = match project(
+            &[("src/main.json", b"{}")],
+            "[package]\nname = \"demo\"\nentry = \"src/main.json\"\n[build]\ninclude = [\"src/**\"]\n",
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let error = match Project::load(dir.path()) {
+            Ok(_) => panic!("a non-JS entry must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("not a JavaScript module"), "{error}");
+    }
+
+    #[test]
+    fn kind_mapping_follows_the_extension_table() {
+        assert_eq!(FileKind::from_path("src/a.js"), FileKind::Js);
+        assert_eq!(FileKind::from_path("src/a.mjs"), FileKind::Js);
+        assert_eq!(FileKind::from_path("src/a.JSON"), FileKind::Json);
+        assert_eq!(FileKind::from_path("src/a.wasm"), FileKind::Bytes);
+        assert_eq!(FileKind::from_path("src/a.txt"), FileKind::Bytes);
+        assert_eq!(FileKind::from_path("src/LICENSE"), FileKind::Bytes);
+    }
+}

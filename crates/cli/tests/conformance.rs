@@ -1,0 +1,164 @@
+//! Conformance across the two halves of snapshot format v1: the CLI encodes a
+//! project and `korvid::snapshot` (the runner's decoder) reads it back.
+
+use std::path::{Path, PathBuf};
+
+use cli::build;
+use cli::check;
+use cli::project::{FileKind, Project};
+use cli::snapshot;
+use korvid::snapshot::{Snapshot, SnapshotFs};
+
+fn write(root: &Path, relative: &str, bytes: &[u8]) {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        panic!("create {}: {error}", parent.display());
+    }
+    if let Err(error) = std::fs::write(&path, bytes) {
+        panic!("write {}: {error}", path.display());
+    }
+}
+
+fn fixture_project() -> Result<tempfile::TempDir, String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    write(
+        dir.path(),
+        "korvid.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.3.0\"\nentry = \"src/main.js\"\n\n[capabilities]\nfs = \"data\"\n",
+    );
+    write(
+        dir.path(),
+        "src/main.js",
+        b"import { div } from \"korvid\";\nimport \"./util.js\";\nexport default function main(app) { return div(); }\n",
+    );
+    write(dir.path(), "src/util.js", b"export const value = 1;\n");
+    write(dir.path(), "src/data.json", b"{\"n\": 7}");
+    write(dir.path(), "assets/note.txt", b"hello");
+    write(dir.path(), "assets/logo.png", &[0x89, b'P', b'N', b'G']);
+    write(dir.path(), "assets/empty.wasm", b"\x00asm\x01\x00\x00\x00");
+    Ok(dir)
+}
+
+#[test]
+fn cli_snapshot_round_trips_through_the_runner_decoder() -> Result<(), String> {
+    let dir = fixture_project()?;
+    let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
+    let target = "aarch64-apple-darwin";
+    let snapshot = snapshot::encode_snapshot(&project, target).map_err(|error| error.to_string())?;
+    let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
+
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    assert_eq!(parsed.name, "demo");
+    assert_eq!(parsed.version, "0.3.0");
+    assert_eq!(parsed.entry, "src/main.js");
+    assert_eq!(parsed.fs, SnapshotFs::Rooted("data".to_owned()));
+    let paths: Vec<&str> = parsed.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "assets/empty.wasm",
+            "assets/logo.png",
+            "assets/note.txt",
+            "src/data.json",
+            "src/main.js",
+            "src/util.js"
+        ]
+    );
+    let kinds: Vec<korvid::FileKind> = parsed.files.iter().map(|file| file.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            korvid::FileKind::Bytes,
+            korvid::FileKind::Bytes,
+            korvid::FileKind::Bytes,
+            korvid::FileKind::Json,
+            korvid::FileKind::Js,
+            korvid::FileKind::Js,
+        ]
+    );
+    assert_eq!(parsed.files[2].bytes, b"hello");
+    assert_eq!(parsed.files[0].bytes, b"\x00asm\x01\x00\x00\x00");
+    Ok(())
+}
+
+#[test]
+fn cli_build_artifact_is_runner_payload_footer_and_loads_from_the_tail() -> Result<(), String> {
+    let dir = fixture_project()?;
+    let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
+    let target = "x86_64-pc-windows-msvc";
+    let runner = b"RUNNER-BYTES-PREFIX";
+    let built = build::build_with_runner(&project, target, None, runner).map_err(|error| error.to_string())?;
+    assert_eq!(built.path, dir.path().join("dist").join("demo.exe"));
+
+    let bytes = std::fs::read(&built.path).map_err(|error| error.to_string())?;
+    assert_eq!(&bytes[..runner.len()], runner);
+    assert_eq!(bytes.len(), runner.len() + built.payload_len + snapshot::FOOTER_LEN);
+    assert_eq!(built.output_len, bytes.len());
+
+    let loaded = Snapshot::load_file(&built.path).map_err(|error| error.to_string())?;
+    assert_eq!(loaded.entry, "src/main.js");
+    assert_eq!(loaded.files.len(), 6);
+    Ok(())
+}
+
+#[test]
+fn new_fs_and_disabled_fs_capabilities_round_trip() -> Result<(), String> {
+    for (manifest_fs, expected) in [("true", SnapshotFs::Full), ("false", SnapshotFs::Disabled)] {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => return Err(format!("temp dir: {error}")),
+        };
+        let manifest = format!(
+            "[package]\nname = \"demo\"\n[build]\ninclude = [\"src/**\"]\n[capabilities]\nfs = {manifest_fs}\n"
+        );
+        write(dir.path(), "korvid.toml", manifest.as_bytes());
+        write(dir.path(), "src/main.js", b"export default function main() {}\n");
+        let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
+        let snapshot = snapshot::encode_snapshot(&project, "t").map_err(|error| error.to_string())?;
+        let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
+        let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+        assert_eq!(parsed.fs, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn changing_a_file_changes_the_payload_but_identical_inputs_do_not() -> Result<(), String> {
+    let dir = fixture_project()?;
+    let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
+    let first = snapshot::encode_snapshot(&project, "t").map_err(|error| error.to_string())?;
+    let second = snapshot::encode_snapshot(&project, "t").map_err(|error| error.to_string())?;
+    assert_eq!(first, second);
+
+    write(dir.path(), "assets/note.txt", b"different length");
+    let changed = Project::load(dir.path()).map_err(|error| error.to_string())?;
+    let third = snapshot::encode_snapshot(&changed, "t").map_err(|error| error.to_string())?;
+    assert_ne!(first, third);
+    Ok(())
+}
+
+#[test]
+fn example_projects_check_cleanly() -> Result<(), String> {
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let expected = [
+        ("examples/counter", "counter", 1, FileKind::Js),
+        ("examples/assets", "assets", 4, FileKind::Js),
+    ];
+    for (relative, name, file_count, entry_kind) in expected {
+        let root = repository.join(relative);
+        let report = check::check(&root).map_err(|error| format!("{relative}: {error}"))?;
+        assert_eq!(report.name, name, "{relative}");
+        assert_eq!(report.files, file_count, "{relative}");
+        assert!(report.payload_len > 0, "{relative}");
+        let project = Project::load(&root).map_err(|error| format!("{relative}: {error}"))?;
+        let entry = project
+            .files
+            .iter()
+            .find(|file| file.path == project.entry())
+            .ok_or_else(|| format!("{relative}: entry missing"))?;
+        assert_eq!(entry.kind, entry_kind, "{relative}");
+    }
+    Ok(())
+}

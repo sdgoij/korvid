@@ -1,9 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/korvid", "crates/runner"]
+members = ["crates/korvid", "crates/runner", "crates/cli"]
 # A plain `cargo build` or `cargo run` at the root targets the bindings crate.
 # Commands that must cover everything pass `--workspace`, as the Justfile does.
-# `cli` joins when its first real code lands (docs/plan.md).
 default-members = ["crates/korvid"]
 
 [workspace.package]
@@ -23,6 +22,9 @@ korvid = { path = "crates/korvid" }
 
 # Temp directories for tests that write snapshots or build projects.
 tempfile = "3"
+
+# `korvid.toml` project manifests (MIT OR Apache-2.0).
+toml = "1"
 
 # GPUI 0.3. The platform backend crates are selected per target instead of
 # through `gpui_platform`: that crate's web backend pins `unicode-properties

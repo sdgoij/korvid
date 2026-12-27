@@ -41,11 +41,13 @@ counter/
   dist/                  # default build output
 ```
 
-`korvid init` creates the manifest, `src/main.js`, `korvid.d.ts`, and a
-`tsconfig.json` that includes the declaration file so editors and `tsc` can
-check JS/TS against the API. TypeScript compilation is the user's choice; the
-runtime executes JavaScript modules (TypeScript may be pre-compiled into `src/`
-by any tool the user prefers).
+`korvid init` creates the manifest, `src/main.js` (the counter fixture),
+`assets/.gitkeep` (so the default `assets/**` include matches), `korvid.d.ts`,
+and a `tsconfig.json` that includes the declaration file so editors and `tsc`
+can check JS/TS against the API. TypeScript compilation is the user's choice;
+the runtime executes JavaScript modules (TypeScript may be pre-compiled into
+`src/` by any tool the user prefers). `init` refuses to overwrite any scaffold
+file that already exists.
 
 ### Manifest (`korvid.toml`)
 
@@ -168,7 +170,10 @@ through the same path namespace.
 ### Including files
 
 - Default `include` globs are `["src/**", "assets/**"]`. All matching files are
-  added; `entry` must be inside the set.
+  added; `entry` must be inside the set, and a glob that matches no files is an
+  error. Patterns are project-relative: `*` and `?` match within one segment,
+  `**` as a whole segment matches zero or more segments. The collection walk
+  skips `.git/`, `target/` and `dist/` and follows no symlinks.
 - Static imports are validated at build time (see `check`): each relative
   specifier must resolve to a bundled file, and bare specifiers other than
   `"korvid"` are errors. Because the whole `src/**` tree is bundled by default,
@@ -239,11 +244,12 @@ Build pipeline:
    as `pietrs`' `runners::RUNNERS`), and the CLI embeds the bytes directly. The
    CLI release therefore embeds runners for every supported target, not only
    the host ([ADR 0005](adr/0005-basic-runner-matrix.md)).
-3. For local development, an `xtask`/`just` task builds the host runner first
-   and invokes the CLI build with that directory. A plain `cargo build` without
-   runner artifacts yields a CLI that reports "no runner embedded for
-   `<target>`" and suggests `--mode full`; the CLI still works for `full` mode
-   and `check`.
+3. For local development, build `runner`, copy it into a directory as
+   `<host-triple>` (or `<host-triple>.exe`), and build `cli` with
+   `KORVID_RUNNERS_DIR` pointing there. A plain `cargo build` without runner
+   artifacts yields a CLI that reports "no runner embedded for `<target>`" and
+   suggests `--mode full`; the CLI still works for `full` mode and `check`.
+   `korvid doctor` lists the embedded targets.
 
 Runner features are fixed per CLI release. The default runner enables Slag's
 WebAssembly support (including native wasm compilation) and the Cranelift JIT.
@@ -381,6 +387,15 @@ Conventions:
   any, live in environment variables so they never collide with app argv.
 - Output is verbose by default in `build` (file count, sizes, mode, target) and
   quiet-able with `--quiet`.
+- Exit codes: `0` success, `1` command failure (diagnostic on stderr), `2`
+  usage error (unknown command, option or value).
+- `build`, `run` and `dev` run `check` first: manifest rules, include globs,
+  module syntax, static import resolution, JSON and WebAssembly validation
+  (syntax errors report `path:line:col`; import errors report the importer and
+  the specifier position).
+- `clean` removes `target/korvid`; on a terminal it asks `[y/N]`, and with a
+  non-terminal stdin it refuses without `--yes`.
+- `run` propagates the launched app's exit code.
 
 ### `dev` workflow
 
@@ -513,9 +528,9 @@ Target matrix ([ADR 0005](adr/0005-basic-runner-matrix.md)):
 
 ## Open questions
 
-1. **Dev payload override**: should release runners keep honouring
-   `KORVID_PAYLOAD_FILE`, or compile that env hook behind a dev-only runner
-   feature?
+1. **Dev payload override hardening**: runners currently honour
+   `KORVID_PAYLOAD_FILE` unconditionally; decide whether release runners compile
+   that hook behind a dev-only feature.
 2. **In-process JS reload** in `dev` (keeping the window alive) — priority for
    v1 or a later milestone?
 3. **`fs` defaults and capability surface**: full fs access by default (as
@@ -523,8 +538,9 @@ Target matrix ([ADR 0005](adr/0005-basic-runner-matrix.md)):
    (dialogs/clipboard/network)?
 4. **Full-mode host API**: settle `HostBuilder` shape and whether `korvid`
    crates are published to crates.io or consumed from git for full mode.
-5. **Init template**: `korvid init` generates `.js` or `.ts` (with a documented
-   path to TypeScript compilation), and which example app ships first?
+5. **TypeScript template**: `korvid init` currently scaffolds the `.js` counter
+   fixture plus a `tsconfig.json` for checking; decide whether it should also
+   offer a `.ts` template with a documented compile step.
 6. **Runner variants**: beyond the default embedded runner, are lighter
    variants (JIT off) or per-app feature selection worth prebuilding?
 7. **Signing/notarization** (deferred): define the macOS and Windows signing

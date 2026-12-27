@@ -65,15 +65,17 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
 
 ## Remaining open questions
 
-- **Dev payload override**: should release runners keep honouring
-  `KORVID_PAYLOAD_FILE`, or compile that env hook behind a dev-only runner
-  feature?
+- **Dev payload override hardening**: runners honour `KORVID_PAYLOAD_FILE`
+  unconditionally today; decide whether release runners compile that hook
+  behind a dev-only feature.
 - **In-process JS reload** in `dev`: priority for v1 or a later milestone?
 - **`fs` defaults and capabilities**: full fs access by default versus opt-in
   per project; the first additional capability beyond `fs`.
 - **Full-mode host API**: settle the `HostBuilder` surface and how `korvid`
   crates are consumed for full mode (crates.io or git).
-- **Init template**: `.js` or `.ts`, and which example app ships first.
+- **TypeScript template**: `korvid init` ships the `.js` counter fixture and a
+  `tsconfig.json` for checking; decide whether a `.ts` template with a
+  compile step is worth adding.
 - **Runner variants**: whether lighter embedded runners (JIT off) are worth
   prebuilding.
 - **Text input** (IME, selection, clipboard) priority for M3.
@@ -105,7 +107,12 @@ console routing, snapshot assets (`assets.read/readText/has/list` and a GPUI
 and `korvid::Headless` (the display-free test renderer: launch, render,
 dispatch, click). Every runtime name in `types/korvid.d.ts` is implemented and
 covered by the API-surface, type-check and prelude tests; `examples/counter`
-and `examples/assets` are the fixture apps. The CLI milestone is underway: the
-snapshot loader (`korvid::snapshot`), the manifest capability policy (`fs`,
-`process.argv`) and the `crates/runner` binary are in place; `crates/cli` is
-the remaining piece.
+and `examples/assets` are the fixture apps, each with a `korvid.toml`. The
+basic-mode CLI is in place: `crates/cli` implements the strict `korvid.toml`
+manifest, include globs and file collection, snapshot payload/footer encoding
+(round-tripped through `korvid::snapshot` by conformance tests), the
+`KORVID_RUNNERS_DIR` embedding build script, and `init`/`check`/`build`/`run`/
+`dev`/`doctor`/`clean` with exit codes; `crates/runner` is the embedded host
+binary. `build`/`run`/`dev` were verified end to end with an embedded host
+runner. Full mode (generated host crate, `HostBuilder`) is the next CLI
+milestone.
