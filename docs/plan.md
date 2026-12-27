@@ -92,11 +92,13 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
 | 5 | CLI full mode: generated host crate, `HostBuilder`, Cargo build caching, user host crate example. |
 | 6 | Rich apps (M3): text input/IME, accessibility, virtualization, animations, actions/keymaps, DevTools; CLI `test` and cross-target matrix. |
 
-**Status (2026-12-27):** M0 is done and M1 is next. `crates/korvid` implements
-the M0 spike: the host/prelude split, the full `Style` method surface,
-`div`/`hFlex`/`vFlex`/`text`/`h`, `useState`, keyed components, `onClick`, the
-`openWindow` promise, the job pump and console routing. The rest of
-`types/korvid.d.ts` is M1/M2 work: the other hooks, `Entity`, contexts, state
-styles (`hover`/`active`/`focus`/`groupHover`), focus/key/scroll events,
-`img`/`svg`/`canvas`, assets and the remaining `App`/`Window` methods.
+**Status (2026-12-27):** M0 and M1 are done. `crates/korvid` implements the
+host/prelude split, the full `Style` method surface, `div`/`hFlex`/`vFlex`/`text`/`h`,
+component-local hooks (`useState`, `useReducer`, `useRef`, `useMemo`,
+`useCallback`, `useEffect`), contexts, the entity store (`createEntity`),
+interaction state styles (`hover`/`active`/`focus`/`focusVisible`/`groupHover`),
+all event types in the contract, focusable elements with focus/blur bridging,
+the `openWindow` promise, the `App`/`Window` handles (including clipboard), the
+job pump and console routing. What remains of `types/korvid.d.ts` is M2 work:
+`img`/`svg`/`canvas`, snapshot assets and the headless test renderer.
 `crates/runner` and `crates/cli` are still to land with the CLI milestone.

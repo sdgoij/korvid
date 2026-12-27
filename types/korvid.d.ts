@@ -632,13 +632,24 @@ declare module "korvid" {
   }
 
   export interface Clipboard {
+    /**
+     * The clipboard text as of the start of the current JS turn. The host
+     * snapshots the platform clipboard before each render and event/timer
+     * dispatch; returns `null` when the clipboard holds no text.
+     */
     readText(): string | null;
+    /**
+     * Write text to the clipboard once the current JS turn finishes. A later
+     * `readText()` in the same turn already sees the new text.
+     */
     writeText(text: string): void;
   }
 
   /**
    * A handle to a window, returned by `App.openWindow`. Methods talk to the
    * GPUI window through its handle; they remain valid until the window closes.
+   * Read-only state (title, bounds, viewportSize, isActive) reflects the most
+   * recent render or window action.
    */
   export interface Window {
     /** Stable application-level id for this window. */

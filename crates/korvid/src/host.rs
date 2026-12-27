@@ -7,7 +7,10 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{AnyWindowHandle, App, AppContext, AsyncApp, Context, WindowHandle, WindowOptions};
+use gpui::{
+    AnyWindowHandle, App, AppContext, AsyncApp, ClipboardItem, Context, FocusHandle, Subscription, Window,
+    WindowHandle, WindowOptions,
+};
 use slag::api::ModuleStatus;
 use slag::{
     Context as JsContext, ErrorKind, FunctionCall, HostCallbacks, HostHooks, JsError, JsModule, JsString, JsValue,
@@ -37,11 +40,66 @@ struct HostState {
     fatal: Option<String>,
     quitting: bool,
     entry_path: String,
+    clipboard: Option<String>,
+    focus: HashMap<u64, HashMap<String, FocusEntry>>,
+    focus_used: HashSet<String>,
+    window_closed_subscription: Option<Subscription>,
 }
 
 struct WindowSlot {
     handle: Option<AnyWindowHandle>,
+    info: WindowInfo,
+}
+
+/// Window state cached from the last look at the live `Window`, because the
+/// JS handle getters run inside Slag callbacks without a `&mut App`.
+#[derive(Clone, Default)]
+pub(crate) struct WindowInfo {
     title: String,
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    height: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+    is_active: bool,
+}
+
+impl WindowInfo {
+    fn capture(window: &Window) -> Self {
+        let bounds = window.bounds();
+        let viewport = window.viewport_size();
+        Self {
+            title: String::new(),
+            origin_x: f32::from(bounds.origin.x),
+            origin_y: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+            viewport_width: f32::from(viewport.width),
+            viewport_height: f32::from(viewport.height),
+            is_active: window.is_window_active(),
+        }
+    }
+
+    fn to_json(&self) -> String {
+        serde_json::json!({
+            "title": self.title.as_str(),
+            "bounds": {
+                "origin": { "x": self.origin_x, "y": self.origin_y },
+                "size": { "width": self.width, "height": self.height },
+            },
+            "viewportSize": { "width": self.viewport_width, "height": self.viewport_height },
+            "isActive": self.is_active,
+        })
+        .to_string()
+    }
+}
+
+struct FocusEntry {
+    handle: FocusHandle,
+    subscriptions: Vec<Subscription>,
+    focus_handler: Option<u64>,
+    blur_handler: Option<u64>,
 }
 
 struct PendingOpen {
@@ -167,6 +225,8 @@ impl Shared {
     /// `main(app)` inside GPUI's launch callback. Startup failures are logged,
     /// stored and quit the application; `runner::run` returns them afterwards.
     pub(crate) fn launch(&self, cx: &mut App, entry: JsModule) {
+        self.install_window_closed_observer(cx);
+        self.sync_app_state(cx);
         let main = match self.evaluate_entry(entry) {
             Ok(main) => main,
             Err(message) => {
@@ -294,6 +354,7 @@ impl Shared {
     /// Enter JS from a GPUI event handler, then apply whatever the handler
     /// changed (opens, window actions, re-render requests).
     pub(crate) fn dispatch(&self, window_id: u64, handler_id: u64, event_json: &str, cx: &mut App) {
+        self.sync_app_state(cx);
         let result = self.call_global(
             "__korvid_dispatch",
             &[
@@ -342,6 +403,7 @@ impl Shared {
     }
 
     fn process_effects_app(&self, cx: &mut App) {
+        self.sync_app_state(cx);
         let (actions, opens, dirty) = {
             let mut state = self.state.borrow_mut();
             (
@@ -363,6 +425,10 @@ impl Shared {
                     self.state.borrow_mut().quitting = true;
                     cx.quit();
                 }
+                Action::App(AppAction::ClipboardWrite(text)) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    self.state.borrow_mut().clipboard = Some(text);
+                }
             }
         }
         for window_id in dirty {
@@ -382,7 +448,10 @@ impl Shared {
                 window_id,
                 WindowSlot {
                     handle: None,
-                    title: options.title.clone().unwrap_or_default(),
+                    info: WindowInfo {
+                        title: options.title.clone().unwrap_or_default(),
+                        ..WindowInfo::default()
+                    },
                 },
             );
         }
@@ -403,20 +472,30 @@ impl Shared {
     }
 
     fn finish_open(&self, cx: &mut App, window_id: u64, handle: WindowHandle<JsView>) {
+        let captured = handle.update(cx, |_view, window, _cx| WindowInfo::capture(window)).ok();
         {
             let mut state = self.state.borrow_mut();
             if let Some(slot) = state.windows.get_mut(&window_id) {
                 slot.handle = Some(handle.into());
+                if let Some(captured) = captured {
+                    slot.info = WindowInfo {
+                        title: std::mem::take(&mut slot.info.title),
+                        ..captured
+                    };
+                }
             } else {
+                let mut info = captured.unwrap_or_default();
+                info.title = String::new();
                 state.windows.insert(
                     window_id,
                     WindowSlot {
                         handle: Some(handle.into()),
-                        title: String::new(),
+                        info,
                     },
                 );
             }
         }
+        self.sync_app_state(cx);
         if let Err(error) = self.call_global("__korvid_resolve_open", &[JsValue::number(window_id as f64)]) {
             eprintln!("korvid: openWindow resolution failed: {error}");
         }
@@ -424,7 +503,12 @@ impl Shared {
     }
 
     fn fail_open(&self, cx: &mut App, window_id: u64, message: &str) {
-        self.state.borrow_mut().windows.remove(&window_id);
+        {
+            let mut state = self.state.borrow_mut();
+            state.windows.remove(&window_id);
+            state.focus.remove(&window_id);
+        }
+        self.sync_app_state(cx);
         if let Err(error) = self.call_global(
             "__korvid_reject_open",
             &[JsValue::number(window_id as f64), JsValue::string(message)],
@@ -439,6 +523,16 @@ impl Shared {
         let Some(any_handle) = handle else {
             return;
         };
+        if !cx.windows().contains(&any_handle) {
+            // GPUI takes a window out of the app's window map while it is
+            // being updated, which is where event handlers run. Retry once
+            // the update finishes; a closed window has been forgotten by the
+            // close observer before deferred callbacks run, so the retry is a
+            // no-op for it.
+            let shared = self.clone();
+            cx.defer(move |cx| shared.apply_window_action(cx, window_id, action));
+            return;
+        }
         let Some(view) = any_handle.downcast::<JsView>() else {
             return;
         };
@@ -447,28 +541,33 @@ impl Shared {
                 {
                     let mut state = self.state.borrow_mut();
                     if let Some(slot) = state.windows.get_mut(&window_id) {
-                        slot.title = title.clone();
+                        slot.info.title = title.clone();
                     }
                 }
-                let updated = view
-                    .update(cx, |_view, window, _cx| {
-                        window.set_window_title(&title);
-                    })
-                    .is_ok();
-                if !updated {
-                    self.state.borrow_mut().windows.remove(&window_id);
-                }
+                let _ = view.update(cx, |_view, window, _cx| {
+                    window.set_window_title(&title);
+                });
             }
             WindowAction::Close => {
                 // Closing a window GPUI has already dropped is not an error.
                 let _ = view.update(cx, |_view, window, _cx| window.remove_window());
-                self.state.borrow_mut().windows.remove(&window_id);
+                self.forget_window(window_id);
             }
             WindowAction::Refresh => {
-                let updated = view.update(cx, |_view, _window, cx| cx.notify()).is_ok();
-                if !updated {
-                    self.state.borrow_mut().windows.remove(&window_id);
-                }
+                let _ = view.update(cx, |_view, _window, cx| cx.notify());
+            }
+            WindowAction::Activate => {
+                let _ = view.update(cx, |_view, window, _cx| window.activate_window());
+            }
+            WindowAction::Focus(element_id) => {
+                let target = self.focus_target(window_id, &element_id);
+                let Some(focus_handle) = target else {
+                    eprintln!("korvid: focus target `{element_id}` is not focusable in window {window_id}");
+                    return;
+                };
+                let _ = view.update(cx, |_view, window, cx| {
+                    window.focus(&focus_handle, cx);
+                });
             }
         }
     }
@@ -478,12 +577,218 @@ impl Shared {
         let Some(any_handle) = handle else {
             return;
         };
+        if !cx.windows().contains(&any_handle) {
+            let shared = self.clone();
+            cx.defer(move |cx| shared.notify_window(cx, window_id));
+            return;
+        }
         let Some(view) = any_handle.downcast::<JsView>() else {
             return;
         };
-        if view.update(cx, |_view, _window, cx| cx.notify()).is_err() {
-            self.state.borrow_mut().windows.remove(&window_id);
+        let _ = view.update(cx, |_view, _window, cx| cx.notify());
+    }
+
+    /// Drop every host-side trace of a window and tell JS to forget it. The JS
+    /// call is idempotent; a window closed by `window.close()` was already
+    /// forgotten on the JS side.
+    fn forget_window(&self, window_id: u64) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.windows.remove(&window_id);
+            state.focus.remove(&window_id);
         }
+        if let Err(error) = self.call_global("__korvid_window_gone", &[JsValue::number(window_id as f64)]) {
+            eprintln!("korvid: window close notification failed: {error}");
+        }
+    }
+
+    /// Register the GPUI close observer once so externally closed windows are
+    /// forgotten on the JS side too.
+    fn install_window_closed_observer(&self, cx: &mut App) {
+        if self.state.borrow().window_closed_subscription.is_some() {
+            return;
+        }
+        let shared = self.clone();
+        let subscription = cx.on_window_closed(move |_cx, window_id| {
+            shared.handle_window_closed(window_id);
+        });
+        self.state.borrow_mut().window_closed_subscription = Some(subscription);
+    }
+
+    fn handle_window_closed(&self, window_id: gpui::WindowId) {
+        let closed = {
+            let mut state = self.state.borrow_mut();
+            let found = state.windows.iter().find_map(|(id, slot)| {
+                slot.handle
+                    .filter(|handle| handle.window_id() == window_id)
+                    .map(|_| *id)
+            });
+            if let Some(id) = found {
+                state.windows.remove(&id);
+                state.focus.remove(&id);
+            }
+            found
+        };
+        if let Some(id) = closed
+            && let Err(error) = self.call_global("__korvid_window_gone", &[JsValue::number(id as f64)])
+        {
+            eprintln!("korvid: window close notification failed: {error}");
+        }
+    }
+
+    /// Refresh the cached app-level facts (active window, clipboard snapshot)
+    /// before any entry into JS, from a place that holds a `&mut App`.
+    pub(crate) fn sync_app_state(&self, cx: &mut App) {
+        let active = cx.active_window();
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        let mut state = self.state.borrow_mut();
+        state.clipboard = clipboard;
+        for slot in state.windows.values_mut() {
+            slot.info.is_active = slot.handle.is_some() && slot.handle == active;
+        }
+    }
+
+    /// Record the live window geometry for the handle getters. The title is
+    /// tracked separately (GPUI only reports it on macOS).
+    pub(crate) fn update_window_info(&self, window_id: u64, window: &Window) {
+        let captured = WindowInfo::capture(window);
+        let mut state = self.state.borrow_mut();
+        if let Some(slot) = state.windows.get_mut(&window_id) {
+            slot.info = WindowInfo {
+                title: std::mem::take(&mut slot.info.title),
+                ..captured
+            };
+        }
+    }
+
+    /// Run the effects queued by the last render of `window_id`.
+    pub(crate) fn flush_effects(&self, window_id: u64) -> Result<(), String> {
+        self.call_global("__korvid_flush_effects", &[JsValue::number(window_id as f64)])
+            .map(|_| ())
+    }
+
+    /// Start collecting the focusable elements of one render. Handler ids are
+    /// reset so a stale handler from the previous frame is never dispatched.
+    pub(crate) fn begin_frame(&self, window_id: u64) {
+        let mut state = self.state.borrow_mut();
+        state.focus_used.clear();
+        if let Some(entries) = state.focus.get_mut(&window_id) {
+            for entry in entries.values_mut() {
+                entry.focus_handler = None;
+                entry.blur_handler = None;
+            }
+        }
+    }
+
+    /// Drop focus handles and subscriptions for elements that left the tree.
+    pub(crate) fn end_frame(&self, window_id: u64) {
+        let mut state = self.state.borrow_mut();
+        let used = std::mem::take(&mut state.focus_used);
+        if let Some(entries) = state.focus.get_mut(&window_id) {
+            entries.retain(|element_id, _| used.contains(element_id));
+        }
+    }
+
+    /// The reusable focus handle for a focusable element of a window.
+    pub(crate) fn focus_handle_for(&self, window_id: u64, element_id: &str, cx: &mut App) -> FocusHandle {
+        let mut state = self.state.borrow_mut();
+        state.focus_used.insert(element_id.to_owned());
+        let entries = state.focus.entry(window_id).or_default();
+        match entries.get(element_id) {
+            Some(entry) => entry.handle.clone(),
+            None => {
+                let handle = cx.focus_handle();
+                entries.insert(
+                    element_id.to_owned(),
+                    FocusEntry {
+                        handle: handle.clone(),
+                        subscriptions: Vec::new(),
+                        focus_handler: None,
+                        blur_handler: None,
+                    },
+                );
+                handle
+            }
+        }
+    }
+
+    /// Point an element's `onFocus`/`onBlur` handlers at this frame's handler
+    /// ids, subscribing to the focus handle once per element lifetime.
+    pub(crate) fn set_focus_handlers(
+        &self,
+        window_id: u64,
+        element_id: &str,
+        focus: Option<u64>,
+        blur: Option<u64>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let handle = self.focus_handle_for(window_id, element_id, cx);
+        let subscribe = {
+            let mut state = self.state.borrow_mut();
+            let mut subscribe = false;
+            if let Some(entry) = state
+                .focus
+                .get_mut(&window_id)
+                .and_then(|entries| entries.get_mut(element_id))
+            {
+                entry.focus_handler = focus;
+                entry.blur_handler = blur;
+                subscribe = entry.subscriptions.is_empty();
+            }
+            subscribe
+        };
+        if !subscribe {
+            return;
+        }
+        let shared = self.clone();
+        let id = element_id.to_owned();
+        let focus_subscription = window.on_focus_in(&handle, cx, move |_window, cx| {
+            shared.dispatch_focus_event(window_id, &id, true, cx);
+        });
+        let shared = self.clone();
+        let id = element_id.to_owned();
+        let blur_subscription = window.on_focus_out(&handle, cx, move |_event, _window, cx| {
+            shared.dispatch_focus_event(window_id, &id, false, cx);
+        });
+        let mut state = self.state.borrow_mut();
+        if let Some(entry) = state
+            .focus
+            .get_mut(&window_id)
+            .and_then(|entries| entries.get_mut(element_id))
+        {
+            entry.subscriptions.push(focus_subscription);
+            entry.subscriptions.push(blur_subscription);
+        }
+    }
+
+    fn dispatch_focus_event(&self, window_id: u64, element_id: &str, focused: bool, cx: &mut App) {
+        let handler = {
+            let state = self.state.borrow();
+            state
+                .focus
+                .get(&window_id)
+                .and_then(|entries| entries.get(element_id))
+                .and_then(|entry| {
+                    if focused {
+                        entry.focus_handler
+                    } else {
+                        entry.blur_handler
+                    }
+                })
+        };
+        if let Some(handler_id) = handler {
+            self.dispatch(window_id, handler_id, "{}", cx);
+        }
+    }
+
+    fn focus_target(&self, window_id: u64, element_id: &str) -> Option<FocusHandle> {
+        let state = self.state.borrow();
+        state
+            .focus
+            .get(&window_id)
+            .and_then(|entries| entries.get(element_id))
+            .map(|entry| entry.handle.clone())
     }
 
     fn next_pump_delay(&self) -> Option<Duration> {
@@ -508,6 +813,7 @@ impl Shared {
     }
 
     fn timer_tick(&self, cx: &mut App) {
+        self.sync_app_state(cx);
         self.run_jobs_logged();
         self.process_effects_app(cx);
     }
@@ -611,6 +917,38 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("appAction", app_action)?;
 
+    let info_shared = shared.clone();
+    let window_info = context.create_function(
+        "windowInfo",
+        1,
+        Box::new(move |call| native_window_info(call, &info_shared)),
+    )?;
+    bridge.set("windowInfo", window_info)?;
+
+    let read_shared = shared.clone();
+    let clipboard_read = context.create_function(
+        "clipboardRead",
+        0,
+        Box::new(move |call| native_clipboard_read(call, &read_shared)),
+    )?;
+    bridge.set("clipboardRead", clipboard_read)?;
+
+    let write_shared = shared.clone();
+    let clipboard_write = context.create_function(
+        "clipboardWrite",
+        1,
+        Box::new(move |call| native_clipboard_write(call, &write_shared)),
+    )?;
+    bridge.set("clipboardWrite", clipboard_write)?;
+
+    let active_shared = shared.clone();
+    let active_window = context.create_function(
+        "activeWindow",
+        0,
+        Box::new(move |call| native_active_window(call, &active_shared)),
+    )?;
+    bridge.set("activeWindow", active_window)?;
+
     context.set_global("__korvid", bridge.as_value())?;
     Ok(())
 }
@@ -671,6 +1009,8 @@ fn native_window_action(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVa
         "setTitle" => WindowAction::SetTitle(value),
         "close" => WindowAction::Close,
         "refresh" => WindowAction::Refresh,
+        "activate" => WindowAction::Activate,
+        "focus" => WindowAction::Focus(value),
         other => {
             return Err(type_error(format!("windowAction: unknown action `{other}`")));
         }
@@ -700,6 +1040,47 @@ fn native_app_action(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue
     Ok(JsValue::undefined())
 }
 
+fn native_window_info(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let window_id = arg_u64(call, 0, "windowInfo window id")?;
+    let state = shared.state.borrow();
+    match state.windows.get(&window_id) {
+        Some(slot) => Ok(JsValue::string(slot.info.to_json())),
+        None => Ok(JsValue::null()),
+    }
+}
+
+fn native_clipboard_read(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let state = shared.state.borrow();
+    match state.clipboard.as_deref() {
+        Some(text) => Ok(JsValue::string(text)),
+        None => Ok(JsValue::null()),
+    }
+}
+
+fn native_clipboard_write(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let text = call
+        .arg(0)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error("clipboardWrite: expected a string"))?;
+    let mut state = shared.state.borrow_mut();
+    state.clipboard = Some(text.clone());
+    state.actions.push(Action::App(AppAction::ClipboardWrite(text)));
+    Ok(JsValue::undefined())
+}
+
+fn native_active_window(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let state = shared.state.borrow();
+    let active = state
+        .windows
+        .iter()
+        .find(|(_, slot)| slot.info.is_active)
+        .map(|(window_id, _)| *window_id);
+    match active {
+        Some(window_id) => Ok(JsValue::number(window_id as f64)),
+        None => Ok(JsValue::null()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,6 +1096,13 @@ mod tests {
             Ok(value) => panic!("expected an error, got {}", value.type_name()),
             Err(error) => describe_js_error(&mut engine, &error),
         }
+    }
+
+    fn eval_value(shared: &Shared, source: &str) -> Result<JsValue, RunnerError> {
+        let mut engine = shared.engine.borrow_mut();
+        engine
+            .eval(source)
+            .map_err(|error| RunnerError::Engine(describe_js_error(&mut engine, &error)))
     }
 
     #[test]
@@ -787,9 +1175,91 @@ mod tests {
         let (shared, _entry) = prepared()?;
         let mut engine = shared.engine.borrow_mut();
         let value = engine
-            .eval("typeof __korvid_render === 'function' && typeof __korvid_dispatch === 'function'")
+            .eval(
+                "typeof __korvid_render === 'function' && typeof __korvid_dispatch === 'function' && typeof __korvid_flush_effects === 'function' && typeof __korvid_window_gone === 'function'",
+            )
             .map_err(|error| RunnerError::Engine(describe_js_error(&mut engine, &error)))?;
         assert_eq!(value.as_boolean(), Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn native_window_info_clipboard_and_active_window() -> Result<(), RunnerError> {
+        let (shared, _entry) = prepared()?;
+        {
+            let mut state = shared.state.borrow_mut();
+            state.windows.insert(
+                1,
+                WindowSlot {
+                    handle: None,
+                    info: WindowInfo {
+                        title: "One".to_owned(),
+                        origin_x: 10.0,
+                        origin_y: 20.0,
+                        width: 400.0,
+                        height: 300.0,
+                        viewport_width: 400.0,
+                        viewport_height: 300.0,
+                        is_active: true,
+                    },
+                },
+            );
+        }
+
+        let text = eval_value(&shared, "__korvid.windowInfo(1)")?
+            .as_string()
+            .ok_or_else(|| RunnerError::Engine("windowInfo did not return a string".to_owned()))?;
+        let info: serde_json::Value =
+            serde_json::from_str(&text).map_err(|error| RunnerError::Engine(error.to_string()))?;
+        assert_eq!(info["title"], "One");
+        assert_eq!(info["bounds"]["origin"]["x"], 10.0);
+        assert_eq!(info["bounds"]["origin"]["y"], 20.0);
+        assert_eq!(info["bounds"]["size"]["width"], 400.0);
+        assert_eq!(info["bounds"]["size"]["height"], 300.0);
+        assert_eq!(info["viewportSize"]["width"], 400.0);
+        assert_eq!(info["viewportSize"]["height"], 300.0);
+        assert_eq!(info["isActive"], true);
+        assert_eq!(
+            eval_value(&shared, "__korvid.windowInfo(99) === null")?.as_boolean(),
+            Some(true)
+        );
+        assert_eq!(eval_value(&shared, "__korvid.activeWindow()")?.as_number(), Some(1.0));
+
+        assert_eq!(
+            eval_value(&shared, "__korvid.clipboardRead() === null")?.as_boolean(),
+            Some(true)
+        );
+        assert_eq!(
+            eval_value(&shared, "__korvid.clipboardWrite('copied'); __korvid.clipboardRead()")?.as_string(),
+            Some("copied".to_owned())
+        );
+        let message = eval_error(&shared, "__korvid.clipboardWrite(5)");
+        assert!(message.contains("expected a string"), "{message}");
+        {
+            let state = shared.state.borrow();
+            assert_eq!(state.clipboard.as_deref(), Some("copied"));
+            assert!(matches!(
+                state.actions.last(),
+                Some(Action::App(AppAction::ClipboardWrite(text))) if text == "copied"
+            ));
+        }
+
+        eval_value(&shared, "__korvid.windowAction(1, 'activate', '')")?;
+        eval_value(&shared, "__korvid.windowAction(1, 'focus', 'box')")?;
+        let message = eval_error(&shared, "__korvid.windowAction(2, 'activate', '')");
+        assert!(message.contains("unknown window 2"), "{message}");
+        let state = shared.state.borrow();
+        assert!(matches!(
+            state.actions.get(state.actions.len() - 2),
+            Some(Action::Window {
+                window_id: 1,
+                action: WindowAction::Activate
+            })
+        ));
+        assert!(matches!(
+            state.actions.last(),
+            Some(Action::Window { window_id: 1, action: WindowAction::Focus(element) }) if element == "box"
+        ));
         Ok(())
     }
 }

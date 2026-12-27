@@ -111,6 +111,7 @@ The JS prelude lowers builders/components into a small plain tree, roughly:
   id: "inc",               // explicit-ish element id (or derived path)
   style: { display: "flex", flex_direction: "column", gap: ..., bg: ... },
   states: { hover: {...}, active: {...}, focus: {...}, focusVisible: {...}, groupHover: {...} },
+  focusable: { tabIndex: 2 }, // omitted when not focusable; tabIndex is null when unset
   group: "card",
   children: [ ... ],
   events: { click: 12, mouseDown: 13, keyDown: 14, ... }, // callback table ids
@@ -170,6 +171,51 @@ than silently corrupting GPUI state.
 - Do not hold onto a raw callback after its frame is replaced; the prelude keeps
   handlers in a table keyed by numeric id and Rust only invokes the ids in the
   element tree it built for the current frame.
+- Focus/blur handlers require `.focusable()`; the converter treats an element
+  with `onFocus`/`onBlur` but no focus handle as a render error. `onKeyDown`/
+  `onKeyUp` simply attach to the element's key listeners and rely on the focused
+  subtree.
+- GPUI only reports focus paths (and therefore fires `on_focus_in`/`on_focus_out`)
+  while the window is active; `window.focus(id)` moves focus, `window.activate()`
+  brings the window to the front.
+
+### Host bridge surface
+
+`globalThis.__korvid` is installed by the Rust host before the prelude module is
+compiled; the prelude only talks to GPUI through it:
+
+| Function | Purpose |
+|---|---|
+| `openWindow(windowId, optionsJson)` | Queue a GPUI window for `windowId`. |
+| `notify(windowId)` | Mark a window dirty so the host notifies `JsView`. |
+| `windowAction(windowId, action, value)` | `setTitle`, `close`, `refresh`, `activate`, `focus` (value is the element id). |
+| `appAction(action, value)` | `quit`, `activate`. |
+| `windowInfo(windowId)` | Cached window JSON (`title`, `bounds`, `viewportSize`, `isActive`) or `null`. |
+| `clipboardRead()` / `clipboardWrite(text)` | Snapshot read / queued write. |
+| `activeWindow()` | The id of the cached active window, or `null`. |
+
+Window state is cached from the live `Window` when `openWindow` resolves and on
+every `JsView::render`, because native callbacks run inside Slag without a
+`&mut App`. `windowInfo` answers the handle getters from that cache; the window
+title is tracked from options and `setTitle` (GPUI's `window_title()` is
+macOS-only).
+
+Clipboard reads are snapshots: the host reads the platform clipboard before
+each entry into JS (initial launch, event/focus dispatch, timer wake, window
+open resolution and each render). `writeText` queues the write for when JS
+returns and updates the snapshot immediately so a later `readText()` in the same
+turn sees the new text.
+
+GPUI takes a window out of `App::windows()` while it is being updated, which is
+where event handlers run. Window actions and re-render notifications issued from
+a handler are therefore deferred with `cx.defer`, to be retried once the update
+finishes (a window that actually closed is dropped by the close observer first,
+so the retry is a no-op). Externally closed windows are detected through
+`App::on_window_closed`: the host drops the window's focus handles and
+subscriptions and calls `globalThis.__korvid_window_gone(windowId)`, which runs
+effect cleanups and forgets the window's frames and handlers on the JS side.
+`window.close()` forgets the window immediately on the JS side; the host call is
+idempotent.
 
 ## State model
 

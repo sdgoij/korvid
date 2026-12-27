@@ -16,13 +16,16 @@ pub(crate) enum WindowAction {
     SetTitle(String),
     Close,
     Refresh,
+    Activate,
+    Focus(String),
 }
 
 /// A queued application-level command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AppAction {
     Quit,
     Activate(bool),
+    ClipboardWrite(String),
 }
 
 #[derive(Debug, Clone, Deserialize)]

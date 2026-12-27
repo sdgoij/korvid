@@ -7,9 +7,9 @@ use std::fmt;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, BoxShadow, ClickEvent, CursorStyle, FontWeight, Hsla, Length, Modifiers, MouseButton,
-    NavigationDirection, Refineable, Rgba, SharedString, StyleRefinement, Styled, TextAlign, auto, div, point, px,
-    relative, rems,
+    AnyElement, App, BoxShadow, ClickEvent, CursorStyle, FontWeight, Hsla, KeyDownEvent, KeyUpEvent, Length, Modifiers,
+    MouseButton, MouseMoveEvent, NavigationDirection, Pixels, Point, Refineable, Rgba, ScrollDelta, ScrollEvent,
+    SharedString, StyleRefinement, Styled, TextAlign, Window, auto, div, point, px, relative, rems,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -78,6 +78,44 @@ struct NodeDesc {
     events: BTreeMap<String, u64>,
     #[serde(default)]
     children: Vec<ChildDesc>,
+    #[serde(default)]
+    states: StatesDesc,
+    #[serde(default)]
+    focusable: Option<FocusableDesc>,
+    #[serde(default)]
+    group: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StatesDesc {
+    #[serde(default)]
+    hover: Option<Map<String, Value>>,
+    #[serde(default)]
+    active: Option<Map<String, Value>>,
+    #[serde(default)]
+    focus: Option<Map<String, Value>>,
+    #[serde(default)]
+    focus_visible: Option<Map<String, Value>>,
+    #[serde(default)]
+    group_hover: BTreeMap<String, Map<String, Value>>,
+}
+
+impl StatesDesc {
+    fn is_empty(&self) -> bool {
+        self.hover.is_none()
+            && self.active.is_none()
+            && self.focus.is_none()
+            && self.focus_visible.is_none()
+            && self.group_hover.is_empty()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FocusableDesc {
+    #[serde(default)]
+    tab_index: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,15 +125,46 @@ enum ChildDesc {
     Element(Box<NodeDesc>),
 }
 
-/// Build the GPUI element tree for one rendered window from the prelude's
-/// JSON description.
-pub(crate) fn build(json: &str, shared: &Shared, window_id: u64) -> Result<AnyElement, ConvertError> {
-    let node: NodeDesc = serde_json::from_str(json)
-        .map_err(|error| ConvertError::new("<root>", "tree", format!("malformed element description: {error}")))?;
-    build_node(&node, shared, window_id)
+const SUPPORTED_EVENTS: [&str; 12] = [
+    "click",
+    "auxClick",
+    "mouseDown",
+    "mouseUp",
+    "mouseMove",
+    "mouseExit",
+    "hover",
+    "scroll",
+    "keyDown",
+    "keyUp",
+    "focus",
+    "blur",
+];
+
+fn is_supported_event(name: &str) -> bool {
+    SUPPORTED_EVENTS.contains(&name)
 }
 
-fn build_node(node: &NodeDesc, shared: &Shared, window_id: u64) -> Result<AnyElement, ConvertError> {
+/// Build the GPUI element tree for one rendered window from the prelude's
+/// JSON description.
+pub(crate) fn build(
+    json: &str,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    let node: NodeDesc = serde_json::from_str(json)
+        .map_err(|error| ConvertError::new("<root>", "tree", format!("malformed element description: {error}")))?;
+    build_node(&node, shared, window_id, window, cx)
+}
+
+fn build_node(
+    node: &NodeDesc,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
     if node.kind != "div" && node.kind != "text" {
         return Err(ConvertError::new(
             &node.path,
@@ -104,13 +173,21 @@ fn build_node(node: &NodeDesc, shared: &Shared, window_id: u64) -> Result<AnyEle
         ));
     }
     for event in node.events.keys() {
-        if event != "click" {
+        if !is_supported_event(event) {
             return Err(ConvertError::new(
                 &node.path,
                 "events",
                 format!("unsupported event `{event}`"),
             ));
         }
+    }
+    let has_focus_events = node.events.contains_key("focus") || node.events.contains_key("blur");
+    if has_focus_events && node.focusable.is_none() {
+        return Err(ConvertError::new(
+            &node.path,
+            "events",
+            "onFocus/onBlur requires the element to be focusable()",
+        ));
     }
 
     let (style, flags) = decode_style(&node.style, &node.path)?;
@@ -119,11 +196,14 @@ fn build_node(node: &NodeDesc, shared: &Shared, window_id: u64) -> Result<AnyEle
     for child in &node.children {
         element = match child {
             ChildDesc::Text(text) => element.child(text.clone()),
-            ChildDesc::Element(child) => element.child(build_node(child, shared, window_id)?),
+            ChildDesc::Element(child) => element.child(build_node(child, shared, window_id, window, cx)?),
         };
     }
 
     let interactive = !node.events.is_empty()
+        || !node.states.is_empty()
+        || node.focusable.is_some()
+        || node.group.is_some()
         || flags.occlude
         || flags.block_mouse_except_scroll
         || flags.overflow_x_scroll
@@ -145,6 +225,58 @@ fn build_node(node: &NodeDesc, shared: &Shared, window_id: u64) -> Result<AnyEle
     if flags.overflow_x_scroll {
         stateful = stateful.overflow_x_scroll();
     }
+    if let Some(group) = &node.group {
+        stateful = stateful.group(group.clone());
+    }
+    if let Some(map) = &node.states.hover {
+        let refinement = decode_state_style(map, &node.path, "states.hover")?;
+        stateful = stateful.hover(move |mut base| {
+            base.refine(&refinement);
+            base
+        });
+    }
+    if let Some(map) = &node.states.active {
+        let refinement = decode_state_style(map, &node.path, "states.active")?;
+        stateful = stateful.active(move |mut base| {
+            base.refine(&refinement);
+            base
+        });
+    }
+    if let Some(map) = &node.states.focus {
+        let refinement = decode_state_style(map, &node.path, "states.focus")?;
+        stateful = stateful.focus(move |mut base| {
+            base.refine(&refinement);
+            base
+        });
+    }
+    if let Some(map) = &node.states.focus_visible {
+        let refinement = decode_state_style(map, &node.path, "states.focusVisible")?;
+        stateful = stateful.focus_visible(move |mut base| {
+            base.refine(&refinement);
+            base
+        });
+    }
+    for (group_name, map) in &node.states.group_hover {
+        let refinement = decode_state_style(map, &node.path, "states.groupHover")?;
+        stateful = stateful.group_hover(group_name.clone(), move |mut base| {
+            base.refine(&refinement);
+            base
+        });
+    }
+    if let Some(focusable) = &node.focusable {
+        let mut handle = shared.focus_handle_for(window_id, &node.id, cx).tab_stop(true);
+        if let Some(tab_index) = focusable.tab_index {
+            let tab_index = isize::try_from(tab_index).map_err(|_| {
+                ConvertError::new(
+                    &node.path,
+                    "focusable.tabIndex",
+                    format!("tabIndex {tab_index} does not fit in a tab index"),
+                )
+            })?;
+            handle = handle.tab_index(tab_index);
+        }
+        stateful = stateful.track_focus(&handle);
+    }
     if let Some(&handler_id) = node.events.get("click") {
         let shared = shared.clone();
         stateful = stateful.on_click(move |event, _window, cx| {
@@ -152,7 +284,91 @@ fn build_node(node: &NodeDesc, shared: &Shared, window_id: u64) -> Result<AnyEle
             shared.dispatch(window_id, handler_id, &payload, cx);
         });
     }
+    if let Some(&handler_id) = node.events.get("auxClick") {
+        let shared = shared.clone();
+        stateful = stateful.on_aux_click(move |event, _window, cx| {
+            let payload = click_event_json(event);
+            shared.dispatch(window_id, handler_id, &payload, cx);
+        });
+    }
+    if let Some(&handler_id) = node.events.get("mouseDown") {
+        let shared = shared.clone();
+        stateful = stateful.on_any_mouse_down(move |event, _window, cx| {
+            let payload = mouse_button_event_json(event.button, event.position, event.modifiers);
+            shared.dispatch(window_id, handler_id, &payload, cx);
+        });
+    }
+    if let Some(&handler_id) = node.events.get("mouseUp") {
+        let shared = shared.clone();
+        stateful.interactivity().on_any_mouse_up(move |event, _window, cx| {
+            let payload = mouse_button_event_json(event.button, event.position, event.modifiers);
+            shared.dispatch(window_id, handler_id, &payload, cx);
+        });
+    }
+    if let Some(&handler_id) = node.events.get("mouseMove") {
+        let shared = shared.clone();
+        stateful = stateful.on_mouse_move(move |event, _window, cx| {
+            let payload = mouse_move_event_json(event);
+            shared.dispatch(window_id, handler_id, &payload, cx);
+        });
+    }
+    if let Some(&handler_id) = node.events.get("mouseExit") {
+        let shared = shared.clone();
+        stateful = stateful.on_mouse_exit(move |_event, _window, cx| {
+            shared.dispatch(window_id, handler_id, "{}", cx);
+        });
+    }
+    if let Some(&handler_id) = node.events.get("hover") {
+        let shared = shared.clone();
+        stateful = stateful.on_hover(move |hovered, _window, cx| {
+            let payload = if *hovered { "true" } else { "false" };
+            shared.dispatch(window_id, handler_id, payload, cx);
+        });
+    }
+    if let Some(&handler_id) = node.events.get("scroll") {
+        let shared = shared.clone();
+        stateful = stateful.on_scroll(move |event, _window, cx| {
+            let payload = scroll_event_json(event);
+            shared.dispatch(window_id, handler_id, &payload, cx);
+        });
+    }
+    if let Some(&handler_id) = node.events.get("keyDown") {
+        let shared = shared.clone();
+        stateful = stateful.on_key_down(move |event, _window, cx| {
+            let payload = key_down_event_json(event);
+            shared.dispatch(window_id, handler_id, &payload, cx);
+        });
+    }
+    if let Some(&handler_id) = node.events.get("keyUp") {
+        let shared = shared.clone();
+        stateful = stateful.on_key_up(move |event, _window, cx| {
+            let payload = key_up_event_json(event);
+            shared.dispatch(window_id, handler_id, &payload, cx);
+        });
+    }
+    if has_focus_events {
+        shared.set_focus_handlers(
+            window_id,
+            &node.id,
+            node.events.get("focus").copied(),
+            node.events.get("blur").copied(),
+            window,
+            cx,
+        );
+    }
     Ok(stateful.into_any_element())
+}
+
+fn decode_state_style(map: &Map<String, Value>, path: &str, property: &str) -> Result<StyleRefinement, ConvertError> {
+    let (style, flags) = decode_style(map, path)?;
+    if flags.occlude || flags.block_mouse_except_scroll || flags.overflow_x_scroll || flags.overflow_y_scroll {
+        return Err(ConvertError::new(
+            path,
+            property,
+            "state styles only accept style properties",
+        ));
+    }
+    Ok(style)
 }
 
 #[derive(Debug, Default)]
@@ -643,6 +859,63 @@ fn modifiers_json(modifiers: Modifiers) -> Value {
     })
 }
 
+fn position_json(position: Point<Pixels>) -> Value {
+    serde_json::json!({
+        "x": f32::from(position.x),
+        "y": f32::from(position.y),
+    })
+}
+
+fn mouse_button_event_json(button: MouseButton, position: Point<Pixels>, modifiers: Modifiers) -> String {
+    serde_json::json!({
+        "button": mouse_button_name(button),
+        "position": position_json(position),
+        "modifiers": modifiers_json(modifiers),
+    })
+    .to_string()
+}
+
+fn mouse_move_event_json(event: &MouseMoveEvent) -> String {
+    serde_json::json!({
+        "position": position_json(event.position),
+        "pressedButton": event.pressed_button.map(mouse_button_name),
+        "modifiers": modifiers_json(event.modifiers),
+    })
+    .to_string()
+}
+
+fn scroll_event_json(event: &ScrollEvent) -> String {
+    let (delta_x, delta_y) = match event.delta {
+        ScrollDelta::Pixels(delta) => (f32::from(delta.x), f32::from(delta.y)),
+        ScrollDelta::Lines(delta) => (delta.x, delta.y),
+    };
+    serde_json::json!({
+        "position": position_json(event.position),
+        "deltaX": delta_x,
+        "deltaY": delta_y,
+        "modifiers": modifiers_json(event.modifiers),
+    })
+    .to_string()
+}
+
+fn key_down_event_json(event: &KeyDownEvent) -> String {
+    serde_json::json!({
+        "key": event.keystroke.key.as_str(),
+        "modifiers": modifiers_json(event.keystroke.modifiers),
+        "isHeld": event.is_held,
+        "character": event.keystroke.key_char,
+    })
+    .to_string()
+}
+
+fn key_up_event_json(event: &KeyUpEvent) -> String {
+    serde_json::json!({
+        "key": event.keystroke.key.as_str(),
+        "modifiers": modifiers_json(event.keystroke.modifiers),
+    })
+    .to_string()
+}
+
 /// Serialize a GPUI click event into the `ClickEvent` shape in the d.ts.
 /// Keyboard and touch activations have no mouse button; the contract types
 /// `button` as a mouse button, so they report the left button.
@@ -652,29 +925,20 @@ pub(crate) fn click_event_json(event: &ClickEvent) -> String {
             let up = &click.up;
             serde_json::json!({
                 "button": mouse_button_name(up.button),
-                "position": {
-                    "x": f32::from(up.position.x),
-                    "y": f32::from(up.position.y),
-                },
+                "position": position_json(up.position),
                 "modifiers": modifiers_json(up.modifiers),
                 "clickCount": up.click_count,
             })
         }
         ClickEvent::Keyboard(click) => serde_json::json!({
             "button": "left",
-            "position": {
-                "x": f32::from(click.bounds.origin.x),
-                "y": f32::from(click.bounds.origin.y),
-            },
+            "position": position_json(click.bounds.origin),
             "modifiers": modifiers_json(Modifiers::default()),
             "clickCount": 1,
         }),
         ClickEvent::Touch(click) => serde_json::json!({
             "button": "left",
-            "position": {
-                "x": f32::from(click.position.x),
-                "y": f32::from(click.position.y),
-            },
+            "position": position_json(click.position),
             "modifiers": modifiers_json(Modifiers::default()),
             "clickCount": click.tap_count,
         }),
@@ -867,5 +1131,121 @@ mod tests {
         assert_eq!(payload["modifiers"]["shift"], true);
         assert_eq!(payload["modifiers"]["control"], true);
         assert_eq!(payload["modifiers"]["alt"], false);
+    }
+
+    fn parse_payload(text: &str) -> Value {
+        match serde_json::from_str(text) {
+            Ok(payload) => payload,
+            Err(error) => panic!("payload is not valid JSON: {error}"),
+        }
+    }
+
+    #[test]
+    fn state_styles_decode_and_reject_flags() {
+        let map: Map<String, Value> = match serde_json::from_str(r#"{"opacity": 0.5}"#) {
+            Ok(map) => map,
+            Err(error) => panic!("test fixture: {error}"),
+        };
+        let style = ok(decode_state_style(&map, "el", "states.hover"));
+        assert_eq!(style.opacity, Some(0.5));
+
+        let map: Map<String, Value> = match serde_json::from_str(r#"{"occlude": true}"#) {
+            Ok(map) => map,
+            Err(error) => panic!("test fixture: {error}"),
+        };
+        let error = err(decode_state_style(&map, "el", "states.hover"));
+        assert_eq!(error.property, "states.hover");
+        assert!(error.message.contains("state styles only accept style properties"));
+        let (_, flags) = ok(decode_style(&map, "el"));
+        assert!(flags.occlude);
+    }
+
+    #[test]
+    fn mouse_and_scroll_payloads_match_the_contract() {
+        let down = gpui::MouseDownEvent {
+            button: MouseButton::Right,
+            position: point(px(5.0), px(6.0)),
+            modifiers: Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            click_count: 1,
+            first_mouse: false,
+        };
+        let payload = parse_payload(&mouse_button_event_json(down.button, down.position, down.modifiers));
+        assert_eq!(payload["button"], "right");
+        assert_eq!(payload["position"]["x"], 5.0);
+        assert_eq!(payload["position"]["y"], 6.0);
+        assert_eq!(payload["modifiers"]["alt"], true);
+        assert!(payload.get("clickCount").is_none());
+
+        let moved = MouseMoveEvent {
+            position: point(px(7.0), px(8.0)),
+            pressed_button: Some(MouseButton::Middle),
+            modifiers: Modifiers::default(),
+        };
+        let payload = parse_payload(&mouse_move_event_json(&moved));
+        assert_eq!(payload["position"]["x"], 7.0);
+        assert_eq!(payload["pressedButton"], "middle");
+        let idle = MouseMoveEvent::default();
+        let payload = parse_payload(&mouse_move_event_json(&idle));
+        assert!(payload["pressedButton"].is_null());
+
+        let scroll = ScrollEvent {
+            position: point(px(10.0), px(20.0)),
+            delta: ScrollDelta::Pixels(point(px(1.5), px(-2.5))),
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+            ..ScrollEvent::default()
+        };
+        let payload = parse_payload(&scroll_event_json(&scroll));
+        assert_eq!(payload["position"]["x"], 10.0);
+        assert_eq!(payload["position"]["y"], 20.0);
+        assert_eq!(payload["deltaX"], 1.5);
+        assert_eq!(payload["deltaY"], -2.5);
+        assert_eq!(payload["modifiers"]["shift"], true);
+
+        let lines = ScrollEvent {
+            delta: ScrollDelta::Lines(point(1.0, -3.0)),
+            ..ScrollEvent::default()
+        };
+        let payload = parse_payload(&scroll_event_json(&lines));
+        assert_eq!(payload["deltaX"], 1.0);
+        assert_eq!(payload["deltaY"], -3.0);
+    }
+
+    #[test]
+    fn key_payloads_match_the_contract() {
+        let down = KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                },
+                key: "enter".to_owned(),
+                key_char: Some("\n".to_owned()),
+            },
+            is_held: true,
+            prefer_character_input: false,
+        };
+        let payload = parse_payload(&key_down_event_json(&down));
+        assert_eq!(payload["key"], "enter");
+        assert_eq!(payload["isHeld"], true);
+        assert_eq!(payload["character"], "\n");
+        assert_eq!(payload["modifiers"]["shift"], true);
+
+        let up = KeyUpEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: Modifiers::default(),
+                key: "a".to_owned(),
+                key_char: None,
+            },
+        };
+        let payload = parse_payload(&key_up_event_json(&up));
+        assert_eq!(payload["key"], "a");
+        assert!(payload.get("isHeld").is_none());
+        assert!(payload.get("character").is_none());
     }
 }

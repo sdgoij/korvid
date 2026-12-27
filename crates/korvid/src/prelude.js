@@ -641,6 +641,23 @@ function registerHandler(fn) {
   return id;
 }
 
+function captureRefinement(refinement) {
+  if (typeof refinement !== "function") {
+    throw new TypeError("korvid: a style refinement must be a function");
+  }
+  const recorder = new StyleRecorder();
+  const returned = refinement(recorder);
+  if (
+    returned !== undefined &&
+    returned !== null &&
+    typeof returned === "object" &&
+    returned._style !== undefined
+  ) {
+    return returned._style;
+  }
+  return recorder._style;
+}
+
 class ElementBase extends StyleRecorder {
   constructor(type) {
     super();
@@ -649,6 +666,9 @@ class ElementBase extends StyleRecorder {
     this._key = null;
     this._children = [];
     this._events = {};
+    this._states = {};
+    this._group = null;
+    this._focusable = null;
     Object.defineProperty(this, "__korvidElement", { value: true });
   }
 
@@ -661,17 +681,122 @@ class ElementBase extends StyleRecorder {
     this._key = key;
     return this;
   }
+}
+
+class InteractiveBase extends ElementBase {
+  _onEvent(name, handler, label) {
+    if (typeof handler !== "function") {
+      throw new TypeError("korvid: " + label + " expects a function");
+    }
+    this._events[name] = registerHandler(handler);
+    return this;
+  }
+
+  _onContextEvent(name, handler, label) {
+    if (typeof handler !== "function") {
+      throw new TypeError("korvid: " + label + " expects a function");
+    }
+    this._events[name] = registerHandler((_event, ctx) => handler(ctx));
+    return this;
+  }
+
+  focusable(tabIndex) {
+    if (tabIndex !== undefined) {
+      if (
+        typeof tabIndex !== "number" ||
+        !Number.isFinite(tabIndex) ||
+        Math.floor(tabIndex) !== tabIndex
+      ) {
+        throw new TypeError("korvid: focusable tabIndex must be an integer");
+      }
+    }
+    this._focusable = { tabIndex: tabIndex === undefined ? null : tabIndex };
+    return this;
+  }
+
+  hover(refinement) {
+    this._states.hover = captureRefinement(refinement);
+    return this;
+  }
+
+  active(refinement) {
+    this._states.active = captureRefinement(refinement);
+    return this;
+  }
+
+  focus(refinement) {
+    this._states.focus = captureRefinement(refinement);
+    return this;
+  }
+
+  focusVisible(refinement) {
+    this._states.focusVisible = captureRefinement(refinement);
+    return this;
+  }
+
+  group(name) {
+    this._group = String(name);
+    return this;
+  }
+
+  groupHover(name, refinement) {
+    if (this._states.groupHover === undefined) {
+      this._states.groupHover = {};
+    }
+    this._states.groupHover[String(name)] = captureRefinement(refinement);
+    return this;
+  }
 
   onClick(handler) {
-    if (typeof handler !== "function") {
-      throw new TypeError("korvid: onClick expects a function");
-    }
-    this._events.click = registerHandler(handler);
-    return this;
+    return this._onEvent("click", handler, "onClick");
+  }
+
+  onAuxClick(handler) {
+    return this._onEvent("auxClick", handler, "onAuxClick");
+  }
+
+  onMouseDown(handler) {
+    return this._onEvent("mouseDown", handler, "onMouseDown");
+  }
+
+  onMouseUp(handler) {
+    return this._onEvent("mouseUp", handler, "onMouseUp");
+  }
+
+  onMouseMove(handler) {
+    return this._onEvent("mouseMove", handler, "onMouseMove");
+  }
+
+  onMouseExit(handler) {
+    return this._onContextEvent("mouseExit", handler, "onMouseExit");
+  }
+
+  onHover(handler) {
+    return this._onEvent("hover", handler, "onHover");
+  }
+
+  onScroll(handler) {
+    return this._onEvent("scroll", handler, "onScroll");
+  }
+
+  onKeyDown(handler) {
+    return this._onEvent("keyDown", handler, "onKeyDown");
+  }
+
+  onKeyUp(handler) {
+    return this._onEvent("keyUp", handler, "onKeyUp");
+  }
+
+  onFocus(handler) {
+    return this._onContextEvent("focus", handler, "onFocus");
+  }
+
+  onBlur(handler) {
+    return this._onContextEvent("blur", handler, "onBlur");
   }
 }
 
-class DivElement extends ElementBase {
+class DivElement extends InteractiveBase {
   constructor() {
     super("div");
     // The d.ts contract makes div() a flex container by default; block() and
@@ -744,23 +869,55 @@ export function h(component, props, ...children) {
 // are not touched by a render belong to components that left the tree and are
 // dropped afterwards.
 const frames = new Map();
+const contextStacks = new Map();
+const pendingEffectsByWindow = new Map();
 let renderState = null;
 
-export function useState(initial) {
+function requireRenderFrame(hook) {
   if (renderState === null || renderState.frame === null) {
-    throw new Error("korvid: useState can only be called while a component is rendering");
+    throw new Error("korvid: " + hook + " can only be called while a component is rendering");
   }
-  const frame = renderState.frame;
+  return renderState.frame;
+}
+
+function nextHook(frame, kind, name) {
   const index = frame.index++;
   let slot = frame.hooks[index];
   if (slot === undefined) {
-    const value = typeof initial === "function" ? initial() : initial;
-    slot = { kind: "state", value: value, setter: null };
+    slot = { kind: kind };
     frame.hooks[index] = slot;
-  } else if (slot.kind !== "state") {
-    throw new Error("korvid: hook order changed between renders (useState)");
+  } else if (slot.kind !== kind) {
+    throw new Error("korvid: hook order changed between renders (" + name + ")");
   }
-  if (slot.setter === null) {
+  return slot;
+}
+
+function depsEqual(previous, next) {
+  if (previous.length !== next.length) {
+    return false;
+  }
+  for (let index = 0; index < previous.length; index++) {
+    if (!Object.is(previous[index], next[index])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function validateDeps(name, deps) {
+  if (deps !== undefined && !Array.isArray(deps)) {
+    throw new TypeError("korvid: " + name + " expects an array of dependencies");
+  }
+}
+
+export function useState(initial) {
+  const frame = requireRenderFrame("useState");
+  const slot = nextHook(frame, "state", "useState");
+  if (slot.ready !== true) {
+    slot.value = typeof initial === "function" ? initial() : initial;
+    slot.ready = true;
+  }
+  if (slot.setter === undefined) {
     slot.setter = (next) => {
       const previous = slot.value;
       const value = typeof next === "function" ? next(previous) : next;
@@ -774,13 +931,234 @@ export function useState(initial) {
   return [slot.value, slot.setter];
 }
 
+export function useReducer(reducer, initialState) {
+  if (typeof reducer !== "function") {
+    throw new TypeError("korvid: useReducer expects a reducer function");
+  }
+  const frame = requireRenderFrame("useReducer");
+  const slot = nextHook(frame, "reducer", "useReducer");
+  if (slot.ready !== true) {
+    slot.value = initialState;
+    slot.ready = true;
+  }
+  if (slot.dispatch === undefined) {
+    slot.dispatch = (action) => {
+      const previous = slot.value;
+      const next = reducer(previous, action);
+      if (Object.is(next, previous)) {
+        return;
+      }
+      slot.value = next;
+      native.notify(frame.windowId);
+    };
+  }
+  return [slot.value, slot.dispatch];
+}
+
+export function useRef(initial) {
+  const frame = requireRenderFrame("useRef");
+  const slot = nextHook(frame, "ref", "useRef");
+  if (slot.ready !== true) {
+    slot.value = { current: initial };
+    slot.ready = true;
+  }
+  return slot.value;
+}
+
+function memoValue(name, factory, deps) {
+  if (typeof factory !== "function") {
+    throw new TypeError("korvid: " + name + " expects a function");
+  }
+  if (!Array.isArray(deps)) {
+    throw new TypeError("korvid: " + name + " expects an array of dependencies");
+  }
+  const frame = requireRenderFrame(name);
+  const slot = nextHook(frame, "memo", name);
+  if (slot.ready === true && depsEqual(slot.deps, deps)) {
+    return slot.value;
+  }
+  const value = factory();
+  slot.value = value;
+  slot.deps = deps.slice();
+  slot.ready = true;
+  return value;
+}
+
+export function useMemo(factory, deps) {
+  return memoValue("useMemo", factory, deps);
+}
+
+export function useCallback(callback, deps) {
+  if (typeof callback !== "function") {
+    throw new TypeError("korvid: useCallback expects a function");
+  }
+  return memoValue("useCallback", () => callback, deps);
+}
+
+export function useEffect(effect, deps) {
+  if (typeof effect !== "function") {
+    throw new TypeError("korvid: useEffect expects an effect function");
+  }
+  validateDeps("useEffect", deps);
+  const frame = requireRenderFrame("useEffect");
+  const slot = nextHook(frame, "effect", "useEffect");
+  if (slot.cleanup === undefined) {
+    slot.cleanup = null;
+    slot.hasDeps = false;
+    slot.deps = null;
+  }
+  const changed = deps === undefined || !slot.hasDeps || !depsEqual(slot.deps, deps);
+  if (changed) {
+    renderState.pendingEffects.push({
+      slot: slot,
+      effect: effect,
+      deps: deps === undefined ? null : deps.slice(),
+      hasDeps: deps !== undefined,
+    });
+  }
+}
+
+function flushEffects(pending) {
+  for (const item of pending) {
+    const slot = item.slot;
+    if (typeof slot.cleanup === "function") {
+      try {
+        slot.cleanup();
+      } catch (error) {
+        console.error("korvid: useEffect cleanup failed: " + errorText(error));
+      }
+      slot.cleanup = null;
+    }
+    slot.deps = item.deps;
+    slot.hasDeps = item.hasDeps;
+    let cleanup;
+    try {
+      cleanup = item.effect();
+    } catch (error) {
+      console.error("korvid: useEffect failed: " + errorText(error));
+      cleanup = undefined;
+    }
+    slot.cleanup = typeof cleanup === "function" ? cleanup : null;
+  }
+}
+
+export function createContext(defaultValue) {
+  const context = { __korvidContext: true, defaultValue: defaultValue, Provider: null };
+  context.Provider = function ContextProvider(props) {
+    return {
+      __korvidProvider: true,
+      context: context,
+      value: props.value,
+      children: props.children === undefined ? [] : [props.children],
+    };
+  };
+  return context;
+}
+
+export function useContext(context) {
+  if (context === null || typeof context !== "object" || !context.__korvidContext) {
+    throw new TypeError("korvid: useContext expects a context created by createContext");
+  }
+  const frame = requireRenderFrame("useContext");
+  const slot = nextHook(frame, "context", "useContext");
+  if (slot.ready !== true) {
+    slot.context = context;
+    slot.ready = true;
+  } else if (slot.context !== context) {
+    throw new Error("korvid: hook order changed between renders (useContext)");
+  }
+  const stack = contextStacks.get(context);
+  if (stack !== undefined && stack.length > 0) {
+    return stack[stack.length - 1];
+  }
+  return context.defaultValue;
+}
+
+export function useApp() {
+  requireRenderFrame("useApp");
+  return app;
+}
+
+export function useWindow() {
+  requireRenderFrame("useWindow");
+  return renderState.windowHandle;
+}
+
+export function createEntity(initial) {
+  let value = initial;
+  const listeners = new Set();
+  const dependents = new Set();
+  function notifyDependents() {
+    for (const frame of Array.from(dependents)) {
+      native.notify(frame.windowId);
+    }
+  }
+  function notifyListeners() {
+    for (const listener of Array.from(listeners)) {
+      listener(value);
+    }
+  }
+  const entity = {
+    __korvidEntity: true,
+    __korvidDependents: dependents,
+    get() {
+      if (renderState !== null && renderState.frame !== null) {
+        const frame = renderState.frame;
+        if (frame.nextDependencies === undefined) {
+          frame.nextDependencies = new Set();
+        }
+        frame.nextDependencies.add(entity);
+        dependents.add(frame);
+      }
+      return value;
+    },
+    set(next) {
+      const previous = value;
+      const nextValue = typeof next === "function" ? next(previous) : next;
+      if (Object.is(nextValue, previous)) {
+        return;
+      }
+      value = nextValue;
+      notifyDependents();
+      notifyListeners();
+    },
+    update(updater) {
+      if (typeof updater !== "function") {
+        throw new TypeError("korvid: Entity.update expects a function");
+      }
+      const previous = value;
+      const returned = updater(previous);
+      value = returned === undefined ? previous : returned;
+      notifyDependents();
+      notifyListeners();
+    },
+    subscribe(listener) {
+      if (typeof listener !== "function") {
+        throw new TypeError("korvid: Entity.subscribe expects a function");
+      }
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+  return entity;
+}
+
 function renderComponent(component, props, frameKey, windowId) {
   let frame = frames.get(frameKey);
   if (frame === undefined) {
-    frame = { hooks: [], index: 0, windowId: windowId };
+    frame = {
+      hooks: [],
+      index: 0,
+      windowId: windowId,
+      dependencies: new Set(),
+      nextDependencies: new Set(),
+    };
     frames.set(frameKey, frame);
   }
   frame.windowId = windowId;
+  frame.nextDependencies = new Set();
   renderState.usedFrames.add(frameKey);
   const previousFrame = renderState.frame;
   renderState.frame = frame;
@@ -790,6 +1168,37 @@ function renderComponent(component, props, frameKey, windowId) {
   } finally {
     renderState.frame = previousFrame;
   }
+}
+
+function unmountFrame(frame) {
+  for (const slot of frame.hooks) {
+    if (slot !== undefined && slot.kind === "effect" && typeof slot.cleanup === "function") {
+      try {
+        slot.cleanup();
+      } catch (error) {
+        console.error("korvid: useEffect cleanup failed: " + errorText(error));
+      }
+      slot.cleanup = null;
+    }
+  }
+  for (const entity of frame.dependencies) {
+    entity.__korvidDependents.delete(frame);
+  }
+  for (const entity of frame.nextDependencies) {
+    entity.__korvidDependents.delete(frame);
+  }
+  frame.dependencies.clear();
+  frame.nextDependencies = new Set();
+}
+
+function commitDependencies(frame) {
+  for (const entity of frame.dependencies) {
+    if (!frame.nextDependencies.has(entity)) {
+      entity.__korvidDependents.delete(frame);
+    }
+  }
+  frame.dependencies = frame.nextDependencies;
+  frame.nextDependencies = new Set();
 }
 
 function itemKey(item) {
@@ -844,9 +1253,24 @@ function componentProps(node) {
 }
 
 function renderElement(element, path) {
+  if (element._id !== null) {
+    const previous = renderState.explicitIds.get(element._id);
+    if (previous !== undefined) {
+      throw new Error(
+        'korvid: duplicate element id "' +
+          element._id +
+          '" at ' +
+          path +
+          " (already used at " +
+          previous +
+          ")",
+      );
+    }
+    renderState.explicitIds.set(element._id, path);
+  }
   const children = [];
   renderChildList(element._children, path, children);
-  return {
+  const descriptor = {
     type: element._type,
     path: path,
     id: element._id === null ? path : element._id,
@@ -854,6 +1278,16 @@ function renderElement(element, path) {
     events: element._events,
     children: children,
   };
+  if (element._focusable !== null) {
+    descriptor.focusable = element._focusable;
+  }
+  if (element._group !== null) {
+    descriptor.group = element._group;
+  }
+  if (Object.keys(element._states).length > 0) {
+    descriptor.states = element._states;
+  }
+  return descriptor;
 }
 
 function renderChildList(children, parentPath, out) {
@@ -866,7 +1300,19 @@ function renderChildList(children, parentPath, out) {
     }
     const key = itemKey(item);
     const path = parentPath + "." + pathSegment(key, index);
-    if (item !== null && typeof item === "object" && item.__korvidComponent) {
+    if (item !== null && typeof item === "object" && item.__korvidProvider) {
+      let stack = contextStacks.get(item.context);
+      if (stack === undefined) {
+        stack = [];
+        contextStacks.set(item.context, stack);
+      }
+      stack.push(item.value);
+      try {
+        renderChildList(item.children, path + ".p", out);
+      } finally {
+        stack.pop();
+      }
+    } else if (item !== null && typeof item === "object" && item.__korvidComponent) {
       const result = renderComponent(
         item.component,
         componentProps(item),
@@ -889,12 +1335,18 @@ function renderWindow(windowId) {
   if (record === undefined) {
     throw new Error("korvid: render requested for unknown window " + windowId);
   }
-  renderState = {
+  pendingEffectsByWindow.delete(windowId);
+  const state = {
     windowId: windowId,
+    windowHandle: record.window,
     usedFrames: new Set(),
     usedHandlers: new Set(),
+    explicitIds: new Map(),
+    pendingEffects: [],
     frame: null,
   };
+  renderState = state;
+  let root;
   try {
     const rootPath = "w" + windowId + ".0";
     const result = renderComponent(
@@ -905,7 +1357,6 @@ function renderWindow(windowId) {
     );
     const output = [];
     renderChildList([result], rootPath + ".r", output);
-    let root;
     if (output.length === 1 && typeof output[0] === "object") {
       root = output[0];
     } else {
@@ -918,19 +1369,34 @@ function renderWindow(windowId) {
         children: output,
       };
     }
-    for (const [frameKey, frame] of Array.from(frames)) {
-      if (frame.windowId === windowId && !renderState.usedFrames.has(frameKey)) {
-        frames.delete(frameKey);
-      }
-    }
-    for (const [handlerId, entry] of Array.from(handlers)) {
-      if (entry.windowId === windowId && !renderState.usedHandlers.has(handlerId)) {
-        handlers.delete(handlerId);
-      }
-    }
-    return JSON.stringify(root);
   } finally {
     renderState = null;
+  }
+  for (const [frameKey, frame] of Array.from(frames)) {
+    if (frame.windowId === windowId && !state.usedFrames.has(frameKey)) {
+      frames.delete(frameKey);
+      unmountFrame(frame);
+    }
+  }
+  for (const frame of frames.values()) {
+    if (frame.windowId === windowId) {
+      commitDependencies(frame);
+    }
+  }
+  for (const [handlerId, entry] of Array.from(handlers)) {
+    if (entry.windowId === windowId && !state.usedHandlers.has(handlerId)) {
+      handlers.delete(handlerId);
+    }
+  }
+  pendingEffectsByWindow.set(windowId, state.pendingEffects);
+  return JSON.stringify(root);
+}
+
+function flushWindowEffects(windowId) {
+  const pending = pendingEffectsByWindow.get(windowId);
+  pendingEffectsByWindow.delete(windowId);
+  if (pending !== undefined) {
+    flushEffects(pending);
   }
 }
 
@@ -943,9 +1409,11 @@ let nextWindowId = 1;
 
 function forgetWindow(windowId) {
   windows.delete(windowId);
+  pendingEffectsByWindow.delete(windowId);
   for (const [frameKey, frame] of Array.from(frames)) {
     if (frame.windowId === windowId) {
       frames.delete(frameKey);
+      unmountFrame(frame);
     }
   }
   for (const [handlerId, entry] of Array.from(handlers)) {
@@ -955,10 +1423,48 @@ function forgetWindow(windowId) {
   }
 }
 
+function parseWindowInfo(windowId) {
+  const text = native.windowInfo(windowId);
+  if (text === null || text === undefined) {
+    return null;
+  }
+  return JSON.parse(text);
+}
+
 function createWindowHandle(windowId) {
+  let lastInfo = null;
+  function currentInfo() {
+    const info = parseWindowInfo(windowId);
+    if (info !== null) {
+      lastInfo = info;
+    }
+    return lastInfo;
+  }
   return {
     get id() {
       return windowId;
+    },
+    get title() {
+      const info = currentInfo();
+      return info === null ? "" : info.title;
+    },
+    get bounds() {
+      const info = currentInfo();
+      if (info === null) {
+        return { origin: { x: 0, y: 0 }, size: { width: 0, height: 0 } };
+      }
+      return info.bounds;
+    },
+    get viewportSize() {
+      const info = currentInfo();
+      if (info === null) {
+        return { width: 0, height: 0 };
+      }
+      return info.viewportSize;
+    },
+    get isActive() {
+      const info = currentInfo();
+      return info !== null && info.isActive;
     },
     setTitle(title) {
       native.windowAction(windowId, "setTitle", String(title));
@@ -969,6 +1475,15 @@ function createWindowHandle(windowId) {
     },
     refresh() {
       native.windowAction(windowId, "refresh", "");
+    },
+    activate() {
+      native.windowAction(windowId, "activate", "");
+    },
+    focus(elementId) {
+      if (typeof elementId !== "string") {
+        throw new TypeError("korvid: window.focus expects an element id string");
+      }
+      native.windowAction(windowId, "focus", elementId);
     },
   };
 }
@@ -1018,6 +1533,36 @@ const app = {
   activate(ignoringOtherApps) {
     native.appAction("activate", Boolean(ignoringOtherApps));
   },
+
+  activeWindow() {
+    const windowId = native.activeWindow();
+    if (typeof windowId !== "number") {
+      return null;
+    }
+    const record = windows.get(windowId);
+    return record === undefined ? null : record.window;
+  },
+
+  windows() {
+    const handles = [];
+    for (const record of windows.values()) {
+      handles.push(record.window);
+    }
+    return handles;
+  },
+
+  clipboard: {
+    readText() {
+      const text = native.clipboardRead();
+      return typeof text === "string" ? text : null;
+    },
+    writeText(text) {
+      if (typeof text !== "string") {
+        throw new TypeError("korvid: clipboard.writeText expects a string");
+      }
+      native.clipboardWrite(text);
+    },
+  },
 };
 
 // ---------------------------------------------------------------------------
@@ -1059,6 +1604,14 @@ globalThis.__korvid_dispatch = function (windowId, handlerId, eventJson) {
   }
   const event = JSON.parse(eventJson);
   entry.fn(event, { app: app, window: record.window });
+};
+
+globalThis.__korvid_flush_effects = function (windowId) {
+  flushWindowEffects(windowId);
+};
+
+globalThis.__korvid_window_gone = function (windowId) {
+  forgetWindow(windowId);
 };
 
 globalThis.__korvid_resolve_open = function (windowId) {

@@ -17,7 +17,18 @@ globalThis.__calls = {
   notifies: [],
   windowActions: [],
   appActions: [],
+  clipboardWrites: [],
 };
+globalThis.__window_info = {
+  1: {
+    title: "Counter",
+    bounds: { origin: { x: 10, y: 20 }, size: { width: 400, height: 300 } },
+    viewportSize: { width: 400, height: 300 },
+    isActive: true,
+  },
+};
+globalThis.__clipboard = null;
+globalThis.__active_window = 1;
 globalThis.__korvid = {
   openWindow(windowId, optionsJson) {
     globalThis.__calls.opens.push([windowId, optionsJson]);
@@ -30,6 +41,20 @@ globalThis.__korvid = {
   },
   appAction(action, value) {
     globalThis.__calls.appActions.push([action, value]);
+  },
+  windowInfo(windowId) {
+    const info = globalThis.__window_info[windowId];
+    return info === undefined ? null : JSON.stringify(info);
+  },
+  clipboardRead() {
+    return globalThis.__clipboard;
+  },
+  clipboardWrite(text) {
+    globalThis.__calls.clipboardWrites.push(text);
+    globalThis.__clipboard = text;
+  },
+  activeWindow() {
+    return globalThis.__active_window;
   },
 };
 "#;
@@ -95,8 +120,7 @@ fn render(context: &mut Context, window_id: u64) -> Result<Value, Box<dyn Error>
     Ok(serde_json::from_str(&text)?)
 }
 
-fn dispatch(context: &mut Context, window_id: u64, handler_id: u64) -> Result<(), Box<dyn Error>> {
-    let event = r#"{"button":"left","position":{"x":1.0,"y":2.0},"modifiers":{"alt":false,"control":false,"shift":true,"platform":false,"function":false},"clickCount":1}"#;
+fn dispatch_json(context: &mut Context, window_id: u64, handler_id: u64, event: &str) -> Result<(), Box<dyn Error>> {
     call_global(
         context,
         "__korvid_dispatch",
@@ -109,10 +133,24 @@ fn dispatch(context: &mut Context, window_id: u64, handler_id: u64) -> Result<()
     Ok(())
 }
 
+fn dispatch(context: &mut Context, window_id: u64, handler_id: u64) -> Result<(), Box<dyn Error>> {
+    let event = r#"{"button":"left","position":{"x":1.0,"y":2.0},"modifiers":{"alt":false,"control":false,"shift":true,"platform":false,"function":false},"clickCount":1}"#;
+    dispatch_json(context, window_id, handler_id, event)
+}
+
+fn flush_effects(context: &mut Context, window_id: u64) -> Result<(), Box<dyn Error>> {
+    call_global(context, "__korvid_flush_effects", &[JsValue::number(window_id as f64)])?;
+    Ok(())
+}
+
 fn handler_id(node: &Value) -> Result<u64, Box<dyn Error>> {
-    node["events"]["click"]
+    event_id(node, "click")
+}
+
+fn event_id(node: &Value, name: &str) -> Result<u64, Box<dyn Error>> {
+    node["events"][name]
         .as_u64()
-        .ok_or_else(|| "node has no click handler id".into())
+        .ok_or_else(|| format!("node has no {name} handler id").into())
 }
 
 const COUNTER_APP: &str = r#"
@@ -481,6 +519,14 @@ fn declared_value_names(dts: &str) -> BTreeSet<String> {
     names
 }
 
+fn global_json(context: &mut Context, expression: &str) -> Result<Value, Box<dyn Error>> {
+    let text = context
+        .eval(&format!("JSON.stringify({expression})"))?
+        .as_string()
+        .ok_or("value did not serialize to a string")?;
+    Ok(serde_json::from_str(&text)?)
+}
+
 #[test]
 fn runtime_exports_are_declared_in_the_contract() -> Result<(), Box<dyn Error>> {
     let mut context = context()?;
@@ -509,5 +555,533 @@ globalThis.__korvid_probe = Object.keys(ns).sort();
             "the prelude is missing the {expected} export"
         );
     }
+    Ok(())
+}
+
+const STYLED_EVENTS_APP: &str = r#"
+import { div, red, blue, green, hsla } from "korvid";
+
+function Box() {
+  const record = (name) => (event) => globalThis.__events.push(name + ":" + JSON.stringify(event));
+  return div()
+    .id("box")
+    .group("card")
+    .focusable(2)
+    .hover((s) => s.bg(red()))
+    .active((s) => s.bg(blue()))
+    .focus((s) => s.borderColor(green()))
+    .focusVisible((s) => s.bg(hsla(0.5, 1, 0.5, 0.25)))
+    .groupHover("card", (s) => s.opacity(0.5))
+    .onClick(record("click"))
+    .onAuxClick(record("auxClick"))
+    .onMouseDown(record("mouseDown"))
+    .onMouseUp(record("mouseUp"))
+    .onMouseMove(record("mouseMove"))
+    .onMouseExit(() => globalThis.__events.push("mouseExit:ctx"))
+    .onHover(record("hover"))
+    .onScroll(record("scroll"))
+    .onKeyDown(record("keyDown"))
+    .onKeyUp(record("keyUp"))
+    .onFocus(() => globalThis.__events.push("focus:ctx"))
+    .onBlur(() => globalThis.__events.push("blur:ctx"));
+}
+
+export default async function main(app) {
+  globalThis.__events = [];
+  await app.openWindow({}, Box);
+}
+"#;
+
+#[test]
+fn state_styles_focusable_group_and_events_reach_the_descriptor() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, STYLED_EVENTS_APP)?;
+    resolve_open(&mut context, 1)?;
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["id"], "box");
+    assert_eq!(tree["group"], "card");
+    assert_eq!(tree["focusable"]["tabIndex"], 2);
+    let hover_h = tree["states"]["hover"]["bg"]["h"].as_f64().ok_or("hover bg h")?;
+    assert!(hover_h.abs() < 1e-6, "hover bg h = {hover_h}");
+    assert_eq!(tree["states"]["hover"]["bg"]["l"], 0.5);
+    let active_h = tree["states"]["active"]["bg"]["h"].as_f64().ok_or("active bg h")?;
+    assert!((active_h - 0.6666666667).abs() < 1e-6, "active bg h = {active_h}");
+    assert_eq!(tree["states"]["focus"]["borderColor"]["l"], 0.25);
+    assert_eq!(tree["states"]["focusVisible"]["bg"]["a"], 0.25);
+    assert_eq!(tree["states"]["groupHover"]["card"]["opacity"], 0.5);
+
+    let names = [
+        "click",
+        "auxClick",
+        "mouseDown",
+        "mouseUp",
+        "mouseMove",
+        "mouseExit",
+        "hover",
+        "scroll",
+        "keyDown",
+        "keyUp",
+        "focus",
+        "blur",
+    ];
+    let mut last = 0;
+    for name in names {
+        let id = event_id(&tree, name)?;
+        assert!(id > last, "{name} handler id should increase");
+        last = id;
+        let payload = match name {
+            "hover" => "\"true\"",
+            "click" | "auxClick" => {
+                r#"{"button":"left","position":{"x":1.0,"y":2.0},"modifiers":{"alt":false,"control":false,"shift":false,"platform":false,"function":false},"clickCount":1}"#
+            }
+            _ => "{}",
+        };
+        dispatch_json(&mut context, 1, id, payload)?;
+    }
+    let events = global_json(&mut context, "globalThis.__events")?;
+    let events = events.as_array().ok_or("events is not an array")?;
+    let texts: Vec<&str> = events.iter().filter_map(Value::as_str).collect();
+    for prefix in [
+        "click:",
+        "auxClick:",
+        "mouseDown:",
+        "mouseUp:",
+        "mouseMove:",
+        "scroll:",
+        "keyDown:",
+        "keyUp:",
+    ] {
+        assert!(
+            texts.iter().any(|text| text.starts_with(prefix)),
+            "missing {prefix} handler call in {texts:?}"
+        );
+    }
+    assert!(texts.contains(&"hover:\"true\""), "{texts:?}");
+    assert!(texts.contains(&"mouseExit:ctx"), "{texts:?}");
+    assert!(texts.contains(&"focus:ctx"), "{texts:?}");
+    assert!(texts.contains(&"blur:ctx"), "{texts:?}");
+    Ok(())
+}
+
+const HOOKS_APP: &str = r#"
+import { div, useReducer, useRef, useMemo, useCallback, useState, useEffect } from "korvid";
+
+function App() {
+  const [count, dispatch] = useReducer((state, action) => (action === "inc" ? state + 1 : state), 10);
+  const ref = useRef(0);
+  ref.current += 1;
+  const memo = useMemo(() => {
+    globalThis.__memo_calls += 1;
+    return { doubled: count * 2 };
+  }, [count]);
+  const callback = useCallback(() => "cb:" + count, [count]);
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    globalThis.__hook_log.push("run:" + tick);
+    return () => globalThis.__hook_log.push("cleanup:" + tick);
+  }, [tick]);
+  if (globalThis.__last_ref !== undefined) {
+    globalThis.__ref_same = globalThis.__last_ref === ref;
+    globalThis.__cb_same = globalThis.__last_cb === callback;
+  }
+  globalThis.__last_ref = ref;
+  globalThis.__last_cb = callback;
+  return div()
+    .child("count=" + count + ",memo=" + memo.doubled + ",tick=" + tick + ",ref=" + ref.current)
+    .child(div().id("inc").onClick(() => dispatch("inc")))
+    .child(div().id("tick").onClick(() => setTick((value) => value + 1)));
+}
+
+export default async function main(app) {
+  globalThis.__memo_calls = 0;
+  globalThis.__hook_log = [];
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn hooks_use_reducer_ref_memo_callback_and_effects() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, HOOKS_APP)?;
+    resolve_open(&mut context, 1)?;
+
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][0], "count=10,memo=20,tick=0,ref=1");
+    assert_eq!(global_json(&mut context, "globalThis.__memo_calls")?, 1);
+    assert_eq!(
+        global_json(&mut context, "globalThis.__hook_log")?,
+        serde_json::json!([])
+    );
+    flush_effects(&mut context, 1)?;
+    assert_eq!(
+        global_json(&mut context, "globalThis.__hook_log")?,
+        serde_json::json!(["run:0"])
+    );
+
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][0], "count=10,memo=20,tick=0,ref=2");
+    assert_eq!(global_json(&mut context, "globalThis.__memo_calls")?, 1);
+    assert_eq!(global_json(&mut context, "globalThis.__ref_same")?, true);
+    assert_eq!(global_json(&mut context, "globalThis.__cb_same")?, true);
+    flush_effects(&mut context, 1)?;
+    assert_eq!(
+        global_json(&mut context, "globalThis.__hook_log")?,
+        serde_json::json!(["run:0"])
+    );
+
+    let inc = event_id(&tree["children"][1], "click")?;
+    dispatch(&mut context, 1, inc)?;
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][0], "count=11,memo=22,tick=0,ref=3");
+    assert_eq!(global_json(&mut context, "globalThis.__memo_calls")?, 2);
+    assert_eq!(global_json(&mut context, "globalThis.__ref_same")?, true);
+    assert_eq!(global_json(&mut context, "globalThis.__cb_same")?, false);
+    flush_effects(&mut context, 1)?;
+    assert_eq!(
+        global_json(&mut context, "globalThis.__hook_log")?,
+        serde_json::json!(["run:0"])
+    );
+
+    let tick = event_id(&tree["children"][2], "click")?;
+    dispatch(&mut context, 1, tick)?;
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][0], "count=11,memo=22,tick=1,ref=4");
+    flush_effects(&mut context, 1)?;
+    assert_eq!(
+        global_json(&mut context, "globalThis.__hook_log")?,
+        serde_json::json!(["run:0", "cleanup:0", "run:1"])
+    );
+    Ok(())
+}
+
+const UNMOUNT_APP: &str = r#"
+import { div, h, useState, useEffect } from "korvid";
+
+function Child() {
+  useEffect(() => {
+    globalThis.__log.push("child:run");
+    return () => globalThis.__log.push("child:cleanup");
+  }, []);
+  return div().id("child").child("child");
+}
+
+function App() {
+  const [show, setShow] = useState(true);
+  return div()
+    .child(show ? h(Child) : "gone")
+    .child(div().id("toggle").onClick(() => setShow((value) => !value)));
+}
+
+export default async function main(app) {
+  globalThis.__log = [];
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn effects_clean_up_on_unmount_and_window_close() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, UNMOUNT_APP)?;
+    resolve_open(&mut context, 1)?;
+    let tree = render(&mut context, 1)?;
+    flush_effects(&mut context, 1)?;
+    assert_eq!(
+        global_json(&mut context, "globalThis.__log")?,
+        serde_json::json!(["child:run"])
+    );
+
+    let toggle = event_id(&tree["children"][1], "click")?;
+    dispatch(&mut context, 1, toggle)?;
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][0], "gone");
+    assert_eq!(
+        global_json(&mut context, "globalThis.__log")?,
+        serde_json::json!(["child:run", "child:cleanup"])
+    );
+
+    let toggle = event_id(&tree["children"][1], "click")?;
+    dispatch(&mut context, 1, toggle)?;
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][0]["id"], "child");
+    flush_effects(&mut context, 1)?;
+    assert_eq!(
+        global_json(&mut context, "globalThis.__log")?,
+        serde_json::json!(["child:run", "child:cleanup", "child:run"])
+    );
+    call_global(&mut context, "__korvid_window_gone", &[JsValue::number(1.0)])?;
+    assert_eq!(
+        global_json(&mut context, "globalThis.__log")?,
+        serde_json::json!(["child:run", "child:cleanup", "child:run", "child:cleanup"])
+    );
+    let error = expect_error(call_global(&mut context, "__korvid_render", &[JsValue::number(1.0)]));
+    let message = match error.downcast_ref::<JsError>() {
+        Some(js_error) => describe(&mut context, js_error),
+        None => error.to_string(),
+    };
+    assert!(message.contains("unknown window 1"), "{message}");
+    Ok(())
+}
+
+const CONTEXT_APP: &str = r#"
+import { div, h, createContext, useContext, useApp, useWindow } from "korvid";
+
+const Theme = createContext("light");
+
+function Reader() {
+  const theme = useContext(Theme);
+  const app = useApp();
+  const window = useWindow();
+  return div()
+    .child(theme + ":" + (app === globalThis.__expected_app) + ":" + (window === globalThis.__expected_window));
+}
+
+export default async function main(app) {
+  globalThis.__expected_app = app;
+  const window = await app.openWindow({}, () =>
+    div().children([
+      h(Theme.Provider, { value: "dark" }, h(Reader)),
+      h(Theme.Provider, { value: "blue" }, h(Reader)),
+      h(Reader),
+    ]),
+  );
+  globalThis.__expected_window = window;
+}
+"#;
+
+#[test]
+fn context_provides_values_and_use_app_window_return_live_handles() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, CONTEXT_APP)?;
+    resolve_open(&mut context, 1)?;
+    let tree = match render(&mut context, 1) {
+        Ok(tree) => tree,
+        Err(error) => {
+            let message = match error.downcast_ref::<JsError>() {
+                Some(js_error) => describe(&mut context, js_error),
+                None => error.to_string(),
+            };
+            panic!("context render failed: {message}");
+        }
+    };
+    let children = tree["children"].as_array().ok_or("children array")?;
+    assert_eq!(children.len(), 3);
+    assert_eq!(children[0]["children"][0], "dark:true:true");
+    assert_eq!(children[1]["children"][0], "blue:true:true");
+    assert_eq!(children[2]["children"][0], "light:true:true");
+    Ok(())
+}
+
+const ENTITY_APP: &str = r#"
+import { div, h, createEntity, useState } from "korvid";
+
+const store = createEntity({ count: 0 });
+
+function Reader() {
+  const value = store.get();
+  return div().id("reader").child("entity=" + value.count);
+}
+
+function App() {
+  const [show, setShow] = useState(true);
+  return div()
+    .child(show ? h(Reader) : "hidden")
+    .child(div().id("toggle").onClick(() => setShow((value) => !value)));
+}
+
+export default async function main(app) {
+  globalThis.__store = store;
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn entities_notify_only_the_windows_that_read_them() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, ENTITY_APP)?;
+    resolve_open(&mut context, 1)?;
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][0]["children"][0], "entity=0");
+
+    context.eval("globalThis.__store.set({ count: 1 })")?;
+    assert_eq!(calls(&mut context, "notifies")?, serde_json::json!([1]));
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][0]["children"][0], "entity=1");
+
+    context.eval(
+        "globalThis.__seen = []; globalThis.__unsub = globalThis.__store.subscribe((value) => globalThis.__seen.push(value.count));",
+    )?;
+    context.eval("globalThis.__store.update((current) => { current.count = 2; })")?;
+    assert_eq!(global_json(&mut context, "globalThis.__seen")?, serde_json::json!([2]));
+    assert_eq!(calls(&mut context, "notifies")?, serde_json::json!([1, 1]));
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][0]["children"][0], "entity=2");
+
+    context.eval("globalThis.__unsub()")?;
+    context.eval("globalThis.__store.set({ count: 3 })")?;
+    assert_eq!(global_json(&mut context, "globalThis.__seen")?, serde_json::json!([2]));
+    assert_eq!(calls(&mut context, "notifies")?, serde_json::json!([1, 1, 1]));
+
+    context.eval("globalThis.__store.get()")?;
+    let toggle = event_id(&tree["children"][1], "click")?;
+    dispatch(&mut context, 1, toggle)?;
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][0], "hidden");
+    let before = calls(&mut context, "notifies")?;
+    context.eval("globalThis.__store.set({ count: 4 })")?;
+    assert_eq!(calls(&mut context, "notifies")?, before);
+    Ok(())
+}
+
+const HANDLES_APP: &str = r#"
+import { div } from "korvid";
+
+export default async function main(app) {
+  const before = app.windows().length;
+  const win = await app.openWindow({ title: "Win" }, () =>
+    div().id("box").focusable().child("handles").onClick(() => {}),
+  );
+  const snapshot = {
+    id: win.id,
+    title: win.title,
+    bounds: win.bounds,
+    viewportSize: win.viewportSize,
+    isActive: win.isActive,
+  };
+  win.activate();
+  win.focus("box");
+  win.setTitle("Renamed");
+  win.refresh();
+  const active = app.activeWindow();
+  const handles = {
+    before,
+    snapshot,
+    activeId: active === null ? null : active.id,
+    activeSame: active === win,
+    windows: app.windows().map((window) => window.id),
+    windowsSame: app.windows()[0] === win,
+    clipboardBefore: app.clipboard.readText(),
+  };
+  app.clipboard.writeText("copied");
+  handles.clipboardAfter = app.clipboard.readText();
+  globalThis.__handles = handles;
+  const errors = [];
+  try {
+    win.focus(123);
+  } catch (error) {
+    errors.push(error.message);
+  }
+  try {
+    app.clipboard.writeText(123);
+  } catch (error) {
+    errors.push(error.message);
+  }
+  globalThis.__handle_errors = errors;
+}
+"#;
+
+#[test]
+fn window_and_app_handles_match_the_contract() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, HANDLES_APP)?;
+    resolve_open(&mut context, 1)?;
+    let handles = global_json(&mut context, "globalThis.__handles")?;
+    assert_eq!(handles["before"], 0);
+    assert_eq!(handles["snapshot"]["id"], 1);
+    assert_eq!(handles["snapshot"]["title"], "Counter");
+    assert_eq!(handles["snapshot"]["bounds"]["origin"]["x"], 10.0);
+    assert_eq!(handles["snapshot"]["bounds"]["origin"]["y"], 20.0);
+    assert_eq!(handles["snapshot"]["bounds"]["size"]["width"], 400.0);
+    assert_eq!(handles["snapshot"]["bounds"]["size"]["height"], 300.0);
+    assert_eq!(handles["snapshot"]["viewportSize"]["width"], 400.0);
+    assert_eq!(handles["snapshot"]["viewportSize"]["height"], 300.0);
+    assert_eq!(handles["snapshot"]["isActive"], true);
+    assert_eq!(handles["activeId"], 1);
+    assert_eq!(handles["activeSame"], true);
+    assert_eq!(handles["windows"], serde_json::json!([1]));
+    assert_eq!(handles["windowsSame"], true);
+    assert!(handles["clipboardBefore"].is_null());
+    assert_eq!(handles["clipboardAfter"], "copied");
+
+    assert_eq!(calls(&mut context, "clipboardWrites")?, serde_json::json!(["copied"]));
+    assert_eq!(
+        calls(&mut context, "windowActions")?,
+        serde_json::json!([
+            [1, "activate", ""],
+            [1, "focus", "box"],
+            [1, "setTitle", "Renamed"],
+            [1, "refresh", ""],
+        ])
+    );
+    let errors = global_json(&mut context, "globalThis.__handle_errors")?;
+    let errors = errors.as_array().ok_or("errors array")?;
+    assert_eq!(errors.len(), 2);
+    assert!(
+        errors[0]
+            .as_str()
+            .is_some_and(|text| text.contains("element id string"))
+    );
+    assert!(
+        errors[1]
+            .as_str()
+            .is_some_and(|text| text.contains("writeText expects a string"))
+    );
+    Ok(())
+}
+
+const MISSING_DEPS_APP: &str = r#"
+import { div, useMemo } from "korvid";
+
+function Broken() {
+  useMemo(() => 1);
+  return div();
+}
+
+export default async function main(app) {
+  await app.openWindow({}, Broken);
+}
+"#;
+
+#[test]
+fn memo_hooks_require_a_dependencies_array() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, MISSING_DEPS_APP)?;
+    resolve_open(&mut context, 1)?;
+    let error = expect_error(call_global(&mut context, "__korvid_render", &[JsValue::number(1.0)]));
+    let message = match error.downcast_ref::<JsError>() {
+        Some(js_error) => describe(&mut context, js_error),
+        None => error.to_string(),
+    };
+    assert!(
+        message.contains("useMemo expects an array of dependencies"),
+        "{message}"
+    );
+    Ok(())
+}
+
+const DUPLICATE_ID_APP: &str = r#"
+import { div } from "korvid";
+
+function App() {
+  return div()
+    .child(div().id("dup"))
+    .child(div().id("dup"));
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn duplicate_explicit_element_ids_are_rejected() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, DUPLICATE_ID_APP)?;
+    resolve_open(&mut context, 1)?;
+    let error = expect_error(call_global(&mut context, "__korvid_render", &[JsValue::number(1.0)]));
+    let message = match error.downcast_ref::<JsError>() {
+        Some(js_error) => describe(&mut context, js_error),
+        None => error.to_string(),
+    };
+    assert!(message.contains("duplicate element id \"dup\""), "{message}");
     Ok(())
 }
