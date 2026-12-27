@@ -1,0 +1,346 @@
+# Bindings design
+
+Name: **Korvid** (`korvid` crate, `"korvid"` JS module, CLI binary
+`korvid`). The public JS contract lives in [`types/korvid.d.ts`](../types/korvid.d.ts)
+and is the source of truth for names, shapes and units. The project name is
+intentionally decoupled from Slag ([ADR 0001](adr/0001-name-korvid.md)).
+
+## Goals
+
+- Expose GPUI's element/styling/event/window model to JavaScript with the same
+  mental model: builders that read like Tailwind, a window that owns a root
+  component, explicit shared state, and re-render on notification.
+- Run on the pinned Slag embedding surface
+  (`slag = { git = "https://github.com/sdgoij/slag", rev = "3d84375db69728565047fac4bbea8c20cd7720bc" }`)
+  and GPUI `0.3` (via `gpui_platform::application()`).
+- Keep the JS layer thin and portable: components, hooks and state live in a
+  JS prelude; Rust converts a plain element description into GPUI elements.
+- Make the slow path (basic mode, no Rust toolchain) and the advanced path
+  (full mode, custom Rust host) run the *same* runtime code. The only
+  difference is where the runner binary came from.
+
+Non-goals for v1: Node/npm module compatibility, JS worker threads, full CSS
+(grid, transitions, media queries), a stock widget library, and a sandbox.
+A first-class text input needs GPUI's `EntityInputHandler` and IME wiring; it
+is planned as a separate widget layer rather than smuggled into the primitive
+binding (see Roadmap).
+
+## Layers
+
+```mermaid
+graph TD
+    A["User JS modules (snapshot / disk)"] --> B["JS prelude: builders, hooks, h(), Entity"]
+    B --> C["JS object element description"]
+    C --> D["Rust host: convert to GPUI elements"]
+    D --> E["GPUI Render / Window / App"]
+    E --> F["Native events, timers, tasks"]
+    F --> G["Host -> JS dispatch and job pump"]
+    G --> B
+```
+
+### 1. Rust host (`korvid` crate)
+
+Owns one `slag::Context` per app and a GPUI `Application`. It:
+
+- installs native functions on a hidden `globalThis.__korvid` object;
+- registers the JS prelude as the built-in `"korvid"` ES module
+  (`Context::add_module_source("korvid", include_str!(...), ModuleSourceKind::Js)`);
+- implements `HostHooks` for the snapshot's module resolution (relative paths,
+  dynamic imports, `"korvid"` built-in) and routes console output through
+  `HostCallbacks`;
+- creates one GPUI entity per window whose `Render` implementation asks JS for
+  the current element tree and converts it;
+- bridges GPUI callbacks/tasks to JS (callbacks via a handler table, promises
+  via `Context::promise_capability` + `promise_settle`);
+- pumps the Slag job queue so promises and timers keep working while GPUI's
+  loop is idle/running.
+
+### 2. JS prelude (`"korvid"` module)
+
+A single ES module bundled into the runner. It contains the builder classes
+(`div()`, `hFlex()`, `vFlex()`, `text()`, `img()`, `svg()`, `canvas()`), the
+`h()` component factory, hooks, contexts, `Entity`, unit/colour helpers, and
+the `main(app)` bootstrap. Builders only collect plain data; they are cheap and
+easy to unit-test without a window.
+
+`"korvid"` is available to every module in the app. The host may also expose
+`globalThis.korvid` as an alias for classic scripts, but imports are the
+documented form.
+
+### 3. Entry contract
+
+The runner evaluates the entry module and calls its default export with the
+`App` context once inside GPUI's launch callback ([ADR 0002](adr/0002-entry-contract.md)).
+The export must be a function; a missing or non-function default export is an
+entry error. The function may be `async`; a returned promise's rejection is
+reported through `console.error`.
+
+```js
+// src/main.js
+import { div, useState } from "korvid";
+
+function Counter() {
+  const [n, setN] = useState(0);
+  return div()
+    .flex().flexCol().gap(8).p(16)
+    .child(`Count: ${n}`)
+    .child(div().id("inc").cursorPointer().child("+").onClick(() => setN((x) => x + 1)));
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Counter", width: 400, height: 300 }, Counter);
+}
+```
+
+GPUI 0.3's `App::open_window` returns a `Task`, so `app.openWindow` returns a
+`Promise<Window>`; the promise resolves after GPUI has created the window and
+the component renders ([ADR 0003](adr/0003-async-open-window.md)). Apps that
+don't need the handle may still ignore it, but they should attach a rejection
+handler (unhandled rejections are reported through `console.error` by the host).
+
+## Rendering pipeline
+
+### Element description
+
+The JS prelude lowers builders/components into a small plain tree, roughly:
+
+```js
+{
+  type: "div" | "text" | "img" | "svg" | "canvas",
+  key: "row-3",            // sibling identity, null when unkeyed
+  id: "inc",               // explicit-ish element id (or derived path)
+  style: { display: "flex", flex_direction: "column", gap: ..., bg: ... },
+  states: { hover: {...}, active: {...}, focus: {...}, focusVisible: {...}, groupHover: {...} },
+  group: "card",
+  children: [ ... ],
+  events: { click: 12, mouseDown: 13, keyDown: 14, ... }, // callback table ids
+  props: { src: "assets/logo.png", ... }
+}
+```
+
+Styling keys mirror GPUI style fields and are validated when converted. Units
+are encoded as numbers/tags and decoded back into `Length`, `Pixels`, `Hsla`,
+etc. The d.ts is the only place users see types; the internal wire shape can
+change freely.
+
+### Conversion to GPUI
+
+Inside `Render for JsView`:
+
+1. Call the prelude's `__korvid_render(windowId)`. The prelude resolves
+   components top-down (each component runs with its own hook frame), flattens
+   children and returns the tree above.
+2. Walk the tree and build GPUI elements:
+   - `div` → `gpui::div()`, apply the style refinement, append children as
+     `AnyElement`s;
+   - `text`/string children → GPUI text styled by the parent's text style
+     (strings and numbers become text, matching GPUI's `IntoElement` for
+     strings);
+   - `img` → `gpui::img(path)`; `svg` → `gpui::svg().path(path)`; `canvas` →
+     `gpui::canvas(prepaint, paint)`.
+   - event listener closures capture a callback id and a shared
+     `Rc<RefCell<Dispatcher>>`; when GPUI invokes them, the dispatcher enters JS
+     with the serialized event and the active `App`/`Window` handles, then
+     drains Slag jobs.
+3. Apply state styles with GPUI's `hover/active/focus/focus_visible/group(hover)`
+   style refinements. Stateful elements get `.id(...)` automatically when an
+   explicit id is absent; the id is derived from the tree path plus the child
+   `key`, so GPUI's retained state (hover, focus, scroll, inspector) survives
+   re-renders and follows keyed rows across reorders.
+4. Return the root as an `AnyElement`.
+
+Explicit `id()` wins over the derived id. Duplicate explicit ids in the same
+parent subtree are a render error (reported with both element paths) rather
+than silently corrupting GPUI state.
+
+### Events and focus
+
+- `EventContext.app` / `EventContext.window` are JS handles backed by GPUI's
+  `AnyWindowHandle` and the currently entered `&mut App`. They stay valid after
+  the callback returns, but methods that need live context run on the UI thread
+  while JS is executing (which is whenever the host dispatches an event/job).
+- Element focus: `.focusable()` creates a per-element `FocusHandle`, tracks it
+  on the element and registers it under the element id for the window.
+  `window.focus("inc")` looks up that handle and calls `Window::focus`.
+  `.onKeyDown`/`.onKeyUp` attach to the same focused subtree; focus/blur
+  listeners bridge GPUI's `on_focus_in`/`on_focus_out` subscriptions.
+- Pointer events map 1:1 to GPUI's `on_click`, `on_mouse_down`, `on_mouse_up`,
+  `on_mouse_move`, `on_mouse_exit`, `on_hover`, `on_scroll`. Button, modifiers
+  and positions are converted to the plain object shapes in the d.ts.
+- Do not hold onto a raw callback after its frame is replaced; the prelude keeps
+  handlers in a table keyed by numeric id and Rust only invokes the ids in the
+  element tree it built for the current frame.
+
+## State model
+
+Korvid offers two layers deliberately, so simple widgets and shared state both
+feel natural.
+
+1. **Component-local state** (`useState`, `useReducer`, `useRef`, `useMemo`,
+   `useCallback`, `useEffect`, `createContext`/`useContext`). This mirrors
+   React and rlx's per-path slots. Slots are keyed by the component's position
+   in the tree, with `key` (on `h()` props or `.key()` on elements) resolving
+   sibling identity. Hooks must be called unconditionally during a component's
+   render; calling one outside a render throws a clear JS error.
+2. **Shared state** (`createEntity(initial)`). An `Entity<T>` is an observable
+   cell with `get/set/update/subscribe`. Reading `get()` during a render records
+   a dependency on the rendering component; `set`/`update` marks dependent
+   components dirty and schedules their windows to re-render. This is the
+   GPUI-entity idea in JS form: a single source of truth passed around by prop
+   or closure without global variables.
+
+`useEffect` runs after the tree commits (after a render returns and the GPUI
+element tree is built). Cleanups run before the next effect when deps change
+and on unmount, when the component path disappears from the tree. Effects
+should be treated as fire-and-forget: do not rely on running during GPUI's
+prepaint.
+
+Re-rendering is scheduled through GPUI: state updates call the host to
+`Entity<JsView>::update(cx, |_, cx| cx.notify())` for each affected window.
+Updates made during one JS turn are coalesced into a single notify, so a batch
+of `set` calls produces one render.
+
+## Event loop and threads
+
+Everything that touches Slag, GPUI or DOM-like state runs on GPUI's UI thread.
+Input callbacks run synchronously inside a GPUI event; a long JS handler blocks
+the frame, so expensive work must be chunked (or moved to a future worker/WASM
+path). There is no JS worker in v1.
+
+Slag's `Context` has its own promise and timer queues (`setTimeout`,
+`setInterval`, `queueMicrotask`, promises). The host keeps them alive:
+
+- After every entry into JS (startup, event dispatch, timer wake), run
+  `context.run_jobs()`.
+- Ask `context.next_timeout_ms()` for the next deadline and schedule a GPUI
+  foreground task (`cx.spawn` + `foreground_executor().timer(duration).await`)
+  that re-enters JS, drains jobs and reschedules. Pending promise jobs without a
+  timer are drained immediately after the current entry.
+- GPUI tasks that must resolve JS promises (e.g. `openWindow`) capture the
+  promise capability and settle it after `cx.update` on the main thread.
+
+This gives normal JS `await`/`Promise`, `setTimeout` and `setInterval` inside
+components and handlers without exposing GPUI's executor to JS in v1.
+
+## Styling, units and colour
+
+- Lengths accept plain numbers (pixels) and the explicit `px()`, `rem()`,
+  `relative()`/`percent()` and `auto` helpers. The converter maps `auto` only
+  where GPUI permits it (sizing/inset/margins) and rejects it in padding/gap.
+- Colours are `Hsla`/`Rgba` values constructed with `rgb(0xRRGGBB)`,
+  `rgba(0xRRGGBBAA)`, `hsla()`, named helpers, or `.withAlpha()`/`.withOpacity()`.
+- Style keys map directly to `StyleRefinement` fields rather than calling the
+  builder methods one by one; this keeps conversion in Rust a single table and
+  makes invalid values report the offending element path and property.
+- `hover/active/focus/focusVisible/groupHover` take a `StyleRefinement` callback.
+  The prelude applies the callback to a temporary style object, and the Rust
+  converter turns that record into GPUI's `StyleRefinement` closure. `group`
+  names a hover group (`div().group("card")`) that descendants reference with
+  `.groupHover("card", s => ...)`.
+- v1 covers the subset in the d.ts: flex layout, spacing/sizing, borders,
+  radii, shadows, text, opacity, overflow, scroll containers, cursor, and
+  custom painting. Grid templates, gradients, transforms and animations are
+  future additions; the d.ts is the place they will appear.
+
+### Custom painting
+
+`canvas({ paint(bounds, painter, ctx) { ... } })` exposes GPUI's `paint_quad`
+and `paint_path` through `painter.paintRect` and `painter.paintPath`.
+`path()` mirrors GPUI's `PathBuilder` (`moveTo`, `lineTo`, quadratic
+`curveTo`, `cubicBezierTo`, `close`, `build`). Canvas is paint-only in GPUI,
+so event handling is done by wrapping it in a `div()`; bounds and path
+coordinates are window coordinates, as in GPUI.
+
+## Assets and WebAssembly
+
+- Every file in the snapshot is available by project-relative logical path
+  through `assets.read(path)`, `assets.readText(path)`, `assets.has(path)` and
+  `assets.list()`.
+- `img(path)` and `svg(path)` resolve through a GPUI `AssetSource`
+  implementation backed by the same snapshot bytes, so images and icons are
+  embedded in the executable without extraction. External URLs are not in v1.
+- `.wasm` files are registered as `ModuleSourceKind::Bytes` modules and can be
+  imported directly:
+  ```js
+  import addBytes from "./add.wasm";
+  const { instance } = await WebAssembly.instantiate(addBytes);
+  ```
+  Slag's WebAssembly engine and JS API (`WebAssembly.*`) are compiled into the
+  native runner (compiled wasm bodies enabled by default on native targets).
+  `assets.read("add.wasm")` returns the same bytes for code that prefers not to
+  import them as a module.
+- JSON and text files can be imported with Slag's module kinds (`Json`, `Text`),
+  and are also readable as assets.
+
+## Errors and diagnostics
+
+- JS exceptions thrown during render or event dispatch are caught at the host
+  boundary. The host prints the JS stack (source paths are the project-relative
+  snapshot paths) and an error source location. They never panic the Rust host.
+- An uncaught render error leaves the previous frame in place where possible and
+  marks the view as failed; a development-mode error overlay is a planned
+  addition (see Roadmap).
+- Invalid style/event conversions report the element path, property name and
+  offending JS value. Missing assets and unresolvable imports produce explicit
+  errors naming the specifier and importer.
+- `console.log`/`warn`/`error` route through `HostCallbacks` to the terminal;
+  the runner also surfaces unhandled promise rejections.
+- A `JsView`'s first render is where missing `main` exports and component
+  contract errors are surfaced clearly.
+
+## Implementation notes on the pinned Slag rev
+
+- `slag::Context` already provides the embedding surface needed here:
+  `eval`, `compile_module`, `add_module_source`, `compile_module`/`instantiate_module`/
+  `evaluate_module`, `register_fn`, `create_function`, `create_object`,
+  `define_accessor`, `promise_capability`/`promise_then`/`promise_settle`,
+  `run_jobs`/`drain_jobs`, `next_timeout_ms`, `install_process_argv`,
+  `install_fs_in` and the wasm compile/instantiate helpers.
+- `HostFn` is `Fn(&FunctionCall) -> Result<JsValue, JsError> + 'static` and the
+  engine is single-threaded, so host state is `Rc<RefCell<...>>`; there is no
+  cross-thread sharing. Callbacks must not flush/re-enter the engine in ways
+  that double-borrow the host state; event and job pumps keep entries
+  serialized.
+- Persistent JS values held across callbacks (component functions, listener
+  tables) are kept in a JS-side registry rooted through the realm's global
+  object, keyed by numeric handles. Rust holds only ids; this avoids relying on
+  a Rust-side GC root for every callback and keeps the ABI simple.
+- The JS prelude is included with `include_str!` into the `korvid` crate; the
+  d.ts is not compiled into the binary, only shipped with the CLI and used by
+  the type-check tests.
+
+## Testing and enforcement
+
+1. **API surface test**: a Rust/JS test loads the installed `"korvid"` module
+   and asserts its exports are exactly the names declared by the d.ts (a
+   checked-in name list, or names parsed from the d.ts in a test).
+2. **Type-check fixture**: a small `.ts` fixture importing `"korvid"` is
+   compiled with `tsc --noEmit` against `types/korvid.d.ts` in CI. This catches
+   missing methods, wrong return types and accidental `any` leaks.
+3. **Headless tree tests**: the JS prelude is backend-agnostic, so component/hook
+   tests can run through Slag without GPUI and assert the element description
+   (structure, styles, event names). A `korvid` "test renderer" can live in
+   the prelude or a test helper.
+4. **GPUI integration tests**: a small fixture app uses GPUI's `test-support`
+   headless platform to open a window, render, click and verify state; this
+   exercises the converter, ids, event dispatch and job pump.
+5. **Example apps**: the counter and a few showcase apps under `examples/` are
+   built by CI in both CLI modes.
+
+## Milestones
+
+| Milestone | Scope |
+|---|---|
+| **M0 — spike** | `korvid` crate with host bootstrap, prelude `"korvid"` module, `main(app)`, `div/vFlex/hFlex`, text children, basic style subset, `onClick`, `useState`, one window, job pump, `console.log`, d.ts skeleton. |
+| **M1 — core API** | Full d.ts style surface, `h()` components, `key`/ids, `Entity`, hover/active/focus/groupHover, focusable + key events, `App`/`Window` handles, `openWindow` promise, `useEffect`/context. |
+| **M2 — assets & paint** | Snapshot asset source, `img`/`svg`, `text` helper, canvas + path builder, effects cleanup, error reporting, headless test renderer, API surface tests, example apps. |
+| **M3 — rich apps** | Text input (IME + clipboard + selection), accessibility props, virtualization (`uniformList`), actions/keymaps, animations (GPUI `Animation`), menus/dialogs/notifications, drag & drop, DevTools via Slag's inspector/CDP. |
+
+## Open questions
+
+- Text input priority for M3 (it is the largest single missing primitive for
+  real apps).
+- Whether to expose `Application` configuration (quit mode, asset source
+  overrides) to JS or only through the full-mode Rust host.
+- When remote image URLs should be supported by `img()`/`svg()` (v1 resolves
+  snapshot assets only).

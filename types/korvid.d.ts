@@ -1,0 +1,851 @@
+/**
+ * Korvid — GPUI bindings for the Slag JavaScript engine.
+ *
+ * This file is the contract for the built-in `"korvid"` ES module that the
+ * host installs into every Slag realm in a Korvid app. It is hand-written and
+ * kept in lockstep with the JS prelude and the native host surface: the
+ * bindings' test suite compiles a fixture against this file and asserts the
+ * runtime module exports the same names.
+ *
+ * Entry contract
+ * --------------
+ * The runner loads the app's entry module and calls its default export once
+ * GPUI's application has launched:
+ *
+ * ```js
+ * import { div, rgb, useState } from "korvid";
+ *
+ * function Counter() {
+ *   const [count, setCount] = useState(0);
+ *   return div()
+ *     .flex().flexCol().gap(8).p(16)
+ *     .child(`Count: ${count}`)
+ *     .child(
+ *       div()
+ *         .id("increment")
+ *         .bg(rgb(0x4f46e5))
+ *         .rounded(6)
+ *         .px(12).py(6)
+ *         .cursorPointer()
+ *         .child("Increment")
+ *         .onClick(() => setCount((n) => n + 1))
+ *     );
+ * }
+ *
+ * export default async function main(app) {
+ *   await app.openWindow({ title: "Counter", width: 400, height: 300 }, Counter);
+ * }
+ * ```
+ *
+ * To get TypeScript checking for a Korvid project, point `tsconfig.json` at
+ * this file (or copy it into the project with `korvid init`).
+ */
+declare module "korvid" {
+  // =========================================================================
+  // Units, geometry and color
+  // =========================================================================
+
+  /**
+   * A length in logical pixels. Raw numbers in length positions are pixels, so
+   * `px(8)` and `8` are interchangeable; the helper exists to document intent
+   * and to keep the unit explicit in mixed expressions.
+   */
+  export type Pixels = number;
+
+  /** Identity helper that tags a number as pixels. */
+  export function px(value: number): Pixels;
+
+  /** A length in `rem` units. */
+  export interface Rems {
+    readonly unit: "rem";
+    readonly value: number;
+  }
+
+  /** `1rem` in GPUI's text system is the root font size (16px by default). */
+  export function rem(value: number): Rems;
+
+  /** A fraction of the parent size in the range 0..1. */
+  export interface RelativeLength {
+    readonly unit: "relative";
+    readonly value: number;
+  }
+
+  export function relative(fraction: number): RelativeLength;
+
+  /** A percentage of the parent size in the range 0..100. */
+  export function percent(value: number): RelativeLength;
+
+  /** The `auto` keyword for width, height, margin and inset lengths. */
+  export interface AutoLength {
+    readonly unit: "auto";
+  }
+
+  export const auto: AutoLength;
+
+  /** Any length accepted by sizing, margins, insets and flex basis. */
+  export type Length = Pixels | Rems | RelativeLength | AutoLength;
+
+  /** A length that cannot be `auto` (padding, gap, line height). */
+  export type DefiniteLength = Pixels | Rems | RelativeLength;
+
+  export interface Point {
+    x: number;
+    y: number;
+  }
+
+  export interface Size {
+    width: number;
+    height: number;
+  }
+
+  export interface Bounds {
+    origin: Point;
+    size: Size;
+  }
+
+  /** Values are in logical pixels. */
+  export function point(x: number, y: number): Point;
+  export function size(width: number, height: number): Size;
+  export function bounds(x: number, y: number, width: number, height: number): Bounds;
+
+  /** A straight RGBA colour with components in the range 0..1. */
+  export interface Rgba {
+    readonly r: number;
+    readonly g: number;
+    readonly b: number;
+    readonly a: number;
+  }
+
+  /** An HSLA colour with components in the range 0..1. */
+  export interface Hsla {
+    readonly h: number;
+    readonly s: number;
+    readonly l: number;
+    readonly a: number;
+    /** Return a copy with the alpha channel replaced. */
+    withAlpha(alpha: number): Hsla;
+    /** Return a copy whose alpha is multiplied by `factor`. */
+    withOpacity(factor: number): Hsla;
+  }
+
+  export type Color = Hsla | Rgba;
+
+  /** Build a colour from a 0xRRGGBB hex literal. */
+  export function rgb(hex: number): Rgba;
+
+  /** Build a colour from a 0xRRGGBBAA hex literal (alpha last). */
+  export function rgba(hex: number): Rgba;
+
+  export function hsla(h: number, s: number, l: number, a: number): Hsla;
+
+  export function black(): Hsla;
+  export function white(): Hsla;
+  export function red(): Hsla;
+  export function green(): Hsla;
+  export function blue(): Hsla;
+  export function yellow(): Hsla;
+  export function transparentBlack(): Hsla;
+  export function transparentWhite(): Hsla;
+
+  export interface BoxShadow {
+    color: Color;
+    offsetX?: Pixels;
+    offsetY?: Pixels;
+    blurRadius?: Pixels;
+    spreadRadius?: Pixels;
+    inset?: boolean;
+  }
+
+  export type FontWeight = 100 | 200 | 300 | 400 | 500 | 600 | 700 | 800 | 900;
+  export type TextAlign = "left" | "center" | "right";
+  export type CursorStyle =
+    | "default"
+    | "pointer"
+    | "text"
+    | "move"
+    | "grab"
+    | "grabbing"
+    | "not-allowed"
+    | "crosshair"
+    | "col-resize"
+    | "row-resize";
+
+  // =========================================================================
+  // Styling
+  // =========================================================================
+
+  /**
+   * The static styling surface shared by every element. Methods mutate the
+   * style of the element they are called on and return `this` for chaining,
+   * following GPUI's tailwind-like naming (snake_case becomes camelCase).
+   *
+   * A `StyleRefinement` callback (used by `hover`, `active`, `focus`,
+   * `focusVisible` and `groupHover`) receives the same surface: mutating the
+   * object passed to the callback adds a refinement for that state.
+   */
+  export interface Style {
+    // -- display and flex layout ---------------------------------------------
+    flex(): this;
+    block(): this;
+    hidden(): this;
+    flexRow(): this;
+    flexCol(): this;
+    flexRowReverse(): this;
+    flexColReverse(): this;
+    flexWrap(): this;
+    flexWrapReverse(): this;
+    flexNoWrap(): this;
+    justifyStart(): this;
+    justifyEnd(): this;
+    justifyCenter(): this;
+    justifyBetween(): this;
+    justifyAround(): this;
+    justifyEvenly(): this;
+    itemsStart(): this;
+    itemsEnd(): this;
+    itemsCenter(): this;
+    itemsStretch(): this;
+    itemsBaseline(): this;
+    selfStart(): this;
+    selfEnd(): this;
+    selfCenter(): this;
+    selfStretch(): this;
+    selfBaseline(): this;
+    contentStart(): this;
+    contentCenter(): this;
+    contentEnd(): this;
+    contentBetween(): this;
+    contentAround(): this;
+    contentEvenly(): this;
+    contentStretch(): this;
+    contentNormal(): this;
+    flex1(): this;
+    flexAuto(): this;
+    flexInitial(): this;
+    flexNone(): this;
+    flexGrow(grow: number): this;
+    flexShrink(shrink: number): this;
+    flexBasis(basis: Length): this;
+    gap(gap: DefiniteLength): this;
+    gapX(gap: DefiniteLength): this;
+    gapY(gap: DefiniteLength): this;
+    aspectRatio(ratio: number): this;
+    aspectSquare(): this;
+
+    // -- dimensions ----------------------------------------------------------
+    w(width: Length): this;
+    h(height: Length): this;
+    /** One argument sets both dimensions; two set width and height. */
+    size(square: Length): this;
+    size(width: Length, height: Length): this;
+    minW(width: Length): this;
+    maxW(width: Length): this;
+    minH(height: Length): this;
+    maxH(height: Length): this;
+    minSize(square: Length): this;
+    minSize(width: Length, height: Length): this;
+    maxSize(square: Length): this;
+    maxSize(width: Length, height: Length): this;
+
+    // -- spacing -------------------------------------------------------------
+    p(padding: DefiniteLength): this;
+    px(x: DefiniteLength): this;
+    py(y: DefiniteLength): this;
+    pt(top: DefiniteLength): this;
+    pr(right: DefiniteLength): this;
+    pb(bottom: DefiniteLength): this;
+    pl(left: DefiniteLength): this;
+    m(margin: Length): this;
+    mx(x: Length): this;
+    my(y: Length): this;
+    mt(top: Length): this;
+    mr(right: Length): this;
+    mb(bottom: Length): this;
+    ml(left: Length): this;
+
+    // -- positioning ---------------------------------------------------------
+    relative(): this;
+    absolute(): this;
+    inset(inset: Length): this;
+    top(top: Length): this;
+    right(right: Length): this;
+    bottom(bottom: Length): this;
+    left(left: Length): this;
+
+    // -- overflow, visibility and opacity ------------------------------------
+    overflowHidden(): this;
+    overflowXHidden(): this;
+    overflowYHidden(): this;
+    /** Make the element scroll vertically / horizontally. */
+    overflowYScroll(): this;
+    overflowXScroll(): this;
+    visible(): this;
+    invisible(): this;
+    opacity(opacity: number): this;
+
+    // -- background, border and shadow ---------------------------------------
+    bg(color: Color): this;
+    border(width: Pixels): this;
+    borderT(width: Pixels): this;
+    borderR(width: Pixels): this;
+    borderB(width: Pixels): this;
+    borderL(width: Pixels): this;
+    borderColor(color: Color): this;
+    borderDashed(): this;
+    rounded(radius: Pixels): this;
+    roundedTop(radius: Pixels): this;
+    roundedRight(radius: Pixels): this;
+    roundedBottom(radius: Pixels): this;
+    roundedLeft(radius: Pixels): this;
+    roundedTopLeft(radius: Pixels): this;
+    roundedTopRight(radius: Pixels): this;
+    roundedBottomLeft(radius: Pixels): this;
+    roundedBottomRight(radius: Pixels): this;
+    roundedNone(): this;
+    roundedSm(): this;
+    roundedMd(): this;
+    roundedLg(): this;
+    roundedXl(): this;
+    roundedFull(): this;
+    shadow(shadow: BoxShadow | readonly BoxShadow[]): this;
+    shadowNone(): this;
+    shadowSm(): this;
+    shadowMd(): this;
+    shadowLg(): this;
+    shadowXl(): this;
+
+    // -- text ----------------------------------------------------------------
+    textColor(color: Color): this;
+    textBg(color: Color): this;
+    textSize(size: Pixels): this;
+    textXs(): this;
+    textSm(): this;
+    textBase(): this;
+    textLg(): this;
+    textXl(): this;
+    text2xl(): this;
+    text3xl(): this;
+    fontWeight(weight: FontWeight): this;
+    bold(): this;
+    semibold(): this;
+    medium(): this;
+    normal(): this;
+    italic(): this;
+    notItalic(): this;
+    fontFamily(family: string): this;
+    lineHeight(height: DefiniteLength): this;
+    textAlign(align: TextAlign): this;
+    textLeft(): this;
+    textCenter(): this;
+    textRight(): this;
+    truncate(): this;
+    truncateStart(): this;
+    truncateMiddle(): this;
+    lineClamp(lines: number): this;
+    whitespaceNormal(): this;
+    whitespaceNowrap(): this;
+    underline(): this;
+    lineThrough(): this;
+    textDecorationNone(): this;
+
+    // -- pointer and misc ----------------------------------------------------
+    cursor(style: CursorStyle): this;
+    cursorDefault(): this;
+    cursorPointer(): this;
+    cursorText(): this;
+    cursorMove(): this;
+    cursorGrab(): this;
+    cursorGrabbing(): this;
+    cursorNotAllowed(): this;
+    cursorCrosshair(): this;
+    /** Prevent mouse events from reaching elements painted below this one. */
+    occlude(): this;
+    blockMouseExceptScroll(): this;
+  }
+
+  /**
+   * A callback that refines an element's style for an interaction state.
+   * Mutate the `style` argument and/or return it.
+   *
+   * ```js
+   * button.hover((s) => s.bg(rgb(0x374151)))
+   * ```
+   */
+  export type StyleRefinement = (style: Style) => void | Style;
+
+  // =========================================================================
+  // Elements
+  // =========================================================================
+
+  export type Key = string | number;
+
+  /**
+   * Content a component or element can contain. Booleans, null and undefined
+   * are skipped, numbers become text, and arrays are flattened recursively.
+   */
+  export type Child = Element | string | number | boolean | null | undefined | Child[];
+
+  /** The base of every element: styling, identity and keying. */
+  export interface Element extends Style {
+    /**
+     * Explicit element identity. GPUI state (hover, focus, scroll position,
+     * animation) is keyed by this id within the parent subtree. When omitted
+     * the binding derives a stable id from the element's tree path and key.
+     */
+    id(id: string): this;
+    /**
+     * Identity across sibling reorders. Defaults to the child index; set it
+     * on list rows so state follows the item rather than the position.
+     */
+    key(key: Key): this;
+  }
+
+  /** An element that can be focused and receive pointer, scroll and key events. */
+  export interface InteractiveElement extends Element {
+    /**
+     * Make the element focusable (and tab-reachable). Returns a GPUI focus
+     * handle for the element; `window.focus(id)` focuses it by its element id.
+     */
+    focusable(tabIndex?: number): this;
+
+    hover(style: StyleRefinement): this;
+    active(style: StyleRefinement): this;
+    focus(style: StyleRefinement): this;
+    focusVisible(style: StyleRefinement): this;
+
+    /** Name this element as a hover group for descendants' `groupHover`. */
+    group(name: string): this;
+    groupHover(name: string, style: StyleRefinement): this;
+
+    onClick(handler: (event: ClickEvent, ctx: EventContext) => void): this;
+    onAuxClick(handler: (event: ClickEvent, ctx: EventContext) => void): this;
+    onMouseDown(handler: (event: MouseButtonEvent, ctx: EventContext) => void): this;
+    onMouseUp(handler: (event: MouseButtonEvent, ctx: EventContext) => void): this;
+    onMouseMove(handler: (event: MouseMoveEvent, ctx: EventContext) => void): this;
+    onMouseExit(handler: (ctx: EventContext) => void): this;
+    onHover(handler: (hovered: boolean, ctx: EventContext) => void): this;
+    onScroll(handler: (event: ScrollEvent, ctx: EventContext) => void): this;
+    /**
+     * Key events require focus: bind them on a focusable element (an ancestor
+     * with `focusable()` counts, since key events bubble through the focused
+     * subtree).
+     */
+    onKeyDown(handler: (event: KeyDownEvent, ctx: EventContext) => void): this;
+    onKeyUp(handler: (event: KeyUpEvent, ctx: EventContext) => void): this;
+    onFocus(handler: (ctx: EventContext) => void): this;
+    onBlur(handler: (ctx: EventContext) => void): this;
+  }
+
+  /** A container element: the layout and styling primitive (`div()`, `hFlex()`, `vFlex()`). */
+  export interface Div extends InteractiveElement {
+    /** Append one or more children. Returns `this` for chaining. */
+    child(...children: Child[]): this;
+    /** Append an array of children (same flattening rules as `child`). */
+    children(children: readonly Child[]): this;
+  }
+
+  /** A styled text element. Text placed as a child of another element inherits that element's text styles. */
+  export interface Text extends Element {}
+
+  export type ObjectFit = "cover" | "contain" | "fill" | "none" | "scale-down";
+
+  export interface Img extends InteractiveElement {
+    objectFit(fit: ObjectFit): this;
+  }
+
+  export interface Svg extends Element {
+    path(path: string): this;
+    /** Load an SVG from a path on disk instead of the embedded asset store. */
+    externalPath(path: string): this;
+    /** Render inline SVG bytes (for example `assets.read("icon.svg")`). */
+    data(data: Uint8Array): this;
+  }
+
+  // -- custom painting (canvas) ----------------------------------------------
+
+  /** An opaque GPUI path produced by `path().build()`. */
+  export interface Path {}
+
+  export interface PathBuilder {
+    moveTo(x: Pixels, y: Pixels): this;
+    lineTo(x: Pixels, y: Pixels): this;
+    /** Quadratic Bézier: end point first, control point second (as in GPUI's `curve_to`). */
+    curveTo(toX: Pixels, toY: Pixels, ctrlX: Pixels, ctrlY: Pixels): this;
+    cubicBezierTo(
+      toX: Pixels,
+      toY: Pixels,
+      ctrl1X: Pixels,
+      ctrl1Y: Pixels,
+      ctrl2X: Pixels,
+      ctrl2Y: Pixels,
+    ): this;
+    close(): this;
+    build(): Path;
+  }
+
+  export function path(): PathBuilder;
+
+  export interface BorderWidths {
+    top?: Pixels;
+    right?: Pixels;
+    bottom?: Pixels;
+    left?: Pixels;
+  }
+
+  export interface CornerRadii {
+    topLeft?: Pixels;
+    topRight?: Pixels;
+    bottomRight?: Pixels;
+    bottomLeft?: Pixels;
+  }
+
+  export interface RectStyle {
+    background?: Color;
+    borderColor?: Color;
+    borderWidths?: Pixels | BorderWidths;
+    cornerRadii?: Pixels | CornerRadii;
+  }
+
+  /**
+   * The low-level painter handed to a canvas `paint` callback. Canvas bounds
+   * and path coordinates are in window coordinates, matching GPUI's paint API.
+   */
+  export interface Painter {
+    paintRect(bounds: Bounds, style: RectStyle): void;
+    paintPath(bounds: Bounds, path: Path, color: Color): void;
+  }
+
+  export interface CanvasOptions {
+    /**
+     * Called whenever the canvas is painted. Avoid allocating heavily here;
+     * this runs inside GPUI's paint pass.
+     */
+    paint(bounds: Bounds, painter: Painter, ctx: EventContext): void;
+  }
+
+  export interface Canvas extends Element {}
+
+  // =========================================================================
+  // Events
+  // =========================================================================
+
+  export interface Modifiers {
+    alt: boolean;
+    control: boolean;
+    shift: boolean;
+    platform: boolean;
+    function: boolean;
+  }
+
+  export type MouseButton = "left" | "right" | "middle" | "back" | "forward";
+
+  export interface ClickEvent {
+    button: MouseButton;
+    /** Position in window coordinates, in logical pixels. */
+    position: Point;
+    modifiers: Modifiers;
+    clickCount: number;
+  }
+
+  export interface MouseButtonEvent {
+    button: MouseButton;
+    position: Point;
+    modifiers: Modifiers;
+  }
+
+  export interface MouseMoveEvent {
+    position: Point;
+    pressedButton: MouseButton | null;
+    modifiers: Modifiers;
+  }
+
+  export interface ScrollEvent {
+    position: Point;
+    deltaX: number;
+    deltaY: number;
+    modifiers: Modifiers;
+  }
+
+  export interface KeyDownEvent {
+    /** The key name GPUI reports for the keystroke, e.g. `"enter"`, `"a"`, `"escape"`. */
+    key: string;
+    modifiers: Modifiers;
+    isHeld: boolean;
+    /** The text the keystroke produces, when the platform provides one. */
+    character: string | null;
+  }
+
+  export interface KeyUpEvent {
+    key: string;
+    modifiers: Modifiers;
+  }
+
+  /**
+   * Handed to every event handler. `app` and `window` are handles for the
+   * current GPUI app and the window that delivered the event. Handlers run
+   * synchronously on the UI thread; state setters and `Entity` updates
+   * schedule a re-render automatically.
+   */
+  export interface EventContext {
+    readonly app: App;
+    readonly window: Window;
+  }
+
+  // =========================================================================
+  // Windows and the application
+  // =========================================================================
+
+  export type WindowBackground = "opaque" | "transparent" | "blurred";
+
+  export interface WindowTitlebarOptions {
+    /** Hide the native titlebar so the app can draw its own (macOS and Windows). */
+    transparent?: boolean;
+    /** Where the macOS traffic light buttons sit, in pixels. */
+    trafficLightPosition?: Point;
+  }
+
+  export interface WindowOptions {
+    title?: string;
+    /** Window size in logical pixels. Defaults to 800×600. */
+    width?: Pixels;
+    height?: Pixels;
+    /** Top-left position in logical pixels. Omit to center the window. */
+    x?: Pixels;
+    y?: Pixels;
+    /** Open at the center of the active display (the default when no position is given). */
+    centered?: boolean;
+    maximized?: boolean;
+    fullscreen?: boolean;
+    resizable?: boolean;
+    movable?: boolean;
+    minimizable?: boolean;
+    /** Whether the window takes focus when created (default `true`). */
+    focus?: boolean;
+    /** Whether the window is shown when created (default `true`). */
+    show?: boolean;
+    kind?: "normal" | "popup";
+    background?: WindowBackground;
+    titlebar?: WindowTitlebarOptions;
+    minSize?: Size;
+    /** Linux/desktop application identifier used to group windows. */
+    appId?: string;
+  }
+
+  export interface Clipboard {
+    readText(): string | null;
+    writeText(text: string): void;
+  }
+
+  /**
+   * A handle to a window, returned by `App.openWindow`. Methods talk to the
+   * GPUI window through its handle; they remain valid until the window closes.
+   */
+  export interface Window {
+    /** Stable application-level id for this window. */
+    readonly id: number;
+    readonly title: string;
+    readonly bounds: Bounds;
+    readonly viewportSize: Size;
+    readonly isActive: boolean;
+    setTitle(title: string): void;
+    close(): void;
+    /** Request a redraw of the window's current element tree. */
+    refresh(): void;
+    /** Bring the window to the front. */
+    activate(): void;
+    /**
+     * Focus an element by its explicit `id`. The element must have been marked
+     * focusable with `.focusable()`.
+     */
+    focus(elementId: string): void;
+  }
+
+  /** The application context passed to the entry module's `main(app)` export. */
+  export interface App {
+    /**
+     * Open a window whose root view is `component`. The returned promise
+     * resolves once GPUI has created the window (GPUI's `open_window` is
+     * asynchronous); the component's first render runs after that.
+     */
+    openWindow(options: WindowOptions, component: Component): Promise<Window>;
+    /** Quit the application and its event loop. */
+    quit(): void;
+    activate(ignoringOtherApps?: boolean): void;
+    activeWindow(): Window | null;
+    windows(): Window[];
+    readonly clipboard: Clipboard;
+  }
+
+  /**
+   * The shape of a Korvid app's entry module: `export default function main(app)`.
+   * The runner calls it once inside GPUI's launch callback. If it returns a
+   * promise, rejections are logged.
+   */
+  export type AppMain = (app: App) => void | Promise<void>;
+
+  // =========================================================================
+  // Components and hooks
+  // =========================================================================
+
+  /** Props every component receives in addition to its own fields. */
+  export interface Props {
+    children?: Child;
+    key?: Key;
+  }
+
+  /** A component: a plain function rendered by the runtime. */
+  export type Component<P = {}> = (props: P & { children?: Child }) => Child;
+
+  /**
+   * Create a component element. This is the composition primitive (and the
+   * shape a future JSX transform would target); it gives the component its own
+   * hook and state identity rather than calling it inline.
+   *
+   * ```js
+   * div().child(h(Label, { text: "hello" }))
+   * ```
+   *
+   * Extra arguments become `props.children`; a `key` prop is consumed by the
+   * renderer for sibling reconciliation and is not passed to the component.
+   */
+  export function h<P extends object = {}>(
+    component: Component<P>,
+    props?: (P & { key?: Key }) | null,
+    ...children: Child[]
+  ): Element;
+
+  export type SetState<T> = (next: T | ((previous: T) => T)) => void;
+  export type Dispatch<A> = (action: A) => void;
+
+  export interface RefObject<T> {
+    current: T;
+  }
+
+  /** An effect callback; may return a cleanup function. */
+  export type Effect = () => void | (() => void);
+
+  /** Local component state. The setter schedules a re-render of the window. */
+  export function useState<T>(initial: T | (() => T)): [T, SetState<T>];
+
+  /** Reducer form of `useState` for state machines and action-based updates. */
+  export function useReducer<S, A>(
+    reducer: (state: S, action: A) => S,
+    initialState: S,
+  ): [S, Dispatch<A>];
+
+  /** A mutable box that survives renders without causing one. */
+  export function useRef<T>(initial: T): RefObject<T>;
+
+  /** Recompute `factory` only when `deps` change (shallow comparison). */
+  export function useMemo<T>(factory: () => T, deps: readonly unknown[]): T;
+
+  /** A stable function identity that updates when `deps` change. */
+  export function useCallback<T extends (...args: any[]) => any>(
+    callback: T,
+    deps: readonly unknown[],
+  ): T;
+
+  /**
+   * Run `effect` after the render commits. With `deps`, re-run only when they
+   * change; without `deps`, run after every render. A returned cleanup runs
+   * before the next run and when the component unmounts.
+   */
+  export function useEffect(effect: Effect, deps?: readonly unknown[]): void;
+
+  export interface ContextProviderProps<T> {
+    value: T;
+    children?: Child;
+  }
+
+  /** Created by `createContext`. Render its `Provider` through `h()`. */
+  export interface Context<T> {
+    readonly Provider: Component<ContextProviderProps<T>>;
+    readonly defaultValue: T;
+  }
+
+  export function createContext<T>(defaultValue: T): Context<T>;
+  export function useContext<T>(context: Context<T>): T;
+
+  /** The app and window handles for the component currently rendering. */
+  export function useApp(): App;
+  export function useWindow(): Window;
+
+  // =========================================================================
+  // Shared state
+  // =========================================================================
+
+  /**
+   * A shared, observable value cell, modelled on GPUI's `Entity<T>`: it lives
+   * outside any one component and can be passed through props or closure.
+   *
+   * Reading `entity.get()` while a component renders subscribes that component
+   * to the entity; `set`/`update` then schedules a re-render of every window
+   * that read it. Reading outside a render is an untracked snapshot.
+   */
+  export interface Entity<T> {
+    get(): T;
+    /** Replace the value (or compute the next from the previous). */
+    set(next: T | ((previous: T) => T)): void;
+    /** Mutate in place; a returned value replaces the stored value. */
+    update(updater: (current: T) => T | void): void;
+    /** Low-level change notification. Returns an unsubscribe function. */
+    subscribe(listener: (value: T) => void): () => void;
+  }
+
+  export function createEntity<T>(initial: T): Entity<T>;
+
+  // =========================================================================
+  // Embedded assets
+  // =========================================================================
+
+  /**
+   * Read-only access to the files bundled into the snapshot (sources, JSON,
+   * WebAssembly modules, images, fonts and any other declared assets), keyed
+   * by project-relative logical path with forward slashes.
+   */
+  export interface Assets {
+    /** Raw bytes; throws if the path is not in the snapshot. */
+    read(path: string): Uint8Array;
+    /** UTF-8 text; throws if missing or not valid UTF-8. */
+    readText(path: string): string;
+    has(path: string): boolean;
+    /** All bundled logical paths, sorted. */
+    list(): string[];
+  }
+
+  export const assets: Assets;
+
+  // =========================================================================
+  // Top-level element constructors
+  // =========================================================================
+
+  /** A flex container with default `display: flex`; the base layout element. */
+  export function div(): Div;
+
+  /** `div()` with `.flex().flexRow()` applied. */
+  export function hFlex(): Div;
+
+  /** `div()` with `.flex().flexCol()` applied. */
+  export function vFlex(): Div;
+
+  /** A styled text element. Equivalent to a `div` containing only `content`. */
+  export function text(content: string | number): Text;
+
+  /**
+   * An image from the snapshot asset store (e.g. `img("assets/logo.png")`).
+   * Remote URLs are not part of this contract yet.
+   */
+  export function img(path: string): Img;
+
+  /**
+   * An SVG from the snapshot asset store (e.g. `svg("icons/check.svg")`).
+   * The path argument is the same logical asset path `assets.read` accepts.
+   */
+  export function svg(path: string): Svg;
+
+  /**
+   * A custom-painted element. Wrap it in a `div()` if it needs pointer or key
+   * events; GPUI's canvas is a paint-only primitive.
+   */
+  export function canvas(options: CanvasOptions): Canvas;
+}

@@ -1,0 +1,7 @@
+# GPUI 0.3.0 uses `std::ops::DropGuard`, which older toolchains still mark
+# unstable and 1.100 stabilises. The workspace follows the framework: the
+# bindings cannot be built on a toolchain GPUI refuses.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

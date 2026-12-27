@@ -1,0 +1,9 @@
+/target
+/dist
+/scratch
+/node_modules
+.commit-msg-tmp
+*.log
+.DS_Store
+Thumbs.db
+*.pdb

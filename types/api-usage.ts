@@ -1,0 +1,127 @@
+// Type-check fixture for types/korvid.d.ts. Compiled by `just types`; never run.
+import {
+  App,
+  Child,
+  Color,
+  Component,
+  Context,
+  Entity,
+  Window,
+  assets,
+  auto,
+  black,
+  blue,
+  canvas,
+  createContext,
+  createEntity,
+  div,
+  h,
+  hFlex,
+  hsla,
+  img,
+  path,
+  percent,
+  px,
+  relative,
+  rem,
+  rgb,
+  rgba,
+  svg,
+  text,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  vFlex,
+  white,
+} from "korvid";
+
+interface LabelProps {
+  textContent: string;
+  color?: Color;
+}
+
+const Label: Component<LabelProps> = ({ textContent, color, children }) =>
+  div().textColor(color ?? white()).child(textContent, children);
+
+const Theme: Context<string> = createContext("dark");
+const Count: Entity<number> = createEntity(0);
+
+function Counter() {
+  const [count, setCount] = useState(0);
+  const doubled = useMemo(() => count * 2, [count]);
+  const theme = useContext(Theme);
+
+  useEffect(() => {
+    const id = setInterval(() => setCount((n) => n + 1), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  const shared = Count.get();
+
+  return vFlex()
+    .gap(rem(1))
+    .p(px(16))
+    .bg(rgb(0x1e1e1e))
+    .rounded(8)
+    .shadow({ color: black().withAlpha(0.2), offsetY: 4, blurRadius: 12 })
+    .hover((s) => s.bg(hsla(0, 0, 0.2, 1)))
+    .focusable(0)
+    .onKeyDown((event, ctx) => {
+      if (event.key === "enter") {
+        ctx.window.setTitle(`theme ${theme}`);
+      }
+    })
+    .child(
+      h(Theme.Provider, { value: "light" }, [
+        h(Label, { textContent: `count ${count} / ${shared} / ${doubled}`, key: "label" }),
+      ]),
+    )
+    .child(text("plain"))
+    .child(
+      div()
+        .id("inc")
+        .cursorPointer()
+        .child(img("assets/logo.png").objectFit("contain"))
+        .child(svg("icons/check.svg").size(16))
+        .onClick((event, ctx) => {
+          setCount((n) => n + 1);
+          Count.set((n) => n + 1);
+          const bounds = ctx.window.bounds;
+          if (event.modifiers.shift && bounds.size.width > 0) ctx.window.refresh();
+        }),
+    )
+    .child(
+      hFlex()
+        .absolute()
+        .inset(auto)
+        .size(px(100), percent(50))
+        .w(relative(0.5))
+        .left(100)
+        .border(1)
+        .borderColor(blue())
+        .child(
+          canvas({
+            paint(bounds, painter) {
+              painter.paintRect(bounds, { background: rgba(0x11223344), cornerRadii: 4 });
+              const p = path().moveTo(0, 0).lineTo(10, 10).close().build();
+              painter.paintPath(bounds, p, black());
+            },
+          }),
+        ),
+    );
+}
+
+const data: Child = null;
+void data;
+void assets.has("x");
+void assets.read("x");
+void assets.readText("x");
+void assets.list();
+
+export default async function main(app: App): Promise<void> {
+  const win: Window = await app.openWindow({ title: "Counter", width: 400, height: 300 }, Counter);
+  win.focus("inc");
+  app.clipboard.writeText("hi");
+  void app.clipboard.readText();
+}

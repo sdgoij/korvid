@@ -1,0 +1,85 @@
+# Korvid developer tasks.
+#
+# One place for the commands in CONTRIBUTING.md. `.github/workflows/ci.yml`
+# (landing with the first workspace milestone) runs the same recipes; if the
+# two disagree, CI is the truth.
+#
+# The Cargo workspace is created by the first implementation milestone (M0,
+# docs/plan.md). Until then the cargo recipes fail as a scaffold gap; the gate
+# contract starts applying the moment crates exist.
+#
+#   just            list what is here
+#   just gate       everything CI runs, before committing
+#   just fast       the inner loop while a change is still in progress
+
+set minimum-version := "1.56.0"
+set shell := ["sh", "-cu"]
+
+cargo := "cargo"
+tsc := "tsc"
+
+# List the recipes.
+default:
+    @just --list
+
+# Check formatting and whitespace. This is the whole gate for docs-only changes.
+fmt:
+    {{cargo}} fmt --all --check
+    @if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then git --no-pager diff --check; fi
+
+# Rewrite formatting in place.
+fmt-fix:
+    {{cargo}} fmt --all
+
+# Lints, with warnings treated as errors.
+clippy:
+    {{cargo}} clippy --workspace --all-targets -- -D warnings
+
+# Licences, advisories, yanked crates and sources (needs `cargo-deny`).
+deny:
+    {{cargo}} deny check
+
+# Type-check the JS API contract and its usage fixture (needs `tsc` on PATH).
+types:
+    {{tsc}} --noEmit --strict --target ES2022 --module ESNext --moduleResolution bundler --lib ES2022,DOM types/korvid.d.ts types/api-usage.ts
+
+# The workspace suite.
+test:
+    {{cargo}} test --workspace
+
+# One crate: `just test-crate korvid`.
+test-crate crate:
+    {{cargo}} test -p {{crate}}
+
+# Doc tests. There are none yet; the recipe exists so a broken example fails.
+doc:
+    {{cargo}} test --workspace --doc
+
+# Release-mode suite with the slow cases (long fixtures, packaging, measurements).
+test-long:
+    {{cargo}} test --workspace --release -- --include-ignored
+
+# Build the workspace without optimisation.
+build:
+    {{cargo}} build --workspace
+
+# Enable the pre-commit hook for this clone and silence the Windows CRLF warning.
+hooks:
+    git config core.hooksPath .githooks
+    git config core.safecrlf false
+
+# Rewrite tracked files as LF after an editor saved them as CRLF (needs a clean tree).
+lf:
+    git diff --quiet
+    git ls-files -z | xargs -0 touch
+    git checkout -- .
+
+# Remove build artefacts.
+clean:
+    {{cargo}} clean
+
+# Every gate, in the order CI runs them.
+gate: fmt clippy deny types test doc
+
+# The inner loop. Not the gate.
+fast: fmt clippy types test

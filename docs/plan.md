@@ -1,0 +1,88 @@
+# Korvid plan
+
+**Korvid** packages GPUI applications written in JavaScript on the Slag engine.
+The name is intentionally decoupled from Slag ([ADR 001](adr/0001-name-korvid.md);
+[naming research](naming.md)). Two deliverables share one runtime:
+
+1. **Bindings** (`crates/korvid`, JS module `"korvid"`) — GPUI bound to Slag
+   through the embedding API, with a hand-written API contract in
+   [`types/korvid.d.ts`](../types/korvid.d.ts). Design:
+   [`docs/bindings.md`](bindings.md).
+2. **CLI** (binary `korvid`, crate `cli`) — packages a project's JS,
+   WASM and assets into a single executable, in `basic` mode (prebuilt runner
+   embedded in the CLI; no Rust toolchain) or `full` mode (Cargo builds a host
+   that may include user Rust; same snapshot is appended afterwards). Design:
+   [`docs/cli.md`](cli.md).
+
+Both modes produce the same artifact: `[runner executable][payload][footer]`.
+The payload is target-independent and appended after the runner is built, so
+iterating on JS never recompiles Rust.
+
+```mermaid
+graph LR
+    P["Project (JS, WASM, assets, optional rust/)"] --> C["korvid CLI"]
+    C --> S["Snapshot payload"]
+    C --> R["Runner (embedded basic / cargo-built full)"]
+    S --> A["dist/app (runner + payload + footer)"]
+    R --> A
+    A --> G["GPUI window + Slag runtime"]
+```
+
+## Proposed workspace
+
+```text
+crates/
+  korvid/          # bindings library: host, JS prelude, runner runtime, HostBuilder
+  runner/          # thin binary used for prebuilt (basic) runners
+  cli/             # `korvid` CLI
+types/korvid.d.ts  # JS API contract (source of truth for the bindings)
+docs/               # plan, design proposals and ADRs
+examples/           # fixture apps (counter, assets, wasm)
+```
+
+Dependencies: Slag at
+`rev = "3d84375db69728565047fac4bbea8c20cd7720bc"`, GPUI `0.3` via
+`gpui_platform`, Rust `1.100.1` ([ADR 009](adr/0009-runtime-stack.md)).
+
+## Decisions (accepted)
+
+| ADR | Decision |
+|---|---|
+| [001](adr/0001-name-korvid.md) | The project is named Korvid (decoupled from Slag) |
+| [002](adr/0002-entry-contract.md) | The entry module exports `main(app)` as its default |
+| [003](adr/0003-async-open-window.md) | `openWindow` mirrors GPUI's async `open_window` |
+| [004](adr/0004-state-model.md) | Component-local hooks and an auto-tracked shared `Entity` |
+| [005](adr/0005-basic-runner-matrix.md) | Basic mode embeds runners for the supported target matrix; no signing in v1 |
+| [006](adr/0006-js-module-resolution.md) | Relative ES modules plus the built-in `korvid` module; no npm resolution |
+| [007](adr/0007-snapshot-format-v1.md) | Snapshot format v1: 64-byte footer and payload table |
+| [008](adr/0008-shared-runner-layout.md) | Basic and full modes share one runner/snapshot layout |
+| [009](adr/0009-runtime-stack.md) | Runtime stack: Slag pin, GPUI 0.3 and workspace boundaries |
+
+## Remaining open questions
+
+- **Dev payload override**: should release runners keep honouring
+  `KORVID_PAYLOAD_FILE`, or compile that env hook behind a dev-only runner
+  feature?
+- **In-process JS reload** in `dev`: priority for v1 or a later milestone?
+- **`fs` defaults and capabilities**: full fs access by default versus opt-in
+  per project; the first additional capability beyond `fs`.
+- **Full-mode host API**: settle the `HostBuilder` surface and how `korvid`
+  crates are consumed for full mode (crates.io or git).
+- **Init template**: `.js` or `.ts`, and which example app ships first.
+- **Runner variants**: whether lighter embedded runners (JIT off) are worth
+  prebuilding.
+- **Text input** (IME, selection, clipboard) priority for M3.
+- **Signing/notarization**: deferred (ADR 005); define before a release needs
+  it.
+
+## Milestones
+
+| # | Outcome |
+|---|---|
+| 0 | Decisions locked in ADRs; scaffolding (AGENTS/CONTRIBUTING, config, type contract) in place. |
+| 1 | Bindings spike (M0 in `bindings.md`): host bootstrap, one window, `div`/text/styles, `onClick`, `useState`, job pump, d.ts skeleton. Creates the Cargo workspace and makes the Justfile gates runnable. |
+| 2 | Bindings core (M1): style surface, `h()` components, keys/ids, `Entity`, interaction states, focus/key events, app/window handles. |
+| 3 | CLI basic mode: manifest, snapshot/footer format, runner embedding pipeline, `init`/`check`/`build`/`run`/`dev`, counter fixture. |
+| 4 | Bindings M2: assets, `img`/`svg`, canvas, error reporting, headless test renderer, API surface + `tsc` checks. |
+| 5 | CLI full mode: generated host crate, `HostBuilder`, Cargo build caching, user host crate example. |
+| 6 | Rich apps (M3): text input/IME, accessibility, virtualization, animations, actions/keymaps, DevTools; CLI `test` and cross-target matrix. |

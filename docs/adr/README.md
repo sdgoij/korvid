@@ -1,0 +1,21 @@
+# Architecture decision records
+
+A decision that constrains future code lives here. The plan describes what is
+being built; an ADR records why a boundary, a format or a dependency was chosen,
+and what was rejected.
+
+| ADR | Decision |
+|---|---|
+| [001](0001-name-korvid.md) | The project is named Korvid (decoupled from Slag) |
+| [002](0002-entry-contract.md) | The entry module exports `main(app)` as its default |
+| [003](0003-async-open-window.md) | `openWindow` mirrors GPUI's async `open_window` |
+| [004](0004-state-model.md) | Component-local hooks and an auto-tracked shared `Entity` |
+| [005](0005-basic-runner-matrix.md) | Basic mode embeds runners for the supported target matrix; no signing in v1 |
+| [006](0006-js-module-resolution.md) | Relative ES modules plus the built-in `korvid` module; no npm resolution |
+| [007](0007-snapshot-format-v1.md) | Snapshot format v1: 64-byte footer and payload table |
+| [008](0008-shared-runner-layout.md) | Basic and full modes share one runner/snapshot layout |
+| [009](0009-runtime-stack.md) | Runtime stack: Slag pin, GPUI 0.3 and workspace boundaries |
+
+A superseded ADR stays in the tree with its status changed; the replacement
+names it. Do not silently edit an accepted decision: write the new one and link
+both.
