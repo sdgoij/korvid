@@ -62,4 +62,6 @@ addons) is a large surface that does not belong in a GPUI desktop runtime.
 
 ## Amendment log
 
-None.
+- 2026-12-27: `"korvid/test"` is added as a built-in subpath of the reserved
+  `korvid` namespace for the headless test API (ADR 011). Host modules cannot
+  register specifiers in the `korvid/` namespace.

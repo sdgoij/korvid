@@ -35,6 +35,8 @@ counter/
   rust/                  # optional; full mode only
     Cargo.toml           # a library crate with `pub fn register(&mut HostBuilder)`
     src/lib.rs
+  tests/
+    counter.test.js      # optional; `korvid test` headless test modules
   korvid.d.ts           # copied by `korvid init`; type contract from the CLI
   tsconfig.json          # optional; created by init to point at korvid.d.ts
   target/                # build cache (generated)
@@ -96,8 +98,9 @@ Rules:
 - Every file in the snapshot is available as an asset by its project-relative
   POSIX path; every file also has a module kind determined by extension
   (below).
-- `[full] modules` entries are bare specifiers (`korvid` is reserved) of host
-  modules; `[full] korvid` sets exactly one of `path`, `git` or `version`, and
+- `[full] modules` entries are bare specifiers (`korvid` and the `korvid/*`
+  namespace are reserved for built-ins) of host modules; `[full] korvid` sets
+  exactly one of `path`, `git` or `version`, and
   `rev` only with `git`. `features` entries are unique non-empty Cargo feature
   names.
 - The manifest is strict: unknown keys and capabilities are errors.
@@ -192,8 +195,8 @@ through the same path namespace.
   dynamic `import("./lazy.js")` also works for files under `src/`, resolved
   at runtime against the same table.
 - Specifiers are resolved relative to the importing module's snapshot path;
-  `..` is normalised and may not escape the snapshot root. `"korvid"` is a
-  built-in module supplied by the runner.
+  `..` is normalised and may not escape the snapshot root. `"korvid"` and
+  `"korvid/test"` are built-in modules supplied by the runner.
 - Import attributes (`with { type: "json" }`, `"text"`, `"bytes"`) follow
   Slag's module source-kind rules; the extension table is the default kind.
 - Third-party packages are out of scope for v1: bundle dependencies with your
@@ -232,6 +235,10 @@ The runner binary is a thin main over the `korvid` crate
    module, and invoke its `main` export with the JS `App` context.
 6. **Pump** Slag jobs and timers alongside GPUI's event loop (same mechanism as
    the bindings) and resolve host promises (`openWindow`) from GPUI tasks.
+
+When `KORVID_TEST` is set (by `korvid test`), the runner skips GPUI and instead
+evaluates the snapshot's test modules on the same host and prelude, printing a
+report and exiting non-zero on failures ([ADR 011](adr/0011-headless-js-tests.md)).
 
 The runner and the bindings prelude share the JS API version; the footer is the
 only contract between a snapshot and a runner. A payload is target-independent;
@@ -424,9 +431,9 @@ not the only way to embed the bindings.
 | `korvid build` | Produce the single executable in `dist/<name>[.exe]`. Flags: `--mode basic|full`, `--target <triple>`, `--out <path>`, `--profile dev|release` (full). |
 | `korvid run` | Build (respecting the manifest mode) and launch once, forwarding app arguments after `--`. |
 | `korvid dev` | Build the snapshot, launch, watch project files, rebuild the payload and restart on changes. `--no-watch` disables watching. |
+| `korvid test` | Run `*.test.js` / `*.test.mjs` modules headlessly on the real host and prelude (see Testing). Flags: `--mode basic|full` (default: manifest), `--quiet`. |
 | `korvid doctor` | Show CLI version, embedded runner targets, available toolchain (for full mode), and platform prerequisites. |
 | `korvid clean` | Remove `target/korvid` caches and extracted dev runners. |
-| `korvid test` | **Future**: run headless JS component tests (see Testing). |
 
 Conventions:
 
@@ -437,6 +444,8 @@ Conventions:
   the app, exposed to JS as `process.argv` (plus the executable path, Node
   style) through Slag's `install_process_argv`. Internal runner options, if
   any, live in environment variables so they never collide with app argv.
+  `korvid test` uses `KORVID_PAYLOAD_FILE=<test snapshot>` and `KORVID_TEST=1`;
+  the runner then runs the snapshot's test modules instead of opening a window.
 - Output is verbose by default in `build` (file count, sizes, mode, target) and
   quiet-able with `--quiet`.
 - Exit codes: `0` success, `1` command failure (diagnostic on stderr), `2`
@@ -483,6 +492,9 @@ expose Slag's inspector/CDP endpoint for Chrome DevTools.
   rather than a runtime error);
 - report total payload size and warn on files outside `src/`/`assets/` being
   included by broad globs;
+- parse and validate discovered test modules and `tests/**` JS helpers with the
+  same rules (relative imports may target project files or other test files;
+  `"korvid/test"` is a built-in specifier like `"korvid"`);
 - compare the project's `korvid.d.ts` with the CLI's API version and warn if
   stale.
 
@@ -507,11 +519,24 @@ linked twice; either way the validation logic lives in one place.
   (launch, render, dispatch, click on the real host and prelude, no GPUI).
 - **Bindings headless tests**: component/hook tests against the vnode layer
   need no GPUI window and can run anywhere (`korvid::Headless`).
-- **App tests (`korvid test`, future)**: discover `*.test.js` files, run them
-  with the test renderer for components (`render(Component)` → element tree
-  assertions, `dispatch(element, "click")` → state changes) built on
-  `korvid::Headless`. GPUI-level integration tests can follow once the
-  headless platform supports them.
+- **App tests (`korvid test`)**: discover `*.test.js` / `*.test.mjs` modules
+  (plus `tests/**` helper files) into a test snapshot, validate them with the
+  `check` rules, and run them on the real host and prelude through the runner
+  for the resolved mode (extracted embedded runner in basic mode, Cargo-built
+  dev host in full mode, so full-mode tests see the host crate's globals and
+  modules). The
+  built-in `"korvid/test"` module exports `test(name, fn)`, `expect(actual)`
+  with a small matcher set and `.not`, `render(Component, props?)` and
+  `dispatch(node, event, payload?)`. `render` mounts the component in an
+  isolated headless test window, renders and flushes effects until no state
+  change requests another render, and returns a view whose `root`/`find`/
+  `text`/`json` re-render first; `dispatch` invokes the handler with the
+  contract payload (or the caller's), re-renders and returns the view.
+  `korvid::testing::run_tests` evaluates each test module, runs the tests it
+  registered (awaiting `async` tests via the job pump), prints `PASS`/`FAIL`
+  lines and a summary, and exits non-zero when a test fails. Load failures are
+  reported as failed tests without stopping other files. GPUI-level behaviour
+  (focus routing, IME, painting) stays covered by headless GPUI integration tests.
 
 ## Versioning and compatibility
 
@@ -601,3 +626,6 @@ Target matrix ([ADR 0005](adr/0005-basic-runner-matrix.md)):
    variants (JIT off) or per-app feature selection worth prebuilding?
 7. **Signing/notarization** (deferred): define the macOS and Windows signing
    story before a release needs it; see ADR 0005.
+8. **Test runner conveniences**: filters (name/file), watch mode, timeouts for
+   async tests and snapshot testing are not part of v1; decide which are worth
+   adding based on real app tests.

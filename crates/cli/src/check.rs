@@ -9,7 +9,7 @@ use thiserror::Error;
 
 use crate::manifest::Mode;
 use crate::paths::resolve_relative;
-use crate::project::{FileKind, Project, ProjectError};
+use crate::project::{FileEntry, FileKind, Project, ProjectError, discover_test_files, is_test_module};
 use crate::runners;
 use crate::snapshot::{self, SnapshotError};
 
@@ -17,6 +17,8 @@ use crate::snapshot::{self, SnapshotError};
 pub struct CheckReport {
     pub name: String,
     pub files: usize,
+    /// Test modules (`*.test.js` / `*.test.mjs`) found in the project.
+    pub tests: usize,
     pub payload_len: usize,
 }
 
@@ -40,15 +42,20 @@ pub enum CheckError {
     Snapshot(#[from] SnapshotError),
 }
 
-/// Validate a project directory and measure its snapshot payload.
+/// Validate a project directory (including its test modules) and measure its
+/// snapshot payload.
 pub fn check(root: &Path) -> Result<CheckReport, CheckError> {
     let project = Project::load(root)?;
     let allow_host_modules = project.manifest.resolved_mode(None) == Mode::Full;
     verify_project(&project, allow_host_modules)?;
+    let tests = discover_test_files(&project.root)?;
+    verify_test_files(&project, &tests, allow_host_modules)?;
+    let test_count = tests.iter().filter(|file| is_test_module(&file.path)).count();
     let payload = snapshot::encode_payload(&project, runners::host_target())?;
     Ok(CheckReport {
         name: project.manifest.package.name.clone(),
         files: project.files.len(),
+        tests: test_count,
         payload_len: payload.len(),
     })
 }
@@ -59,6 +66,26 @@ pub fn check(root: &Path) -> Result<CheckReport, CheckError> {
 /// provides them).
 pub fn verify_project(project: &Project, allow_host_modules: bool) -> Result<(), CheckError> {
     let known: HashSet<&str> = project.files.iter().map(|file| file.path.as_str()).collect();
+    verify_files(project, &project.files, &known, allow_host_modules)
+}
+
+/// Validate the files that join the test snapshot (test modules and `tests/`
+/// helpers). Relative imports may target project files or other test files;
+/// the built-in `"korvid/test"` module is always allowed.
+pub fn verify_test_files(project: &Project, tests: &[FileEntry], allow_host_modules: bool) -> Result<(), CheckError> {
+    let mut known: HashSet<&str> = project.files.iter().map(|file| file.path.as_str()).collect();
+    for test in tests {
+        known.insert(test.path.as_str());
+    }
+    verify_files(project, tests, &known, allow_host_modules)
+}
+
+fn verify_files(
+    project: &Project,
+    files: &[FileEntry],
+    known: &HashSet<&str>,
+    allow_host_modules: bool,
+) -> Result<(), CheckError> {
     let declared: HashSet<&str> = project
         .manifest
         .full
@@ -66,13 +93,13 @@ pub fn verify_project(project: &Project, allow_host_modules: bool) -> Result<(),
         .map(|full| full.modules.iter().map(String::as_str).collect())
         .unwrap_or_default();
     let mut context = Context::new().map_err(|error| CheckError::Context(error.message.clone()))?;
-    for file in &project.files {
+    for file in files {
         match file.kind {
             FileKind::Js => verify_js(
                 &mut context,
                 &file.path,
                 &file.bytes,
-                &known,
+                known,
                 &declared,
                 allow_host_modules,
             )?,
@@ -123,7 +150,7 @@ fn verify_js(
             continue;
         };
         let specifier = request.to_string_lossy();
-        if specifier == "korvid" {
+        if specifier == "korvid" || specifier == "korvid/test" {
             continue;
         }
         let position = match module.request_offset(index) {
@@ -423,6 +450,64 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("bare import `undeclared`"), "{error}");
+    }
+
+    #[test]
+    fn validates_test_modules_and_allows_korvid_test() {
+        let dir = match project(
+            &[
+                ("src/main.js", b"export default function main() {}\n"),
+                (
+                    "tests/counter.test.js",
+                    b"import { test } from \"korvid/test\";\ntest(\"x\", () => {});\n",
+                ),
+                ("tests/helper.js", b"export const x = 1;\n"),
+            ],
+            MANIFEST,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let report = match check(dir.path()) {
+            Ok(report) => report,
+            Err(error) => panic!("check failed: {error}"),
+        };
+        assert_eq!(report.files, 1);
+        assert_eq!(report.tests, 1);
+
+        let dir = match project(
+            &[
+                ("src/main.js", b"export default function main() {}\n"),
+                ("tests/broken.test.js", b"import { x } from \"./missing.js\";\n"),
+            ],
+            MANIFEST,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let error = match check(dir.path()) {
+            Ok(_) => panic!("a broken test import must fail check"),
+            Err(error) => error,
+        };
+        let text = error.to_string();
+        assert!(text.contains("tests/broken.test.js"), "{text}");
+        assert!(text.contains("not in the snapshot"), "{text}");
+
+        let dir = match project(
+            &[
+                ("src/main.js", b"export default function main() {}\n"),
+                ("tests/syntax.test.js", b"export default ;\n"),
+            ],
+            MANIFEST,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let error = match check(dir.path()) {
+            Ok(_) => panic!("a syntax error in a test must fail check"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("tests/syntax.test.js"), "{error}");
     }
 
     #[test]

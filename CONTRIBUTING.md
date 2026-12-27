@@ -99,8 +99,8 @@ rule, and do not leave a JS API export without a contract case.
 | Property | `proptest` in the owning crate | footer/payload round-trips and truncation, path escape rejection, checksum corruption detection, manifest parsing, style value decoding |
 | Integration | `crates/<crate>/tests/` | manifest+glob+module graph → payload; runner loads payload from a file; `HostBuilder` registration; the JS prelude runs on a real Slag `Context`; GPUI theme/asset access |
 | Acceptance | `crates/cli/tests/acceptance/` | every CLI command, flag, exit code, error code, manifest violation, missing runner, `--mode`/`--target`/`--out`, destructive `clean` confirmation |
-| End-to-end | `crates/cli/tests/e2e/` | `init` → `check` → `build` → run in basic mode; full-mode build with a host crate; JS-only rebuild does not invoke a Rust rebuild; `dev` payload path |
-| Headless UI | `korvid::Headless` (vnode test renderer) or GPUI `test-support` | component/hook rendering, keyed state, event dispatch, focus/key mapping, re-render coalescing; no display required |
+| End-to-end | `crates/cli/tests/e2e/` | `init` → `check` → `build` → run in basic mode; full-mode build with a host crate; JS-only rebuild does not invoke a Rust rebuild; `dev` payload path; `korvid test` on the embedded runner and the full host |
+| Headless UI | `korvid::Headless`, the `"korvid/test"` module, or GPUI `test-support` | component/hook rendering, keyed state, event dispatch, focus/key mapping, re-render coalescing; no display required |
 | Host-gated | `#![cfg(...)]` or a crate feature | real-window smoke tests, platform runner startup (Windows/Linux/macOS), macOS signing (when it exists); compiled out on other hosts |
 | Fuzz | `fuzz/fuzz_targets/` | snapshot/footer decoder, manifest parser, specifier/path normaliser, any bytes from outside the process |
 | Long-running | `#[ignore]` in the owning module | large payloads, runner startup/measurement, cross-target packaging; run by `just test-long`, not correctness gates |
@@ -324,9 +324,9 @@ explains what changed and why.
 | `AGENTS.md` | Pointer to this file for tools that look for the name |
 | `crates/korvid` | Bindings library: host bootstrap, JS prelude, conversion, dispatch, job pump, `HostBuilder`, runner runtime |
 | `crates/runner` | Thin binary over `korvid::runner::run_default()` for prebuilt (basic) runners |
-| `crates/cli` | The `korvid` binary: manifest, module collection, snapshot encode/decode, basic/full build, dev workflows |
+| `crates/cli` | The `korvid` binary: manifest, module collection, snapshot encode/decode, basic/full build, dev and test workflows |
 | `crates/testkit` | Dev-only fakes and golden helpers (created when the first shared fixture needs one) |
-| `examples/` | Fixture apps (counter, assets, host with its own Rust crate) used by tests and docs |
+| `examples/` | Fixture apps (counter, assets, host with its own Rust crate; `tests/` suites for `korvid test`) used by tests and docs |
 | `Justfile` | The one place for gate commands |
 | `.githooks/pre-commit` | Formatting/lint/dependency floor; installed with `just hooks` |
 | `.agents/skills/` | Proven procedures, one area per skill |

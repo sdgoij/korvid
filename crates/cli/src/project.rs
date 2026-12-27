@@ -124,6 +124,27 @@ impl Project {
     }
 }
 
+/// Whether a snapshot path is a test module (`*.test.js` or `*.test.mjs`).
+pub fn is_test_module(path: &str) -> bool {
+    path.ends_with(".test.js") || path.ends_with(".test.mjs")
+}
+
+/// Collect the files that join a test snapshot besides the app's own include
+/// globs: every `*.test.js` / `*.test.mjs` module in the project and all files
+/// under `tests/` (so test helpers resolve). Skips `.git`, `target` and
+/// `dist`; a project without tests returns an empty list.
+pub fn discover_test_files(root: &Path) -> Result<Vec<FileEntry>, ProjectError> {
+    let patterns = ["**/*.test.js", "**/*.test.mjs", "tests/**"]
+        .iter()
+        .map(|source| Pattern::parse(source))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| ProjectError::Manifest(ManifestError::Invalid(error.to_string())))?;
+    let mut matched = vec![false; patterns.len()];
+    let mut files = BTreeMap::new();
+    walk(root, &mut Vec::new(), &patterns, &mut matched, &mut files)?;
+    Ok(files.into_values().collect())
+}
+
 fn collect_files(root: &Path, manifest: &Manifest) -> Result<Vec<FileEntry>, ProjectError> {
     let patterns: Vec<Pattern> = manifest
         .build
@@ -367,6 +388,37 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("not a JavaScript module"), "{error}");
+    }
+
+    #[test]
+    fn discovers_test_modules_and_the_tests_tree() {
+        let dir = match project(
+            &[
+                ("src/main.js", b"export default function main() {}"),
+                ("tests/counter.test.js", b"export {};"),
+                ("tests/helpers/dom.js", b"export const x = 1;"),
+                ("src/unit.test.mjs", b"export {};"),
+                ("target/ignored.test.js", b"export {};"),
+                ("dist/ignored.test.js", b"export {};"),
+            ],
+            MANIFEST,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let tests = match discover_test_files(dir.path()) {
+            Ok(tests) => tests,
+            Err(error) => panic!("discover failed: {error}"),
+        };
+        let paths: Vec<&str> = tests.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["src/unit.test.mjs", "tests/counter.test.js", "tests/helpers/dom.js"]
+        );
+        assert!(tests.iter().all(|file| file.kind == FileKind::Js));
+        assert!(is_test_module("tests/counter.test.js"));
+        assert!(is_test_module("src/unit.test.mjs"));
+        assert!(!is_test_module("tests/helpers/dom.js"));
     }
 
     #[test]

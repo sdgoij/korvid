@@ -1,0 +1,227 @@
+//! Headless JS tests (`korvid test`): evaluate a bundle's `*.test.js` /
+//! `*.test.mjs` modules on the real host and prelude and run the tests they
+//! register through the `"korvid/test"` module.
+//!
+//! Every test file gets a fresh test registry (not a fresh Slag context); the
+//! tests inside a file share the realm, like an app's modules do. `render` and
+//! `dispatch` create isolated test windows in the prelude without GPUI, and
+//! the Rust side pumps jobs so `async` tests can await promises.
+
+use serde::Deserialize;
+use slag::JsValue;
+
+use crate::host::Shared;
+use crate::host_builder::HostBuilder;
+use crate::runner::{Bundle, FileKind, RunnerError, SourceFile};
+
+/// The most microtask rounds a pending `async` test may take.
+const MAX_TEST_JOB_ROUNDS: usize = 100;
+
+/// Whether a bundle path is a test module (`*.test.js` or `*.test.mjs`).
+pub fn is_test_module_path(path: &str) -> bool {
+    path.ends_with(".test.js") || path.ends_with(".test.mjs")
+}
+
+/// One executed test: `file > name` plus its outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestResult {
+    pub file: String,
+    pub name: String,
+    pub passed: bool,
+    pub message: String,
+}
+
+/// The outcome of running a test bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TestReport {
+    /// Test files found in the bundle.
+    pub files: usize,
+    pub results: Vec<TestResult>,
+}
+
+impl TestReport {
+    pub fn total(&self) -> usize {
+        self.results.len()
+    }
+
+    pub fn passed(&self) -> usize {
+        self.results.iter().filter(|result| result.passed).count()
+    }
+
+    pub fn failed(&self) -> usize {
+        self.total() - self.passed()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawOutcome {
+    name: String,
+    passed: bool,
+    message: String,
+    #[serde(default)]
+    pending: bool,
+}
+
+/// Run every test module in `bundle` on a fresh host with `host` applied.
+pub fn run_tests(bundle: &Bundle, host: HostBuilder) -> Result<TestReport, RunnerError> {
+    bundle.validate()?;
+    let test_files: Vec<&SourceFile> = bundle
+        .files()
+        .iter()
+        .filter(|file| file.kind == FileKind::Js && is_test_module_path(&file.path))
+        .collect();
+    if test_files.is_empty() {
+        return Ok(TestReport::default());
+    }
+    let (shared, _entry) = Shared::prepare(bundle, host)?;
+    let mut report = TestReport {
+        files: test_files.len(),
+        results: Vec::new(),
+    };
+    for file in test_files {
+        shared
+            .call_global("__korvid_test_reset", &[])
+            .map_err(RunnerError::Test)?;
+        let source = match std::str::from_utf8(&file.bytes) {
+            Ok(source) => source,
+            Err(error) => {
+                report.results.push(TestResult {
+                    file: file.path.clone(),
+                    name: "(load)".to_owned(),
+                    passed: false,
+                    message: format!("test module is not UTF-8: {error}"),
+                });
+                continue;
+            }
+        };
+        if let Err(message) = shared.evaluate_module_source(&file.path, source) {
+            report.results.push(TestResult {
+                file: file.path.clone(),
+                name: "(load)".to_owned(),
+                passed: false,
+                message,
+            });
+            continue;
+        }
+        let count = shared
+            .call_global("__korvid_test_count", &[])
+            .map_err(RunnerError::Test)?
+            .as_number()
+            .ok_or_else(|| RunnerError::Test("the test registry returned a non-number".to_owned()))?;
+        if !count.is_finite() || count < 0.0 {
+            return Err(RunnerError::Test(format!("invalid test count `{count}`")));
+        }
+        for index in 0..count as u64 {
+            report.results.push(run_test_case(&shared, &file.path, index)?);
+        }
+    }
+    shared
+        .call_global("__korvid_test_reset", &[])
+        .map_err(RunnerError::Test)?;
+    Ok(report)
+}
+
+fn run_test_case(shared: &Shared, file: &str, index: u64) -> Result<TestResult, RunnerError> {
+    let mut outcome = call_outcome(shared, "__korvid_test_run", &[JsValue::number(index as f64)])?;
+    if outcome.pending {
+        for _ in 0..MAX_TEST_JOB_ROUNDS {
+            if let Err(message) = shared.run_jobs_headless() {
+                outcome.pending = false;
+                outcome.passed = false;
+                outcome.message = message;
+                break;
+            }
+            outcome = call_outcome(shared, "__korvid_test_poll", &[])?;
+            if !outcome.pending {
+                break;
+            }
+        }
+        if outcome.pending {
+            outcome.passed = false;
+            outcome.message = format!("test did not settle after {MAX_TEST_JOB_ROUNDS} rounds of pending jobs");
+        }
+    }
+    Ok(TestResult {
+        file: file.to_owned(),
+        name: outcome.name,
+        passed: outcome.passed,
+        message: outcome.message,
+    })
+}
+
+fn call_outcome(shared: &Shared, global: &str, args: &[JsValue]) -> Result<RawOutcome, RunnerError> {
+    let value = shared.call_global(global, args).map_err(RunnerError::Test)?;
+    let text = value
+        .as_string()
+        .ok_or_else(|| RunnerError::Test(format!("{global} returned a non-string")))?;
+    serde_json::from_str(&text)
+        .map_err(|error| RunnerError::Test(format!("{global} returned invalid JSON: {error}: {text}")))
+}
+
+/// Format a report as plain text for the runner's stdout.
+pub fn format_report(report: &TestReport) -> String {
+    let mut out = String::new();
+    for result in &report.results {
+        if result.passed {
+            out.push_str(&format!("PASS {} > {}\n", result.file, result.name));
+        } else {
+            out.push_str(&format!("FAIL {} > {}\n", result.file, result.name));
+            for line in result.message.lines() {
+                out.push_str(&format!("  {line}\n"));
+            }
+        }
+    }
+    let tests = if report.total() == 1 { "test" } else { "tests" };
+    let files = if report.files == 1 { "file" } else { "files" };
+    out.push_str(&format!(
+        "{} {tests} in {} {files}: {} passed, {} failed\n",
+        report.total(),
+        report.files,
+        report.passed(),
+        report.failed()
+    ));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_passes_failures_and_the_summary() {
+        let report = TestReport {
+            files: 1,
+            results: vec![
+                TestResult {
+                    file: "tests/a.test.js".to_owned(),
+                    name: "passes".to_owned(),
+                    passed: true,
+                    message: String::new(),
+                },
+                TestResult {
+                    file: "tests/a.test.js".to_owned(),
+                    name: "fails".to_owned(),
+                    passed: false,
+                    message: "expected 1 to be 2\ndetail".to_owned(),
+                },
+            ],
+        };
+        assert_eq!(report.total(), 2);
+        assert_eq!(report.passed(), 1);
+        assert_eq!(report.failed(), 1);
+        let text = format_report(&report);
+        assert_eq!(
+            text,
+            "PASS tests/a.test.js > passes\nFAIL tests/a.test.js > fails\n  expected 1 to be 2\n  detail\n2 tests in 1 file: 1 passed, 1 failed\n"
+        );
+    }
+
+    #[test]
+    fn recognises_test_module_paths() {
+        assert!(is_test_module_path("tests/counter.test.js"));
+        assert!(is_test_module_path("src/ui/panel.test.mjs"));
+        assert!(!is_test_module_path("tests/helpers.js"));
+        assert!(!is_test_module_path("src/test.js"));
+        assert!(!is_test_module_path("src/main.js"));
+    }
+}

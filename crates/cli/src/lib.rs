@@ -11,6 +11,7 @@ pub mod paths;
 pub mod project;
 pub mod runners;
 pub mod snapshot;
+pub mod test;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -63,6 +64,7 @@ Commands:
   run [options] [-- app-args...]
                         Build the app and run it once, forwarding app arguments
   dev [--no-watch]      Run from the cache and restart on project changes
+  test [options]        Run headless *.test.js tests on the host runner
   doctor                Show versions, host target and embedded runners
   clean [--yes]         Remove the target/korvid cache
   help, version
@@ -99,6 +101,7 @@ pub fn run(args: &[String]) -> Result<u8, Error> {
         "build" => command_build(rest),
         "run" => command_run(rest),
         "dev" => command_dev(rest),
+        "test" => command_test(rest),
         "doctor" => command_doctor(rest),
         "clean" => command_clean(rest),
         other => Err(Error::Usage(format!("unknown command `{other}`; run `korvid --help`"))),
@@ -156,8 +159,15 @@ fn command_check(args: &[String]) -> Result<u8, Error> {
     }
     let dir = current_dir()?;
     let report = check::check(&dir).map_err(Error::failure)?;
+    let tests = if report.tests == 0 {
+        String::new()
+    } else if report.tests == 1 {
+        ", 1 test file".to_owned()
+    } else {
+        format!(", {} test files", report.tests)
+    };
     println!(
-        "ok: {} ({} files, snapshot payload {} bytes)",
+        "ok: {} ({} files, snapshot payload {} bytes{tests})",
         report.name, report.files, report.payload_len
     );
     Ok(0)
@@ -258,6 +268,30 @@ fn command_dev(args: &[String]) -> Result<u8, Error> {
     commands::dev(&dir, no_watch, quiet).map_err(Error::failure)
 }
 
+fn command_test(args: &[String]) -> Result<u8, Error> {
+    let mut mode = None;
+    let mut quiet = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--mode" => mode = Some(parse_mode(&take_value(args, &mut index, "--mode")?)?),
+            "--quiet" => quiet = true,
+            other => {
+                return Err(Error::Usage(format!("unknown option or argument `{other}` for `test`")));
+            }
+        }
+        index += 1;
+    }
+    let dir = current_dir()?;
+    match test::run_tests(&dir, mode, quiet).map_err(Error::failure)? {
+        test::TestOutcome::NoTests => {
+            println!("no test files found (`*.test.js` or `*.test.mjs`)");
+            Ok(0)
+        }
+        test::TestOutcome::Ran(code) => Ok(code),
+    }
+}
+
 fn command_doctor(args: &[String]) -> Result<u8, Error> {
     if let Some(arg) = args.first() {
         return Err(Error::Usage(format!("unknown argument `{arg}` for `doctor`")));
@@ -312,6 +346,8 @@ mod tests {
             vec!["init", "--yes"],
             vec!["init", "one", "two"],
             vec!["dev", "extra"],
+            vec!["test", "--bogus"],
+            vec!["test", "--mode", "turbo"],
             vec!["doctor", "extra"],
             vec!["clean", "--bogus"],
             vec!["run", "stray"],

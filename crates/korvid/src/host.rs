@@ -26,6 +26,18 @@ use crate::view::JsView;
 
 const PRELUDE_SOURCE: &str = include_str!("prelude.js");
 
+/// The `"korvid/test"` module: the test API installed by the prelude under a
+/// hidden global, exposed as named ES module exports.
+const TEST_MODULE_SOURCE: &str = r#"const api = globalThis.__korvid_test;
+if (!api) {
+  throw new Error("korvid: the test runtime is not installed");
+}
+export const test = api.test;
+export const expect = api.expect;
+export const render = api.render;
+export const dispatch = api.dispatch;
+"#;
+
 /// A headless app whose effects and jobs keep re-queueing without settling is a
 /// runaway loop: fail the call instead of hanging the test process.
 const MAX_HEADLESS_SETTLE_ROUNDS: usize = 100;
@@ -213,6 +225,7 @@ impl Shared {
                 describe_js_error(&mut context, &error)
             )));
         }
+        context.add_module_source("korvid/test", TEST_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
         for hook in launch_hooks {
             hook(&mut context).map_err(|message| RunnerError::Host(format!("launch hook failed: {message}")))?;
         }
@@ -251,6 +264,52 @@ impl Shared {
             )));
         }
         Ok((shared, module))
+    }
+
+    /// Compile, link and evaluate a snapshot module by path. Used by the
+    /// headless test runner for `*.test.js` modules (the app entry's `main` is
+    /// never called in test mode).
+    pub(crate) fn evaluate_module_source(&self, path: &str, source: &str) -> Result<(), String> {
+        let mut engine = self.engine.borrow_mut();
+        let compiled = engine.compile_module(path, Some(path), source);
+        let module = match compiled {
+            Ok(module) => module,
+            Err(error) => {
+                return Err(format!(
+                    "test module `{path}`: {}",
+                    describe_js_error(&mut engine, &error)
+                ));
+            }
+        };
+        if let Err(error) = engine.register_module(path, &module) {
+            return Err(format!(
+                "test module `{path}`: {}",
+                describe_js_error(&mut engine, &error)
+            ));
+        }
+        if let Err(error) = engine.instantiate_module(&module) {
+            return Err(format!(
+                "test module `{path}` failed to link: {}",
+                describe_js_error(&mut engine, &error)
+            ));
+        }
+        if let Err(error) = engine.evaluate_module(&module) {
+            return Err(format!(
+                "test module `{path}` failed to evaluate: {}",
+                describe_js_error(&mut engine, &error)
+            ));
+        }
+        match module.status() {
+            ModuleStatus::Evaluated => Ok(()),
+            ModuleStatus::Errored => {
+                let message = match module.exception() {
+                    Some(value) => engine.describe_thrown(&JsValue::from(value)),
+                    None => "module evaluation failed".to_owned(),
+                };
+                Err(format!("test module `{path}` failed to evaluate: {message}"))
+            }
+            status => Err(format!("test module `{path}` did not finish evaluating ({status:?})")),
+        }
     }
 
     /// Evaluate the entry module, fetch its default export and call
@@ -338,7 +397,7 @@ impl Shared {
 
     /// Call a global prelude entry point on the UI thread. The engine is
     /// borrowed only for the call, never across a callback into GPUI.
-    fn call_global(&self, name: &str, args: &[JsValue]) -> Result<JsValue, String> {
+    pub(crate) fn call_global(&self, name: &str, args: &[JsValue]) -> Result<JsValue, String> {
         let function = {
             let mut engine = self.engine.borrow_mut();
             let global = match engine.global() {
@@ -1048,7 +1107,7 @@ impl Shared {
             .map(|_| ())
     }
 
-    fn run_jobs_headless(&self) -> Result<(), String> {
+    pub(crate) fn run_jobs_headless(&self) -> Result<(), String> {
         let error = {
             let mut engine = self.engine.borrow_mut();
             match engine.run_jobs() {

@@ -337,9 +337,10 @@ fn is_valid_version(version: &str) -> bool {
 }
 
 /// Bare module specifiers the full-mode host can register (ADR 006 built-in
-/// modules): non-empty, not `korvid`, `/`-separated safe segments.
+/// modules): non-empty, outside the reserved `korvid` namespace, `/`-separated
+/// safe segments.
 pub fn is_valid_host_module(specifier: &str) -> bool {
-    if specifier.is_empty() || specifier == "korvid" {
+    if specifier.is_empty() || specifier == "korvid" || specifier.starts_with("korvid/") {
         return false;
     }
     specifier.split('/').all(|segment| {
@@ -511,6 +512,10 @@ fs = "data"
         let cases = [
             (
                 "[package]\nname = \"demo\"\n[full]\nmodules = [\"korvid\"]\n",
+                "full.modules",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[full]\nmodules = [\"korvid/test\"]\n",
                 "full.modules",
             ),
             (

@@ -13,6 +13,7 @@ use crate::host::Shared;
 use crate::host_builder::HostBuilder;
 use crate::paths;
 use crate::snapshot::{Snapshot, SnapshotError};
+use crate::testing::{self, TestReport};
 
 /// How a file's bytes are read when imported as a module (ADR 007).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +183,8 @@ pub enum RunnerError {
     Capability(String),
     #[error("host: {0}")]
     Host(String),
+    #[error("test: {0}")]
+    Test(String),
 }
 
 /// What `run` launches: an in-memory bundle, or a `HostBuilder` that loads the
@@ -253,6 +256,57 @@ pub fn run_bundle(bundle: Bundle, host: HostBuilder) -> Result<(), RunnerError> 
 
 fn run_in_application(bundle: Bundle, host: HostBuilder) -> Result<(), RunnerError> {
     run_with(gpui::Application::with_platform(platform(false)?), bundle, host)
+}
+
+/// True when the process was started by `korvid test` (the runner reads the
+/// app's snapshot and runs its test modules headlessly). Internal marker kept
+/// in the environment so it never collides with app arguments.
+pub fn test_mode_requested() -> bool {
+    std::env::var_os("KORVID_TEST").is_some_and(|value| !value.is_empty())
+}
+
+/// Load the snapshot appended to the running executable (or
+/// `KORVID_PAYLOAD_FILE`) and run its `*.test.js`/`*.test.mjs` modules with the
+/// default host.
+pub fn run_tests_default() -> Result<TestReport, RunnerError> {
+    run_tests_default_with(HostBuilder::new())
+}
+
+/// Like [`run_tests_default`], applying a host crate's [`HostBuilder`] to the
+/// tests (globals, built-in modules and launch hooks).
+pub fn run_tests_default_with(host: HostBuilder) -> Result<TestReport, RunnerError> {
+    let (snapshot, base_dir) = load_default_snapshot()?;
+    let argv: Vec<String> = std::env::args_os()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    testing::run_tests(&snapshot.into_bundle(&base_dir, argv), host)
+}
+
+/// The entry point for a host binary (the prebuilt runner and full-mode hosts):
+/// in test mode (see [`test_mode_requested`]) run the snapshot's test modules
+/// and print the report; otherwise run the app. Prints failures to stderr and
+/// returns the process exit code.
+pub fn run_host(host: HostBuilder) -> u8 {
+    if test_mode_requested() {
+        return match run_tests_default_with(host) {
+            Ok(report) => {
+                print!("{}", testing::format_report(&report));
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                u8::from(report.failed() > 0)
+            }
+            Err(error) => {
+                eprintln!("korvid test runner: {error}");
+                1
+            }
+        };
+    }
+    match run(host) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("korvid host: {error}");
+            1
+        }
+    }
 }
 
 /// The GPUI backend for the host target (ADR 010).

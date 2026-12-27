@@ -1128,6 +1128,15 @@ function requireRenderFrame(hook) {
   return renderState.frame;
 }
 
+// Windows whose JS state changed since the last render. The test renderer uses
+// it to know when to render again; GPUI reacts to native.notify instead.
+const dirtyWindows = new Set();
+
+function notifyWindow(windowId) {
+  dirtyWindows.add(windowId);
+  native.notify(windowId);
+}
+
 function nextHook(frame, kind, name) {
   const index = frame.index++;
   let slot = frame.hooks[index];
@@ -1173,7 +1182,7 @@ export function useState(initial) {
         return;
       }
       slot.value = value;
-      native.notify(frame.windowId);
+      notifyWindow(frame.windowId);
     };
   }
   return [slot.value, slot.setter];
@@ -1197,7 +1206,7 @@ export function useReducer(reducer, initialState) {
         return;
       }
       slot.value = next;
-      native.notify(frame.windowId);
+      notifyWindow(frame.windowId);
     };
   }
   return [slot.value, slot.dispatch];
@@ -1338,7 +1347,7 @@ export function createEntity(initial) {
   const dependents = new Set();
   function notifyDependents() {
     for (const frame of Array.from(dependents)) {
-      native.notify(frame.windowId);
+      notifyWindow(frame.windowId);
     }
   }
   function notifyListeners() {
@@ -1663,6 +1672,7 @@ let nextWindowId = 1;
 function forgetWindow(windowId) {
   windows.delete(windowId);
   pendingEffectsByWindow.delete(windowId);
+  dirtyWindows.delete(windowId);
   for (const [frameKey, frame] of Array.from(frames)) {
     if (frame.windowId === windowId) {
       frames.delete(frameKey);
@@ -1926,4 +1936,406 @@ globalThis.__korvid_reject_open = function (windowId, message) {
   record.pending = null;
   forgetWindow(windowId);
   pending.reject(new Error(message));
+};
+
+// ---------------------------------------------------------------------------
+// Test runtime (the built-in "korvid/test" module)
+// ---------------------------------------------------------------------------
+//
+// Component tests render into isolated headless windows without GPUI: a test
+// calls render(Component), inspects the element tree, and dispatches events
+// with dispatch(element, "click"). The Rust test runner evaluates each
+// *.test.js module, then calls __korvid_test_run for every test `test()`
+// registered and pumps microtasks between runs.
+
+const testRegistry = [];
+let testWindows = [];
+let currentTestRun = null;
+const TEST_RENDER_SETTLE_ROUNDS = 50;
+
+function testModifiers() {
+  return { alt: false, control: false, shift: false, platform: false, function: false };
+}
+
+function defaultTestPayload(eventName) {
+  switch (eventName) {
+    case "click":
+    case "auxClick":
+      return { button: "left", position: { x: 0, y: 0 }, modifiers: testModifiers(), clickCount: 1 };
+    case "mouseDown":
+    case "mouseUp":
+      return { button: "left", position: { x: 0, y: 0 }, modifiers: testModifiers() };
+    case "mouseMove":
+      return { position: { x: 0, y: 0 }, pressedButton: null, modifiers: testModifiers() };
+    case "scroll":
+      return { position: { x: 0, y: 0 }, deltaX: 0, deltaY: 0, modifiers: testModifiers() };
+    case "keyDown":
+      return { key: "", modifiers: testModifiers(), isHeld: false, character: null };
+    case "keyUp":
+      return { key: "", modifiers: testModifiers() };
+    case "hover":
+      return true;
+    case "mouseExit":
+    case "focus":
+    case "blur":
+      return {};
+    default:
+      return {};
+  }
+}
+
+function formatTestValue(value) {
+  if (typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (value === undefined) {
+    return "undefined";
+  }
+  if (typeof value === "function") {
+    return "[function]";
+  }
+  try {
+    const text = JSON.stringify(value);
+    return text === undefined ? String(value) : text;
+  } catch (error) {
+    return String(value);
+  }
+}
+
+function testDeepEqual(left, right) {
+  if (Object.is(left, right)) {
+    return true;
+  }
+  if (left === null || right === null || typeof left !== "object" || typeof right !== "object") {
+    return false;
+  }
+  if (Array.isArray(left) !== Array.isArray(right)) {
+    return false;
+  }
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) {
+    return false;
+  }
+  for (const key of leftKeys) {
+    if (!Object.prototype.hasOwnProperty.call(right, key)) {
+      return false;
+    }
+    if (!testDeepEqual(left[key], right[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function makeExpectation(actual, negated) {
+  function assertThat(pass, description) {
+    if (negated ? pass : !pass) {
+      throw new Error(
+        "korvid: expected " + formatTestValue(actual) + (negated ? " not " : " ") + description,
+      );
+    }
+  }
+  const matchers = {
+    toBe(expected) {
+      assertThat(Object.is(actual, expected), "to be " + formatTestValue(expected));
+    },
+    toEqual(expected) {
+      assertThat(testDeepEqual(actual, expected), "to equal " + formatTestValue(expected));
+    },
+    toContain(expected) {
+      let contains = false;
+      if (typeof actual === "string") {
+        contains = typeof expected === "string" && actual.indexOf(expected) !== -1;
+      } else if (Array.isArray(actual)) {
+        contains = actual.some((item) => testDeepEqual(item, expected));
+      }
+      assertThat(contains, "to contain " + formatTestValue(expected));
+    },
+    toMatch(pattern) {
+      const matcher =
+        pattern !== null && typeof pattern === "object" && typeof pattern.test === "function"
+          ? pattern
+          : new RegExp(String(pattern));
+      assertThat(matcher.test(String(actual)), "to match " + String(pattern));
+    },
+    toBeTruthy() {
+      assertThat(Boolean(actual), "to be truthy");
+    },
+    toBeFalsy() {
+      assertThat(!actual, "to be falsy");
+    },
+    toBeNull() {
+      assertThat(actual === null, "to be null");
+    },
+    toBeUndefined() {
+      assertThat(actual === undefined, "to be undefined");
+    },
+    toBeDefined() {
+      assertThat(actual !== undefined, "to be defined");
+    },
+  };
+  if (!negated) {
+    matchers.not = makeExpectation(actual, true);
+  }
+  return matchers;
+}
+
+function expectTestValue(actual) {
+  return makeExpectation(actual, false);
+}
+
+function test(name, fn) {
+  if (typeof name !== "string" || name.length === 0) {
+    throw new TypeError("korvid: test expects a non-empty name");
+  }
+  if (typeof fn !== "function") {
+    throw new TypeError("korvid: test expects a function");
+  }
+  testRegistry.push({ name: name, fn: fn });
+}
+
+function cleanupTestWindows(list) {
+  for (const windowId of list.splice(0)) {
+    forgetWindow(windowId);
+  }
+}
+
+function testNodeText(node) {
+  let out = "";
+  for (const child of node.children) {
+    out += typeof child === "string" ? child : testNodeText(child);
+  }
+  return out;
+}
+
+function buildTestNode(view, raw) {
+  const node = {
+    type: raw.type,
+    path: raw.path,
+    id: raw.id,
+    style: raw.style,
+    events: raw.events,
+    children: raw.children.map((child) => (typeof child === "string" ? child : buildTestNode(view, child))),
+  };
+  if (raw.props !== undefined) {
+    node.props = raw.props;
+  }
+  if (raw.focusable !== undefined) {
+    node.focusable = raw.focusable;
+  }
+  if (raw.group !== undefined) {
+    node.group = raw.group;
+  }
+  if (raw.states !== undefined) {
+    node.states = raw.states;
+  }
+  Object.defineProperty(node, "text", {
+    enumerable: true,
+    get() {
+      return testNodeText(node);
+    },
+  });
+  Object.defineProperty(node, "find", {
+    value(id) {
+      return findTestNode(node, id);
+    },
+  });
+  Object.defineProperty(node, "__korvidTestView", { value: view });
+  return node;
+}
+
+function findTestNode(node, id) {
+  if (node.id === id || node.path === id) {
+    return node;
+  }
+  for (const child of node.children) {
+    if (typeof child === "string") {
+      continue;
+    }
+    const found = findTestNode(child, id);
+    if (found !== null) {
+      return found;
+    }
+  }
+  return null;
+}
+
+function findByPath(node, path) {
+  if (node.path === path) {
+    return node;
+  }
+  for (const child of node.children) {
+    if (typeof child === "string") {
+      continue;
+    }
+    const found = findByPath(child, path);
+    if (found !== null) {
+      return found;
+    }
+  }
+  return null;
+}
+
+// Render the window and run its effects until no effect or state change
+// requests another render, so a test sees the state effects settled.
+function settleTestWindow(windowId) {
+  dirtyWindows.delete(windowId);
+  let tree = renderWindow(windowId);
+  for (let round = 0; round < TEST_RENDER_SETTLE_ROUNDS; round++) {
+    flushWindowEffects(windowId);
+    if (!dirtyWindows.has(windowId)) {
+      return tree;
+    }
+    dirtyWindows.delete(windowId);
+    tree = renderWindow(windowId);
+  }
+  throw new Error(
+    "korvid: test render did not settle after " + TEST_RENDER_SETTLE_ROUNDS + " rounds of effects",
+  );
+}
+
+function renderTestComponent(component, props) {
+  if (typeof component !== "function") {
+    throw new TypeError("korvid: render expects a component function");
+  }
+  if (props !== undefined && props !== null && (typeof props !== "object" || Array.isArray(props))) {
+    throw new TypeError("korvid: render expects a props object");
+  }
+  const initialProps = props === undefined || props === null ? {} : Object.assign({}, props);
+  const windowId = nextWindowId++;
+  const window = createWindowHandle(windowId);
+  windows.set(windowId, {
+    component: () => component(Object.assign({}, initialProps)),
+    window: window,
+    pending: null,
+  });
+  testWindows.push(windowId);
+  let cachedJson = null;
+  let cachedRoot = null;
+  const view = {
+    refresh() {
+      cachedJson = settleTestWindow(windowId);
+      cachedRoot = buildTestNode(view, JSON.parse(cachedJson));
+      return cachedRoot;
+    },
+    root() {
+      return view.refresh();
+    },
+    find(id) {
+      if (typeof id !== "string") {
+        throw new TypeError("korvid: view.find expects an element id string");
+      }
+      return findTestNode(view.refresh(), id);
+    },
+    text() {
+      return view.refresh().text;
+    },
+    json() {
+      view.refresh();
+      return JSON.parse(cachedJson);
+    },
+  };
+  Object.defineProperty(view, "__korvidTestWindow", { value: windowId });
+  view.refresh();
+  return view;
+}
+
+function dispatchTestEvent(node, eventName, payload) {
+  if (node === null || typeof node !== "object" || node.__korvidTestView === undefined) {
+    throw new TypeError("korvid: dispatch expects an element from render() or find()");
+  }
+  if (typeof eventName !== "string" || eventName.length === 0) {
+    throw new TypeError("korvid: dispatch expects an event name");
+  }
+  const view = node.__korvidTestView;
+  const root = view.refresh();
+  const target = findByPath(root, node.path) || findTestNode(root, node.id);
+  if (target === null) {
+    throw new Error('korvid: element "' + node.id + '" is no longer in the rendered tree');
+  }
+  const handlerId = target.events[eventName];
+  if (typeof handlerId !== "number") {
+    throw new Error('korvid: element "' + target.id + '" has no "' + eventName + '" handler');
+  }
+  const eventJson = JSON.stringify(payload === undefined ? defaultTestPayload(eventName) : payload);
+  globalThis.__korvid_dispatch(view.__korvidTestWindow, handlerId, eventJson);
+  view.refresh();
+  return view;
+}
+
+function testResultJson(name, passed, message, pending) {
+  return JSON.stringify({ name: name, passed: passed, message: message, pending: pending === true });
+}
+
+globalThis.__korvid_test_reset = function () {
+  testRegistry.length = 0;
+  currentTestRun = null;
+  cleanupTestWindows(testWindows);
+  testWindows = [];
+  return testRegistry.length;
+};
+
+globalThis.__korvid_test_count = function () {
+  return testRegistry.length;
+};
+
+globalThis.__korvid_test_run = function (index) {
+  const entry = testRegistry[index];
+  if (entry === undefined) {
+    return testResultJson("<missing>", false, "no test registered at index " + index, false);
+  }
+  cleanupTestWindows(testWindows);
+  testWindows = [];
+  const windowsForTest = testWindows;
+  currentTestRun = null;
+  let returned;
+  try {
+    returned = entry.fn();
+  } catch (error) {
+    cleanupTestWindows(windowsForTest);
+    return testResultJson(entry.name, false, errorText(error), false);
+  }
+  if (returned !== null && typeof returned === "object" && typeof returned.then === "function") {
+    const state = { name: entry.name, passed: false, message: "", pending: true };
+    currentTestRun = state;
+    try {
+      returned.then(
+        () => {
+          cleanupTestWindows(windowsForTest);
+          state.pending = false;
+          state.passed = true;
+        },
+        (error) => {
+          cleanupTestWindows(windowsForTest);
+          state.pending = false;
+          state.passed = false;
+          state.message = errorText(error);
+        },
+      );
+    } catch (error) {
+      cleanupTestWindows(windowsForTest);
+      state.pending = false;
+      state.message = errorText(error);
+      return testResultJson(state.name, false, state.message, false);
+    }
+    return testResultJson(state.name, false, "", true);
+  }
+  cleanupTestWindows(windowsForTest);
+  return testResultJson(entry.name, true, "", false);
+};
+
+globalThis.__korvid_test_poll = function () {
+  if (currentTestRun === null) {
+    return null;
+  }
+  const state = currentTestRun;
+  return testResultJson(state.name, state.passed, state.message, state.pending);
+};
+
+globalThis.__korvid_test = {
+  test: test,
+  expect: expectTestValue,
+  render: renderTestComponent,
+  dispatch: dispatchTestEvent,
 };

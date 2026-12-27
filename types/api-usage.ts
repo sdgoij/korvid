@@ -35,6 +35,7 @@ import {
   vFlex,
   white,
 } from "korvid";
+import { dispatch, expect, render, test } from "korvid/test";
 
 interface LabelProps {
   textContent: string;
@@ -127,3 +128,37 @@ export default async function main(app: App): Promise<void> {
   app.clipboard.writeText("hi");
   void app.clipboard.readText();
 }
+
+interface ProbeProps {
+  start?: number;
+}
+
+function Probe({ start }: ProbeProps): Child {
+  return div().id("probe").child(`start=${start ?? 0}`);
+}
+
+test("the probe renders its props", () => {
+  const view = render(Probe, { start: 3 });
+  expect(view.text()).toContain("start=3");
+  const node = view.find("probe");
+  if (node !== null) {
+    expect(node.text).toBe("start=3");
+    expect(node.id).toMatch(/probe/);
+    expect(node.children).toEqual(["start=3"]);
+    expect(view.json().type).toBe("div");
+    dispatch(node, "click");
+  }
+  expect(view.root().find("probe")).not.toBeNull();
+  expect(1).not.toBe(2);
+});
+
+test("async tests type-check", async () => {
+  await Promise.resolve();
+  expect([1, 2]).toContain(2);
+  expect(true).toBeTruthy();
+  expect(false).toBeFalsy();
+  expect(null).toBeNull();
+  expect(undefined).toBeUndefined();
+  expect("x").toBeDefined();
+  expect({ a: 1 }).not.toEqual({ a: 2 });
+});

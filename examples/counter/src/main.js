@@ -1,6 +1,6 @@
 import { div, rgb, useState } from "korvid";
 
-function Counter() {
+export function Counter() {
   const [count, setCount] = useState(0);
   return div()
     .flex()

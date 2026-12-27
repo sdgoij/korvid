@@ -9,7 +9,7 @@ use thiserror::Error;
 
 use crate::build::{self, BuildError, BuiltApp};
 use crate::check::{self, CheckError};
-use crate::full::{self, Profile};
+
 use crate::manifest::{self, ManifestError, Mode};
 use crate::project::{Project, ProjectError};
 use crate::runners;
@@ -247,7 +247,7 @@ pub fn dev(root: &Path, no_watch: bool, quiet: bool) -> Result<u8, CommandError>
     let cache = std::fs::canonicalize(&cache).unwrap_or(cache);
     let snapshot_path = cache.join(format!("{}.snapshot", project.manifest.package.name));
     let snapshot_len = build::write_snapshot(&project, target, &snapshot_path)?;
-    let mut runner_path = dev_runner(&project, resolved, &cache, quiet)?;
+    let mut runner_path = build::host_runner(&project, resolved, &cache, quiet)?;
     if !quiet {
         eprintln!(
             "dev: wrote {} ({} bytes), host {}",
@@ -293,7 +293,7 @@ pub fn dev(root: &Path, no_watch: bool, quiet: bool) -> Result<u8, CommandError>
             report_once(&mut last_failure, &error.to_string());
             continue;
         }
-        match dev_runner(&next, next_resolved, &cache, quiet) {
+        match build::host_runner(&next, next_resolved, &cache, quiet) {
             Ok(path) => runner_path = path,
             Err(error) => {
                 report_once(&mut last_failure, &error.to_string());
@@ -314,23 +314,6 @@ pub fn dev(root: &Path, no_watch: bool, quiet: bool) -> Result<u8, CommandError>
         }
         child = spawn_runner(&runner_path, &snapshot_path)?;
     }
-}
-
-/// The runner binary for `dev`: an embedded runner extracted to the cache in
-/// basic mode, or a Cargo dev build of the host crate in full mode.
-fn dev_runner(project: &Project, resolved: Mode, cache: &Path, quiet: bool) -> Result<PathBuf, CommandError> {
-    if resolved == Mode::Full {
-        return Ok(full::build_host(project, Profile::Dev, quiet)?);
-    }
-    let target = runners::host_target();
-    let runner = runners::runner_for(target).ok_or_else(|| BuildError::missing_runner(target))?;
-    let runner_path = cache
-        .join("runner")
-        .join(snapshot::CLI_VERSION)
-        .join(target)
-        .join(runners::artifact_file_name("runner", target));
-    build::ensure_runner(&runner_path, runner)?;
-    Ok(runner_path)
 }
 
 /// The watched inputs: the manifest, the included files and (in full mode) the
@@ -417,7 +400,7 @@ fn try_wait_child(path: &Path, child: &mut Child) -> Result<Option<u8>, CommandE
     }
 }
 
-fn exit_status_code(status: &std::process::ExitStatus) -> u8 {
+pub(crate) fn exit_status_code(status: &std::process::ExitStatus) -> u8 {
     status.code().and_then(|code| u8::try_from(code).ok()).unwrap_or(1)
 }
 

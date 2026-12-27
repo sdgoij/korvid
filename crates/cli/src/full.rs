@@ -54,19 +54,13 @@ const HOST_MAIN_WITH_HOST: &str = r#"fn main() {
         eprintln!("host registration failed: {error}");
         std::process::exit(1);
     }
-    if let Err(error) = korvid::runner::run(host) {
-        eprintln!("korvid host: {error}");
-        std::process::exit(1);
-    }
+    std::process::exit(korvid::runner::run_host(host).into());
 }
 "#;
 
 const HOST_MAIN_DEFAULT: &str = r#"fn main() {
     let host = korvid::HostBuilder::new();
-    if let Err(error) = korvid::runner::run(host) {
-        eprintln!("korvid host: {error}");
-        std::process::exit(1);
-    }
+    std::process::exit(korvid::runner::run_host(host).into());
 }
 "#;
 
@@ -467,7 +461,7 @@ mod tests {
         assert!(!cargo.contains("app_host"), "{cargo}");
         let main = read(&host.main_path);
         assert!(main.contains("korvid::HostBuilder::new()"), "{main}");
-        assert!(main.contains("korvid::runner::run(host)"), "{main}");
+        assert!(main.contains("korvid::runner::run_host(host)"), "{main}");
         assert!(!main.contains("app_host"), "{main}");
         assert!(host.changed);
 
@@ -509,7 +503,7 @@ mod tests {
         );
         let main = read(&host.main_path);
         assert!(main.contains("app_host::register(&mut host)"), "{main}");
-        assert!(main.contains("korvid::runner::run(host)"), "{main}");
+        assert!(main.contains("korvid::runner::run_host(host)"), "{main}");
         Ok(())
     }
 

@@ -137,7 +137,7 @@ pub(crate) fn is_valid_identifier(name: &str) -> bool {
 }
 
 fn is_valid_module_specifier(specifier: &str) -> bool {
-    if specifier.is_empty() || specifier == "korvid" {
+    if specifier.is_empty() || specifier == "korvid" || specifier.starts_with("korvid/") {
         return false;
     }
     specifier.split('/').all(|segment| {
@@ -190,7 +190,16 @@ mod tests {
         };
         assert!(duplicate.contains("already registered"), "{duplicate}");
 
-        for specifier in ["", "korvid", "./native", "../native", "a//b", "a/../b", "a b"] {
+        for specifier in [
+            "",
+            "korvid",
+            "korvid/test",
+            "./native",
+            "../native",
+            "a//b",
+            "a/../b",
+            "a b",
+        ] {
             let result = host.register_module(specifier, |_module| Ok(()));
             assert!(result.is_err(), "`{specifier}` should be rejected");
         }

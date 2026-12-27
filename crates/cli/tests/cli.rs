@@ -208,13 +208,23 @@ fn full_mode_errors_before_cargo_for_bad_host_configuration() {
     ) {
         panic!("write main.js: {error}");
     }
+    let tests = project.join("tests");
+    if let Err(error) = std::fs::create_dir_all(&tests) {
+        panic!("create tests dir: {error}");
+    }
+    if let Err(error) = std::fs::write(
+        tests.join("host.test.js"),
+        "import { test } from \"korvid/test\";\ntest(\"ok\", () => {});\n",
+    ) {
+        panic!("write host.test.js: {error}");
+    }
 
     // The manifest's resolved mode is full, so `check` accepts the declared
     // host module.
     let check = korvid(&project, &["check"]);
     assert_eq!(code(&check), 0, "check failed: {}", stderr(&check));
 
-    for invocation in [vec!["build"], vec!["run"], vec!["dev", "--no-watch"]] {
+    for invocation in [vec!["build"], vec!["run"], vec!["dev", "--no-watch"], vec!["test"]] {
         let output = korvid(&project, &invocation);
         assert_eq!(code(&output), 1, "{invocation:?}: {}", stdout(&output));
         let text = stderr(&output);
@@ -232,6 +242,55 @@ fn full_mode_errors_before_cargo_for_bad_host_configuration() {
 }
 
 #[test]
+fn test_command_finds_validates_and_requires_a_runner() {
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => panic!("temp dir: {error}"),
+    };
+    let project = init_project(dir.path(), "tested");
+
+    let none = korvid(&project, &["test"]);
+    assert_eq!(code(&none), 0, "{}", stderr(&none));
+    assert!(stdout(&none).contains("no test files found"), "{}", stdout(&none));
+
+    let tests = project.join("tests");
+    if let Err(error) = std::fs::create_dir_all(&tests) {
+        panic!("create tests dir: {error}");
+    }
+    if let Err(error) = std::fs::write(
+        tests.join("counter.test.js"),
+        "import { expect, test } from \"korvid/test\";\ntest(\"ok\", () => { expect(1).toBe(1); });\n",
+    ) {
+        panic!("write counter.test.js: {error}");
+    }
+
+    let check = korvid(&project, &["check"]);
+    assert_eq!(code(&check), 0, "{}", stderr(&check));
+    assert!(stdout(&check).contains("1 test file"), "{}", stdout(&check));
+
+    // No runner is embedded in the acceptance-test build: basic mode names the
+    // target and suggests full mode.
+    let run = korvid(&project, &["test"]);
+    assert_eq!(code(&run), 1, "{}", stdout(&run));
+    let text = stderr(&run);
+    assert!(text.contains("no embedded runner"), "{text}");
+    assert!(text.contains("--mode full"), "{text}");
+
+    if let Err(error) = std::fs::write(tests.join("broken.test.js"), "import x from \"./missing.js\";\n") {
+        panic!("write broken.test.js: {error}");
+    }
+    let broken = korvid(&project, &["test"]);
+    assert_eq!(code(&broken), 1);
+    let text = stderr(&broken);
+    assert!(text.contains("tests/broken.test.js"), "{text}");
+    assert!(text.contains("./missing.js"), "{text}");
+
+    let check = korvid(&project, &["check"]);
+    assert_eq!(code(&check), 1);
+    assert!(stderr(&check).contains("tests/broken.test.js"), "{}", stderr(&check));
+}
+
+#[test]
 fn usage_errors_exit_two() {
     let dir = match tempfile::tempdir() {
         Ok(dir) => dir,
@@ -245,6 +304,7 @@ fn usage_errors_exit_two() {
         vec!["init", "one", "two"],
         vec!["clean", "--nope"],
         vec!["dev", "--nope"],
+        vec!["test", "--nope"],
         vec!["run", "stray"],
     ] {
         let output = korvid(dir.path(), &invocation);

@@ -4,10 +4,11 @@
  * API version: 0.1 (major.minor, carried in the snapshot footer; ADR 007).
  *
  * This file is the contract for the built-in `"korvid"` ES module that the
- * host installs into every Slag realm in a Korvid app. It is hand-written and
- * kept in lockstep with the JS prelude and the native host surface: the
- * bindings' test suite compiles a fixture against this file and asserts the
- * runtime module exports the same names.
+ * host installs into every Slag realm in a Korvid app, plus the `"korvid/test"`
+ * module used by `korvid test` (declared at the end of this file). It is
+ * hand-written and kept in lockstep with the JS prelude and the native host
+ * surface: the bindings' test suite compiles a fixture against this file and
+ * asserts the runtime module exports the same names.
  *
  * Entry contract
  * --------------
@@ -862,4 +863,90 @@ declare module "korvid" {
    * events; GPUI's canvas is a paint-only primitive.
    */
   export function canvas(options: CanvasOptions): Canvas;
+}
+
+declare module "korvid/test" {
+  import { Component } from "korvid";
+
+  /**
+   * The headless test renderer used by `*.test.js` / `*.test.mjs` modules run
+   * with `korvid test`. It runs the real Slag host and the `"korvid"` prelude
+   * without a GPUI window: `render(Component)` mounts a component in an
+   * isolated test window and returns its element tree; `dispatch(node, "click")`
+   * invokes a handler and re-renders.
+   */
+
+  /** Plain JSON description of a rendered element (the converter's input). */
+  export interface RenderNode {
+    type: string;
+    path: string;
+    /** Explicit element id, or the tree path when no id was set. */
+    id: string;
+    style: Record<string, unknown>;
+    /** Event name to handler id. */
+    events: Record<string, number>;
+    children: (RenderNode | string)[];
+    props?: Record<string, unknown>;
+    focusable?: number;
+    group?: string;
+    states?: Record<string, unknown>;
+  }
+
+  /** A rendered element node with tree queries and text access. */
+  export interface TestNode extends RenderNode {
+    children: (TestNode | string)[];
+    /** Concatenated text of this element's subtree. */
+    readonly text: string;
+    /** Find the first element with this id (or path) in this subtree. */
+    find(id: string): TestNode | null;
+  }
+
+  /**
+   * A component mounted in a headless test window. Queries re-render first so
+   * state changes made outside event handlers are visible too.
+   */
+  export interface TestView {
+    /** Re-render and return the root node. */
+    root(): TestNode;
+    /** Re-render and find the first element with this id (or path). */
+    find(id: string): TestNode | null;
+    /** Re-render and return the root's concatenated text. */
+    text(): string;
+    /** Re-render and return a fresh JSON descriptor of the tree. */
+    json(): RenderNode;
+  }
+
+  /** Comparators returned by `expect`; every matcher throws on failure. */
+  export interface Matchers<T> {
+    toBe(expected: T): void;
+    toEqual(expected: T): void;
+    toContain(expected: unknown): void;
+    toMatch(pattern: string | RegExp): void;
+    toBeTruthy(): void;
+    toBeFalsy(): void;
+    toBeNull(): void;
+    toBeUndefined(): void;
+    toBeDefined(): void;
+  }
+
+  export interface Expectation<T> extends Matchers<T> {
+    readonly not: Matchers<T>;
+  }
+
+  /** Assert on a value; failure messages include both values. */
+  export function expect<T>(actual: T): Expectation<T>;
+
+  /** Register a test in the current `*.test.js` / `*.test.mjs` module. */
+  export function test(name: string, fn: () => void | Promise<void>): void;
+
+  /** Mount `component` in an isolated test window and settle its effects. */
+  export function render<P extends object = {}>(component: Component<P>, props?: P): TestView;
+
+  /**
+   * Invoke the `event` handler recorded on `node` (an element from `render()`
+   * or `find()`), run the effects it queues and re-render. Without `payload`,
+   * the contract-shaped default payload for the event is used (a primary click
+   * for `"click"`). Throws when the element has no handler for the event.
+   */
+  export function dispatch(node: TestNode, event: string, payload?: unknown): TestView;
 }

@@ -67,3 +67,5 @@ Both modes produce the **same artifact** — `[runner executable][payload][foote
 - 2026-12-27: full mode supports `--profile dev|release` (`build` defaults to
   release, `dev` uses dev); the `HostBuilder` surface is settled and recorded
   in `docs/cli.md`.
+- 2026-12-27: host binaries enter through `korvid::runner::run_host`, which
+  also serves headless test runs when `KORVID_TEST` is set (ADR 011).

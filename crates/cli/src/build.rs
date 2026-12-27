@@ -219,6 +219,24 @@ pub fn write_snapshot(project: &Project, target: &str, path: &Path) -> Result<us
     Ok(snapshot.len())
 }
 
+/// The host runner binary for `dev` and `test`: an embedded runner extracted to
+/// the cache in basic mode, or a Cargo dev build of the host crate in full
+/// mode.
+pub(crate) fn host_runner(project: &Project, resolved: Mode, cache: &Path, quiet: bool) -> Result<PathBuf, BuildError> {
+    if resolved == Mode::Full {
+        return full::build_host(project, Profile::Dev, quiet);
+    }
+    let target = runners::host_target();
+    let runner = runners::runner_for(target).ok_or_else(|| BuildError::missing_runner(target))?;
+    let runner_path = cache
+        .join("runner")
+        .join(snapshot::CLI_VERSION)
+        .join(target)
+        .join(runners::artifact_file_name("runner", target));
+    ensure_runner(&runner_path, runner)?;
+    Ok(runner_path)
+}
+
 /// Extract an embedded runner for `dev`, rewriting it only when the bytes
 /// differ from the cached copy.
 pub fn ensure_runner(path: &Path, runner: &[u8]) -> Result<(), BuildError> {

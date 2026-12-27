@@ -62,6 +62,7 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
 | [008](adr/0008-shared-runner-layout.md) | Basic and full modes share one runner/snapshot layout |
 | [009](adr/0009-runtime-stack.md) | Runtime stack: Slag pin, GPUI 0.3 and workspace boundaries |
 | [010](adr/0010-direct-gpui-platform-backends.md) | GPUI backends are selected per target, not through `gpui_platform` |
+| [011](adr/0011-headless-js-tests.md) | Headless JS tests run on the host runner via the `"korvid/test"` module |
 
 ## Remaining open questions
 
@@ -84,6 +85,8 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
 - **Text input** (IME, selection, clipboard) priority for M3.
 - **Signing/notarization**: deferred (ADR 005); define before a release needs
   it.
+- **Test runner conveniences**: filters, watch mode, async test timeouts and
+  snapshot testing for `korvid test`.
 
 ## Milestones
 
@@ -95,7 +98,7 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
 | 3 | CLI basic mode: manifest, snapshot/footer format, runner embedding pipeline, `init`/`check`/`build`/`run`/`dev`, counter fixture. |
 | 4 | Bindings M2: assets, `img`/`svg`, canvas, error reporting, headless test renderer, API surface + `tsc` checks. |
 | 5 | CLI full mode: generated host crate, `HostBuilder`, Cargo build caching, user host crate example. |
-| 6 | Rich apps (M3): text input/IME, accessibility, virtualization, animations, actions/keymaps, DevTools; CLI `test` and cross-target matrix. |
+| 6 | Rich apps (M3): text input/IME, accessibility, virtualization, animations, actions/keymaps, DevTools; test runner watch/filters and cross-target matrix. |
 
 **Status (2026-12-27):** M0, M1, the bindings half of M2, CLI basic mode and
 CLI full mode are done. Bindings live in
@@ -124,5 +127,11 @@ modules, launch hooks), the generated standalone host crate under
 Cargo build caching with `dev`/`release` profiles, host-source watching in
 `dev`, and `examples/host` (a project with its own Rust crate) as the
 end-to-end fixture. `build --mode full` compiles the host crate once and only
-re-runs Cargo when the host crate or `[full]` inputs change; `korvid test`
-is the next CLI item.
+re-runs Cargo when the host crate or `[full]` inputs change. `korvid test` and
+the built-in `"korvid/test"` module are in place: `test`, `expect`, `render`
+and `dispatch` on isolated headless test windows, discovery of
+`*.test.js`/`*.test.mjs` plus `tests/**` helpers in a test snapshot, test-mode
+runs through the embedded runner (basic) or dev host (full, with host
+extensions), `check` validation of test modules, and fixtures in
+`examples/counter/tests` and `examples/host/tests`. The remaining work is the
+M3 bindings surface and optional test-runner conveniences.

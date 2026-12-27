@@ -578,6 +578,31 @@ globalThis.__korvid_probe = Object.keys(ns).sort();
     Ok(())
 }
 
+#[test]
+fn test_module_exports_are_declared_in_the_contract() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let probe = r#"
+import "korvid";
+globalThis.__korvid_test_probe = Object.keys(globalThis.__korvid_test).sort();
+"#;
+    evaluate(&mut context, "probe.js", probe)?;
+    let runtime_names: Vec<String> = serde_json::from_str(
+        &context
+            .eval("JSON.stringify(globalThis.__korvid_test_probe)")?
+            .as_string()
+            .ok_or("probe text")?,
+    )?;
+    assert_eq!(runtime_names, ["dispatch", "expect", "render", "test"]);
+    let declared = declared_value_names(DTS);
+    for name in &runtime_names {
+        assert!(
+            declared.contains(name),
+            "the test runtime exports `{name}` but types/korvid.d.ts does not declare it"
+        );
+    }
+    Ok(())
+}
+
 const STYLED_EVENTS_APP: &str = r#"
 import { div, red, blue, green, hsla } from "korvid";
 

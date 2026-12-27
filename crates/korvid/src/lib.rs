@@ -16,6 +16,7 @@ pub mod headless;
 pub mod host_builder;
 pub mod runner;
 pub mod snapshot;
+pub mod testing;
 
 /// Re-exported so host crates can name `JsValue`/`FunctionCall`/`JsError`
 /// without a second copy of the engine pin.
@@ -25,4 +26,6 @@ pub use headless::Headless;
 pub use host_builder::{HostBuilder, HostModule, HostResult};
 pub use runner::{
     Bundle, FileKind, FsCapability, Launch, RunnerError, SourceFile, run, run_bundle, run_default, run_default_with,
+    run_host, run_tests_default, run_tests_default_with, test_mode_requested,
 };
+pub use testing::{TestReport, TestResult};

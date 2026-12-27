@@ -414,12 +414,17 @@ handles as its third argument.
    synthesized window whose title and geometry come from the options. Window
    actions update the cached window state (`setTitle`, `close`, activation),
    while focus/blur and live GPUI routing stay in the GPUI integration tests.
+   The JS-facing half of the same renderer is the built-in `"korvid/test"`
+   module (`test`, `expect`, `render`, `dispatch`), run by `korvid test` through
+   the host runner (ADR 011); its contract lives in `types/korvid.d.ts` beside
+   `"korvid"`.
 4. **GPUI integration tests**: a small fixture app uses GPUI's `test-support`
    headless platform to open a window, render, click and verify state; this
    exercises the converter, ids, event dispatch and job pump.
 5. **Example apps**: `examples/counter` and `examples/assets` (images, SVG,
    `assets.readText` and canvas painting) are built by CI in both CLI modes;
-   the assets fixture is also rendered and clicked through `Headless`.
+   the assets fixture is also rendered and clicked through `Headless`, and the
+   counter and host fixtures carry `korvid test` suites (`tests/*.test.js`).
 
 ## Milestones
 
