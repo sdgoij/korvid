@@ -1,6 +1,8 @@
 /**
  * Korvid — GPUI bindings for the Slag JavaScript engine.
  *
+ * API version: 0.1 (major.minor, carried in the snapshot footer; ADR 007).
+ *
  * This file is the contract for the built-in `"korvid"` ES module that the
  * host installs into every Slag realm in a Korvid app. It is hand-written and
  * kept in lockstep with the JS prelude and the native host surface: the

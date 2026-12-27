@@ -20,7 +20,7 @@ use slag::{
 use crate::assets::Assets;
 use crate::options::{AppAction, DEFAULT_HEIGHT, DEFAULT_WIDTH, WindowAction, WindowOptionsSpec};
 use crate::paths;
-use crate::runner::{Bundle, FileKind, RunnerError};
+use crate::runner::{Bundle, FileKind, FsCapability, RunnerError};
 use crate::view::JsView;
 
 const PRELUDE_SOURCE: &str = include_str!("prelude.js");
@@ -138,6 +138,20 @@ impl Shared {
             .map_err(|error| RunnerError::Engine(format!("Slag context creation failed: {}", error.message)))?;
         context.set_host_callbacks(host_callbacks());
         context.set_host_hooks(Box::new(ModuleResolver));
+        match bundle.fs() {
+            FsCapability::Full => context
+                .install_fs()
+                .map_err(|error| RunnerError::Capability(format!("fs: {}", error.message)))?,
+            FsCapability::Disabled => {}
+            FsCapability::Rooted(root) => context.install_fs_in(Some(root)).map_err(|error| {
+                RunnerError::Capability(format!("fs rooted at `{}`: {}", root.display(), error.message))
+            })?,
+        }
+        if !bundle.argv().is_empty() {
+            context
+                .install_process_argv(bundle.argv())
+                .map_err(|error| RunnerError::Capability(format!("process.argv: {}", error.message)))?;
+        }
 
         let engine = Rc::new(RefCell::new(context));
         let state = Rc::new(RefCell::new(HostState {

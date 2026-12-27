@@ -1,7 +1,7 @@
 //! The headless test renderer: the real Slag host and JS prelude running
 //! without a GPUI window, driven through the public `korvid::Headless` API.
 
-use korvid::{Bundle, FileKind, Headless, RunnerError};
+use korvid::{Bundle, FileKind, FsCapability, Headless, RunnerError};
 use serde_json::Value;
 
 fn parse(json: &str) -> Value {
@@ -228,6 +228,70 @@ export default async function main(app) {
         Err(error) => error,
     };
     assert!(error.contains("handler boom"), "{error}");
+    Ok(())
+}
+
+const CAPABILITIES_APP: &str = r#"
+import { div } from "korvid";
+
+export default async function main(app) {
+  await app.openWindow({}, () =>
+    div()
+      .child("argv=" + process.argv.join(","))
+      .child("fs=" + typeof fs),
+  );
+}
+"#;
+
+#[test]
+fn bundles_apply_capabilities_and_argv() -> Result<(), String> {
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", CAPABILITIES_APP)
+        .with_argv(vec!["demo".to_owned(), "--flag".to_owned()]);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(texts(&tree), vec!["argv=demo,--flag", "fs=object"]);
+
+    let disabled = Bundle::new("src/main.js")
+        .add_source("src/main.js", CAPABILITIES_APP)
+        .with_fs(FsCapability::Disabled)
+        .with_argv(vec!["demo".to_owned()]);
+    let app = Headless::launch(&disabled).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(texts(&tree), vec!["argv=demo", "fs=undefined"]);
+
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => return Err(format!("temp dir: {error}")),
+    };
+    let missing = dir.path().join("missing");
+    let rooted = Bundle::new("src/main.js")
+        .add_source("src/main.js", CAPABILITIES_APP)
+        .with_fs(FsCapability::Rooted(missing.clone()));
+    match Headless::launch(&rooted) {
+        Ok(_) => return Err("a missing fs root must fail".to_owned()),
+        Err(RunnerError::Capability(message)) => {
+            assert!(message.contains("fs rooted at"), "{message}");
+        }
+        Err(other) => return Err(format!("expected a capability error, got {other}")),
+    }
+
+    if let Err(error) = std::fs::write(dir.path().join("note.txt"), "confined") {
+        return Err(format!("write fixture: {error}"));
+    }
+    let rooted_app = r#"
+import { div } from "korvid";
+
+export default async function main(app) {
+  await app.openWindow({}, () => div().child("note=" + fs.readFileSync("note.txt", "utf8")));
+}
+"#;
+    let rooted = Bundle::new("src/main.js")
+        .add_source("src/main.js", rooted_app)
+        .with_fs(FsCapability::Rooted(dir.path().to_path_buf()));
+    let app = Headless::launch(&rooted).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(texts(&tree), vec!["note=confined"]);
     Ok(())
 }
 

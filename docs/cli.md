@@ -189,8 +189,11 @@ The runner binary is a thin main over the `korvid` crate
 (`korvid::runner::run(host)`). Its startup sequence:
 
 1. **Locate the snapshot.** Read the footer from the end of `current_exe()`.
-   For dev runs only, if `KORVID_PAYLOAD_FILE` is set, load the payload from
-   that file instead (the release artifact path stays the appended footer).
+   For dev runs only, if `KORVID_PAYLOAD_FILE` is set, load the snapshot from
+   that file instead; the file is `[payload][footer]` (the same tail layout
+   without a runner prefix), and a relative `fs` root resolves against the
+   current directory for a payload-file run and against the executable's
+   directory otherwise.
 2. **Validate** the footer magic/version/API compatibility and the payload
    magic/format/checksum. Errors are printed to stderr and exit non-zero; a
    raw runner run with no payload prints a short usage message.
@@ -383,9 +386,10 @@ Conventions:
 
 1. Build/refresh the snapshot payload into the cache and (in full mode) build
    the host binary if needed.
-2. Launch the host runner with `KORVID_PAYLOAD_FILE=<payload path>` so the
-   runner reads the snapshot from a file rather than its own tail. In basic
-   mode the embedded host runner is extracted once to
+2. Write the snapshot to `target/korvid/<name>.snapshot` and launch the host
+   runner with `KORVID_PAYLOAD_FILE=<snapshot path>` so the runner reads it
+   from a file rather than its own tail. In basic mode the embedded host
+   runner is extracted once to
    `target/korvid/runner/<cli-version>/<target>/runner[.exe]`.
 3. Watch the project (`korvid.toml`, include globs, and `[full] host` sources
    in full mode), debounce changes, rebuild the payload, and restart the

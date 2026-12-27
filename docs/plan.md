@@ -105,5 +105,7 @@ console routing, snapshot assets (`assets.read/readText/has/list` and a GPUI
 and `korvid::Headless` (the display-free test renderer: launch, render,
 dispatch, click). Every runtime name in `types/korvid.d.ts` is implemented and
 covered by the API-surface, type-check and prelude tests; `examples/counter`
-and `examples/assets` are the fixture apps. `crates/runner` and `crates/cli`
-are still to land with the CLI milestone.
+and `examples/assets` are the fixture apps. The CLI milestone is underway: the
+snapshot loader (`korvid::snapshot`), the manifest capability policy (`fs`,
+`process.argv`) and the `crates/runner` binary are in place; `crates/cli` is
+the remaining piece.

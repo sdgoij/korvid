@@ -1,0 +1,851 @@
+//! Snapshot format v1 (ADR 007): footer and payload validation and loading for
+//! the runtime. Encoding lives in the CLI; the layout constants and checks here
+//! are the contract both sides implement.
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::paths;
+use crate::runner::{Bundle, FileKind, FsCapability, SourceFile};
+
+/// The snapshot footer is the last 64 bytes of the artifact.
+pub const FOOTER_LEN: usize = 64;
+/// The snapshot and footer layout version this runtime understands.
+pub const FORMAT_VERSION: u32 = 1;
+/// The payload magic: `KORVID-PAYLOAD` padded to 16 bytes with NULs.
+pub const PAYLOAD_MAGIC: &[u8; 16] = b"KORVID-PAYLOAD\0\0";
+/// The footer magic: `KORVID-SNAP` padded to 16 bytes with NULs.
+pub const FOOTER_MAGIC: &[u8; 16] = b"KORVID-SNAP\0\0\0\0\0";
+/// The JS bindings API version this prelude implements, carried in the footer
+/// as `api_major`/`api_minor` and declared in `types/korvid.d.ts`.
+pub const API_VERSION: (u16, u16) = (0, 1);
+
+/// A diagnostic for a snapshot that cannot be loaded: a missing footer, a
+/// version mismatch, a corrupt payload, an invalid manifest or a bad table.
+#[derive(Debug, Error)]
+pub enum SnapshotError {
+    #[error("cannot read snapshot from `{path}`: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot locate the running executable: {0}")]
+    CurrentExe(String),
+    #[error("no Korvid snapshot footer: the file is {0} bytes, shorter than {FOOTER_LEN}")]
+    TooShort(u64),
+    #[error("bad snapshot footer magic (expected `KORVID-SNAP`); this executable has no attached Korvid snapshot")]
+    BadFooterMagic,
+    #[error("unsupported snapshot format version {found}; this runner understands version {FORMAT_VERSION}")]
+    UnsupportedFormat { found: u32 },
+    #[error("unsupported snapshot footer flags {flags:#x}")]
+    FooterFlags { flags: u32 },
+    #[error("snapshot footer reserved bytes are not zero")]
+    FooterReserved,
+    #[error(
+        "snapshot API version {snapshot_major}.{snapshot_minor} is not compatible with runner API version {runner_major}.{runner_minor}; rebuild the app with the matching korvid CLI"
+    )]
+    ApiMismatch {
+        snapshot_major: u16,
+        snapshot_minor: u16,
+        runner_major: u16,
+        runner_minor: u16,
+    },
+    #[error("snapshot payload length {payload_len} overruns the {file_len}-byte file")]
+    LengthOverrun { payload_len: u64, file_len: u64 },
+    #[error("snapshot checksum mismatch: footer has {expected:#018x}, payload hashes to {actual:#018x}")]
+    ChecksumMismatch { expected: u64, actual: u64 },
+    #[error("bad snapshot payload magic (expected `KORVID-PAYLOAD`)")]
+    BadPayloadMagic,
+    #[error("unsupported snapshot payload format version {found}; this runner understands version {FORMAT_VERSION}")]
+    UnsupportedPayloadFormat { found: u32 },
+    #[error("snapshot payload is truncated in the {0}")]
+    Truncated(&'static str),
+    #[error("invalid snapshot manifest: {0}")]
+    InvalidManifest(String),
+    #[error("invalid snapshot file table: {0}")]
+    InvalidTable(String),
+}
+
+/// The decoded 64-byte snapshot footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Footer {
+    pub format_version: u32,
+    pub flags: u32,
+    pub api_major: u16,
+    pub api_minor: u16,
+    pub payload_len: u64,
+    pub payload_checksum: u64,
+}
+
+impl Footer {
+    /// Decode and validate a 64-byte footer against this runner's format and
+    /// API version. Any mismatch names both versions.
+    pub fn parse(bytes: &[u8]) -> Result<Self, SnapshotError> {
+        if bytes.len() != FOOTER_LEN {
+            return Err(SnapshotError::TooShort(bytes.len() as u64));
+        }
+        if &bytes[0..16] != FOOTER_MAGIC {
+            return Err(SnapshotError::BadFooterMagic);
+        }
+        let format_version = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        if format_version != FORMAT_VERSION {
+            return Err(SnapshotError::UnsupportedFormat { found: format_version });
+        }
+        let flags = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if flags != 0 {
+            return Err(SnapshotError::FooterFlags { flags });
+        }
+        let api_major = u16::from_le_bytes([bytes[24], bytes[25]]);
+        let api_minor = u16::from_le_bytes([bytes[26], bytes[27]]);
+        if (api_major, api_minor) != API_VERSION {
+            return Err(SnapshotError::ApiMismatch {
+                snapshot_major: api_major,
+                snapshot_minor: api_minor,
+                runner_major: API_VERSION.0,
+                runner_minor: API_VERSION.1,
+            });
+        }
+        if bytes[44..64].iter().any(|byte| *byte != 0) {
+            return Err(SnapshotError::FooterReserved);
+        }
+        let payload_len = u64::from_le_bytes([
+            bytes[28], bytes[29], bytes[30], bytes[31], bytes[32], bytes[33], bytes[34], bytes[35],
+        ]);
+        let payload_checksum = u64::from_le_bytes([
+            bytes[36], bytes[37], bytes[38], bytes[39], bytes[40], bytes[41], bytes[42], bytes[43],
+        ]);
+        Ok(Self {
+            format_version,
+            flags,
+            api_major,
+            api_minor,
+            payload_len,
+            payload_checksum,
+        })
+    }
+}
+
+/// The manifest's `fs` capability, relative to the app's base directory when it
+/// names a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotFs {
+    /// Install Slag's `fs` global with full filesystem access.
+    Full,
+    /// Do not install `fs`.
+    Disabled,
+    /// Confine `fs` to this directory (relative to the executable, or to the
+    /// current directory for a payload-file dev run).
+    Rooted(String),
+}
+
+/// A validated snapshot payload: the manifest fields the runtime needs and the
+/// file table in sorted path order.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub name: String,
+    pub version: String,
+    pub entry: String,
+    pub fs: SnapshotFs,
+    pub files: Vec<SourceFile>,
+}
+
+impl Snapshot {
+    /// Validate and decode a payload (the `KORVID-PAYLOAD` block, without the
+    /// footer).
+    pub fn parse(payload: &[u8]) -> Result<Self, SnapshotError> {
+        let mut cursor = Cursor::new(payload);
+        let magic = cursor.take(16, "header")?;
+        if magic != PAYLOAD_MAGIC {
+            return Err(SnapshotError::BadPayloadMagic);
+        }
+        let format_version = cursor.u32("header")?;
+        if format_version != FORMAT_VERSION {
+            return Err(SnapshotError::UnsupportedPayloadFormat { found: format_version });
+        }
+        let file_count = cursor.u32("header")?;
+        let manifest_len = cursor.u32("header")?;
+        let manifest_bytes = cursor.take(manifest_len as usize, "manifest")?;
+        let manifest: ManifestJson = serde_json::from_slice(manifest_bytes)
+            .map_err(|error| SnapshotError::InvalidManifest(error.to_string()))?;
+        let fs = match manifest.capabilities.fs {
+            Value::Bool(true) => SnapshotFs::Full,
+            Value::Bool(false) => SnapshotFs::Disabled,
+            Value::String(root) if !root.is_empty() => SnapshotFs::Rooted(root),
+            other => {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "capabilities.fs must be true, false or a non-empty directory string, got {other}"
+                )));
+            }
+        };
+        if !paths::is_canonical_bundle_path(&manifest.entry) {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "entry `{}` is not a project-relative canonical path",
+                manifest.entry
+            )));
+        }
+
+        struct TableEntry {
+            path: String,
+            kind: FileKind,
+            offset: usize,
+            size: usize,
+        }
+
+        let mut entries: Vec<TableEntry> = Vec::new();
+        for index in 0..file_count {
+            let path_len = cursor.u32("file table")? as usize;
+            let path_bytes = cursor.take(path_len, "file table")?;
+            let path = std::str::from_utf8(path_bytes)
+                .map_err(|_| SnapshotError::InvalidTable(format!("entry {index} path is not valid UTF-8")))?;
+            if !paths::is_canonical_bundle_path(path) {
+                return Err(SnapshotError::InvalidTable(format!(
+                    "entry {index} path `{path}` is not a project-relative canonical path"
+                )));
+            }
+            if let Some(previous) = entries.last()
+                && previous.path.as_str() >= path
+            {
+                return Err(SnapshotError::InvalidTable(format!(
+                    "entries are not sorted by path: `{path}` follows `{}`",
+                    previous.path
+                )));
+            }
+            let kind_byte = cursor.u8("file table")?;
+            let kind = match kind_byte {
+                1 => FileKind::Js,
+                2 => FileKind::Json,
+                3 => FileKind::Text,
+                4 => FileKind::Bytes,
+                other => {
+                    return Err(SnapshotError::InvalidTable(format!(
+                        "entry `{path}` has unknown kind {other}"
+                    )));
+                }
+            };
+            let flags = cursor.u8("file table")?;
+            if flags != 0 {
+                return Err(SnapshotError::InvalidTable(format!(
+                    "entry `{path}` has unsupported flags {flags:#x}"
+                )));
+            }
+            let reserved = cursor.take(2, "file table")?;
+            if reserved.iter().any(|byte| *byte != 0) {
+                return Err(SnapshotError::InvalidTable(format!(
+                    "entry `{path}` has non-zero reserved bytes"
+                )));
+            }
+            let offset = usize::try_from(cursor.u64("file table")?)
+                .map_err(|_| SnapshotError::InvalidTable(format!("entry `{path}` offset is out of range")))?;
+            let size = usize::try_from(cursor.u64("file table")?)
+                .map_err(|_| SnapshotError::InvalidTable(format!("entry `{path}` size is out of range")))?;
+            entries.push(TableEntry {
+                path: path.to_owned(),
+                kind,
+                offset,
+                size,
+            });
+        }
+
+        // ADR 007: file bytes follow the table, concatenated in table order,
+        // and each file starts 8-byte aligned. The layout is deterministic, so
+        // anything else is rejected as a malformed table.
+        let mut expected_offset = align8(cursor.position)
+            .ok_or_else(|| SnapshotError::InvalidTable("file table offset overflows".to_owned()))?;
+        for entry in &entries {
+            if entry.offset != expected_offset {
+                return Err(SnapshotError::InvalidTable(format!(
+                    "entry `{}` starts at offset {} instead of the expected aligned offset {expected_offset}",
+                    entry.path, entry.offset
+                )));
+            }
+            let end = entry
+                .offset
+                .checked_add(entry.size)
+                .ok_or_else(|| SnapshotError::InvalidTable(format!("entry `{}` overflows the payload", entry.path)))?;
+            if end > payload.len() {
+                return Err(SnapshotError::InvalidTable(format!(
+                    "entry `{}` extends past the payload end ({end} > {})",
+                    entry.path,
+                    payload.len()
+                )));
+            }
+            expected_offset = align8(end)
+                .ok_or_else(|| SnapshotError::InvalidTable(format!("entry `{}` overflows the payload", entry.path)))?;
+        }
+
+        let files: Vec<SourceFile> = entries
+            .into_iter()
+            .map(|entry| SourceFile {
+                bytes: payload[entry.offset..entry.offset + entry.size].to_vec(),
+                path: entry.path,
+                kind: entry.kind,
+            })
+            .collect();
+        match files.iter().find(|file| file.path == manifest.entry) {
+            Some(file) if file.kind == FileKind::Js => {}
+            Some(_) => {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "entry `{}` is not a JavaScript module",
+                    manifest.entry
+                )));
+            }
+            None => {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "entry `{}` is not in the file table",
+                    manifest.entry
+                )));
+            }
+        }
+
+        Ok(Self {
+            name: manifest.name,
+            version: manifest.version,
+            entry: manifest.entry,
+            fs,
+            files,
+        })
+    }
+
+    /// Load `[payload][footer]` from a file. The file may have a prefix before
+    /// the payload (a runner executable); only the footer and the payload it
+    /// describes are read.
+    pub fn load_file(path: &Path) -> Result<Self, SnapshotError> {
+        let mut file = File::open(path).map_err(|source| SnapshotError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let file_len = file.seek(SeekFrom::End(0)).map_err(|source| SnapshotError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if file_len < FOOTER_LEN as u64 {
+            return Err(SnapshotError::TooShort(file_len));
+        }
+        file.seek(SeekFrom::Start(file_len - FOOTER_LEN as u64))
+            .map_err(|source| SnapshotError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let mut footer_bytes = [0u8; FOOTER_LEN];
+        file.read_exact(&mut footer_bytes).map_err(|source| SnapshotError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let footer = Footer::parse(&footer_bytes)?;
+        if footer.payload_len > file_len - FOOTER_LEN as u64 {
+            return Err(SnapshotError::LengthOverrun {
+                payload_len: footer.payload_len,
+                file_len,
+            });
+        }
+        let payload_len = usize::try_from(footer.payload_len).map_err(|_| SnapshotError::LengthOverrun {
+            payload_len: footer.payload_len,
+            file_len,
+        })?;
+        let payload_start = file_len - FOOTER_LEN as u64 - footer.payload_len;
+        file.seek(SeekFrom::Start(payload_start))
+            .map_err(|source| SnapshotError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let mut payload = vec![0u8; payload_len];
+        file.read_exact(&mut payload).map_err(|source| SnapshotError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let checksum = fnv1a64(&payload);
+        if checksum != footer.payload_checksum {
+            return Err(SnapshotError::ChecksumMismatch {
+                expected: footer.payload_checksum,
+                actual: checksum,
+            });
+        }
+        Self::parse(&payload)
+    }
+
+    /// Turn the snapshot into a `Bundle` for the runner. `base_dir` resolves a
+    /// relative `fs` root: the executable's directory, or the current directory
+    /// for a payload-file dev run.
+    pub fn into_bundle(self, base_dir: &Path, argv: Vec<String>) -> Bundle {
+        let fs = match self.fs {
+            SnapshotFs::Full => FsCapability::Full,
+            SnapshotFs::Disabled => FsCapability::Disabled,
+            SnapshotFs::Rooted(root) => FsCapability::Rooted(base_dir.join(root)),
+        };
+        let mut bundle = Bundle::new(self.entry).with_fs(fs).with_argv(argv);
+        for file in self.files {
+            bundle = bundle.add_source_file(file);
+        }
+        bundle
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestJson {
+    name: String,
+    version: String,
+    entry: String,
+    capabilities: CapabilitiesJson,
+    #[allow(dead_code)]
+    build: BuildJson,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapabilitiesJson {
+    fs: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildJson {
+    #[allow(dead_code)]
+    cli: String,
+    #[allow(dead_code)]
+    slag_rev: String,
+    #[allow(dead_code)]
+    target: String,
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, position: 0 }
+    }
+
+    fn take(&mut self, len: usize, what: &'static str) -> Result<&'a [u8], SnapshotError> {
+        let end = self.position.checked_add(len).ok_or(SnapshotError::Truncated(what))?;
+        let slice = self
+            .bytes
+            .get(self.position..end)
+            .ok_or(SnapshotError::Truncated(what))?;
+        self.position = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self, what: &'static str) -> Result<u8, SnapshotError> {
+        Ok(self.take(1, what)?[0])
+    }
+
+    fn u32(&mut self, what: &'static str) -> Result<u32, SnapshotError> {
+        let bytes: [u8; 4] = self
+            .take(4, what)?
+            .try_into()
+            .map_err(|_| SnapshotError::Truncated(what))?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn u64(&mut self, what: &'static str) -> Result<u64, SnapshotError> {
+        let bytes: [u8; 8] = self
+            .take(8, what)?
+            .try_into()
+            .map_err(|_| SnapshotError::Truncated(what))?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+}
+
+fn align8(value: usize) -> Option<usize> {
+    value.checked_add(7).map(|rounded| rounded & !7)
+}
+
+/// FNV-1a 64-bit, as named by ADR 007 (corruption detection, not
+/// authentication).
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MANIFEST: &str = r#"{"name":"demo","version":"0.1.0","entry":"src/main.js","capabilities":{"fs":true},"build":{"cli":"0.1.0","slag_rev":"3d84375db69728565047fac4bbea8c20cd7720bc","target":"x86_64-unknown-linux-gnu"}}"#;
+
+    fn manifest_with(fs: &str) -> String {
+        format!(
+            r#"{{"name":"demo","version":"0.1.0","entry":"src/main.js","capabilities":{{"fs":{fs}}},"build":{{"cli":"0.1.0","slag_rev":"rev","target":"triple"}}}}"#
+        )
+    }
+
+    /// An independent encoder for tests: writes the ADR 007 layout from the
+    /// spec's offsets rather than reusing the decoder.
+    fn payload(manifest: &str, files: &[(&str, u8, &[u8])]) -> Vec<u8> {
+        let header_len = 16 + 4 + 4 + 4;
+        let table_len: usize = files.iter().map(|(path, _, _)| 4 + path.len() + 20).sum();
+        let first_offset = align8(header_len + manifest.len() + table_len).unwrap_or(0);
+        let mut offsets = Vec::with_capacity(files.len());
+        let mut cursor = first_offset;
+        for (_, _, data) in files {
+            offsets.push((cursor, data.len()));
+            cursor = align8(cursor + data.len()).unwrap_or(cursor);
+        }
+        let mut bytes = Vec::with_capacity(cursor);
+        bytes.extend_from_slice(PAYLOAD_MAGIC);
+        bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&(files.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(manifest.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(manifest.as_bytes());
+        for (index, (path, kind, _)) in files.iter().enumerate() {
+            bytes.extend_from_slice(&(path.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(path.as_bytes());
+            bytes.push(*kind);
+            bytes.push(0);
+            bytes.extend_from_slice(&[0, 0]);
+            bytes.extend_from_slice(&(offsets[index].0 as u64).to_le_bytes());
+            bytes.extend_from_slice(&(offsets[index].1 as u64).to_le_bytes());
+        }
+        while bytes.len() < first_offset {
+            bytes.push(0);
+        }
+        for (index, (_, _, data)) in files.iter().enumerate() {
+            assert_eq!(bytes.len(), offsets[index].0);
+            bytes.extend_from_slice(data);
+            let next = align8(bytes.len()).unwrap_or(bytes.len());
+            if index + 1 < files.len() {
+                while bytes.len() < next {
+                    bytes.push(0);
+                }
+            }
+        }
+        bytes
+    }
+
+    fn footer(payload: &[u8], api: (u16, u16)) -> [u8; FOOTER_LEN] {
+        let mut bytes = [0u8; FOOTER_LEN];
+        bytes[0..16].copy_from_slice(FOOTER_MAGIC);
+        bytes[16..20].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        bytes[24..26].copy_from_slice(&api.0.to_le_bytes());
+        bytes[26..28].copy_from_slice(&api.1.to_le_bytes());
+        bytes[28..36].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes[36..44].copy_from_slice(&fnv1a64(payload).to_le_bytes());
+        bytes
+    }
+
+    fn artifact(payload: &[u8]) -> Vec<u8> {
+        let mut bytes = payload.to_vec();
+        bytes.extend_from_slice(&footer(payload, API_VERSION));
+        bytes
+    }
+
+    fn temp_dir() -> tempfile::TempDir {
+        match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        }
+    }
+
+    fn write_file(path: &Path, bytes: &[u8]) {
+        if let Err(error) = std::fs::write(path, bytes) {
+            panic!("write {}: {error}", path.display());
+        }
+    }
+
+    #[test]
+    fn api_version_matches_the_contract_marker() {
+        let dts = include_str!("../../../types/korvid.d.ts");
+        let marker = format!("API version: {}.{}", API_VERSION.0, API_VERSION.1);
+        assert!(dts.contains(&marker), "types/korvid.d.ts is missing `{marker}`");
+    }
+
+    #[test]
+    fn decodes_a_valid_payload_and_preserves_the_table() {
+        let payload = payload(
+            MANIFEST,
+            &[
+                ("assets/note.txt", 4, b"hello"),
+                ("src/main.js", 1, b"export default function main() {}"),
+            ],
+        );
+        let snapshot = match Snapshot::parse(&payload) {
+            Ok(snapshot) => snapshot,
+            Err(error) => panic!("parse failed: {error}"),
+        };
+        assert_eq!(snapshot.name, "demo");
+        assert_eq!(snapshot.version, "0.1.0");
+        assert_eq!(snapshot.entry, "src/main.js");
+        assert_eq!(snapshot.fs, SnapshotFs::Full);
+        assert_eq!(snapshot.files.len(), 2);
+        assert_eq!(snapshot.files[0].path, "assets/note.txt");
+        assert_eq!(snapshot.files[0].kind, FileKind::Bytes);
+        assert_eq!(snapshot.files[0].bytes, b"hello");
+        assert_eq!(snapshot.files[1].path, "src/main.js");
+        assert_eq!(snapshot.files[1].kind, FileKind::Js);
+    }
+
+    #[test]
+    fn decodes_the_fs_capability_forms() {
+        let disabled = payload(&manifest_with("false"), &[("src/main.js", 1, b"x")]);
+        assert_eq!(
+            match Snapshot::parse(&disabled) {
+                Ok(snapshot) => snapshot.fs,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            SnapshotFs::Disabled
+        );
+        let rooted = payload(&manifest_with(r#""data""#), &[("src/main.js", 1, b"x")]);
+        assert_eq!(
+            match Snapshot::parse(&rooted) {
+                Ok(snapshot) => snapshot.fs,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            SnapshotFs::Rooted("data".to_owned())
+        );
+        let bad = payload(&manifest_with("3"), &[("src/main.js", 1, b"x")]);
+        let error = match Snapshot::parse(&bad) {
+            Ok(_) => panic!("a numeric fs capability must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("capabilities.fs"), "{error}");
+        let empty = payload(&manifest_with(r#""""#), &[("src/main.js", 1, b"x")]);
+        assert!(matches!(
+            Snapshot::parse(&empty),
+            Err(SnapshotError::InvalidManifest(_))
+        ));
+    }
+
+    #[test]
+    fn loads_an_appended_snapshot_from_a_file_with_a_runner_prefix() {
+        let payload = payload(MANIFEST, &[("src/main.js", 1, b"export default function main() {}")]);
+        let mut artifact = b"RUNNER-BYTES-PREFIX".to_vec();
+        artifact.extend_from_slice(&payload);
+        artifact.extend_from_slice(&footer(&payload, API_VERSION));
+        let dir = temp_dir();
+        let path = dir.path().join("app.exe");
+        write_file(&path, &artifact);
+        let snapshot = match Snapshot::load_file(&path) {
+            Ok(snapshot) => snapshot,
+            Err(error) => panic!("load failed: {error}"),
+        };
+        assert_eq!(snapshot.entry, "src/main.js");
+        assert_eq!(snapshot.files.len(), 1);
+    }
+
+    #[test]
+    fn reports_each_footer_and_payload_failure_by_name() {
+        let good = payload(MANIFEST, &[("src/main.js", 1, b"x")]);
+
+        let mut short = artifact(&good);
+        short.truncate(FOOTER_LEN - 1);
+        let dir = temp_dir();
+        let path = dir.path().join("short");
+        write_file(&path, &short);
+        let error = match Snapshot::load_file(&path) {
+            Ok(_) => panic!("a short file must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("shorter than 64"), "{error}");
+
+        let mut bad_magic = footer(&good, API_VERSION);
+        bad_magic[0] = b'X';
+        let error = match Footer::parse(&bad_magic) {
+            Ok(_) => panic!("bad magic must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("footer magic"), "{error}");
+
+        let mut bad_format = footer(&good, API_VERSION);
+        bad_format[16..20].copy_from_slice(&2u32.to_le_bytes());
+        let error = match Footer::parse(&bad_format) {
+            Ok(_) => panic!("format 2 must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("format version 2"), "{error}");
+
+        let mut bad_flags = footer(&good, API_VERSION);
+        bad_flags[20] = 1;
+        assert!(matches!(
+            Footer::parse(&bad_flags),
+            Err(SnapshotError::FooterFlags { flags: 1 })
+        ));
+
+        let mut bad_reserved = footer(&good, API_VERSION);
+        bad_reserved[63] = 1;
+        assert!(matches!(
+            Footer::parse(&bad_reserved),
+            Err(SnapshotError::FooterReserved)
+        ));
+
+        let error = match Footer::parse(&footer(&good, (0, 2))) {
+            Ok(_) => panic!("API 0.2 must be refused"),
+            Err(error) => error,
+        };
+        let text = error.to_string();
+        assert!(text.contains("snapshot API version 0.2"), "{text}");
+        assert!(text.contains("runner API version 0.1"), "{text}");
+
+        let mut overrun = good.clone();
+        let mut overrun_footer = footer(&good, API_VERSION);
+        overrun_footer[28..36].copy_from_slice(&(good.len() as u64 + 1).to_le_bytes());
+        overrun.extend_from_slice(&overrun_footer);
+        let path = dir.path().join("overrun");
+        write_file(&path, &overrun);
+        let error = match Snapshot::load_file(&path) {
+            Ok(_) => panic!("an overrunning payload must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("overruns"), "{error}");
+
+        let mut corrupt = artifact(&good);
+        let last = corrupt.len() - FOOTER_LEN - 1;
+        corrupt[last] ^= 0xff;
+        let path = dir.path().join("corrupt");
+        write_file(&path, &corrupt);
+        let error = match Snapshot::load_file(&path) {
+            Ok(_) => panic!("a corrupt payload must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("checksum mismatch"), "{error}");
+
+        let mut bad_payload_magic = good.clone();
+        bad_payload_magic[0] = b'X';
+        assert!(matches!(
+            Snapshot::parse(&bad_payload_magic),
+            Err(SnapshotError::BadPayloadMagic)
+        ));
+
+        let mut bad_payload_format = good.clone();
+        bad_payload_format[16..20].copy_from_slice(&2u32.to_le_bytes());
+        assert!(matches!(
+            Snapshot::parse(&bad_payload_format),
+            Err(SnapshotError::UnsupportedPayloadFormat { found: 2 })
+        ));
+
+        assert!(matches!(
+            Snapshot::parse(&good[..20]),
+            Err(SnapshotError::Truncated("header"))
+        ));
+        let mut truncated_manifest = good.clone();
+        let manifest_len = 16 + 4 + 4 + 4;
+        truncated_manifest.truncate(manifest_len + 5);
+        assert!(matches!(
+            Snapshot::parse(&truncated_manifest),
+            Err(SnapshotError::Truncated("manifest"))
+        ));
+
+        let mut invalid_manifest = payload(r#"{"name":"demo"}"#, &[("src/main.js", 1, b"x")]);
+        let error = match Snapshot::parse(&invalid_manifest) {
+            Ok(_) => panic!("a partial manifest must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("invalid snapshot manifest"), "{error}");
+        invalid_manifest = payload(&manifest_with("true"), &[("src/main.js", 1, b"x")]);
+        assert!(Snapshot::parse(&invalid_manifest).is_ok());
+    }
+
+    #[test]
+    fn rejects_malformed_file_tables() {
+        let error = match Snapshot::parse(&payload(MANIFEST, &[("b/two.js", 1, b"y"), ("a/one.js", 1, b"x")])) {
+            Ok(_) => panic!("an unsorted table must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("sorted"), "{error}");
+
+        let error = match Snapshot::parse(&payload(MANIFEST, &[("../evil.js", 1, b"x")])) {
+            Ok(_) => panic!("an escaping path must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("canonical path"), "{error}");
+
+        let good = payload(MANIFEST, &[("src/main.js", 1, b"x")]);
+        let table_start = 16 + 4 + 4 + 4 + MANIFEST.len();
+        let kind_at = table_start + 4 + "src/main.js".len();
+
+        let mut bad_kind = good.clone();
+        bad_kind[kind_at] = 9;
+        let error = match Snapshot::parse(&bad_kind) {
+            Ok(_) => panic!("an unknown kind must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("unknown kind 9"), "{error}");
+
+        let mut bad_flags = good.clone();
+        bad_flags[kind_at + 1] = 1;
+        let error = match Snapshot::parse(&bad_flags) {
+            Ok(_) => panic!("non-zero entry flags must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("unsupported flags"), "{error}");
+
+        let mut bad_reserved = good.clone();
+        bad_reserved[kind_at + 2] = 1;
+        let error = match Snapshot::parse(&bad_reserved) {
+            Ok(_) => panic!("non-zero entry reserved bytes must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("reserved"), "{error}");
+
+        let offset_at = kind_at + 4;
+        let mut misaligned = good.clone();
+        let offset = u64::from_le_bytes([
+            misaligned[offset_at],
+            misaligned[offset_at + 1],
+            misaligned[offset_at + 2],
+            misaligned[offset_at + 3],
+            misaligned[offset_at + 4],
+            misaligned[offset_at + 5],
+            misaligned[offset_at + 6],
+            misaligned[offset_at + 7],
+        ]);
+        misaligned[offset_at..offset_at + 8].copy_from_slice(&(offset + 1).to_le_bytes());
+        let error = match Snapshot::parse(&misaligned) {
+            Ok(_) => panic!("a misaligned offset must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("aligned offset"), "{error}");
+
+        let mut extends = good.clone();
+        let size_at = offset_at + 8;
+        extends[size_at..size_at + 8].copy_from_slice(&(good.len() as u64).to_le_bytes());
+        let error = match Snapshot::parse(&extends) {
+            Ok(_) => panic!("an entry past the payload end must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("past the payload end"), "{error}");
+
+        let error = match Snapshot::parse(&payload(
+            &manifest_with("true").replace("src/main.js", "src/missing.js"),
+            &[("src/main.js", 1, b"x")],
+        )) {
+            Ok(_) => panic!("a missing entry must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("not in the file table"), "{error}");
+        let error = match Snapshot::parse(&payload(MANIFEST, &[("src/main.js", 4, b"x")])) {
+            Ok(_) => panic!("a non-JS entry must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("not a JavaScript module"), "{error}");
+    }
+
+    #[test]
+    fn into_bundle_resolves_the_fs_root_and_keeps_argv() {
+        let payload = payload(&manifest_with(r#""data""#), &[("src/main.js", 1, b"x")]);
+        let snapshot = match Snapshot::parse(&payload) {
+            Ok(snapshot) => snapshot,
+            Err(error) => panic!("parse failed: {error}"),
+        };
+        let bundle = snapshot.into_bundle(Path::new("/apps/demo"), vec!["demo".to_owned(), "--flag".to_owned()]);
+        assert_eq!(
+            bundle.fs(),
+            &FsCapability::Rooted(PathBuf::from("/apps/demo").join("data"))
+        );
+        assert_eq!(bundle.argv(), ["demo", "--flag"]);
+        assert_eq!(bundle.entry(), "src/main.js");
+        assert_eq!(bundle.files().len(), 1);
+    }
+}

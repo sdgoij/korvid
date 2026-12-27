@@ -14,6 +14,7 @@ mod view;
 
 pub mod headless;
 pub mod runner;
+pub mod snapshot;
 
 pub use headless::Headless;
-pub use runner::{Bundle, FileKind, RunnerError, SourceFile, run};
+pub use runner::{Bundle, FileKind, FsCapability, RunnerError, SourceFile, run};

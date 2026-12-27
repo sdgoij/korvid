@@ -2,6 +2,7 @@
 //! application entry point.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::Platform;
@@ -10,6 +11,7 @@ use thiserror::Error;
 
 use crate::host::Shared;
 use crate::paths;
+use crate::snapshot::{Snapshot, SnapshotError};
 
 /// How a file's bytes are read when imported as a module (ADR 007).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,12 +33,27 @@ pub struct SourceFile {
     pub bytes: Vec<u8>,
 }
 
-/// The in-memory files an app is made of. The CLI's snapshot loader and the
-/// tests both build one of these and hand it to [`run`].
+/// The capability policy for the Slag host globals (docs/cli.md).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FsCapability {
+    /// Install Slag's `fs` global with full filesystem access (the default).
+    #[default]
+    Full,
+    /// Do not install the `fs` global.
+    Disabled,
+    /// Install `fs` confined to this directory.
+    Rooted(PathBuf),
+}
+
+/// The in-memory files an app is made of plus the capability policy and argv
+/// the host installs. The snapshot loader and the tests both build one of
+/// these and hand it to [`run`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bundle {
     entry: String,
     files: Vec<SourceFile>,
+    fs: FsCapability,
+    argv: Vec<String>,
 }
 
 impl Bundle {
@@ -44,7 +61,36 @@ impl Bundle {
         Self {
             entry: entry.into(),
             files: Vec::new(),
+            fs: FsCapability::Full,
+            argv: Vec::new(),
         }
+    }
+
+    /// Set the `fs` capability policy.
+    pub fn with_fs(mut self, fs: FsCapability) -> Self {
+        self.fs = fs;
+        self
+    }
+
+    /// Set the `process.argv` array installed in the JS realm (empty omits the
+    /// `process` global).
+    pub fn with_argv(mut self, argv: Vec<String>) -> Self {
+        self.argv = argv;
+        self
+    }
+
+    /// Add an already-built source file (the snapshot loader's path).
+    pub fn add_source_file(mut self, file: SourceFile) -> Self {
+        self.files.push(file);
+        self
+    }
+
+    pub(crate) fn fs(&self) -> &FsCapability {
+        &self.fs
+    }
+
+    pub(crate) fn argv(&self) -> &[String] {
+        &self.argv
     }
 
     /// Add a JavaScript module.
@@ -129,6 +175,36 @@ pub enum RunnerError {
     Entry(String),
     #[error("{0}")]
     Startup(String),
+    #[error("snapshot: {0}")]
+    Snapshot(#[from] SnapshotError),
+    #[error("capabilities: {0}")]
+    Capability(String),
+}
+
+/// The runtime entry point for a packaged app: load the snapshot appended to
+/// the running executable (or the snapshot file named by `KORVID_PAYLOAD_FILE`
+/// for dev runs) and run it on a new GPUI application.
+pub fn run_default() -> Result<(), RunnerError> {
+    let (snapshot, base_dir) = load_default_snapshot()?;
+    let argv: Vec<String> = std::env::args_os()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    run(snapshot.into_bundle(&base_dir, argv))
+}
+
+fn load_default_snapshot() -> Result<(Snapshot, PathBuf), RunnerError> {
+    if let Some(override_path) = std::env::var_os("KORVID_PAYLOAD_FILE").filter(|path| !path.is_empty()) {
+        let path = PathBuf::from(override_path);
+        let base_dir = std::env::current_dir()
+            .map_err(|error| RunnerError::Startup(format!("cannot determine the current directory: {error}")))?;
+        let snapshot = Snapshot::load_file(&path)?;
+        return Ok((snapshot, base_dir));
+    }
+    let exe = std::env::current_exe()
+        .map_err(|error| RunnerError::Startup(format!("cannot locate the running executable: {error}")))?;
+    let base_dir = exe.parent().map(PathBuf::from).unwrap_or_default();
+    let snapshot = Snapshot::load_file(&exe)?;
+    Ok((snapshot, base_dir))
 }
 
 /// Run a Korvid app in a new GPUI application. Blocks until the last window

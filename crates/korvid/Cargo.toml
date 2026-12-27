@@ -29,3 +29,5 @@ gpui_platform_linux.workspace = true
 # TestAppContext and the headless test platform drive windows and clicks
 # without a display.
 gpui = { workspace = true, features = ["test-support"] }
+# Snapshot loader tests write artifacts to a private temp directory.
+tempfile.workspace = true
