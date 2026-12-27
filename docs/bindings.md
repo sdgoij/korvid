@@ -108,7 +108,7 @@ The JS prelude lowers builders/components into a small plain tree, roughly:
 
 ```js
 {
-  type: "div" | "text" | "img" | "svg" | "canvas",
+  type: "div" | "text" | "img" | "svg" | "canvas" | "input",
   key: "row-3",            // sibling identity, null when unkeyed
   id: "inc",               // explicit-ish element id (or derived path)
   style: { display: "flex", flex_direction: "column", gap: ..., bg: ... },
@@ -128,10 +128,11 @@ change freely.
 
 `props` carries element-specific data and is validated by the converter:
 `img` takes `{ src, objectFit? }`, `svg` takes exactly one of `{ path }`,
-`{ externalPath }` or `{ data }` (base64-encoded SVG bytes), and `canvas`
+`{ externalPath }` or `{ data }` (base64-encoded SVG bytes), `canvas`
 takes `{ paint: handlerId }` where the id is registered in the same handler
-table as event callbacks. `img`, `svg` and `canvas` are leaf elements:
-children on them are a render error.
+table as event callbacks, and `input` takes `{ value?, defaultValue?,
+placeholder?, disabled? }` (see Text input below). `img`, `svg`, `canvas` and
+`input` are leaf elements: children on them are a render error.
 
 ### Conversion to GPUI
 
@@ -157,6 +158,9 @@ Inside `Render for JsView`:
      `Window::paint_path`. Canvas is paint-only, so events, state styles,
      focus, hover groups and scroll/occlude styles on a canvas are render
      errors; wrap the canvas in a `div()` for interactivity.
+   - `input` → a stateful `div` carrying the descriptor style and
+     interactivity around a custom text element; the converter keeps one
+     `Entity<TextInputState>` per window and element id (see Text input).
    - event listener closures capture a callback id and a shared
      `Rc<RefCell<Dispatcher>>`; when GPUI invokes them, the dispatcher enters JS
      with the serialized event and the active `App`/`Window` handles, then
@@ -196,6 +200,40 @@ than silently corrupting GPUI state.
 - GPUI only reports focus paths (and therefore fires `on_focus_in`/`on_focus_out`)
   while the window is active; `window.focus(id)` moves focus, `window.activate()`
   brings the window to the front.
+
+### Text input
+
+`input()` is a single-line native text field. Its builder inherits the styling
+and interactive surface (`hover`, `active`, `focus`, `focusVisible`, pointer,
+key and focus events) and adds:
+
+- `value(text)` / `defaultValue(text)` — controlled or uncontrolled text
+  (mutually exclusive; `value` syncs the native field on every render and
+  clamps the selection);
+- `placeholder(text)`, `disabled(flag)`;
+- `onInput(handler)` and `onSubmit(handler)` with
+  `event = { value, selection: { start, end } }` (selection in UTF-16 code
+  units, matching the platform text protocol).
+
+Inputs are focusable by default, take focus on click and are reachable with
+`window.focus(id)` and the tab stop registry. The converter keeps one
+`Entity<TextInputState>` per window and element id, retained across JS
+re-renders and dropped when the element leaves the tree. The entity implements
+GPUI's `EntityInputHandler` (text ranges, selection, IME composition through
+`replace_and_mark_text_in_range`, the platform paste hook) and the custom
+element shapes the single line with the inherited text style, paints the
+selection and caret, clips and scrolls horizontally to keep the caret visible,
+and registers `ElementInputHandler` through `Window::handle_input` during
+paint. Editing keys are handled in Rust listeners on the wrapping `div`:
+backspace/delete, left/right/home/end with Shift selection, select-all,
+copy/cut/paste with the platform secondary modifier, and Enter (which
+submits instead of inserting a newline). Consumed keys stop propagation so
+the platform does not also insert their `key_char`; printable text, IME
+commits and platform paste arrive through `EntityInputHandler`, and both paths
+emit `onInput` with the resulting value and selection. Clicking positions the
+caret from the shaped line's geometry. Multi-line editing, undo/redo, word
+navigation, composition underlines, controlled selection and accessibility
+roles/values on the input element are follow-ups.
 
 ### Host bridge surface
 
@@ -421,10 +459,13 @@ handles as its third argument.
 4. **GPUI integration tests**: a small fixture app uses GPUI's `test-support`
    headless platform to open a window, render, click and verify state; this
    exercises the converter, ids, event dispatch and job pump.
-5. **Example apps**: `examples/counter` and `examples/assets` (images, SVG,
-   `assets.readText` and canvas painting) are built by CI in both CLI modes;
-   the assets fixture is also rendered and clicked through `Headless`, and the
-   counter and host fixtures carry `korvid test` suites (`tests/*.test.js`).
+5. **Example apps**: `examples/counter`, `examples/assets` (images, SVG,
+   `assets.readText` and canvas painting) and `examples/input` (controlled text
+   input and submit) are built by CI in both CLI modes; the assets fixture is
+   also rendered and clicked through `Headless`, and the counter, input and
+   host fixtures carry `korvid test` suites (`tests/*.test.js`). The input and
+   assets/interaction paths are driven through real GPUI test windows
+   (`text_input_focuses_edits_and_submits`, `text_input_handles_uncontrolled_selection_and_disabled_fields`).
 
 ## Milestones
 
@@ -433,12 +474,12 @@ handles as its third argument.
 | **M0 — spike** | `korvid` crate with host bootstrap, prelude `"korvid"` module, `main(app)`, `div/vFlex/hFlex`, text children, basic style subset, `onClick`, `useState`, one window, job pump, `console.log`, d.ts skeleton. |
 | **M1 — core API** | Full d.ts style surface, `h()` components, `key`/ids, `Entity`, hover/active/focus/groupHover, focusable + key events, `App`/`Window` handles, `openWindow` promise, `useEffect`/context. |
 | **M2 — assets & paint** | Snapshot asset source, `img`/`svg`, `text` helper, canvas + path builder, effects cleanup, error reporting, headless test renderer, API surface tests, example apps. |
-| **M3 — rich apps** | Text input (IME + clipboard + selection), accessibility props, virtualization (`uniformList`), actions/keymaps, animations (GPUI `Animation`), menus/dialogs/notifications, drag & drop, DevTools via Slag's inspector/CDP. |
+| **M3 — rich apps** | Single-line text input (IME + clipboard + selection), accessibility props, virtualization (`uniformList`), actions/keymaps, animations (GPUI `Animation`), menus/dialogs/notifications, drag & drop, DevTools via Slag's inspector/CDP. |
 
 ## Open questions
 
-- Text input priority for M3 (it is the largest single missing primitive for
-  real apps).
+- Multi-line text input (`textarea`), word navigation, undo/redo, composition
+  underlines and controlled selection are text-input follow-ups.
 - Whether to expose `Application` configuration (quit mode, asset source
   overrides) to JS or only through the full-mode Rust host.
 - When remote image URLs should be supported by `img()`/`svg()` (v1 resolves

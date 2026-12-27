@@ -1024,6 +1024,64 @@ export function canvas(options) {
   return new CanvasElement(options);
 }
 
+class InputElement extends InteractiveBase {
+  constructor() {
+    super("input");
+    this._props = {};
+    // Inputs are focusable by default; focus/blur and tab order use the same
+    // focus handle as other focusable elements.
+    this._focusable = { tabIndex: null };
+    this._style.flex = true;
+    this._style.flexRow = true;
+    this._style.itemsCenter = true;
+    this._style.w = 200;
+  }
+
+  value(value) {
+    requireString(value, "input.value");
+    if (this._props.defaultValue !== undefined) {
+      throw new Error("korvid: input cannot set both value and defaultValue");
+    }
+    this._props.value = value;
+    return this;
+  }
+
+  defaultValue(value) {
+    requireString(value, "input.defaultValue");
+    if (this._props.value !== undefined) {
+      throw new Error("korvid: input cannot set both value and defaultValue");
+    }
+    this._props.defaultValue = value;
+    return this;
+  }
+
+  placeholder(text) {
+    requireString(text, "input.placeholder");
+    this._props.placeholder = text;
+    return this;
+  }
+
+  disabled(flag) {
+    if (flag !== undefined && typeof flag !== "boolean") {
+      throw new TypeError("korvid: input.disabled expects a boolean");
+    }
+    this._props.disabled = flag === undefined ? true : flag;
+    return this;
+  }
+
+  onInput(handler) {
+    return this._onEvent("input", handler, "onInput");
+  }
+
+  onSubmit(handler) {
+    return this._onEvent("submit", handler, "onSubmit");
+  }
+}
+
+export function input() {
+  return new InputElement();
+}
+
 // ---------------------------------------------------------------------------
 // Paths (for canvas painting)
 // ---------------------------------------------------------------------------

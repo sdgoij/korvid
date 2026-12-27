@@ -450,6 +450,58 @@ declare module "korvid" {
   /** A styled text element. Text placed as a child of another element inherits that element's text styles. */
   export interface Text extends Element {}
 
+  /** Selection and caret offsets in UTF-16 code units, matching the platform text protocol. */
+  export interface InputSelection {
+    /** Start of the selection (always `<= end`). */
+    start: number;
+    /** End of the selection; equal to `start` for a collapsed caret. */
+    end: number;
+  }
+
+  /** Payload handed to `onInput` and `onSubmit`. */
+  export interface InputEvent {
+    /** The field's current value. */
+    value: string;
+    /** The selection right after the change. */
+    selection: InputSelection;
+  }
+
+  /**
+   * A single-line text input. Text editing (typing, IME composition, selection,
+   * clipboard) is handled natively by GPUI while the value lives in JS:
+   *
+   * ```js
+   * function Name() {
+   *   const [name, setName] = useState("");
+   *   return input()
+   *     .id("name")
+   *     .placeholder("Your name")
+   *     .value(name)                         // controlled
+   *     .onInput((event) => setName(event.value));
+   * }
+   * ```
+   *
+   * Without `.value()`, the input is uncontrolled: `.defaultValue()` sets the
+   * initial text and the native field keeps its own text after that. Inputs are
+   * focusable by default; `window.focus(id)` and the inherited focus/key/click
+   * events work as on any interactive element.
+   */
+  export interface Input extends InteractiveElement {
+    /** Controlled value: every render sets the field's text to this string. */
+    value(value: string): this;
+    /** Initial text for an uncontrolled input (mutually exclusive with `value`). */
+    defaultValue(value: string): this;
+    placeholder(text: string): this;
+    disabled(disabled?: boolean): this;
+    /** Called after user edits: typing, IME commits, paste, cut and delete. */
+    onInput(handler: (event: InputEvent, ctx: EventContext) => void): this;
+    /** Called when Enter is pressed; receives the current value. */
+    onSubmit(handler: (event: InputEvent, ctx: EventContext) => void): this;
+  }
+
+  /** A single-line native text input (see `Input`). */
+  export function input(): Input;
+
   export type ObjectFit = "cover" | "contain" | "fill" | "none" | "scale-down";
 
   export interface Img extends InteractiveElement {

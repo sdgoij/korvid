@@ -510,12 +510,12 @@ linked twice; either way the validation logic lives in one place.
   inputs, malformed tables.
 - **Manifest/glob tests**: default includes, path normalisation, duplicate or
   escaping paths, unknown keys/capabilities.
-- **Example apps**: `examples/counter` (and one asset + one wasm example) are
-  built in CI in basic mode on all supported targets and in full mode on the
-  host. A headless smoke path is desirable: a runner `--check`/`--smoke` mode
-  that loads the snapshot, evaluates the entry module and renders the first
-  frame without presenting a window, so CI catches runtime wiring errors
-  without a display. The engine-level half exists as `korvid::Headless`
+- **Example apps**: `examples/counter`, `examples/input` (controlled text
+  input and submit), `examples/assets` and `examples/host` are built in CI in
+  basic mode on all supported targets and in full mode on the host. A headless
+  smoke path is desirable: a runner `--check`/`--smoke` mode that loads the
+  snapshot, evaluates the entry module and renders the first frame without
+  presenting a window, so CI catches runtime wiring errors without a display. The engine-level half exists as `korvid::Headless`
   (launch, render, dispatch, click on the real host and prelude, no GPUI).
 - **Bindings headless tests**: component/hook tests against the vnode layer
   need no GPUI window and can run anywhere (`korvid::Headless`).
@@ -524,10 +524,9 @@ linked twice; either way the validation logic lives in one place.
   `check` rules, and run them on the real host and prelude through the runner
   for the resolved mode (extracted embedded runner in basic mode, Cargo-built
   dev host in full mode, so full-mode tests see the host crate's globals and
-  modules). The
-  built-in `"korvid/test"` module exports `test(name, fn)`, `expect(actual)`
-  with a small matcher set and `.not`, `render(Component, props?)` and
-  `dispatch(node, event, payload?)`. `render` mounts the component in an
+  modules). The built-in `"korvid/test"` module exports `test(name, fn)`,
+  `expect(actual)` with a small matcher set and `.not`, `render(Component,
+  props?)` and `dispatch(node, event, payload?)`. `render` mounts the component in an
   isolated headless test window, renders and flushes effects until no state
   change requests another render, and returns a view whose `root`/`find`/
   `text`/`json` re-render first; `dispatch` invokes the handler with the

@@ -273,6 +273,236 @@ export default async function main(app) {
         cx.run_until_parked();
     }
 
+    const INPUT_APP: &str = r#"
+import { div, input, useState } from "korvid";
+
+function App() {
+  const [value, setValue] = useState("");
+  const [selection, setSelection] = useState("none");
+  const [submitted, setSubmitted] = useState("none");
+  return div()
+    .flex()
+    .flexCol()
+    .size(400, 300)
+    .child(
+      input()
+        .id("field")
+        .w(300)
+        .h(30)
+        .value(value)
+        .onInput((event) => {
+          setValue(event.value);
+          setSelection(event.selection.start + "-" + event.selection.end);
+        })
+        .onSubmit((event) => setSubmitted(event.value)),
+    )
+    .child("value=" + value)
+    .child("selection=" + selection)
+    .child("submitted=" + submitted);
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Input", width: 400, height: 300 }, App);
+}
+"#;
+
+    #[gpui::test]
+    fn text_input_focuses_edits_and_submits(cx: &mut gpui::TestAppContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", INPUT_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+
+        let initial = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed: {error}"),
+        };
+        assert!(initial.contains("value=\""), "unexpected initial tree: {initial}");
+        assert!(initial.contains("\"type\":\"input\""), "{initial}");
+
+        // Click the field to focus it, then draw so the focused input handler
+        // is registered with the platform window.
+        visual.simulate_click(point(px(20.0), px(10.0)), Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+
+        visual.simulate_input("hi");
+        cx.run_until_parked();
+        let typed = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after typing: {error}"),
+        };
+        assert!(typed.contains("value=hi"), "typing did not reach JS: {typed}");
+        assert!(typed.contains("selection=2-2"), "unexpected selection: {typed}");
+        // Rebuild the GPUI tree after the inspection render so the input entity
+        // syncs to the current JS handler ids before the next keystrokes.
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+
+        visual.simulate_keystrokes("backspace left");
+        cx.run_until_parked();
+        visual.simulate_input("X");
+        cx.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let edited = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after editing: {error}"),
+        };
+        assert!(edited.contains("value=Xh"), "editing keys did not reach JS: {edited}");
+        assert!(edited.contains("selection=1-1"), "unexpected selection: {edited}");
+        assert!(edited.contains("submitted=Xh"), "enter did not submit: {edited}");
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    const INPUT_KEYS_APP: &str = r#"
+import { div, input, useState } from "korvid";
+
+function App() {
+  const [log, setLog] = useState("none");
+  const Record = (name) => (event) =>
+    setLog(name + ":" + event.value + ":" + event.selection.start + "-" + event.selection.end);
+  return div()
+    .flex()
+    .flexCol()
+    .size(400, 300)
+    .child(input().id("free").w(300).h(30).defaultValue("a😀b").onInput(Record("free")))
+    .child(input().id("locked").w(300).h(30).value("fixed").disabled(true).onInput(Record("locked")))
+    .child("log=" + log);
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Input keys", width: 400, height: 300 }, App);
+}
+"#;
+
+    #[gpui::test]
+    fn text_input_handles_uncontrolled_selection_and_disabled_fields(cx: &mut gpui::TestAppContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", INPUT_KEYS_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+
+        // Click past the end of the text so the caret lands at the end.
+        visual.simulate_click(point(px(250.0), px(10.0)), Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+
+        visual.simulate_input("Z");
+        cx.run_until_parked();
+        let typed = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after typing: {error}"),
+        };
+        assert!(
+            typed.contains("log=free:a😀bZ:5-5"),
+            "defaultValue plus typing did not reach JS: {typed}"
+        );
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+
+        visual.simulate_keystrokes("shift-left backspace");
+        cx.run_until_parked();
+        let back = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after backspace: {error}"),
+        };
+        assert!(back.contains("log=free:a😀b:4-4"), "{back}");
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+
+        visual.simulate_keystrokes("ctrl-a ctrl-c");
+        cx.run_until_parked();
+        let clipboard = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(clipboard.as_deref(), Some("a😀b"), "ctrl-c copied the selection");
+        visual.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        let cleared = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after select all: {error}"),
+        };
+        assert!(cleared.contains("log=free::0-0"), "{cleared}");
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+
+        visual.simulate_keystrokes("ctrl-v");
+        cx.run_until_parked();
+        let pasted = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after paste: {error}"),
+        };
+        assert!(
+            pasted.contains("log=free:a😀b:4-4"),
+            "ctrl-v pasted the clipboard: {pasted}"
+        );
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+
+        visual.simulate_keystrokes("ctrl-a backspace");
+        cx.run_until_parked();
+        let cleared = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after clearing: {error}"),
+        };
+        assert!(cleared.contains("log=free::0-0"), "{cleared}");
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+
+        // The disabled field does not accept text and does not notify JS.
+        visual.simulate_click(point(px(20.0), px(45.0)), Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+        visual.simulate_input("x");
+        cx.run_until_parked();
+        let disabled = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after disabled input: {error}"),
+        };
+        assert!(disabled.contains("log=free::0-0"), "{disabled}");
+        assert!(!disabled.contains("log=locked:"), "{disabled}");
+        drop(visual);
+        cx.run_until_parked();
+    }
+
     const MEDIA_APP: &str = r#"
 import { canvas, div, img, path, rgb, svg } from "korvid";
 

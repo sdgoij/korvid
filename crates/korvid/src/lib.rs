@@ -8,6 +8,7 @@ mod assets;
 mod base64;
 mod convert;
 mod host;
+mod input;
 mod options;
 mod paths;
 mod view;

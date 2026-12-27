@@ -6,6 +6,9 @@ import {
   Component,
   Context,
   Entity,
+  EventContext,
+  Input,
+  InputEvent,
   Window,
   assets,
   auto,
@@ -19,6 +22,7 @@ import {
   hFlex,
   hsla,
   img,
+  input,
   path,
   percent,
   px,
@@ -112,6 +116,24 @@ function Counter() {
         ),
     );
 }
+
+function NameField() {
+  const [name, setName] = useState("");
+  const [submitted, setSubmitted] = useState("");
+  const field: Input = input()
+    .id("name")
+    .placeholder("Your name")
+    .disabled(false)
+    .value(name)
+    .onInput((event: InputEvent) => setName(event.value))
+    .onSubmit((event: InputEvent, ctx: EventContext) => {
+      setSubmitted(`${event.value}:${event.selection.start}-${event.selection.end}`);
+      ctx.window.setTitle(event.value);
+    });
+  return vFlex().child(field).child(`submitted=${submitted}`);
+}
+
+void NameField;
 
 const data: Child = null;
 void data;

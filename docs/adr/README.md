@@ -17,6 +17,7 @@ and what was rejected.
 | [009](0009-runtime-stack.md) | Runtime stack: Slag pin, GPUI 0.3 and workspace boundaries |
 | [010](0010-direct-gpui-platform-backends.md) | GPUI backends are selected per target, not through `gpui_platform` |
 | [011](0011-headless-js-tests.md) | Headless JS tests run on the host runner via the `"korvid/test"` module |
+| [012](0012-native-single-line-text-input.md) | Single-line `input()` backed by GPUI `EntityInputHandler` |
 
 A superseded ADR stays in the tree with its status changed; the replacement
 names it. Do not silently edit an accepted decision: write the new one and link

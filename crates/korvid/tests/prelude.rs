@@ -259,6 +259,100 @@ fn counter_renders_clicks_and_rerenders() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+const INPUT_APP: &str = r#"
+import { div, input, useState } from "korvid";
+
+function App() {
+  const [value, setValue] = useState("start");
+  const [submitted, setSubmitted] = useState("none");
+  return div()
+    .child(
+      input()
+        .id("name")
+        .value(value)
+        .placeholder("Your name")
+        .onInput((event) => setValue(event.value + ":" + event.selection.start + "-" + event.selection.end))
+        .onSubmit((event) => setSubmitted(event.value)),
+    )
+    .child("value=" + value)
+    .child("submitted=" + submitted);
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn input_renders_its_descriptor_and_dispatches_events() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, INPUT_APP)?;
+    let tree = render(&mut context, 1)?;
+    let field = &tree["children"][0];
+    assert_eq!(field["type"], "input");
+    assert_eq!(field["id"], "name");
+    assert_eq!(field["props"]["value"], "start");
+    assert_eq!(field["props"]["placeholder"], "Your name");
+    assert_eq!(field["focusable"]["tabIndex"], Value::Null);
+    assert_eq!(field["style"]["flex"], true);
+    assert_eq!(field["style"]["flexRow"], true);
+    assert_eq!(field["style"]["itemsCenter"], true);
+    assert_eq!(field["style"]["w"], 200.0);
+    assert_eq!(field["children"], serde_json::json!([]));
+
+    let input_handler = event_id(field, "input")?;
+    dispatch_json(
+        &mut context,
+        1,
+        input_handler,
+        r#"{"value":"typist","selection":{"start":6,"end":6}}"#,
+    )?;
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][1], "value=typist:6-6");
+    let submit_handler = event_id(&tree["children"][0], "submit")?;
+    dispatch_json(
+        &mut context,
+        1,
+        submit_handler,
+        r#"{"value":"typist","selection":{"start":6,"end":6}}"#,
+    )?;
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][2], "submitted=typist");
+    Ok(())
+}
+
+const BAD_INPUT: &str = r#"
+import { input } from "korvid";
+export function both() { return input().value("a").defaultValue("b"); }
+export function badValue() { return input().value(1); }
+export function badDefault() { return input().defaultValue(null); }
+export function badPlaceholder() { return input().placeholder(3); }
+export function badDisabled() { return input().disabled("yes"); }
+"#;
+
+#[test]
+fn input_builder_validates_its_arguments() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let namespace = evaluate(&mut context, "bad_input.js", BAD_INPUT)?;
+    let cases = [
+        ("both", "both value and defaultValue"),
+        ("badValue", "input.value expects a string"),
+        ("badDefault", "input.defaultValue expects a string"),
+        ("badPlaceholder", "input.placeholder expects a string"),
+        ("badDisabled", "input.disabled expects a boolean"),
+    ];
+    for (name, expected) in cases {
+        let function = context.get_property(namespace.clone(), JsValue::string(name))?;
+        let error = match context.call(&function, &JsValue::undefined(), &[]) {
+            Ok(_) => panic!("input.{name} must throw"),
+            Err(error) => error,
+        };
+        let message = describe(&mut context, &error);
+        assert!(message.contains(expected), "{name}: unexpected error: {message}");
+    }
+    Ok(())
+}
+
 const KEYED_LIST_APP: &str = r#"
 import { div, h, useState } from "korvid";
 

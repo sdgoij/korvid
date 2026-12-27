@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyWindowHandle, App, AppContext, AsyncApp, ClipboardItem, Context, FocusHandle, Subscription, Window,
+    AnyWindowHandle, App, AppContext, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Subscription, Window,
     WindowHandle, WindowOptions,
 };
 use slag::api::ModuleStatus;
@@ -19,6 +19,7 @@ use slag::{
 
 use crate::assets::Assets;
 use crate::host_builder::{HostBuilder, HostResult};
+use crate::input::{InputSpec, TextInputState};
 use crate::options::{AppAction, DEFAULT_HEIGHT, DEFAULT_WIDTH, WindowAction, WindowOptionsSpec};
 use crate::paths;
 use crate::runner::{Bundle, FileKind, FsCapability, RunnerError};
@@ -62,6 +63,8 @@ struct HostState {
     clipboard: Option<String>,
     focus: HashMap<u64, HashMap<String, FocusEntry>>,
     focus_used: HashSet<String>,
+    inputs: HashMap<u64, HashMap<String, Entity<TextInputState>>>,
+    inputs_used: HashSet<String>,
     window_closed_subscription: Option<Subscription>,
 }
 
@@ -615,6 +618,7 @@ impl Shared {
             let mut state = self.state.borrow_mut();
             state.windows.remove(&window_id);
             state.focus.remove(&window_id);
+            state.inputs.remove(&window_id);
         }
         self.sync_app_state(cx);
         if let Err(error) = self.call_global(
@@ -704,6 +708,7 @@ impl Shared {
             let mut state = self.state.borrow_mut();
             state.windows.remove(&window_id);
             state.focus.remove(&window_id);
+            state.inputs.remove(&window_id);
         }
         if let Err(error) = self.call_global("__korvid_window_gone", &[JsValue::number(window_id as f64)]) {
             eprintln!("korvid: window close notification failed: {error}");
@@ -734,6 +739,7 @@ impl Shared {
             if let Some(id) = found {
                 state.windows.remove(&id);
                 state.focus.remove(&id);
+                state.inputs.remove(&id);
             }
             found
         };
@@ -780,6 +786,7 @@ impl Shared {
     pub(crate) fn begin_frame(&self, window_id: u64) {
         let mut state = self.state.borrow_mut();
         state.focus_used.clear();
+        state.inputs_used.clear();
         if let Some(entries) = state.focus.get_mut(&window_id) {
             for entry in entries.values_mut() {
                 entry.focus_handler = None;
@@ -795,6 +802,48 @@ impl Shared {
         if let Some(entries) = state.focus.get_mut(&window_id) {
             entries.retain(|element_id, _| used.contains(element_id));
         }
+        let used_inputs = std::mem::take(&mut state.inputs_used);
+        if let Some(entries) = state.inputs.get_mut(&window_id) {
+            entries.retain(|element_id, _| used_inputs.contains(element_id));
+        }
+    }
+
+    /// The text input entity for an element of a window, created on first
+    /// render and retained across frames so text, selection and IME state
+    /// survive JS re-renders. The latest descriptor props are synced in.
+    pub(crate) fn input_entity_for(
+        &self,
+        window_id: u64,
+        element_id: &str,
+        focus_handle: FocusHandle,
+        spec: InputSpec,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<TextInputState> {
+        {
+            let mut state = self.state.borrow_mut();
+            state.inputs_used.insert(element_id.to_owned());
+            if let Some(entity) = state
+                .inputs
+                .get(&window_id)
+                .and_then(|entries| entries.get(element_id))
+                .cloned()
+            {
+                drop(state);
+                entity.update(cx, |input, _cx| input.sync(spec, window));
+                return entity;
+            }
+        }
+        let shared = self.clone();
+        let entity = cx.new(|_cx| TextInputState::new(shared, window_id, focus_handle, spec.clone()));
+        entity.update(cx, |input, _cx| input.sync(spec, window));
+        self.state
+            .borrow_mut()
+            .inputs
+            .entry(window_id)
+            .or_default()
+            .insert(element_id.to_owned(), entity.clone());
+        entity
     }
 
     /// The reusable focus handle for a focusable element of a window.
@@ -1094,6 +1143,7 @@ impl Shared {
             let mut state = self.state.borrow_mut();
             let was_active = state.windows.remove(&window_id).is_some_and(|slot| slot.info.is_active);
             state.focus.remove(&window_id);
+            state.inputs.remove(&window_id);
             if was_active {
                 let next = state.windows.keys().min().copied();
                 if let Some(next) = next

@@ -147,6 +147,7 @@ fn example_projects_check_cleanly() -> Result<(), String> {
         ("examples/counter", "counter", 1, FileKind::Js),
         ("examples/assets", "assets", 4, FileKind::Js),
         ("examples/host", "host-demo", 1, FileKind::Js),
+        ("examples/input", "input-demo", 1, FileKind::Js),
     ];
     for (relative, name, file_count, entry_kind) in expected {
         let root = repository.join(relative);
@@ -179,30 +180,44 @@ fn repository() -> PathBuf {
 }
 
 #[test]
-fn example_counter_tests_run_through_the_headless_test_runner() -> Result<(), String> {
-    let root = repository().join("examples").join("counter");
-    let project = Project::load(&root).map_err(|error| error.to_string())?;
-    let tests = cli::project::discover_test_files(&root).map_err(|error| error.to_string())?;
-    check::verify_project(&project, false).map_err(|error| error.to_string())?;
-    check::verify_test_files(&project, &tests, false).map_err(|error| error.to_string())?;
-    assert!(
-        tests.iter().any(|file| file.path == "tests/counter.test.js"),
-        "the counter test module is discovered"
-    );
-    let test_snapshot = cli::test::test_project(&project, &tests);
-    let snapshot =
-        snapshot::encode_snapshot(&test_snapshot, "x86_64-pc-windows-msvc").map_err(|error| error.to_string())?;
-    let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
-    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
-    assert!(
-        parsed.files.iter().any(|file| file.path == "tests/counter.test.js"),
-        "the test snapshot carries the test module"
-    );
-    let bundle = parsed.into_bundle(&root, Vec::new());
-    let report = korvid::testing::run_tests(&bundle, HostBuilder::new()).map_err(|error| error.to_string())?;
-    assert_eq!(report.files, 1);
-    assert_eq!(report.failed(), 0, "{}", korvid::testing::format_report(&report));
-    assert_eq!(report.passed(), 3, "{}", korvid::testing::format_report(&report));
+fn example_tests_run_through_the_headless_test_runner() -> Result<(), String> {
+    for (relative, expected_passed) in [("examples/counter", 3), ("examples/input", 2)] {
+        let root = repository().join(relative);
+        let project = Project::load(&root).map_err(|error| error.to_string())?;
+        let tests = cli::project::discover_test_files(&root).map_err(|error| error.to_string())?;
+        check::verify_project(&project, false).map_err(|error| error.to_string())?;
+        check::verify_test_files(&project, &tests, false).map_err(|error| error.to_string())?;
+        let test_module = tests
+            .iter()
+            .find(|file| file.path.ends_with(".test.js"))
+            .ok_or_else(|| format!("{relative}: no test module discovered"))?;
+        let test_path = test_module.path.clone();
+        let test_snapshot = cli::test::test_project(&project, &tests);
+        let snapshot =
+            snapshot::encode_snapshot(&test_snapshot, "x86_64-pc-windows-msvc").map_err(|error| error.to_string())?;
+        let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
+        let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+        assert!(
+            parsed.files.iter().any(|file| file.path == test_path),
+            "{relative}: the test snapshot carries the test module"
+        );
+        let bundle = parsed.into_bundle(&root, Vec::new());
+        let host = HostBuilder::new();
+        let report = korvid::testing::run_tests(&bundle, host).map_err(|error| error.to_string())?;
+        assert_eq!(report.files, 1, "{relative}");
+        assert_eq!(
+            report.failed(),
+            0,
+            "{relative}: {}",
+            korvid::testing::format_report(&report)
+        );
+        assert_eq!(
+            report.passed(),
+            expected_passed,
+            "{relative}: {}",
+            korvid::testing::format_report(&report)
+        );
+    }
     Ok(())
 }
 

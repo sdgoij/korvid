@@ -10,7 +10,7 @@ use gpui::{
     AnyElement, App, Background, Bounds, BoxShadow, ClickEvent, Corners, CursorStyle, Edges, FontWeight, Hsla,
     KeyDownEvent, KeyUpEvent, Length, Modifiers, MouseButton, MouseMoveEvent, NavigationDirection, ObjectFit,
     PaintQuad, Path as GpuiPath, PathBuilder, Pixels, Point, Refineable, Rgba, ScrollDelta, ScrollEvent, SharedString,
-    StyleRefinement, Styled, TextAlign, Window, auto, canvas, div, fill, img, point, px, relative, rems,
+    Stateful, StyleRefinement, Styled, TextAlign, Window, auto, canvas, div, fill, img, point, px, relative, rems,
     size as gpui_size, svg, transparent_black,
 };
 use serde::Deserialize;
@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 
 use crate::base64;
 use crate::host::Shared;
+use crate::input::{InputElement, InputSpec};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConvertError {
@@ -149,6 +150,10 @@ fn is_supported_event(name: &str) -> bool {
     SUPPORTED_EVENTS.contains(&name)
 }
 
+fn is_input_event(name: &str) -> bool {
+    matches!(name, "input" | "submit")
+}
+
 /// Build the GPUI element tree for one rendered window from the prelude's
 /// JSON description.
 pub(crate) fn build(
@@ -170,7 +175,7 @@ fn build_node(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<AnyElement, ConvertError> {
-    if !matches!(node.kind.as_str(), "div" | "text" | "img" | "svg" | "canvas") {
+    if !matches!(node.kind.as_str(), "div" | "text" | "img" | "svg" | "canvas" | "input") {
         return Err(ConvertError::new(
             &node.path,
             "type",
@@ -178,7 +183,8 @@ fn build_node(
         ));
     }
     for event in node.events.keys() {
-        if !is_supported_event(event) {
+        let allowed = is_supported_event(event) || (node.kind == "input" && is_input_event(event));
+        if !allowed {
             return Err(ConvertError::new(
                 &node.path,
                 "events",
@@ -201,6 +207,7 @@ fn build_node(
         "img" => build_img(node, style, flags, shared, window_id, window, cx),
         "svg" => build_svg(node, style, flags, shared, window_id, window, cx),
         "canvas" => build_canvas(node, style, flags, shared),
+        "input" => build_input(node, style, flags, shared, window_id, window, cx),
         _ => Err(ConvertError::new(
             &node.path,
             "type",
@@ -404,6 +411,111 @@ fn build_canvas(
     Ok(element.into_any_element())
 }
 
+struct InputProps {
+    value: Option<String>,
+    default_value: Option<String>,
+    placeholder: String,
+    disabled: bool,
+}
+
+fn parse_input_props(map: &Map<String, Value>, path: &str) -> Result<InputProps, ConvertError> {
+    for key in map.keys() {
+        if !matches!(key.as_str(), "value" | "defaultValue" | "placeholder" | "disabled") {
+            return Err(ConvertError::new(
+                path,
+                key,
+                format!("unsupported input property `{key}`"),
+            ));
+        }
+    }
+    let value = match map.get("value") {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(other) => return Err(ConvertError::wrong_type(path, "value", "a string", other)),
+        None => None,
+    };
+    let default_value = match map.get("defaultValue") {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(other) => return Err(ConvertError::wrong_type(path, "defaultValue", "a string", other)),
+        None => None,
+    };
+    if value.is_some() && default_value.is_some() {
+        return Err(ConvertError::new(
+            path,
+            "value",
+            "input cannot set both `value` and `defaultValue`",
+        ));
+    }
+    let placeholder = match map.get("placeholder") {
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => return Err(ConvertError::wrong_type(path, "placeholder", "a string", other)),
+        None => String::new(),
+    };
+    let disabled = match map.get("disabled") {
+        Some(Value::Bool(flag)) => *flag,
+        Some(other) => return Err(ConvertError::wrong_type(path, "disabled", "a boolean", other)),
+        None => false,
+    };
+    Ok(InputProps {
+        value,
+        default_value,
+        placeholder,
+        disabled,
+    })
+}
+
+fn build_input(
+    node: &NodeDesc,
+    style: StyleRefinement,
+    flags: StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    ensure_leaf(node)?;
+    let props = parse_input_props(&node.props, &node.path)?;
+    let spec = InputSpec {
+        value: props.value,
+        default_value: props.default_value,
+        placeholder: props.placeholder,
+        disabled: props.disabled,
+        input_handler: node.events.get("input").copied(),
+        submit_handler: node.events.get("submit").copied(),
+    };
+    let focus_handle = shared.focus_handle_for(window_id, &node.id, cx);
+    let entity = shared.input_entity_for(window_id, &node.id, focus_handle.clone(), spec, window, cx);
+    let inner = InputElement::new(entity.clone(), focus_handle);
+    let mut outer = div();
+    outer.style().refine(&style);
+    outer = outer.child(inner);
+    let stateful = decorate_stateful(outer.id(node.id.clone()), node, &flags, shared, window_id, window, cx)?;
+    let key_entity = entity.clone();
+    let stateful = stateful.on_key_down(move |event, window, cx| {
+        let handled = key_entity.update(cx, |input, cx| input.handle_key_down(event, window, cx));
+        if handled {
+            cx.stop_propagation();
+        }
+    });
+    let click_entity = entity;
+    let stateful = stateful.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+        click_entity.update(cx, |input, _cx| {
+            input.place_caret(event.position, window);
+        });
+    });
+    Ok(stateful.into_any_element())
+}
+
+fn has_interactivity(node: &NodeDesc, flags: &StyleFlags) -> bool {
+    !node.events.is_empty()
+        || !node.states.is_empty()
+        || node.focusable.is_some()
+        || node.group.is_some()
+        || flags.occlude
+        || flags.block_mouse_except_scroll
+        || flags.overflow_x_scroll
+        || flags.overflow_y_scroll
+}
+
 fn decorate_interactive<E>(
     element: E,
     node: &NodeDesc,
@@ -416,19 +528,25 @@ fn decorate_interactive<E>(
 where
     E: Element + InteractiveElement + Styled + 'static,
 {
-    let interactive = !node.events.is_empty()
-        || !node.states.is_empty()
-        || node.focusable.is_some()
-        || node.group.is_some()
-        || flags.occlude
-        || flags.block_mouse_except_scroll
-        || flags.overflow_x_scroll
-        || flags.overflow_y_scroll;
-    if !interactive {
+    if !has_interactivity(node, flags) {
         return Ok(element.into_any_element());
     }
+    let stateful = element.id(node.id.clone());
+    Ok(decorate_stateful(stateful, node, flags, shared, window_id, window, cx)?.into_any_element())
+}
 
-    let mut stateful = element.id(node.id.clone());
+fn decorate_stateful<E>(
+    mut stateful: Stateful<E>,
+    node: &NodeDesc,
+    flags: &StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<Stateful<E>, ConvertError>
+where
+    E: Element + InteractiveElement + Styled + 'static,
+{
     if flags.occlude {
         stateful = stateful.occlude();
     }
@@ -572,7 +690,7 @@ where
             cx,
         );
     }
-    Ok(stateful.into_any_element())
+    Ok(stateful)
 }
 
 fn decode_object_fit(value: &Value, path: &str) -> Result<ObjectFit, ConvertError> {
@@ -1473,6 +1591,40 @@ mod tests {
             Ok(_) => panic!("expected an error"),
             Err(error) => error,
         }
+    }
+
+    #[test]
+    fn parses_input_props_and_rejects_bad_values() {
+        let props: Map<String, Value> =
+            match serde_json::from_str(r#"{"value":"hi","placeholder":"name","disabled":true}"#) {
+                Ok(props) => props,
+                Err(error) => panic!("fixture: {error}"),
+            };
+        let parsed = match parse_input_props(&props, "el") {
+            Ok(parsed) => parsed,
+            Err(error) => panic!("valid input props rejected: {error}"),
+        };
+        assert_eq!(parsed.value.as_deref(), Some("hi"));
+        assert_eq!(parsed.default_value, None);
+        assert_eq!(parsed.placeholder, "name");
+        assert!(parsed.disabled);
+
+        let bad = |json: &str| -> String {
+            let props: Map<String, Value> = match serde_json::from_str(json) {
+                Ok(props) => props,
+                Err(error) => panic!("fixture: {error}"),
+            };
+            match parse_input_props(&props, "el") {
+                Ok(_) => panic!("`{json}` should be rejected"),
+                Err(error) => error.to_string(),
+            }
+        };
+        assert!(bad(r#"{"value":"a","defaultValue":"b"}"#).contains("both `value` and `defaultValue`"));
+        assert!(bad(r#"{"value":4}"#).contains("expected a string"));
+        assert!(bad(r#"{"defaultValue":4}"#).contains("expected a string"));
+        assert!(bad(r#"{"placeholder":4}"#).contains("expected a string"));
+        assert!(bad(r#"{"disabled":"yes"}"#).contains("expected a boolean"));
+        assert!(bad(r#"{"bogus":true}"#).contains("unsupported input property `bogus`"));
     }
 
     #[test]
