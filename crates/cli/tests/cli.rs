@@ -38,7 +38,7 @@ fn init_project(dir: &Path, name: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn init_check_doctor_and_failed_basic_build() {
+fn init_check_doctor_and_failed_stock_build() {
     let dir = match tempfile::tempdir() {
         Ok(dir) => dir,
         Err(error) => panic!("temp dir: {error}"),
@@ -74,10 +74,12 @@ fn init_check_doctor_and_failed_basic_build() {
         "{text}"
     );
     assert!(text.contains("embedded runners:"), "{text}");
+    assert!(text.contains("cargo:"), "{text}");
+    assert!(!text.contains("modes:"), "{text}");
 
-    // No runners are embedded in the test build: basic mode names the target
-    // and suggests full mode.
-    let build = korvid(&project, &["build", "--mode", "basic"]);
+    // No runners are embedded in the test build: the stock runner build names
+    // the target and points at host plugins.
+    let build = korvid(&project, &["build"]);
     assert_eq!(code(&build), 1, "unexpected build: {}", stdout(&build));
     let text = stderr(&build);
     assert!(
@@ -87,12 +89,12 @@ fn init_check_doctor_and_failed_basic_build() {
         )),
         "{text}"
     );
-    assert!(text.contains("--mode full"), "{text}");
+    assert!(text.contains("host plugin"), "{text}");
 
     let profile = korvid(&project, &["build", "--profile", "release"]);
     assert_eq!(code(&profile), 1);
     assert!(
-        stderr(&profile).contains("only applies to full mode"),
+        stderr(&profile).contains("only applies to a host plugin project"),
         "{}",
         stderr(&profile)
     );
@@ -155,6 +157,26 @@ fn check_rejects_broken_projects_with_exit_one() {
     let output = korvid(empty.path(), &["check"]);
     assert_eq!(code(&output), 1);
     assert!(stderr(&output).contains("korvid.toml"), "{}", stderr(&output));
+
+    // The removed `[full]` table is rejected with the plugin discovery rule.
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => panic!("temp dir: {error}"),
+    };
+    let project = init_project(dir.path(), "retired-full");
+    let manifest = std::fs::read_to_string(project.join("korvid.toml")).unwrap_or_default();
+    if let Err(error) = std::fs::write(
+        project.join("korvid.toml"),
+        format!("{manifest}\n[full]\nhost = \"rust\"\n"),
+    ) {
+        panic!("write manifest: {error}");
+    }
+    let output = korvid(&project, &["check"]);
+    assert_eq!(code(&output), 1);
+    let text = stderr(&output);
+    assert!(text.contains("`[full]` is no longer supported"), "{text}");
+    assert!(text.contains("Cargo.toml"), "{text}");
+    assert!(text.contains("korvid::plugin"), "{text}");
 }
 
 #[test]
@@ -188,20 +210,12 @@ fn clean_requires_yes_and_removes_the_cache() {
 }
 
 #[test]
-fn full_mode_errors_before_cargo_for_bad_host_configuration() {
+fn plugin_projects_accept_bare_imports_and_bad_plugins_error_before_cargo() {
     let dir = match tempfile::tempdir() {
         Ok(dir) => dir,
         Err(error) => panic!("temp dir: {error}"),
     };
-    let project = init_project(dir.path(), "full-demo");
-    let manifest = match std::fs::read_to_string(project.join("korvid.toml")) {
-        Ok(text) => text,
-        Err(error) => panic!("read manifest: {error}"),
-    };
-    let manifest = format!("{manifest}\n[full]\nhost = \"rust\"\nmodules = [\"host_info\"]\n");
-    if let Err(error) = std::fs::write(project.join("korvid.toml"), manifest) {
-        panic!("write manifest: {error}");
-    }
+    let project = init_project(dir.path(), "plugin-demo");
     if let Err(error) = std::fs::write(
         project.join("src/main.js"),
         "import { pid } from \"host_info\";\nexport default function main() {}\n",
@@ -219,26 +233,47 @@ fn full_mode_errors_before_cargo_for_bad_host_configuration() {
         panic!("write host.test.js: {error}");
     }
 
-    // The manifest's resolved mode is full, so `check` accepts the declared
-    // host module.
+    // Without a root Cargo.toml the bare specifier is a relative-module error.
+    let output = korvid(&project, &["check"]);
+    assert_eq!(code(&output), 1);
+    let text = stderr(&output);
+    assert!(text.contains("bare import `host_info`"), "{text}");
+    assert!(text.contains("host plugin"), "{text}");
+
+    // A root Cargo.toml with a korvid dependency makes it a host plugin project.
+    let korvid_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("korvid");
+    let korvid_path = korvid_dir.to_string_lossy().replace('\\', "/");
+    let cargo = format!(
+        "[package]\nname = \"plugin-demo-host\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nkorvid = {{ path = \"{korvid_path}\" }}\n"
+    );
+    if let Err(error) = std::fs::write(project.join("Cargo.toml"), &cargo) {
+        panic!("write Cargo.toml: {error}");
+    }
     let check = korvid(&project, &["check"]);
     assert_eq!(code(&check), 0, "check failed: {}", stderr(&check));
 
-    for invocation in [vec!["build"], vec!["run"], vec!["dev", "--no-watch"], vec!["test"]] {
+    // A plugin crate that does not declare korvid fails discovery before Cargo runs.
+    if let Err(error) = std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"plugin-demo-host\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    ) {
+        panic!("write Cargo.toml: {error}");
+    }
+    for invocation in [
+        vec!["check"],
+        vec!["build"],
+        vec!["run"],
+        vec!["dev", "--no-watch"],
+        vec!["test"],
+    ] {
         let output = korvid(&project, &invocation);
         assert_eq!(code(&output), 1, "{invocation:?}: {}", stdout(&output));
         let text = stderr(&output);
-        assert!(text.contains("invalid `[full] host` crate"), "{invocation:?}: {text}");
+        assert!(text.contains("must depend on `korvid`"), "{invocation:?}: {text}");
         assert!(text.contains("Cargo.toml"), "{invocation:?}: {text}");
     }
-
-    let basic = korvid(&project, &["build", "--mode", "basic"]);
-    assert_eq!(code(&basic), 1);
-    assert!(
-        stderr(&basic).contains("only available in full mode"),
-        "{}",
-        stderr(&basic)
-    );
 }
 
 #[test]
@@ -268,13 +303,13 @@ fn test_command_finds_validates_and_requires_a_runner() {
     assert_eq!(code(&check), 0, "{}", stderr(&check));
     assert!(stdout(&check).contains("1 test file"), "{}", stdout(&check));
 
-    // No runner is embedded in the acceptance-test build: basic mode names the
-    // target and suggests full mode.
+    // No runner is embedded in the acceptance-test build: the stock path names
+    // the target and points at host plugins.
     let run = korvid(&project, &["test"]);
     assert_eq!(code(&run), 1, "{}", stdout(&run));
     let text = stderr(&run);
     assert!(text.contains("no embedded runner"), "{text}");
-    assert!(text.contains("--mode full"), "{text}");
+    assert!(text.contains("host plugin"), "{text}");
 
     if let Err(error) = std::fs::write(tests.join("broken.test.js"), "import x from \"./missing.js\";\n") {
         panic!("write broken.test.js: {error}");

@@ -8,8 +8,28 @@ use cli::check;
 use cli::compile;
 use cli::project::{FileKind, Project};
 use cli::snapshot;
+use korvid::slag::JsValue;
 use korvid::snapshot::{Snapshot, SnapshotFs};
 use korvid::{Bundle, Headless, HostBuilder};
+
+/// A test builder with the example host plugin's surface (the plugin crate is
+/// a standalone workspace since ADR 015, so tests do not link it directly).
+fn register_host_demo(host: &mut HostBuilder) -> Result<(), String> {
+    host.register_fn("host_platform", 0, |_call| Ok(JsValue::string(std::env::consts::OS)))?;
+    host.register_fn("host_arch", 0, |_call| Ok(JsValue::string(std::env::consts::ARCH)))?;
+    host.register_module("host_info", |module| {
+        module.export_fn("host_pid", 0, |_call| {
+            Ok(JsValue::number(f64::from(std::process::id())))
+        })?;
+        Ok(())
+    })?;
+    host.on_launch(|context| {
+        context
+            .set_global("host_launch_note", JsValue::string("installed by the host launch hook"))
+            .map_err(|error| error.message.clone())
+    })?;
+    Ok(())
+}
 
 fn write(root: &Path, relative: &str, bytes: &[u8]) {
     let path = root.join(relative);
@@ -209,7 +229,7 @@ fn compiled_host_payload_loads_with_host_modules() -> Result<(), String> {
     let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
     let bundle = parsed.into_bundle(&root, Vec::new());
     let mut host = HostBuilder::new();
-    host_demo_host::register(&mut host).map_err(|error| format!("register failed: {error}"))?;
+    register_host_demo(&mut host).map_err(|error| format!("register failed: {error}"))?;
     let app = Headless::launch_with_host(&bundle, host).map_err(|error| error.to_string())?;
     let window = app
         .window_ids()
@@ -282,8 +302,8 @@ fn example_tests_run_through_the_headless_test_runner() -> Result<(), String> {
         let root = repository().join(relative);
         let project = Project::load(&root).map_err(|error| error.to_string())?;
         let tests = cli::project::discover_test_files(&root).map_err(|error| error.to_string())?;
-        check::verify_project(&project, false).map_err(|error| error.to_string())?;
-        check::verify_test_files(&project, &tests, false).map_err(|error| error.to_string())?;
+        check::verify_project(&project).map_err(|error| error.to_string())?;
+        check::verify_test_files(&project, &tests).map_err(|error| error.to_string())?;
         let test_module = tests
             .iter()
             .find(|file| file.path.ends_with(".test.js"))
@@ -323,8 +343,8 @@ fn example_host_tests_use_the_host_crate_modules() -> Result<(), String> {
     let root = repository().join("examples").join("host");
     let project = Project::load(&root).map_err(|error| error.to_string())?;
     let tests = cli::project::discover_test_files(&root).map_err(|error| error.to_string())?;
-    check::verify_project(&project, true).map_err(|error| error.to_string())?;
-    check::verify_test_files(&project, &tests, true).map_err(|error| error.to_string())?;
+    check::verify_project(&project).map_err(|error| error.to_string())?;
+    check::verify_test_files(&project, &tests).map_err(|error| error.to_string())?;
     let test_snapshot = cli::test::test_project(&project, &tests);
     let snapshot =
         snapshot::encode_snapshot(&test_snapshot, "x86_64-pc-windows-msvc", None).map_err(|error| error.to_string())?;
@@ -332,7 +352,7 @@ fn example_host_tests_use_the_host_crate_modules() -> Result<(), String> {
     let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
     let bundle = parsed.into_bundle(&root, Vec::new());
     let mut host = HostBuilder::new();
-    host_demo_host::register(&mut host).map_err(|error| format!("register failed: {error}"))?;
+    register_host_demo(&mut host).map_err(|error| format!("register failed: {error}"))?;
     let report = korvid::testing::run_tests(&bundle, host).map_err(|error| error.to_string())?;
     assert_eq!(report.files, 1);
     assert_eq!(report.failed(), 0, "{}", korvid::testing::format_report(&report));
@@ -353,7 +373,7 @@ fn example_host_crate_registers_through_the_headless_host() -> Result<(), String
         bundle = bundle.add_file(file.path.clone(), to_korvid_kind(file.kind), file.bytes.clone());
     }
     let mut host = HostBuilder::new();
-    host_demo_host::register(&mut host).map_err(|error| format!("register failed: {error}"))?;
+    register_host_demo(&mut host).map_err(|error| format!("register failed: {error}"))?;
     let app = Headless::launch_with_host(&bundle, host).map_err(|error| error.to_string())?;
     let tree = app.render(1)?;
     assert!(tree.contains(&format!("platform: {}", std::env::consts::OS)), "{tree}");

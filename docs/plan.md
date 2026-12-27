@@ -9,20 +9,21 @@ The name is intentionally decoupled from Slag ([ADR 001](adr/0001-name-korvid.md
    [`types/korvid.d.ts`](../types/korvid.d.ts). Design:
    [`docs/bindings.md`](bindings.md).
 2. **CLI** (binary `korvid`, crate `cli`) — packages a project's JS,
-   WASM and assets into a single executable, in `basic` mode (prebuilt runner
-   embedded in the CLI; no Rust toolchain) or `full` mode (Cargo builds a host
-   that may include user Rust; same snapshot is appended afterwards). Design:
+   WASM and assets into a single executable. A project either uses the stock
+   runner (prebuilt and embedded in the CLI; no Rust toolchain) or carries a
+   host plugin (a root `Cargo.toml` whose `#[korvid::plugin]` crate Cargo builds
+   into a host; the same snapshot is appended afterwards). Design:
    [`docs/cli.md`](cli.md).
 
-Both modes produce the same artifact: `[runner executable][payload][footer]`.
+Both paths produce the same artifact: `[runner executable][payload][footer]`.
 The payload is target-independent and appended after the runner is built, so
 iterating on JS never recompiles Rust.
 
 ```mermaid
 graph LR
-    P["Project (JS, WASM, assets, optional rust/)"] --> C["korvid CLI"]
+    P["Project (JS, WASM, assets, optional Cargo.toml)"] --> C["korvid CLI"]
     C --> S["Snapshot payload"]
-    C --> R["Runner (embedded basic / cargo-built full)"]
+    C --> R["Runner (embedded stock / cargo-built plugin host)"]
     S --> A["dist/app (runner + payload + footer)"]
     R --> A
     A --> G["GPUI window + Slag runtime"]
@@ -32,16 +33,18 @@ graph LR
 
 ```text
 crates/
-  korvid/          # bindings library: host, JS prelude, runner runtime, HostBuilder
-  runner/          # thin binary used for prebuilt (basic) runners
+  korvid/          # bindings library: host, JS prelude, runner runtime, HostPlugin/HostBuilder
+  korvid-macros/   # `#[korvid::plugin]` proc macro exporting `korvid_plugin()`
+  runner/          # thin binary used for prebuilt (stock) runners
   cli/             # `korvid` CLI
 types/korvid.d.ts  # JS API contract (source of truth for the bindings)
 docs/               # plan, design proposals and ADRs
-examples/           # fixture apps (counter, assets, input, host with Rust crate)
+examples/           # fixture apps (counter, assets, input, host with plugin crate)
 ```
 
 A crate is created when its first real content exists: `korvid` landed in M0;
-`runner` and `cli` land with the CLI milestone.
+`runner` and `cli` land with the CLI milestone; `korvid-macros` landed with
+host plugins (ADR 015).
 
 Dependencies: Slag at
 `rev = "baa9810b9b38506038986a0ee5d946dfeb8ad0df"`, GPUI `0.3` through the
@@ -167,4 +170,4 @@ bindings work is actions/keymaps, animations, menus/dialogs/notifications,
 drag and drop, DevTools, and the text-input/accessibility/list follow-ups,
 plus optional test-runner conveniences.
 
-Accepted after this status: [ADR 015](adr/0015-host-plugins-replace-build-modes.md) removes the `basic`/`full` modes in favour of stock runners and host plugins, [ADR 016](adr/0016-disk-execution-and-live-reload.md) moves `run`/`dev`/`test` onto a disk source with in-process reload, and [ADR 017](adr/0017-compiled-slag-snapshots.md) makes `build` compile JavaScript to a Slag snapshot. The compiled build (ADR 017) is implemented: `korvid build` embeds a compiled Slag realm snapshot (payload format v1 reshaped in place, `program_len` section, no JS file entries), `check` runs the compile step with named refusals for build-time host calls, host modules are carried as placeholders forwarding to `__korvid_host_modules`, and the runtime restores the program before launch; the Slag additions landed upstream at `baa9810b`. The mode-based CLI, dev snapshot/restart loop and source-based dev/test payload described above are still the current code and are pending ADR 015/016.
+Accepted after this status: [ADR 015](adr/0015-host-plugins-replace-build-modes.md) removes the `basic`/`full` modes in favour of stock runners and host plugins, [ADR 016](adr/0016-disk-execution-and-live-reload.md) moves `run`/`dev`/`test` onto a disk source with in-process reload, and [ADR 017](adr/0017-compiled-slag-snapshots.md) makes `build` compile JavaScript to a Slag snapshot. ADR 015 and ADR 017 are implemented: `crates/korvid` exposes `HostPlugin`/`NullPlugin`, `crates/korvid-macros` provides `#[korvid::plugin]`, the CLI discovers a root-`Cargo.toml` plugin crate and builds a generated host under `target/korvid/host/` with `target/korvid/plugin` as its Cargo cache, `[build].mode`/`[full]`/`--mode` are removed with plugin-discovery diagnostics, and bare imports are accepted when a plugin is present; `korvid build` embeds a compiled Slag realm snapshot (payload format v1 reshaped in place, `program_len` section, no JS file entries), `check` runs the compile step with named refusals for build-time host calls, host modules are carried as placeholders forwarding to `__korvid_host_modules`, and the runtime restores the program before launch; the Slag additions landed upstream at `baa9810b`. The dev snapshot/restart loop and source-based dev/test payload described above are still the current code and are pending ADR 016.

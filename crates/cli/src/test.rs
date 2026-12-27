@@ -9,7 +9,7 @@ use thiserror::Error;
 use crate::build::{self, BuildError};
 use crate::check::{self, CheckError};
 use crate::commands::exit_status_code;
-use crate::manifest::{ManifestError, Mode};
+use crate::manifest::ManifestError;
 use crate::project::{self, FileEntry, FileKind, Project, ProjectError};
 use crate::runners;
 
@@ -63,15 +63,13 @@ pub fn test_project(project: &Project, tests: &[FileEntry]) -> Project {
 }
 
 /// Validate the project and its tests, build the test snapshot and run it on
-/// the host runner (an extracted embedded runner in basic mode, a Cargo dev
-/// build of the host crate in full mode). Test output is streamed through from
-/// the runner.
-pub fn run_tests(root: &Path, requested: Option<Mode>, quiet: bool) -> Result<TestOutcome, TestError> {
+/// the host runner (the extracted stock runner or a Cargo dev build of the
+/// generated plugin host). Test output is streamed through from the runner.
+pub fn run_tests(root: &Path, quiet: bool) -> Result<TestOutcome, TestError> {
     let project = Project::load(root)?;
-    let resolved = project.manifest.resolved_mode(requested);
-    check::verify_project(&project, resolved == Mode::Full)?;
+    check::verify_project(&project)?;
     let tests = project::discover_test_files(&project.root)?;
-    check::verify_test_files(&project, &tests, resolved == Mode::Full)?;
+    check::verify_test_files(&project, &tests)?;
     let test_modules = tests
         .iter()
         .filter(|file| file.kind == FileKind::Js && project::is_test_module(&file.path))
@@ -89,7 +87,7 @@ pub fn run_tests(root: &Path, requested: Option<Mode>, quiet: bool) -> Result<Te
     let cache = std::fs::canonicalize(&cache).unwrap_or(cache);
     let snapshot_path = cache.join(format!("{}.test.snapshot", project.manifest.package.name));
     let snapshot_len = build::write_snapshot(&test_snapshot, target, &snapshot_path)?;
-    let runner_path = build::host_runner(&project, resolved, &cache, quiet)?;
+    let runner_path = build::host_runner(&project, &cache, quiet)?;
     if !quiet {
         eprintln!(
             "test: {} test file(s), wrote {} ({} bytes), host {}",

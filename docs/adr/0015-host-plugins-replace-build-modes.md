@@ -89,4 +89,11 @@ the project's Rust from its `Cargo.toml`, exports the plugin through a
 
 ## Amendment log
 
-None.
+- 2026-12-27: Implemented in `crates/korvid` (`HostPlugin`, `NullPlugin`,
+  `runner::run_with_plugin`), `crates/korvid-macros` (`#[korvid::plugin]`,
+  exports `korvid_plugin()`), `crates/cli` (`plugin::discover`, generated host
+  under `target/korvid/host/` with Cargo cache in `target/korvid/plugin`), the
+  stock runner binary, and `examples/host` restructured as a virtual workspace
+  whose `rust/` member is the plugin. Manifests with `[full]` or `[build].mode`
+  are rejected with plugin-discovery diagnostics; no format-version bump
+  because the project is pre-`v0.1.0`.

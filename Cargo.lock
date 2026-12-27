@@ -887,7 +887,6 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 name = "cli"
 version = "0.1.0"
 dependencies = [
- "host-demo-host",
  "korvid",
  "serde",
  "serde_json",
@@ -2576,13 +2575,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "host-demo-host"
-version = "0.1.0"
-dependencies = [
- "korvid",
-]
-
-[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3019,11 +3011,21 @@ dependencies = [
  "gpui_platform_linux",
  "gpui_platform_macos",
  "gpui_platform_windows",
+ "korvid-macros",
  "serde",
  "serde_json",
  "slag",
  "tempfile",
  "thiserror 2.0.24",
+]
+
+[[package]]
+name = "korvid-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

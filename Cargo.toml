@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/korvid", "crates/runner", "crates/cli", "examples/host/rust"]
+members = ["crates/korvid", "crates/korvid-macros", "crates/runner", "crates/cli"]
+exclude = ["examples/host"]
 # A plain `cargo build` or `cargo run` at the root targets the bindings crate.
 # Commands that must cover everything pass `--workspace`, as the Justfile does.
 default-members = ["crates/korvid"]
@@ -17,8 +18,14 @@ publish = false
 # capability (docs/cli.md): Slag leaves host filesystem globals off by default.
 slag = { git = "https://github.com/sdgoij/slag", rev = "baa9810b9b38506038986a0ee5d946dfeb8ad0df", features = ["fs"] }
 
-# Workspace crates, consumed by the runner, the CLI tests and full-mode hosts.
+# Workspace crates, consumed by the runner and the CLI tests.
 korvid = { path = "crates/korvid" }
+korvid-macros = { path = "crates/korvid-macros" }
+
+# Proc-macro dependencies for `korvid-macros` (`#[korvid::plugin]`).
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
 
 # Temp directories for tests that write snapshots or build projects.
 tempfile = "3"
@@ -26,9 +33,7 @@ tempfile = "3"
 # `korvid.toml` project manifests (MIT OR Apache-2.0).
 toml = "1"
 
-# The full-mode example host crate, built by the workspace and by the CLI's
-# conformance tests.
-host-demo-host = { path = "examples/host/rust" }
+
 
 # GPUI 0.3. The platform backend crates are selected per target instead of
 # through `gpui_platform`: that crate's web backend pins `unicode-properties

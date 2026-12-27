@@ -2,18 +2,21 @@
 //! snapshot (ADR 017). `build` embeds the snapshot; `check` runs this step so a
 //! refusal fails before a build writes anything.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use slag::api::ModuleStatus;
 use slag::{Context as JsContext, HostHooks, JsError, JsModule, JsString, JsValue, ModuleSourceKind};
 use thiserror::Error;
 
-use crate::manifest::Mode;
 use crate::paths;
-use crate::project::{FileKind, Project};
+use crate::project::{FileKind, Project, ProjectError};
 
 const PRELUDE_SOURCE: &str = include_str!("../../korvid/src/prelude.js");
 const TEST_MODULE_SOURCE: &str = include_str!("../../korvid/src/test_module.js");
+/// First line of every host-module placeholder module; the runtime reads it to
+/// check that each bare specifier a compiled app imported is registered by the
+/// host plugin (ADR 015).
+pub(crate) const HOST_MODULE_MARKER: &str = "// korvid host module placeholder: ";
 
 /// The bridge names the prelude calls, with the public API each stands for so
 /// a host call during module evaluation names what the author wrote.
@@ -50,6 +53,8 @@ const STRIP_HOST_GLOBALS: &str = "delete globalThis.console; delete globalThis.s
 
 #[derive(Debug, Error)]
 pub enum CompileError {
+    #[error(transparent)]
+    Project(#[from] ProjectError),
     #[error("cannot create the Slag context for compiling: {0}")]
     Context(String),
     #[error("compiling `{path}`: {message}")]
@@ -63,14 +68,12 @@ pub enum CompileError {
 }
 
 #[derive(Debug)]
-struct CompileResolver {
-    host_modules: HashSet<String>,
-}
+struct CompileResolver;
 
 impl HostHooks for CompileResolver {
     fn resolve_imported_specifier(&self, specifier: &JsString, referrer: Option<&JsString>) -> Option<JsString> {
         let specifier = specifier.to_string_lossy();
-        if self.host_modules.contains(&specifier) || specifier == "korvid" || specifier == "korvid/test" {
+        if specifier == "korvid" || specifier == "korvid/test" {
             return Some(JsString::from_utf8(&specifier));
         }
         let referrer = referrer.map(JsString::to_string_lossy);
@@ -79,21 +82,14 @@ impl HostHooks for CompileResolver {
     }
 }
 
-/// Compile a project into a Slag realm snapshot blob (ADR 017).
+/// Compile a project into a Slag realm snapshot blob (ADR 017). A host plugin
+/// project may import bare host-module specifiers; the plugin is the authority
+/// for which ones exist (ADR 015), so build-time placeholders are generated for
+/// every bare specifier the graph requests.
 pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
-    let host_modules: HashSet<String> = match project.manifest.resolved_mode(None) {
-        Mode::Full => project
-            .manifest
-            .full
-            .as_ref()
-            .map(|full| full.modules.iter().cloned().collect())
-            .unwrap_or_default(),
-        Mode::Auto | Mode::Basic => HashSet::new(),
-    };
+    let has_plugin = project.plugin()?.is_some();
     let mut context = JsContext::new().map_err(|error| CompileError::Context(error.message.clone()))?;
-    context.set_host_hooks(Box::new(CompileResolver {
-        host_modules: host_modules.clone(),
-    }));
+    context.set_host_hooks(Box::new(CompileResolver));
     context
         .eval(STRIP_HOST_GLOBALS)
         .map_err(|error| CompileError::Context(describe_js_error(&mut context, &error, None)))?;
@@ -155,35 +151,34 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
                     {
                         continue;
                     }
-                    if host_modules.contains(&specifier) {
-                        let requested = module.requested_exports(&specifier);
-                        if requested.whole_module {
-                            return Err(CompileError::Import {
-                                importer: file.path.clone(),
-                                message: format!(
-                                    "host module `{specifier}` is imported or re-exported with a namespace or star form, which a compiled build cannot carry"
-                                ),
-                            });
-                        }
-                        let exports = requested_host.entry(specifier.clone()).or_default();
-                        for name in requested.names {
-                            if !is_valid_identifier(&name) {
-                                return Err(CompileError::Import {
-                                    importer: file.path.clone(),
-                                    message: format!(
-                                        "host module `{specifier}` export `{name}` is not a valid JavaScript identifier"
-                                    ),
-                                });
-                            }
-                            exports.insert(name);
-                        }
-                    } else {
+                    if !has_plugin {
                         return Err(CompileError::Import {
                             importer: file.path.clone(),
                             message: format!(
                                 "bare import `{specifier}` is not allowed; bundle it into src/ or import \"korvid\""
                             ),
                         });
+                    }
+                    let requested = module.requested_exports(&specifier);
+                    if requested.whole_module {
+                        return Err(CompileError::Import {
+                            importer: file.path.clone(),
+                            message: format!(
+                                "host module `{specifier}` is imported or re-exported with a namespace or star form, which a compiled build cannot carry"
+                            ),
+                        });
+                    }
+                    let exports = requested_host.entry(specifier.clone()).or_default();
+                    for name in requested.names {
+                        if !is_valid_identifier(&name) {
+                            return Err(CompileError::Import {
+                                importer: file.path.clone(),
+                                message: format!(
+                                    "host module `{specifier}` export `{name}` is not a valid JavaScript identifier"
+                                ),
+                            });
+                        }
+                        exports.insert(name);
                     }
                 }
                 modules.push(module);
@@ -197,17 +192,16 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     for (specifier, names) in &requested_host {
         let literal = serde_json::to_string(specifier)
             .map_err(|error| CompileError::Snapshot(format!("cannot encode host module specifier: {error}")))?;
-        let mut source = String::new();
+        let mut source = format!("{HOST_MODULE_MARKER}{specifier}\n");
         for name in names {
-            if name == "default" {
-                source.push_str(&format!(
-                    "export default function (...args) {{ return globalThis.__korvid_host_modules[{literal}].default(...args); }}\n"
-                ));
+            let export = if name == "default" {
+                "default function".to_owned()
             } else {
-                source.push_str(&format!(
-                    "export function {name}(...args) {{ return globalThis.__korvid_host_modules[{literal}].{name}(...args); }}\n"
-                ));
-            }
+                format!("function {name}")
+            };
+            source.push_str(&format!(
+                "export {export}(...args) {{\n  const ns = globalThis.__korvid_host_modules[{literal}];\n  if (!ns) {{ throw new Error(\"korvid: host module \" + {literal} + \" is not registered by the host plugin\"); }}\n  return ns.{name}(...args);\n}}\n"
+            ));
         }
         if names.is_empty() {
             source.push_str("export {};\n");

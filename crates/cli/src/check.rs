@@ -8,7 +8,6 @@ use slag::Context;
 use thiserror::Error;
 
 use crate::compile::{self, CompileError};
-use crate::manifest::Mode;
 use crate::paths::resolve_relative;
 use crate::project::{FileEntry, FileKind, Project, ProjectError, discover_test_files, is_test_module};
 use crate::runners;
@@ -49,10 +48,9 @@ pub enum CheckError {
 /// snapshot payload.
 pub fn check(root: &Path) -> Result<CheckReport, CheckError> {
     let project = Project::load(root)?;
-    let allow_host_modules = project.manifest.resolved_mode(None) == Mode::Full;
-    verify_project(&project, allow_host_modules)?;
+    verify_project(&project)?;
     let tests = discover_test_files(&project.root)?;
-    verify_test_files(&project, &tests, allow_host_modules)?;
+    verify_test_files(&project, &tests)?;
     let test_count = tests.iter().filter(|file| is_test_module(&file.path)).count();
     let program = compile::compile_project(&project)?;
     let payload = snapshot::encode_payload(&project, runners::host_target(), Some(&program))?;
@@ -65,48 +63,37 @@ pub fn check(root: &Path) -> Result<CheckReport, CheckError> {
 }
 
 /// The build gate: validate every collected file's syntax, imports, JSON and
-/// WebAssembly before a snapshot is written. `allow_host_modules` accepts bare
-/// import specifiers declared in `[full] modules` (only a full-mode host
-/// provides them).
-pub fn verify_project(project: &Project, allow_host_modules: bool) -> Result<(), CheckError> {
+/// WebAssembly before a snapshot is written. A project that carries a host
+/// plugin may import bare host-module specifiers; the plugin is the authority
+/// for which ones exist (ADR 015).
+pub fn verify_project(project: &Project) -> Result<(), CheckError> {
     let known: HashSet<&str> = project.files.iter().map(|file| file.path.as_str()).collect();
+    let allow_host_modules = project.plugin()?.is_some();
     verify_files(project, &project.files, &known, allow_host_modules)
 }
 
 /// Validate the files that join the test snapshot (test modules and `tests/`
 /// helpers). Relative imports may target project files or other test files;
 /// the built-in `"korvid/test"` module is always allowed.
-pub fn verify_test_files(project: &Project, tests: &[FileEntry], allow_host_modules: bool) -> Result<(), CheckError> {
+pub fn verify_test_files(project: &Project, tests: &[FileEntry]) -> Result<(), CheckError> {
     let mut known: HashSet<&str> = project.files.iter().map(|file| file.path.as_str()).collect();
     for test in tests {
         known.insert(test.path.as_str());
     }
+    let allow_host_modules = project.plugin()?.is_some();
     verify_files(project, tests, &known, allow_host_modules)
 }
 
 fn verify_files(
-    project: &Project,
+    _project: &Project,
     files: &[FileEntry],
     known: &HashSet<&str>,
     allow_host_modules: bool,
 ) -> Result<(), CheckError> {
-    let declared: HashSet<&str> = project
-        .manifest
-        .full
-        .as_ref()
-        .map(|full| full.modules.iter().map(String::as_str).collect())
-        .unwrap_or_default();
     let mut context = Context::new().map_err(|error| CheckError::Context(error.message.clone()))?;
     for file in files {
         match file.kind {
-            FileKind::Js => verify_js(
-                &mut context,
-                &file.path,
-                &file.bytes,
-                known,
-                &declared,
-                allow_host_modules,
-            )?,
+            FileKind::Js => verify_js(&mut context, &file.path, &file.bytes, known, allow_host_modules)?,
             FileKind::Json => {
                 if let Err(error) = serde_json::from_slice::<serde_json::Value>(&file.bytes) {
                     return Err(CheckError::JsonSyntax {
@@ -136,7 +123,6 @@ fn verify_js(
     path: &str,
     bytes: &[u8],
     known: &HashSet<&str>,
-    declared_host_modules: &HashSet<&str>,
     allow_host_modules: bool,
 ) -> Result<(), CheckError> {
     let source = std::str::from_utf8(bytes).map_err(|error| CheckError::Utf8 {
@@ -165,21 +151,13 @@ fn verify_js(
             None => String::new(),
         };
         if !(specifier.starts_with("./") || specifier.starts_with("../")) {
-            if allow_host_modules && declared_host_modules.contains(specifier.as_str()) {
+            if allow_host_modules {
                 continue;
-            }
-            if declared_host_modules.contains(specifier.as_str()) {
-                return Err(CheckError::Import {
-                    importer: path.to_owned(),
-                    message: format!(
-                        "{position}host module `{specifier}` is only available in full mode; build with `--mode full`"
-                    ),
-                });
             }
             return Err(CheckError::Import {
                 importer: path.to_owned(),
                 message: format!(
-                    "{position}bare import `{specifier}` is not allowed; bundle it into src/ or import \"korvid\""
+                    "{position}bare import `{specifier}` is not allowed; bundle it into src/ or import \"korvid\" (a host plugin project, with a root Cargo.toml, may import host modules)"
                 ),
             });
         }
@@ -406,54 +384,47 @@ mod tests {
         assert!(text.contains("./missing.js"), "{text}");
     }
 
+    fn add_plugin(dir: &Path) -> Result<(), String> {
+        let korvid = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("korvid");
+        let path = korvid.to_string_lossy().replace('\\', "/");
+        let cargo = format!(
+            "[package]\nname = \"demo-host\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nkorvid = {{ path = \"{path}\" }}\n"
+        );
+        std::fs::write(dir.join("Cargo.toml"), cargo).map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     #[test]
-    fn host_modules_are_allowed_only_in_full_mode() {
-        let manifest = "[package]\nname = \"demo\"\n[build]\ninclude = [\"src/**\"]\n[full]\nhost = \"rust\"\nmodules = [\"my_native\"]\n";
+    fn host_modules_are_allowed_when_the_project_carries_a_plugin() {
         let dir = match project(
             &[(
                 "src/main.js",
                 b"import { pid } from \"my_native\";\nexport default function main() {}\n",
             )],
-            manifest,
+            MANIFEST,
         ) {
             Ok(dir) => dir,
             Err(error) => panic!("{error}"),
         };
+        let error = match check(dir.path()) {
+            Ok(_) => panic!("without a plugin, a bare import must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("bare import `my_native`"), "{error}");
+
+        if let Err(error) = add_plugin(dir.path()) {
+            panic!("{error}");
+        }
         let report = match check(dir.path()) {
             Ok(report) => report,
-            Err(error) => panic!("a declared host module should be accepted in full mode: {error}"),
+            Err(error) => panic!("a plugin project may import host modules: {error}"),
         };
         assert_eq!(report.files, 1);
         let loaded = match Project::load(dir.path()) {
             Ok(project) => project,
             Err(error) => panic!("load failed: {error}"),
         };
-        assert!(verify_project(&loaded, true).is_ok());
-        let error = match verify_project(&loaded, false) {
-            Ok(()) => panic!("basic mode must reject a host module import"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains("only available in full mode"), "{error}");
-
-        let dir = match project(
-            &[(
-                "src/main.js",
-                b"import x from \"undeclared\";\nexport default function main() {}\n",
-            )],
-            manifest,
-        ) {
-            Ok(dir) => dir,
-            Err(error) => panic!("{error}"),
-        };
-        let loaded = match Project::load(dir.path()) {
-            Ok(project) => project,
-            Err(error) => panic!("load failed: {error}"),
-        };
-        let error = match verify_project(&loaded, true) {
-            Ok(()) => panic!("an undeclared bare import must fail"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains("bare import `undeclared`"), "{error}");
+        assert!(verify_project(&loaded).is_ok());
     }
 
     #[test]
@@ -537,17 +508,19 @@ mod tests {
         assert!(text.contains("assets.read"), "{text}");
         assert!(text.contains("build time"), "{text}");
 
-        let manifest = "[package]\nname = \"demo\"\n[build]\ninclude = [\"src/**\"]\n[full]\nhost = \"rust\"\nmodules = [\"my_native\"]\n";
         let dir = match project(
             &[(
                 "src/main.js",
                 b"import * as ns from \"my_native\";\nexport default function main() { return ns; }\n",
             )],
-            manifest,
+            MANIFEST,
         ) {
             Ok(dir) => dir,
             Err(error) => panic!("{error}"),
         };
+        if let Err(error) = add_plugin(dir.path()) {
+            panic!("{error}");
+        }
         let error = match check(dir.path()) {
             Ok(_) => panic!("a host module namespace import must fail check"),
             Err(error) => error,

@@ -1,0 +1,21 @@
+[package]
+name = "korvid-macros"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The attribute parses its plugin struct and emits the host entry point symbol
+# (ADR 015). These are the standard proc-macro crates already in the lockfile
+# (MIT OR Apache-2.0); parsing tokens by hand would be more code for no gain.
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true

@@ -4,10 +4,4 @@ version = "0.1.0"
 entry = "src/main.js"
 
 [build]
-mode = "auto"
 include = ["src/**"]
-
-[full]
-host = "rust"
-modules = ["host_info"]
-korvid = { path = "../../crates/korvid" }

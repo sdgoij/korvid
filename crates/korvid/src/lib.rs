@@ -24,7 +24,9 @@ pub mod testing;
 pub use slag;
 
 pub use headless::Headless;
-pub use host_builder::{HostBuilder, HostModule, HostResult};
+pub use host_builder::{HostBuilder, HostModule, HostPlugin, HostResult, NullPlugin};
+/// Mark a host plugin type; see [`HostPlugin`] and `#[korvid::plugin]`.
+pub use korvid_macros::plugin;
 pub use runner::{
     Bundle, FileKind, FsCapability, Launch, RunnerError, SourceFile, run, run_bundle, run_default, run_default_with,
     run_host, run_tests_default, run_tests_default_with, test_mode_requested,

@@ -8,6 +8,7 @@ use thiserror::Error;
 
 use crate::glob::Pattern;
 use crate::manifest::{FsSetting, Manifest, ManifestError};
+use crate::plugin::{self, PluginCrate};
 
 /// The module kind recorded in the snapshot file table (ADR 007).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -85,6 +86,8 @@ pub enum ProjectError {
     MissingEntry { entry: String, globs: String },
     #[error("entry `{entry}` is not a JavaScript module (kind `{kind}`)")]
     EntryNotJs { entry: String, kind: &'static str },
+    #[error("host plugin: {0}")]
+    Plugin(String),
 }
 
 impl Project {
@@ -121,6 +124,12 @@ impl Project {
     /// The manifest's `fs` capability setting.
     pub fn fs(&self) -> &FsSetting {
         &self.manifest.capabilities.fs
+    }
+
+    /// The host plugin crate the project carries (a root `Cargo.toml`; ADR 015),
+    /// or `None` for a stock-runner project.
+    pub fn plugin(&self) -> Result<Option<PluginCrate>, ProjectError> {
+        plugin::discover(&self.root).map_err(ProjectError::Plugin)
     }
 }
 

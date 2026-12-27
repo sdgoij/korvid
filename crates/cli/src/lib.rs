@@ -1,14 +1,15 @@
 //! The `korvid` CLI library: project manifests and collection, snapshot
-//! encoding, basic-mode builds, and the command dispatcher.
+//! encoding, stock and plugin builds, and the command dispatcher.
 
 pub mod build;
 pub mod check;
 pub mod commands;
 pub mod compile;
-pub mod full;
 pub mod glob;
+pub mod host;
 pub mod manifest;
 pub mod paths;
+pub mod plugin;
 pub mod project;
 pub mod runners;
 pub mod snapshot;
@@ -18,8 +19,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use crate::build::BuildOptions;
-use crate::full::Profile;
-use crate::manifest::Mode;
+use crate::host::Profile;
 use crate::project::Project;
 
 /// A CLI failure: usage errors exit 2, command failures exit 1.
@@ -65,16 +65,15 @@ Commands:
   run [options] [-- app-args...]
                         Build the app and run it once, forwarding app arguments
   dev [--no-watch]      Run from the cache and restart on project changes
-  test [options]        Run headless *.test.js tests on the host runner
-  doctor                Show versions, host target and embedded runners
+  test [--quiet]        Run headless *.test.js tests on the host runner
+  doctor                Show versions, host target, embedded runners and Cargo
   clean [--yes]         Remove the target/korvid cache
   help, version
 
 Build options:
-  --mode auto|basic|full  Override build.mode (auto picks full when [full] host is set)
-  --target <triple>       Target for the runner (default: host target; passed to Cargo in full mode)
+  --target <triple>       Target for the runner (default: host target; passed to Cargo for host plugins)
   --out <path>            Output path (default: dist/<name>[.exe], project-relative)
-  --profile dev|release   Full mode only
+  --profile dev|release   Host plugin projects only
   --quiet                 Suppress the build summary
 ";
 
@@ -111,17 +110,6 @@ pub fn run(args: &[String]) -> Result<u8, Error> {
 
 fn current_dir() -> Result<PathBuf, Error> {
     std::env::current_dir().map_err(|error| Error::Failure(format!("cannot determine the current directory: {error}")))
-}
-
-fn parse_mode(value: &str) -> Result<Mode, Error> {
-    match value {
-        "auto" => Ok(Mode::Auto),
-        "basic" => Ok(Mode::Basic),
-        "full" => Ok(Mode::Full),
-        other => Err(Error::Usage(format!(
-            "unknown mode `{other}`; expected auto, basic or full"
-        ))),
-    }
 }
 
 fn take_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, Error> {
@@ -176,7 +164,6 @@ fn command_check(args: &[String]) -> Result<u8, Error> {
 
 #[derive(Debug, Default)]
 struct BuildFlags {
-    mode: Option<Mode>,
     target: Option<String>,
     out: Option<PathBuf>,
     profile: Option<Profile>,
@@ -190,7 +177,6 @@ fn parse_build_flags(args: &[String], command: &str, allow_app_args: bool) -> Re
     while index < args.len() {
         let arg = &args[index];
         match arg.as_str() {
-            "--mode" => flags.mode = Some(parse_mode(&take_value(args, &mut index, "--mode")?)?),
             "--target" => flags.target = Some(take_value(args, &mut index, "--target")?),
             "--out" => flags.out = Some(PathBuf::from(take_value(args, &mut index, "--out")?)),
             "--profile" => {
@@ -221,14 +207,13 @@ fn command_build(args: &[String]) -> Result<u8, Error> {
     let flags = parse_build_flags(args, "build", false)?;
     let dir = current_dir()?;
     let project = Project::load(&dir).map_err(Error::failure)?;
-    let resolved = project.manifest.resolved_mode(flags.mode);
-    check::verify_project(&project, resolved == Mode::Full).map_err(Error::failure)?;
+    check::verify_project(&project).map_err(Error::failure)?;
     let options = BuildOptions {
         target: flags.target,
         out: flags.out,
         quiet: flags.quiet,
     };
-    let built = build::build_project(&project, &options, flags.mode, flags.profile).map_err(Error::failure)?;
+    let built = build::build_project(&project, &options, flags.profile).map_err(Error::failure)?;
     if !flags.quiet {
         println!("{}", build::summary(&built));
     }
@@ -239,14 +224,13 @@ fn command_run(args: &[String]) -> Result<u8, Error> {
     let flags = parse_build_flags(args, "run", true)?;
     let dir = current_dir()?;
     let project = Project::load(&dir).map_err(Error::failure)?;
-    let resolved = project.manifest.resolved_mode(flags.mode);
-    check::verify_project(&project, resolved == Mode::Full).map_err(Error::failure)?;
+    check::verify_project(&project).map_err(Error::failure)?;
     let options = BuildOptions {
         target: flags.target,
         out: flags.out,
         quiet: flags.quiet,
     };
-    let built = build::build_project(&project, &options, flags.mode, flags.profile).map_err(Error::failure)?;
+    let built = build::build_project(&project, &options, flags.profile).map_err(Error::failure)?;
     if !flags.quiet {
         println!("{}", build::summary(&built));
     }
@@ -270,21 +254,17 @@ fn command_dev(args: &[String]) -> Result<u8, Error> {
 }
 
 fn command_test(args: &[String]) -> Result<u8, Error> {
-    let mut mode = None;
     let mut quiet = false;
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--mode" => mode = Some(parse_mode(&take_value(args, &mut index, "--mode")?)?),
+    for arg in args {
+        match arg.as_str() {
             "--quiet" => quiet = true,
             other => {
                 return Err(Error::Usage(format!("unknown option or argument `{other}` for `test`")));
             }
         }
-        index += 1;
     }
     let dir = current_dir()?;
-    match test::run_tests(&dir, mode, quiet).map_err(Error::failure)? {
+    match test::run_tests(&dir, quiet).map_err(Error::failure)? {
         test::TestOutcome::NoTests => {
             println!("no test files found (`*.test.js` or `*.test.mjs`)");
             Ok(0)

@@ -37,8 +37,6 @@ pub struct Manifest {
     #[serde(default)]
     pub build: BuildSection,
     #[serde(default)]
-    pub full: Option<FullSection>,
-    #[serde(default)]
     pub capabilities: CapabilitiesSection,
 }
 
@@ -60,30 +58,9 @@ fn default_entry() -> String {
     DEFAULT_ENTRY.to_owned()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    #[default]
-    Auto,
-    Basic,
-    Full,
-}
-
-impl fmt::Display for Mode {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Mode::Auto => "auto",
-            Mode::Basic => "basic",
-            Mode::Full => "full",
-        })
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildSection {
-    #[serde(default)]
-    pub mode: Mode,
     #[serde(default = "default_include")]
     pub include: Vec<String>,
 }
@@ -91,7 +68,6 @@ pub struct BuildSection {
 impl Default for BuildSection {
     fn default() -> Self {
         Self {
-            mode: Mode::Auto,
             include: default_include(),
         }
     }
@@ -99,33 +75,6 @@ impl Default for BuildSection {
 
 fn default_include() -> Vec<String> {
     vec!["src/**".to_owned(), "assets/**".to_owned()]
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FullSection {
-    #[serde(default)]
-    pub host: Option<String>,
-    #[serde(default)]
-    pub features: Vec<String>,
-    #[serde(default)]
-    pub modules: Vec<String>,
-    #[serde(default)]
-    pub korvid: Option<KorvidSource>,
-}
-
-/// Where the generated host crate gets `korvid` from (docs/cli.md).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct KorvidSource {
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default)]
-    pub git: Option<String>,
-    #[serde(default)]
-    pub rev: Option<String>,
-    #[serde(default)]
-    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
@@ -173,9 +122,30 @@ impl<'de> Deserialize<'de> for FsSetting {
 }
 
 impl Manifest {
-    /// Parse manifest text.
+    /// Parse manifest text. The removed `build.mode` and `[full]` keys are
+    /// rejected with a diagnostic pointing at the host plugin discovery rule
+    /// (ADR 015).
     pub fn parse(text: &str) -> Result<Self, String> {
-        toml::from_str::<Manifest>(text).map_err(|error| error.message().to_owned())
+        let value: toml::Value = toml::from_str(text).map_err(|error| error.message().to_owned())?;
+        if value.get("full").is_some() {
+            return Err(
+                "`[full]` is no longer supported: a project carries Rust through a root `Cargo.toml` with a `#[korvid::plugin]` library crate (ADR 015)"
+                    .to_owned(),
+            );
+        }
+        if value
+            .get("build")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|build| build.contains_key("mode"))
+        {
+            return Err(
+                "`build.mode` is no longer supported: projects use the stock runner unless they carry a host plugin (a root `Cargo.toml` with a `#[korvid::plugin]` library crate, ADR 015)"
+                    .to_owned(),
+            );
+        }
+        value
+            .try_into::<Manifest>()
+            .map_err(|error: toml::de::Error| error.message().to_owned())
     }
 
     /// Read and parse `korvid.toml` from a project directory.
@@ -228,86 +198,7 @@ impl Manifest {
                 "capabilities.fs directory must not be empty".to_owned(),
             ));
         }
-        if let Some(full) = &self.full {
-            if let Some(host) = &full.host
-                && host.trim().is_empty()
-            {
-                return Err(ManifestError::Invalid(
-                    "full.host must name a crate directory".to_owned(),
-                ));
-            }
-            let mut seen = std::collections::BTreeSet::new();
-            for feature in &full.features {
-                if feature.is_empty() || feature.chars().any(char::is_whitespace) {
-                    return Err(ManifestError::Invalid(format!(
-                        "full.features entry `{feature}` is not a valid Cargo feature name"
-                    )));
-                }
-                if !seen.insert(feature.as_str()) {
-                    return Err(ManifestError::Invalid(format!(
-                        "full.features lists `{feature}` more than once"
-                    )));
-                }
-            }
-            let mut seen = std::collections::BTreeSet::new();
-            for module in &full.modules {
-                if !is_valid_host_module(module) {
-                    return Err(ManifestError::Invalid(format!(
-                        "full.modules entry `{module}` is not a valid host module specifier"
-                    )));
-                }
-                if !seen.insert(module.as_str()) {
-                    return Err(ManifestError::Invalid(format!(
-                        "full.modules lists `{module}` more than once"
-                    )));
-                }
-            }
-            if let Some(source) = &full.korvid {
-                let choices = [source.path.as_ref(), source.git.as_ref(), source.version.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .count();
-                if choices != 1 {
-                    return Err(ManifestError::Invalid(
-                        "full.korvid must set exactly one of path, git or version".to_owned(),
-                    ));
-                }
-                if source.rev.is_some() && source.git.is_none() {
-                    return Err(ManifestError::Invalid(
-                        "full.korvid.rev only applies with full.korvid.git".to_owned(),
-                    ));
-                }
-                for (name, value) in [
-                    ("path", source.path.as_deref()),
-                    ("git", source.git.as_deref()),
-                    ("rev", source.rev.as_deref()),
-                    ("version", source.version.as_deref()),
-                ] {
-                    if let Some(value) = value
-                        && value.trim().is_empty()
-                    {
-                        return Err(ManifestError::Invalid(format!("full.korvid.{name} must not be empty")));
-                    }
-                }
-            }
-        }
         Ok(())
-    }
-
-    /// Resolve `mode = "auto"` and `--mode` into the mode a build will use:
-    /// `auto` selects `full` when `[full] host` is configured, otherwise
-    /// `basic`.
-    pub fn resolved_mode(&self, requested: Option<Mode>) -> Mode {
-        match requested.unwrap_or(self.build.mode) {
-            Mode::Auto => {
-                if self.full.as_ref().and_then(|full| full.host.as_ref()).is_some() {
-                    Mode::Full
-                } else {
-                    Mode::Basic
-                }
-            }
-            other => other,
-        }
     }
 }
 
@@ -336,23 +227,6 @@ fn is_valid_version(version: &str) -> bool {
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '+' | '_'))
 }
 
-/// Bare module specifiers the full-mode host can register (ADR 006 built-in
-/// modules): non-empty, outside the reserved `korvid` namespace, `/`-separated
-/// safe segments.
-pub fn is_valid_host_module(specifier: &str) -> bool {
-    if specifier.is_empty() || specifier == "korvid" || specifier.starts_with("korvid/") {
-        return false;
-    }
-    specifier.split('/').all(|segment| {
-        !segment.is_empty()
-            && segment != "."
-            && segment != ".."
-            && segment
-                .chars()
-                .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '$'))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,7 +238,6 @@ version = "0.2.0"
 entry = "src/app.js"
 
 [build]
-mode = "basic"
 include = ["src/**", "assets/**", "extra/*.json"]
 
 [capabilities]
@@ -380,7 +253,6 @@ fs = "data"
         assert_eq!(manifest.package.name, "counter");
         assert_eq!(manifest.package.version, "0.2.0");
         assert_eq!(manifest.package.entry, "src/app.js");
-        assert_eq!(manifest.build.mode, Mode::Basic);
         assert_eq!(manifest.build.include, ["src/**", "assets/**", "extra/*.json"]);
         assert_eq!(manifest.capabilities.fs, FsSetting::Rooted("data".to_owned()));
         assert!(manifest.validate().is_ok());
@@ -394,10 +266,8 @@ fs = "data"
         };
         assert_eq!(manifest.package.version, DEFAULT_VERSION);
         assert_eq!(manifest.package.entry, DEFAULT_ENTRY);
-        assert_eq!(manifest.build.mode, Mode::Auto);
         assert_eq!(manifest.build.include, ["src/**", "assets/**"]);
         assert_eq!(manifest.capabilities.fs, FsSetting::Full);
-        assert!(manifest.full.is_none());
         assert!(manifest.validate().is_ok());
     }
 
@@ -430,28 +300,28 @@ fs = "data"
             "[package]\nname = \"demo\"\nbogus = 1\n",
             "[package]\nname = \"demo\"\n[build]\nunknown = true\n",
             "[package]\nname = \"demo\"\n[capabilities]\nnetwork = true\n",
-            "[package]\nname = \"demo\"\n[full]\nmystery = 1\n",
         ] {
             assert!(Manifest::parse(text).is_err(), "{text} should be rejected");
         }
     }
 
     #[test]
-    fn mode_auto_resolves_from_the_host_section() {
-        let plain = match Manifest::parse("[package]\nname = \"demo\"\n") {
-            Ok(manifest) => manifest,
-            Err(error) => panic!("parse failed: {error}"),
+    fn rejects_the_removed_mode_and_full_sections_with_plugin_guidance() {
+        let mode = match Manifest::parse("[package]\nname = \"demo\"\n[build]\nmode = \"basic\"\n") {
+            Ok(_) => panic!("build.mode must be rejected"),
+            Err(error) => error,
         };
-        assert_eq!(plain.resolved_mode(None), Mode::Basic);
-        assert_eq!(plain.resolved_mode(Some(Mode::Full)), Mode::Full);
-        assert_eq!(plain.resolved_mode(Some(Mode::Basic)), Mode::Basic);
+        assert!(mode.contains("build.mode"), "{mode}");
+        assert!(mode.contains("host plugin"), "{mode}");
+        assert!(mode.contains("korvid::plugin"), "{mode}");
 
-        let host = match Manifest::parse("[package]\nname = \"demo\"\n[full]\nhost = \"rust\"\n") {
-            Ok(manifest) => manifest,
-            Err(error) => panic!("parse failed: {error}"),
+        let full = match Manifest::parse("[package]\nname = \"demo\"\n[full]\nhost = \"rust\"\n") {
+            Ok(_) => panic!("[full] must be rejected"),
+            Err(error) => error,
         };
-        assert_eq!(host.resolved_mode(None), Mode::Full);
-        assert_eq!(host.resolved_mode(Some(Mode::Basic)), Mode::Basic);
+        assert!(full.contains("[full]"), "{full}");
+        assert!(full.contains("Cargo.toml"), "{full}");
+        assert!(full.contains("korvid::plugin"), "{full}");
     }
 
     #[test]
@@ -468,87 +338,6 @@ fs = "data"
             (
                 "[package]\nname = \"demo\"\n[build]\ninclude = [\"/abs/**\"]\n",
                 "invalid include glob",
-            ),
-            ("[package]\nname = \"demo\"\n[full]\nhost = \"\"\n", "full.host"),
-        ];
-        for (text, expected) in cases {
-            let error = match Manifest::parse(text) {
-                Ok(manifest) => match manifest.validate() {
-                    Ok(()) => panic!("`{text}` should be rejected"),
-                    Err(error) => error.to_string(),
-                },
-                Err(error) => panic!("`{text}` did not parse: {error}"),
-            };
-            assert!(error.contains(expected), "`{text}`: {error}");
-        }
-    }
-
-    #[test]
-    fn parses_full_host_modules_features_and_korvid_source() {
-        let manifest = match Manifest::parse(
-            "[package]\nname = \"demo\"\n[full]\nhost = \"rust\"\nfeatures = [\"wasm\", \"extra\"]\nmodules = [\"host_info\", \"vendor/native\"]\nkorvid = { git = \"https://github.com/sdgoij/korvid\", rev = \"abc123\" }\n",
-        ) {
-            Ok(manifest) => manifest,
-            Err(error) => panic!("parse failed: {error}"),
-        };
-        let full = match &manifest.full {
-            Some(full) => full,
-            None => panic!("missing full section"),
-        };
-        assert_eq!(full.host.as_deref(), Some("rust"));
-        assert_eq!(full.features, ["wasm", "extra"]);
-        assert_eq!(full.modules, ["host_info", "vendor/native"]);
-        let korvid = match &full.korvid {
-            Some(korvid) => korvid,
-            None => panic!("missing korvid source"),
-        };
-        assert_eq!(korvid.git.as_deref(), Some("https://github.com/sdgoij/korvid"));
-        assert_eq!(korvid.rev.as_deref(), Some("abc123"));
-        assert!(manifest.validate().is_ok());
-    }
-
-    #[test]
-    fn rejects_invalid_full_sections() {
-        let cases = [
-            (
-                "[package]\nname = \"demo\"\n[full]\nmodules = [\"korvid\"]\n",
-                "full.modules",
-            ),
-            (
-                "[package]\nname = \"demo\"\n[full]\nmodules = [\"korvid/test\"]\n",
-                "full.modules",
-            ),
-            (
-                "[package]\nname = \"demo\"\n[full]\nmodules = [\"bad name\"]\n",
-                "full.modules",
-            ),
-            (
-                "[package]\nname = \"demo\"\n[full]\nmodules = [\"a\", \"a\"]\n",
-                "more than once",
-            ),
-            (
-                "[package]\nname = \"demo\"\n[full]\nfeatures = [\"\"]\n",
-                "full.features",
-            ),
-            (
-                "[package]\nname = \"demo\"\n[full]\nfeatures = [\"a\", \"a\"]\n",
-                "more than once",
-            ),
-            (
-                "[package]\nname = \"demo\"\n[full]\nkorvid = { rev = \"abc\" }\n",
-                "exactly one of path, git or version",
-            ),
-            (
-                "[package]\nname = \"demo\"\n[full]\nkorvid = { path = \"a\", version = \"0.1.0\" }\n",
-                "exactly one of path, git or version",
-            ),
-            (
-                "[package]\nname = \"demo\"\n[full]\nkorvid = { path = \"a\", rev = \"abc\" }\n",
-                "rev only applies with",
-            ),
-            (
-                "[package]\nname = \"demo\"\n[full]\nkorvid = { version = \"\" }\n",
-                "must not be empty",
             ),
         ];
         for (text, expected) in cases {

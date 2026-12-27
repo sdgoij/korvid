@@ -1,12 +1,12 @@
-//! Basic-mode builds: `[runner][payload][footer]` (ADR 007/008/005).
+//! Building an app: `[runner][payload][footer]` for the stock runner
+//! (ADR 005/007) or a Cargo-built host plugin binary (ADR 015/017).
 
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
 use crate::compile::{self, CompileError};
-use crate::full::{self, Profile};
-use crate::manifest::Mode;
+use crate::host::{self, Profile};
 use crate::project::{Project, ProjectError};
 use crate::runners;
 use crate::snapshot::{self, SnapshotError};
@@ -21,7 +21,8 @@ pub struct BuildOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuiltApp {
     pub path: PathBuf,
-    pub mode: &'static str,
+    /// `stock` (the embedded runner) or `plugin` (a generated host crate).
+    pub host: &'static str,
     pub target: String,
     pub files: usize,
     pub runner_len: usize,
@@ -37,12 +38,12 @@ pub enum BuildError {
     Snapshot(#[from] SnapshotError),
     #[error(transparent)]
     Compile(#[from] CompileError),
-    #[error("`--profile` only applies to full mode")]
-    ProfileRequiresFull,
-    #[error("invalid `[full] host` crate at `{path}`: {reason}")]
-    HostCrate { path: PathBuf, reason: String },
-    #[error("invalid `[full] korvid` path `{path}`: {reason}")]
-    KorvidPath { path: PathBuf, reason: String },
+    #[error("`--profile` only applies to a host plugin project (one with a root Cargo.toml)")]
+    ProfileRequiresPlugin,
+    #[error(
+        "project `{name}` has no host plugin: add a root Cargo.toml with a library crate annotated `#[korvid::plugin]`, or use the stock runner"
+    )]
+    MissingPlugin { name: String },
     #[error("cannot start cargo: {source}")]
     CargoSpawn {
         #[source]
@@ -53,7 +54,7 @@ pub enum BuildError {
     #[error("cargo did not produce the host binary at `{path}`")]
     MissingHostBinary { path: PathBuf },
     #[error(
-        "no embedded runner for target `{target}`; embedded runners: {embedded}; rebuild the CLI with KORVID_RUNNERS_DIR or use `--mode full`"
+        "no embedded runner for target `{target}`; embedded runners: {embedded}; rebuild the CLI with KORVID_RUNNERS_DIR or add a host plugin (root Cargo.toml)"
     )]
     MissingRunner { target: String, embedded: String },
     #[error("cannot create `{path}`: {source}")]
@@ -110,27 +111,25 @@ impl BuildError {
     }
 }
 
-/// Build the app in the mode its manifest resolves to (or `requested`), using
-/// the embedded runner for basic mode and Cargo for full mode.
+/// Build the app: a project carrying a host plugin (root Cargo.toml) builds
+/// its generated host crate with Cargo; anything else uses the stock runner
+/// embedded in the CLI.
 pub fn build_project(
     project: &Project,
     options: &BuildOptions,
-    requested: Option<Mode>,
     profile: Option<Profile>,
 ) -> Result<BuiltApp, BuildError> {
-    match project.manifest.resolved_mode(requested) {
-        Mode::Full => full::build_full(project, options, profile.unwrap_or(Profile::Release)),
-        Mode::Basic | Mode::Auto => {
-            if profile.is_some() {
-                return Err(BuildError::ProfileRequiresFull);
-            }
-            build_basic(project, options)
-        }
+    if project.plugin()?.is_some() {
+        return host::build_plugin(project, options, profile.unwrap_or(Profile::Release));
     }
+    if profile.is_some() {
+        return Err(BuildError::ProfileRequiresPlugin);
+    }
+    build_stock(project, options)
 }
 
-/// Build a basic-mode executable using the embedded runner for the target.
-pub fn build_basic(project: &Project, options: &BuildOptions) -> Result<BuiltApp, BuildError> {
+/// Build a stock-runner executable using the embedded runner for the target.
+pub fn build_stock(project: &Project, options: &BuildOptions) -> Result<BuiltApp, BuildError> {
     let target = options
         .target
         .clone()
@@ -139,7 +138,7 @@ pub fn build_basic(project: &Project, options: &BuildOptions) -> Result<BuiltApp
     build_with_runner(project, &target, options.out.as_deref(), runner)
 }
 
-/// Build a basic-mode executable with explicit runner bytes (tests and the
+/// Build a stock-runner executable with explicit runner bytes (tests and the
 /// `dev` runner path share this core).
 pub fn build_with_runner(
     project: &Project,
@@ -169,7 +168,7 @@ pub fn build_with_runner(
     set_executable(&path)?;
     Ok(BuiltApp {
         path,
-        mode: "basic",
+        host: "stock",
         target: target.to_owned(),
         files: project.files.len(),
         runner_len: runner.len(),
@@ -196,7 +195,7 @@ pub fn summary(built: &BuiltApp) -> String {
     format!(
         "built {} ({}, {})\n  {} files, runner {} bytes, payload {} bytes, output {} bytes",
         built.path.display(),
-        built.mode,
+        built.host,
         built.target,
         built.files,
         built.runner_len,
@@ -223,12 +222,12 @@ pub fn write_snapshot(project: &Project, target: &str, path: &Path) -> Result<us
     Ok(snapshot.len())
 }
 
-/// The host runner binary for `dev` and `test`: an embedded runner extracted to
-/// the cache in basic mode, or a Cargo dev build of the host crate in full
-/// mode.
-pub(crate) fn host_runner(project: &Project, resolved: Mode, cache: &Path, quiet: bool) -> Result<PathBuf, BuildError> {
-    if resolved == Mode::Full {
-        return full::build_host(project, Profile::Dev, quiet);
+/// The host runner binary for `dev` and `test`: a Cargo dev build of the
+/// generated host crate for a host plugin project, or the embedded stock
+/// runner extracted to the cache.
+pub(crate) fn host_runner(project: &Project, cache: &Path, quiet: bool) -> Result<PathBuf, BuildError> {
+    if project.plugin()?.is_some() {
+        return host::build_plugin_host(project, Profile::Dev, quiet);
     }
     let target = runners::host_target();
     let runner = runners::runner_for(target).ok_or_else(|| BuildError::missing_runner(target))?;
@@ -315,7 +314,7 @@ mod tests {
         let built = build_with_runner(&project(dir.path()), "x86_64-unknown-linux-gnu", None, b"RUNNER")
             .map_err(|error| error.to_string())?;
         assert_eq!(built.path, dir.path().join("dist").join("demo"));
-        assert_eq!(built.mode, "basic");
+        assert_eq!(built.host, "stock");
         assert_eq!(built.runner_len, 6);
         assert_eq!(built.files, 1);
         let bytes = std::fs::read(&built.path).map_err(|error| error.to_string())?;
@@ -355,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_runner_and_profile_rules_follow_the_resolved_mode() {
+    fn stock_missing_runner_profile_and_plugin_rules() {
         let dir = match tempfile::tempdir() {
             Ok(dir) => dir,
             Err(error) => panic!("temp dir: {error}"),
@@ -366,30 +365,36 @@ mod tests {
             out: None,
             quiet: false,
         };
-        let error = match build_basic(&project, &options) {
+        let error = match build_stock(&project, &options) {
             Ok(_) => panic!("a missing embedded runner must fail"),
             Err(error) => error,
         };
         let text = error.to_string();
         assert!(text.contains("riscv64-unknown-none"), "{text}");
-        assert!(text.contains("--mode full"), "{text}");
+        assert!(text.contains("no embedded runner"), "{text}");
+        assert!(text.contains("host plugin"), "{text}");
 
-        let error = match build_project(&project, &BuildOptions::default(), None, Some(Profile::Release)) {
-            Ok(_) => panic!("--profile on a basic build must fail"),
+        let error = match build_project(&project, &BuildOptions::default(), Some(Profile::Release)) {
+            Ok(_) => panic!("--profile on a stock build must fail"),
             Err(error) => error,
         };
-        assert!(matches!(error, BuildError::ProfileRequiresFull));
+        assert!(matches!(error, BuildError::ProfileRequiresPlugin));
 
-        let mut full = project;
-        full.manifest.full = Some(crate::manifest::FullSection {
-            host: Some("rust".to_owned()),
-            ..Default::default()
-        });
-        let error = match build_project(&full, &BuildOptions::default(), None, None) {
-            Ok(_) => panic!("a missing host crate must fail before cargo runs"),
+        if let Err(error) = std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"demo-host\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nkorvid = { path = \"missing-korvid\" }\n",
+        ) {
+            panic!("write Cargo.toml: {error}");
+        }
+        let error = match build_project(&project, &BuildOptions::default(), None) {
+            Ok(_) => panic!("an invalid plugin crate must fail before cargo runs"),
             Err(error) => error,
         };
-        assert!(matches!(error, BuildError::HostCrate { .. }), "{error}");
+        assert!(
+            matches!(error, BuildError::Project(crate::project::ProjectError::Plugin(_))),
+            "{error}"
+        );
+        assert!(error.to_string().contains("Cargo.toml"), "{error}");
     }
 
     #[test]

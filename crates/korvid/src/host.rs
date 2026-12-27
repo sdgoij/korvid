@@ -27,6 +27,11 @@ use crate::view::JsView;
 
 pub(crate) const PRELUDE_SOURCE: &str = include_str!("prelude.js");
 
+/// The first line of a compiled host-module placeholder module (ADR 015); the
+/// runtime checks that each placeholder's specifier is registered by the host
+/// plugin before launching.
+const HOST_MODULE_MARKER: &str = "// korvid host module placeholder: ";
+
 /// The `"korvid/test"` module: the test API installed by the prelude under a
 /// hidden global, exposed as named ES module exports.
 pub(crate) const TEST_MODULE_SOURCE: &str = include_str!("test_module.js");
@@ -199,11 +204,26 @@ impl Shared {
         for file in bundle.files() {
             context.add_module_source(&file.path, &file.bytes, module_kind(file.kind));
         }
+        let registered_host_modules = host.module_specifiers();
         let launch_hooks = install_host(&mut context, host)?;
         if let Some(program) = bundle.program() {
             let restored = context
                 .read_snapshot_with_modules(program)
                 .map_err(|message| RunnerError::Engine(format!("compiled program restore failed: {message}")))?;
+            for module in &restored {
+                let is_host_placeholder = module
+                    .as_api_module()
+                    .source_text()
+                    .is_some_and(|source| source.starts_with(HOST_MODULE_MARKER));
+                if is_host_placeholder
+                    && let Some(name) = module.name()
+                    && !registered_host_modules.contains(&name)
+                {
+                    return Err(RunnerError::Host(format!(
+                        "host module `{name}` is not registered by the host plugin"
+                    )));
+                }
+            }
             for module in &restored {
                 if let Some(name) = module.name() {
                     context.register_module(&name, module).map_err(|error| {

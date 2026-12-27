@@ -1,5 +1,5 @@
-//! `HostBuilder`: the extension surface a full-mode host crate uses to add
-//! native globals, built-in ES modules and launch hooks before an app runs.
+//! `HostBuilder`: the extension surface a host plugin uses to add native
+//! globals, built-in ES modules and launch hooks before an app runs.
 //!
 //! Everything registered here runs on GPUI's UI thread, like the rest of the
 //! host. Callbacks receive Slag's `FunctionCall`/`JsValue` directly so a host
@@ -11,6 +11,25 @@ use slag::{Context, FunctionCall, HostFn, JsError, JsValue};
 
 /// The result of a host registration call: an error message for diagnostics.
 pub type HostResult = Result<(), String>;
+
+/// A project's Rust extension (ADR 015): the trait a host plugin implements to
+/// add globals, built-in ES modules and launch hooks before an app runs.
+///
+/// `#[korvid::plugin]` on the implementing type exports the `korvid_plugin()`
+/// symbol the generated host crate calls; the stock runner uses [`NullPlugin`].
+pub trait HostPlugin {
+    fn register(&self, host: &mut HostBuilder) -> HostResult;
+}
+
+/// The stock runner's plugin: it adds nothing.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NullPlugin;
+
+impl HostPlugin for NullPlugin {
+    fn register(&self, _host: &mut HostBuilder) -> HostResult {
+        Ok(())
+    }
+}
 
 pub(crate) struct HostFnDef {
     pub(crate) name: String,
@@ -86,9 +105,9 @@ impl HostBuilder {
         Ok(())
     }
 
-    /// Register a built-in ES module importable as `specifier`. The project
-    /// manifest must also list the specifier in `[full] modules` so `korvid
-    /// check` accepts the import.
+    /// Register a built-in ES module importable as `specifier`. A project that
+    /// carries a host plugin may import any bare specifier; the plugin decides
+    /// which modules exist (ADR 015).
     pub fn register_module(
         &mut self,
         specifier: impl Into<String>,

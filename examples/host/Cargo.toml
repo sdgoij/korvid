@@ -1,0 +1,6 @@
+# The example project root: a Cargo.toml here makes `korvid` treat this
+# project as carrying Rust (ADR 015), and the default member is its plugin.
+[workspace]
+members = ["rust"]
+default-members = ["rust"]
+resolver = "3"

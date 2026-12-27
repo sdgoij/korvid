@@ -4,8 +4,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-[lints]
-workspace = true
-
 [dependencies]
-korvid.workspace = true
+# The plugin crate's own dependency is mirrored into the generated host so the
+# `HostPlugin` trait resolves to one crate identity (ADR 015).
+korvid = { path = "../../../crates/korvid" }

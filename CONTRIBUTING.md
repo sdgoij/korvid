@@ -98,8 +98,8 @@ rule, and do not leave a JS API export without a contract case.
 | Conformance | `crates/<crate>/tests/conformance/` | snapshot footer/payload bytes against ADR 007, style/event/asset mappings against GPUI/Slag docs, JS API surface against `types/korvid.d.ts`, module kinds against Slag's `ModuleSourceKind` |
 | Property | `proptest` in the owning crate | footer/payload round-trips and truncation, path escape rejection, checksum corruption detection, manifest parsing, style value decoding |
 | Integration | `crates/<crate>/tests/` | manifest+glob+module graph → payload; runner loads payload from a file; `HostBuilder` registration; the JS prelude runs on a real Slag `Context`; GPUI theme/asset access |
-| Acceptance | `crates/cli/tests/acceptance/` | every CLI command, flag, exit code, error code, manifest violation, missing runner, `--mode`/`--target`/`--out`, destructive `clean` confirmation |
-| End-to-end | `crates/cli/tests/e2e/` | `init` → `check` → `build` → run in basic mode; full-mode build with a host crate; JS-only rebuild does not invoke a Rust rebuild; `dev` payload path; `korvid test` on the embedded runner and the full host |
+| Acceptance | `crates/cli/tests/acceptance/` | every CLI command, flag, exit code, error code, manifest violation, missing runner, `--target`/`--out`/`--profile`, destructive `clean` confirmation |
+| End-to-end | `crates/cli/tests/e2e/` | `init` → `check` → `build` → run on the stock runner; plugin host build with a root `Cargo.toml`; JS-only rebuild does not invoke a Rust rebuild; `dev` payload path; `korvid test` on the stock runner and a plugin host |
 | Headless UI | `korvid::Headless`, the `"korvid/test"` module, or GPUI `test-support` | component/hook rendering, keyed state, event dispatch, focus/key mapping, re-render coalescing; no display required |
 | Host-gated | `#![cfg(...)]` or a crate feature | real-window smoke tests, platform runner startup (Windows/Linux/macOS), macOS signing (when it exists); compiled out on other hosts |
 | Fuzz | `fuzz/fuzz_targets/` | snapshot/footer decoder, manifest parser, specifier/path normaliser, any bytes from outside the process |
@@ -211,8 +211,10 @@ tests pass.
 - **Snapshot modules are relative ES modules plus the built-in `"korvid"`
   module** (ADR 006). `"korvid"` always means the prelude/host module, never a
   file; relative specifiers normalise against the importer and may not escape
-  the snapshot root; any other bare specifier is a build and runtime error.
-  Host-module imports are the full-mode exception declared in `[full] modules`.
+  the snapshot root; otherwise a bare specifier is accepted only when the
+  project carries a host plugin, and the plugin is the authority for which
+  modules exist (ADR 015). A bare import that resolves to no registered module
+  fails at runtime with a named diagnostic.
 - **`build` compiles JavaScript into a Slag realm snapshot** (ADR 017). Module
   top-level code is pure and host-free; build-time host calls fail with an
   error naming the API, and `check` runs the compile step. Non-JS files stay
@@ -242,13 +244,14 @@ tests pass.
 - **Determinism:** file table sorted by path, 8-byte aligned file offsets,
   deterministic manifest serialization; identical inputs give identical
   payload bytes.
-- **The runner never modifies Cargo's artifact.** Full mode copies the built
-  host binary and appends the payload/footer to the copy. JS-only changes do
-  not trigger a Rust rebuild (ADR 008).
-- **Basic mode embeds the supported target matrix**, not just the host
+- **The runner never modifies Cargo's artifact.** A plugin host build copies
+  the built host binary and appends the payload/footer to the copy. JS-only
+  changes do not trigger a Rust rebuild (ADR 008).
+- **The stock runner embeds the supported target matrix**, not just the host
   (ADR 005). A missing target runner is an error naming the target and
-  suggesting `--mode full`. No signing or notarization in v1; macOS output is
-  unsigned and not distribution-ready until a later ADR defines signing.
+  suggesting a host plugin build. No signing or notarization in v1; macOS
+  output is unsigned and not distribution-ready until a later ADR defines
+  signing.
 - **The payload is target-independent.** Only the runner bytes are
   platform-specific. `manifest_json` records the target triple and Slag rev
   for diagnostics.
@@ -265,10 +268,11 @@ tests pass.
 - **`unsafe` is forbidden workspace-wide.** A boundary that needs it is an ADR
   with a module-level allow and a `SAFETY:` note per call.
 - **The crate ring is the architecture** (ADR 009): `korvid` owns the host,
-  prelude, conversion, event dispatch and runner runtime; `runner` is a
-  thin binary over it; `cli` owns project/manifest/snapshot tooling;
-  `testkit` is dev-only; `types/korvid.d.ts` is the JS contract. An edge that
-  bypasses this is a design error, not a `Cargo.toml` edit.
+  prelude, conversion, event dispatch and runner runtime; `korvid-macros` owns
+  the `#[korvid::plugin]` proc macro; `runner` is a thin binary over it; `cli`
+  owns project/manifest/snapshot/host-build tooling; `testkit` is dev-only;
+  `types/korvid.d.ts` is the JS contract. An edge that bypasses this is a
+  design error, not a `Cargo.toml` edit.
 - **No new dependency without a reason in the commit.** Prefer what the
   workspace already has; state the licence and the alternative in the body.
 - **No decorative comments.** No banners, box-drawing separators, or
@@ -329,17 +333,18 @@ explains what changed and why.
 | `docs/plan.md` | The implementation plan, milestone status and remaining open questions |
 | `docs/adr/` | Accepted decisions that constrain future code |
 | `docs/bindings.md` | Bindings design: layers, rendering pipeline, state, event loop, assets, milestones |
-| `docs/cli.md` | CLI design: manifest, snapshot artifact, basic/full modes, commands, releases |
+| `docs/cli.md` | CLI design: manifest, snapshot artifact, stock runner and host plugins, commands, releases |
 | `docs/naming.md` | Naming research and the record behind ADR 001 |
 | `types/korvid.d.ts` | The JS API contract (source of truth for the bindings) |
 | `types/api-usage.ts` | Strict TypeScript usage fixture compiled by `just types` |
 | `CONTRIBUTING.md` | This working agreement |
 | `AGENTS.md` | Pointer to this file for tools that look for the name |
-| `crates/korvid` | Bindings library: host bootstrap, JS prelude, conversion, dispatch, job pump, `HostBuilder`, runner runtime |
-| `crates/runner` | Thin binary over `korvid::runner::run_default()` for prebuilt (basic) runners |
-| `crates/cli` | The `korvid` binary: manifest, module collection, snapshot encode/decode, build-time Slag compile, basic/full build, dev and test workflows |
+| `crates/korvid` | Bindings library: host bootstrap, JS prelude, conversion, dispatch, job pump, `HostPlugin`/`HostBuilder`, runner runtime |
+| `crates/korvid-macros` | `#[korvid::plugin]` proc macro that exports `korvid_plugin()` |
+| `crates/runner` | Thin binary over `korvid::runner::run_with_plugin(NullPlugin)` for prebuilt stock runners |
+| `crates/cli` | The `korvid` binary: manifest, module collection, plugin discovery, snapshot encode/decode, build-time Slag compile, stock/plugin builds, dev and test workflows |
 | `crates/testkit` | Dev-only fakes and golden helpers (created when the first shared fixture needs one) |
-| `examples/` | Fixture apps (counter, assets, input, list, host with its own Rust crate; `tests/` suites for `korvid test`) used by tests and docs |
+| `examples/` | Fixture apps (counter, assets, input, list, host with its own plugin workspace; `tests/` suites for `korvid test`) used by tests and docs |
 | `Justfile` | The one place for gate commands |
 | `.githooks/pre-commit` | Formatting/lint/dependency floor; installed with `just hooks` |
 | `.agents/skills/` | Proven procedures, one area per skill |

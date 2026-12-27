@@ -5,10 +5,10 @@
 > [ADR 016](adr/0016-disk-execution-and-live-reload.md) moves `run`/`dev`/`test`
 > onto a disk source with in-process reload, and
 > [ADR 017](adr/0017-compiled-slag-snapshots.md) compiles build JavaScript to a
-> Slag snapshot. The payload section below already reflects the compiled
-> program section (ADR 007 amendment); the mode and dev material records the
-> initial design until ADR 015/016 are implemented. The ADRs are the authority
-> where they disagree.
+> Slag snapshot. The payload and host-plugin material below reflects ADR 015 and
+> ADR 017; the dev/run material still records the initial restart-on-change
+> design until ADR 016 is implemented. The ADRs are the authority where they
+> disagree.
 
 Name: **`korvid`** (crate `cli`, binary `korvid`; [ADR 0001](adr/0001-name-korvid.md)).
 The tool packages a Korvid project — JavaScript modules, WebAssembly modules and
@@ -17,20 +17,22 @@ assets — together with a runner into a single executable. It is modelled on th
 appended payload and a fixed footer), but the runner hosts GPUI and Slag rather
 than a Piet interpreter.
 
-There are two modes with the same output layout ([ADR 0008](adr/0008-shared-runner-layout.md)):
+There is one build layout (ADR 008, amended by
+[ADR 015](adr/0015-host-plugins-replace-build-modes.md)) with two ways to
+obtain the runner bytes:
 
-- **`basic`** — the runner is compiled and embedded in the CLI at CLI build
-  time. Building an app copies a matching runner and appends the payload; no
-  Rust toolchain, linker or C compiler runs on the user's machine. The user
-  cannot add custom Rust.
-- **`full`** — requires a Rust toolchain. The CLI generates (and caches) a small
-  host crate, builds it with Cargo, and appends the same payload afterwards.
-  The project may bring its own Rust crate into the app. Advanced use case.
+- **Stock runner** — the runner is compiled and embedded in the CLI at CLI
+  build time. Building an app copies a matching runner and appends the payload;
+  no Rust toolchain, linker or C compiler runs on the user's machine.
+- **Host plugin** — a project that carries Rust is detected from a root
+  `Cargo.toml`. The plugin crate implements `korvid::HostPlugin` with
+  `#[korvid::plugin]`; the CLI generates (and caches) a small host crate under
+  `target/korvid/host/`, builds it with Cargo, and appends the same payload
+  afterwards.
 
 Because the payload is attached *after* the runner is built, JS-only changes do
-not recompile Rust in either mode. Both modes share one runtime loader, one
-snapshot format and one JS runtime; only the source of the runner bytes
-differs.
+not recompile Rust. Both paths share one runtime loader, one snapshot format
+and one JS runtime; only the source of the runner bytes differs.
 
 ## Project layout
 
@@ -42,8 +44,9 @@ counter/
     ...
   assets/
     logo.png             # included by the default include glob
-  rust/                  # optional; full mode only
-    Cargo.toml           # a library crate with `pub fn register(&mut HostBuilder)`
+  Cargo.toml             # optional; its presence marks a host plugin project
+  rust/                  # optional; plugin crate when the root is a workspace
+    Cargo.toml           # depends on `korvid`; library with `#[korvid::plugin]`
     src/lib.rs
   tests/
     counter.test.js      # optional; `korvid test` headless test modules
@@ -70,28 +73,8 @@ version = "0.1.0"
 entry = "src/main.js"        # module specifier/path, relative to the project root
 
 [build]
-# "auto" picks "full" when a [full] host is configured, otherwise "basic".
-mode = "auto"                # "auto" | "basic" | "full"
 # Files bundled into the snapshot. Default: ["src/**", "assets/**"].
 include = ["src/**", "assets/**"]
-
-[full]
-# Optional path to a library crate exposing `pub fn register(&mut HostBuilder)`.
-# Leaving this out still builds a Rust host in full mode (useful for custom
-# features/profiles) but adds no user Rust code.
-host = "rust"
-# Cargo features of the `korvid` crate compiled into the host.
-features = []
-# Bare module specifiers the host crate registers as built-in ES modules
-# (`HostBuilder::register_module`). `check` accepts imports of these only when
-# the build resolves to full mode.
-modules = ["host_info"]
-# Where the generated host crate gets `korvid` from; the default is the exact
-# CLI version. A `path` is relative to the project root; `git` takes an optional
-# `rev`; `version` pins an exact version.
-# korvid = { path = "../../crates/korvid" }
-# korvid = { git = "https://github.com/sdgoij/korvid", rev = "..." }
-# korvid = { version = "0.1.0" }
 
 [capabilities]
 # `true` (default) installs Slag's `fs` global with full access.
@@ -108,16 +91,17 @@ Rules:
 - Every file in the snapshot is available as an asset by its project-relative
   POSIX path; every file also has a module kind determined by extension
   (below).
-- `[full] modules` entries are bare specifiers (`korvid` and the `korvid/*`
-  namespace are reserved for built-ins) of host modules; `[full] korvid` sets
-  exactly one of `path`, `git` or `version`, and
-  `rev` only with `git`. `features` entries are unique non-empty Cargo feature
-  names.
+- A project carries Rust through a root `Cargo.toml` (a plugin package, or a
+  workspace whose `default-members`/`members` names the plugin crate). The
+  plugin crate declares its `korvid` dependency (including its features) and
+  implements `HostPlugin`. Bare module specifiers are accepted by `check` when
+  a host plugin is present; the plugin decides which modules exist. `[full]`
+  and `[build].mode` are rejected with plugin-discovery guidance.
 - The manifest is strict: unknown keys and capabilities are errors.
 
 ## Snapshot artifact
 
-The build output has the same shape in both modes:
+The build output has the same shape for stock runners and plugin hosts:
 
 ```text
 +----------------------------------+
@@ -237,11 +221,11 @@ The runner binary is a thin main over the `korvid` crate
    raw runner run with no payload prints a short usage message.
 3. **Read the file table** into module/asset maps.
 4. **Create the Slag context** and install:
-   - the `"korvid"` prelude module (embedded in the runner, identical in both
-     modes) and the native host functions;
+   - the `"korvid"` prelude module (embedded in the runner, identical for stock
+     runners and plugin hosts) and the native host functions;
    - each snapshot file with `Context::add_module_source(path, bytes, kind)`;
    - the module resolver (`HostHooks`) mapping relative specifiers to snapshot
-     paths and `"korvid"` (and any full-mode built-in modules) to their
+     paths and `"korvid"` (and any host-plugin built-in modules) to their
      virtual modules;
    - the asset source for GPUI `img`/`svg` backed by the snapshot bytes;
    - the capability policy from the manifest (`fs` global on/off/rooted through
@@ -262,7 +246,7 @@ The runner and the bindings prelude share the JS API version; the footer is the
 only contract between a snapshot and a runner. A payload is target-independent;
 only the runner bytes are platform-specific.
 
-## Basic mode
+## Stock runner
 
 ### Runners embedded at CLI build time
 
@@ -285,18 +269,17 @@ Build pipeline:
    `<host-triple>` (or `<host-triple>.exe`), and build `cli` with
    `KORVID_RUNNERS_DIR` pointing there. A plain `cargo build` without runner
    artifacts yields a CLI that reports "no runner embedded for `<target>`" and
-   suggests `--mode full`; the CLI still works for `full` mode and `check`.
-   `korvid doctor` lists the embedded targets.
+   suggests a host plugin; the CLI still works for host plugin projects and
+   `check`. `korvid doctor` lists the embedded targets.
 
 Runner features are fixed per CLI release. The default runner enables Slag's
 WebAssembly support (including native wasm compilation) and the Cranelift JIT.
 That keeps the performance story simple at the cost of a larger runner; a
-lighter runner variant (no JIT) or per-app feature selection in basic mode can
-be added later if size becomes a problem.
+lighter runner variant (no JIT) can be added later if size becomes a problem.
 
-### Building a basic app
+### Building a stock app
 
-`korvid build`:
+`korvid build` for a project without a host plugin:
 
 1. Validate the project (`check`) and collect files into the snapshot payload.
 2. Select the runner for the host target (or `--target`).
@@ -309,25 +292,38 @@ be added later if size becomes a problem.
 Properties:
 
 - **No toolchain on the user machine** — nothing is compiled or linked when
-  building an app, so basic builds are fast and can cross-package any target
+  building a stock app, so builds are fast and can cross-package any target
   whose runner is embedded.
 - **Cross-compilation is bounded by the embedded runner set.** The payload is
   architecture-independent, but shipping a Linux app from a Windows CLI needs
   a Linux runner in the CLI build. The CLI embeds the supported target matrix
   (ADR 0005); release engineering fixes the matrix in the release pipeline.
 - **Fixed capabilities/features** — whatever the embedded runner offers. Custom
-  host functions, different Cargo features, or a different GPUI build require
-  full mode.
+  host functions, different Cargo features, or a different GPUI build require a
+  host plugin.
 - **Size** — the runner carries GPUI's graphics stack and the Slag engine, so
   it is large (expect tens of MB). Embedding several target runners grows the
   CLI binary by roughly the sum of the runners; this is accepted for v1 in
   exchange for offline cross-packaging (ADR 0005).
 
-## Full mode
+## Host plugins
 
-Full mode is for projects that need custom Rust or custom crate
-features/profiles. It still appends the JS/WASM/assets snapshot, so regular
-iteration on JS does not recompile the host.
+Host plugins are for projects that need custom Rust or custom crate
+features/profiles. A host plugin still appends the JS/WASM/assets snapshot, so
+regular iteration on JS does not recompile the host.
+
+### Plugin discovery
+
+A project carries Rust when its root holds a `Cargo.toml`:
+
+- If it has a `[package]`, that package is the plugin crate.
+- Otherwise it must be a `[workspace]`; the first `default-members` entry (else
+  the first `members` entry) is the plugin crate and must be a project-relative
+  path, not a glob.
+
+The plugin crate must depend on `korvid`; that dependency (including a
+workspace-inherited one, its features, and an absolute normalized `path`) is
+mirrored into the generated host so the trait resolves to one crate identity.
 
 ### Generated host crate
 
@@ -335,61 +331,57 @@ The CLI generates a small standalone crate (`[workspace]`) under
 `target/korvid/host/` (wiped by `korvid clean`) with:
 
 - a `Cargo.toml` for package `korvid-host`, binary `host`, depending on
-  `korvid` from `[full] korvid` (default: `version = "=<cli version>"`) with the
-  manifest's `[full] features`, and, when `[full] host` is set, on that crate
-  renamed `app_host` (its Cargo package name is read from its `Cargo.toml` and
-  its path is resolved against the project root);
-- a `src/main.rs` that constructs a `HostBuilder`, calls the user crate's
-  `register` function when configured, and starts the runner. `runner::run`
-  accepts either a `Bundle` or a `HostBuilder`; a host loads the snapshot from
-  the executable (or `KORVID_PAYLOAD_FILE`) like `run_default` does:
+  `korvid` with the plugin crate's dependency line, and on the plugin crate
+  itself (`<extern_name> = { package = "<package>", path = "<absolute path>" }`);
+- a `src/main.rs` that starts the runner with the plugin the macro exported:
 
 ```rust
-fn main() {
-    let mut host = korvid::HostBuilder::new();
-    if let Err(error) = app_host::register(&mut host) {
-        eprintln!("host registration failed: {error}");
-        std::process::exit(1);
-    }
-    if let Err(error) = korvid::runner::run(host) {
-        eprintln!("korvid host: {error}");
-        std::process::exit(1);
-    }
+fn main() -> std::process::ExitCode {
+    std::process::ExitCode::from(korvid::runner::run_with_plugin(demo_plugin::korvid_plugin()))
 }
 ```
 
 Both files are rewritten only when their content changes, so Cargo's
 fingerprints survive JS-only rebuilds. The crate's target dir is kept under
-`target/korvid/full` so Cargo caches dependencies there without disturbing the
-project root.
+`target/korvid/plugin` so Cargo caches dependencies there without disturbing
+the project root.
 
-### User host crate contract
+### User plugin contract
 
-A `[full] host` crate is an ordinary Rust library with one required function:
+A plugin crate is an ordinary Rust library implementing `korvid::HostPlugin`
+and annotated with `#[korvid::plugin]`, which exports the `korvid_plugin()`
+symbol the generated host links:
 
 ```rust
 // rust/src/lib.rs
-use korvid::HostBuilder;
 use korvid::slag::JsValue;
+use korvid::{HostBuilder, HostPlugin, HostResult};
 
-pub fn register(host: &mut HostBuilder) -> korvid::HostResult {
-    host.register_fn("host_platform", 0, |_call| {
-        Ok(JsValue::string(std::env::consts::OS))
-    })?;
-    host.register_module("host_info", |module| {
-        module.export_fn("host_pid", 0, |_call| {
-            Ok(JsValue::number(f64::from(std::process::id())))
+#[korvid::plugin]
+pub struct HostDemo;
+
+impl HostPlugin for HostDemo {
+    fn register(&self, host: &mut HostBuilder) -> HostResult {
+        host.register_fn("host_platform", 0, |_call| {
+            Ok(JsValue::string(std::env::consts::OS))
+        })?;
+        host.register_module("host_info", |module| {
+            module.export_fn("host_pid", 0, |_call| {
+                Ok(JsValue::number(f64::from(std::process::id())))
+            })?;
+            Ok(())
+        })?;
+        host.on_launch(|context| {
+            context
+                .set_global("host_note", JsValue::string("ready"))
+                .map_err(|error| error.message.clone())
         })?;
         Ok(())
-    })?;
-    host.on_launch(|context| {
-        context
-            .set_global("host_note", JsValue::string("ready"))
-            .map_err(|error| error.message.clone())
-    })?;
-    Ok(())
+    }
 }
 ```
+
+The stock runner runs `NullPlugin`, which registers nothing.
 
 `HostBuilder` is the settled extension surface:
 
@@ -399,8 +391,9 @@ pub fn register(host: &mut HostBuilder) -> korvid::HostResult {
   `korvid::slag` so a host crate does not pin a second copy.
 - `register_module(specifier, |module| ...)` defines a built-in ES module
   importable as `specifier`; `module.export_fn(name, arity, callback)` adds an
-  identifier-named export. The specifier must also be listed in
-  `[full] modules` so `check` accepts the import.
+  identifier-named export. A plugin project may import bare specifiers; an
+  import whose module the plugin did not register fails at startup naming the
+  specifier.
 - `on_launch(|context| ...)` runs once with the Slag `Context` after the
   prelude is evaluated and before the app's entry module is compiled; it can
   install extra globals/module sources directly. The `fs` capability policy
@@ -410,35 +403,37 @@ All registrations run on GPUI's UI thread. Invalid or duplicate names and
 specifiers, and failing launch hooks, abort startup with a diagnostic naming
 the registration.
 
-The generated host crate uses the published `korvid` crate version that
-matches the CLI by default. In-repo development can point `[full] korvid` at a
-path or git checkout (see `examples/host`).
+The plugin crate's `Cargo.toml` owns the `korvid` dependency source and
+features; the generated host mirrors it. In-repo development can point that
+dependency at a path or git checkout (see `examples/host`).
 
-### Building a full app
+### Building a plugin host
 
-`korvid build --mode full`:
+`korvid build` for a project with a host plugin:
 
-1. Validate and build the snapshot payload (same as basic; host module imports
-   are accepted when the build resolves to full).
-2. Ensure `target/korvid/host/` matches the manifest; run
+1. Discover and validate the plugin crate (failures are reported before Cargo
+   runs).
+2. Generate `target/korvid/host/`; run
    `cargo build --manifest-path <host>/Cargo.toml --bin host --target <T>
-   --target-dir <project>/target/korvid/full [--release] [--quiet]` and stream
-   Cargo output through.
-3. Copy the produced binary to `dist/<name>[.exe]` (or `--out`).
-4. Append `payload + footer` to the copy. Never modify Cargo's target artifact.
+   --target-dir <project>/target/korvid/plugin [--release] [--quiet]` and
+   stream Cargo output through.
+3. Validate and compile the snapshot payload; bare module imports are
+   accepted.
+4. Copy the produced binary to `dist/<name>[.exe]` (or `--out`) and append
+   `payload + footer`. Never modify Cargo's target artifact.
 
-If only project JS/assets changed, step 2 is a near-instant Cargo no-op and only
-the append runs. `--profile dev` (used by `dev`) keeps a separate debug build
-under `target/korvid/full/<target>/debug/`. Cross-compilation is delegated to
-Cargo: the user supplies the target toolchain and platform libraries; the CLI
-only passes `--target` and looks in the right directory. `dev` in a full-mode
-project builds the host with the dev profile and restarts it when either the
-snapshot files or the `[full] host` crate's sources change.
+If only project JS/assets changed, the host build is a near-instant Cargo no-op
+and only the append runs. `--profile dev` keeps a debug build in the same
+target dir. Cross-compilation is delegated to Cargo: the user supplies the
+target toolchain and platform libraries; the CLI only passes `--target` and
+looks in the right directory. `dev` in a plugin project builds the host with
+the dev profile and restarts it when either the snapshot files or the plugin
+crate's sources change.
 
 For power users who need to change the runner's own main, the realistic path is
 to skip the CLI: depend on the `korvid` crate directly in their own binary and
-use the library's runner/payload APIs. Full mode is a convenience around that,
-not the only way to embed the bindings.
+use the library's runner/payload APIs. Host plugins are a convenience around
+that, not the only way to embed the bindings.
 
 ## Commands
 
@@ -446,25 +441,24 @@ not the only way to embed the bindings.
 |---|---|
 | `korvid init [dir]` | Scaffold a project: `korvid.toml`, `src/main.js` (counter example), `korvid.d.ts`, `tsconfig.json`. |
 | `korvid check` | Validate manifest, entry, static imports and specifiers, JS/JSON syntax, WebAssembly modules, asset globs, capabilities; report snapshot size. Optional TypeScript check when a `tsconfig.json` is present and `tsc` is available. |
-| `korvid build` | Produce the single executable in `dist/<name>[.exe]`. Flags: `--mode basic|full`, `--target <triple>`, `--out <path>`, `--profile dev|release` (full). |
-| `korvid run` | Build (respecting the manifest mode) and launch once, forwarding app arguments after `--`. |
+| `korvid build` | Produce the single executable in `dist/<name>[.exe]`. Flags: `--target <triple>`, `--out <path>`, `--profile dev|release` (host plugins). |
+| `korvid run` | Build and launch once, forwarding app arguments after `--`. |
 | `korvid dev` | Build the snapshot, launch, watch project files, rebuild the payload and restart on changes. `--no-watch` disables watching. |
-| `korvid test` | Run `*.test.js` / `*.test.mjs` modules headlessly on the real host and prelude (see Testing). Flags: `--mode basic|full` (default: manifest), `--quiet`. |
-| `korvid doctor` | Show CLI version, embedded runner targets, available toolchain (for full mode), and platform prerequisites. |
+| `korvid test` | Run `*.test.js` / `*.test.mjs` modules headlessly on the real host and prelude (see Testing). Flags: `--quiet`. |
+| `korvid doctor` | Show CLI version, embedded runner targets, available toolchain (for host plugins), and platform prerequisites. |
 | `korvid clean` | Remove `target/korvid` caches and extracted dev runners. |
 
 Conventions:
 
-- The manifest mode is the default for `build`/`run`/`dev`; `--mode` overrides
-  it. `mode = "auto"` resolves to `full` when `[full] host` is configured,
-  otherwise `basic`.
+- A project with a root `Cargo.toml` uses a host plugin; otherwise the
+  embedded stock runner. There is no mode flag or manifest mode key.
 - App arguments: `korvid run -- --flag value` passes everything after `--` to
   the app, exposed to JS as `process.argv` (plus the executable path, Node
   style) through Slag's `install_process_argv`. Internal runner options, if
   any, live in environment variables so they never collide with app argv.
   `korvid test` uses `KORVID_PAYLOAD_FILE=<test snapshot>` and `KORVID_TEST=1`;
   the runner then runs the snapshot's test modules instead of opening a window.
-- Output is verbose by default in `build` (file count, sizes, mode, target) and
+- Output is verbose by default in `build` (file count, sizes, host kind, target) and
   quiet-able with `--quiet`.
 - Exit codes: `0` success, `1` command failure (diagnostic on stderr), `2`
   usage error (unknown command, option or value).
@@ -478,16 +472,15 @@ Conventions:
 
 ### `dev` workflow
 
-1. Build/refresh the snapshot payload into the cache and (in full mode) build
-   the host binary if needed.
+1. Build/refresh the snapshot payload into the cache and (for a host plugin)
+   build the host binary if needed.
 2. Write the snapshot to `target/korvid/<name>.snapshot` and launch the host
    runner with `KORVID_PAYLOAD_FILE=<snapshot path>` so the runner reads it
-   from a file rather than its own tail. In basic mode the embedded host
+   from a file rather than its own tail. For a stock project the embedded host
    runner is extracted once to
    `target/korvid/runner/<cli-version>/<target>/runner[.exe]`.
-3. Watch the project (`korvid.toml`, include globs, and `[full] host` sources
-   in full mode), debounce changes, rebuild the payload, and restart the
-   process.
+3. Watch the project (`korvid.toml`, include globs, and the plugin crate's
+   sources), debounce changes, rebuild the payload, and restart the process.
 4. Inherit stdio so `console.log` and JS errors appear in the terminal with
    project-relative source paths.
 
@@ -504,7 +497,9 @@ expose Slag's inspector/CDP endpoint for Chrome DevTools.
 - every `include` glob resolves, entry is present and is a JS module;
 - parse every JS module as an ES module with Slag's parser and walk its static
   import requests; reject unresolved relative imports and bare specifiers
-  other than `korvid`; report `path:line:col` for syntax errors;
+  other than `korvid` (unless the project carries a host plugin, which is the
+  authority for its built-in modules); report `path:line:col` for syntax
+  errors;
 - parse JSON entries (Slag's `Json` kind validation) and validate `.wasm`
   binaries (Slag's wasm decoder/validator, so a bad wasm file is a build error
   rather than a runtime error);
@@ -530,8 +525,8 @@ linked twice; either way the validation logic lives in one place.
   escaping paths, unknown keys/capabilities.
 - **Example apps**: `examples/counter`, `examples/input` (controlled text
   input and submit), `examples/list` (virtualized `uniformList`), `examples/assets`
-  and `examples/host` are built in CI in basic mode on all supported targets
-  and in full mode on the host. A headless
+  and `examples/host` are built in CI with the stock runner on all supported
+  targets and with the host plugin on the host. A headless
   smoke path is desirable: a runner `--check`/`--smoke` mode that loads the
   snapshot, evaluates the entry module and renders the first frame without
   presenting a window, so CI catches runtime wiring errors without a display. The engine-level half exists as `korvid::Headless`
@@ -541,9 +536,8 @@ linked twice; either way the validation logic lives in one place.
 - **App tests (`korvid test`)**: discover `*.test.js` / `*.test.mjs` modules
   (plus `tests/**` helper files) into a test snapshot, validate them with the
   `check` rules, and run them on the real host and prelude through the runner
-  for the resolved mode (extracted embedded runner in basic mode, Cargo-built
-  dev host in full mode, so full-mode tests see the host crate's globals and
-  modules). The built-in `"korvid/test"` module exports `test(name, fn)`,
+  for the project kind (extracted embedded stock runner, or Cargo-built dev
+  host so plugin tests see the host crate's globals and modules). The built-in `"korvid/test"` module exports `test(name, fn)`,
   `expect(actual)` with a small matcher set and `.not`, `render(Component,
   props?)` and `dispatch(node, event, payload?)`. `render` mounts the component in an
   isolated headless test window, renders and flushes effects until no state
@@ -562,12 +556,12 @@ linked twice; either way the validation logic lives in one place.
   before it the format is not frozen and changes land in place (ADR 007
   amendment). After `v0.1.0`, a payload/format change bumps `format_version`.
 - The CLI version, `korvid` crate version and embedded runners are released
-  together. A basic-mode app always uses the runner embedded in the CLI that
+  together. A stock-runner app always uses the runner embedded in the CLI that
   built it, so runner/prelude/snapshot versions match by construction.
 - The footer carries `format_version` and the JS API major/minor. A runner
   refuses an incompatible snapshot with an actionable message. Snapshots carry
-  no lockfile today; the only external dependency is Cargo's lock for full
-  mode.
+  no lockfile today; the only external dependency is Cargo's lock for host
+  plugins.
 - The JS API version is tracked by `types/korvid.d.ts`; additive changes bump
   minor, breaking changes bump major.
 
@@ -593,9 +587,10 @@ Proposed workspace:
 
 ```text
 crates/
-  korvid/   # bindings library, JS prelude, runner runtime, HostBuilder
-  runner/   # thin binary `korvid::runner::run_default()` for embedded runners
-  cli/      # `korvid` binary; build.rs embeds runner table
+  korvid/         # bindings library, JS prelude, runner runtime, HostPlugin/HostBuilder
+  korvid-macros/  # `#[korvid::plugin]` proc macro exporting `korvid_plugin()`
+  runner/         # thin binary `korvid::runner::run_with_plugin(NullPlugin)` for stock runners
+  cli/            # `korvid` binary; build.rs embeds runner table
 types/korvid.d.ts
 examples/counter/
 ```
@@ -608,25 +603,26 @@ Release pipeline:
 2. Collect them and build `cli` with `KORVID_RUNNERS_DIR`; the CLI
    release archives include the binary (with runners embedded) and the d.ts.
 3. A `--no-default-features` CLI build without embedded runners can still use
-   full mode and `check`; it is useful for source builds.
+   host plugins and `check`; it is useful for source builds.
 
 Target matrix ([ADR 0005](adr/0005-basic-runner-matrix.md)):
 
-- Windows x86_64 (`x86_64-pc-windows-msvc`) — primary, basic + full.
-- Linux x86_64 (`x86_64-unknown-linux-gnu`) — basic + full; CI runner built on
+- Windows x86_64 (`x86_64-pc-windows-msvc`) — primary, stock + plugin.
+- Linux x86_64 (`x86_64-unknown-linux-gnu`) — stock + plugin; CI runner built on
   Linux. "Single executable" means all app code/assets are bundled; it still
   links/ships against the platform graphics stack (X11/Wayland, Vulkan/GL,
   fontconfig), as any GPUI binary does.
-- macOS arm64/x86_64 — basic + full; the basic runner is embedded and packages
-  unsigned output in v1. Signing/notarization is deferred to a later decision
-  ([ADR 0005](adr/0005-basic-runner-matrix.md)); until then a macOS basic build
-  is not distribution-ready and may need manual re-signing by the app author.
-- Other targets — only if a runner is built and embedded; full mode supports
+- macOS arm64/x86_64 — stock + plugin; the stock runner is embedded and
+  packages unsigned output in v1. Signing/notarization is deferred to a later
+  decision ([ADR 0005](adr/0005-basic-runner-matrix.md)); until then a macOS
+  stock build is not distribution-ready and may need manual re-signing by the
+  app author.
+- Other targets — only if a runner is built and embedded; host plugins support
   whatever GPUI/Cargo can cross-compile with the user's toolchain.
 
 ## Open questions
 
-The `basic`/`full` mode, dev payload override and full-mode distribution
+The `basic`/`full` mode, dev payload override and plugin-host distribution
 questions were resolved by ADRs 015–017; remaining:
 
 1. **`fs` defaults and capability surface**: full fs access by default (as

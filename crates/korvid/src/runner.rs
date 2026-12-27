@@ -9,7 +9,7 @@ use gpui::Platform;
 use thiserror::Error;
 
 use crate::host::{PreparedEntry, Shared};
-use crate::host_builder::HostBuilder;
+use crate::host_builder::{HostBuilder, HostPlugin};
 use crate::paths;
 use crate::snapshot::{Snapshot, SnapshotError};
 use crate::testing::{self, TestReport};
@@ -249,7 +249,7 @@ pub fn run_default() -> Result<(), RunnerError> {
 }
 
 /// Like [`run_default`], with a host crate's [`HostBuilder`] applied to the
-/// app (the generated full-mode host's entry point).
+/// app.
 pub fn run_default_with(host: HostBuilder) -> Result<(), RunnerError> {
     let (snapshot, base_dir) = load_default_snapshot()?;
     let argv: Vec<String> = std::env::args_os()
@@ -317,10 +317,22 @@ pub fn run_tests_default_with(host: HostBuilder) -> Result<TestReport, RunnerErr
     testing::run_tests(&snapshot.into_bundle(&base_dir, argv), host)
 }
 
-/// The entry point for a host binary (the prebuilt runner and full-mode hosts):
-/// in test mode (see [`test_mode_requested`]) run the snapshot's test modules
-/// and print the report; otherwise run the app. Prints failures to stderr and
-/// returns the process exit code.
+/// The entry point for a host binary with a project's [`HostPlugin`] applied
+/// (ADR 015): the generated host calls this with `korvid_plugin()`, the stock
+/// runner with [`NullPlugin`](crate::NullPlugin).
+pub fn run_with_plugin<P: HostPlugin>(plugin: P) -> u8 {
+    let mut host = HostBuilder::new();
+    if let Err(message) = plugin.register(&mut host) {
+        eprintln!("korvid host: plugin registration failed: {message}");
+        return 1;
+    }
+    run_host(host)
+}
+
+/// The entry point for a host binary (the prebuilt stock runner and generated
+/// plugin hosts): in test mode (see [`test_mode_requested`]) run the snapshot's
+/// test modules and print the report; otherwise run the app. Prints failures to
+/// stderr and returns the process exit code.
 pub fn run_host(host: HostBuilder) -> u8 {
     if test_mode_requested() {
         return match run_tests_default_with(host) {
