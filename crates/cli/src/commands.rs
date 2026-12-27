@@ -9,7 +9,8 @@ use thiserror::Error;
 
 use crate::build::{self, BuildError, BuiltApp};
 use crate::check::{self, CheckError};
-use crate::manifest::{self, ManifestError};
+use crate::full::{self, Profile};
+use crate::manifest::{self, ManifestError, Mode};
 use crate::project::{Project, ProjectError};
 use crate::runners;
 use crate::snapshot;
@@ -205,7 +206,7 @@ pub fn doctor_report() -> String {
         Some(version) => out.push_str(&format!("cargo: {version}\n")),
         None => out.push_str("cargo: not found (full mode needs a Rust toolchain)\n"),
     }
-    out.push_str("modes: basic available; full mode builds a host crate with Cargo and is not implemented yet\n");
+    out.push_str("modes: basic (embedded runners) and full (Cargo-built host crate with the optional [full] host)\n");
     out
 }
 
@@ -229,41 +230,35 @@ pub fn run_built(built: &BuiltApp, app_args: &[String]) -> Result<u8, CommandErr
     Ok(exit_status_code(&status))
 }
 
-/// `dev`: write `[payload][footer]` to the cache, extract the embedded host
-/// runner and launch it with `KORVID_PAYLOAD_FILE`. Without `--no-watch`,
-/// reload and restart the runner whenever the project's files change.
+/// `dev`: write `[payload][footer]` to the cache, obtain the host runner
+/// (embedded runner extraction in basic mode, a Cargo dev build in full mode)
+/// and launch it with `KORVID_PAYLOAD_FILE`. Without `--no-watch`, reload and
+/// restart whenever the project's files (or the full-mode host crate) change.
 pub fn dev(root: &Path, no_watch: bool, quiet: bool) -> Result<u8, CommandError> {
     let project = Project::load(root)?;
-    build::require_basic(&project, None)?;
-    check::verify_project(&project)?;
+    let resolved = project.manifest.resolved_mode(None);
+    check::verify_project(&project, resolved == Mode::Full)?;
     let target = runners::host_target();
-    let runner = runners::runner_for(target).ok_or_else(|| BuildError::missing_runner(target))?;
     let cache = project.root.join("target").join("korvid");
     std::fs::create_dir_all(&cache).map_err(|source| BuildError::CreateDir {
         path: cache.clone(),
         source,
     })?;
-    let runner_path = cache
-        .join("runner")
-        .join(snapshot::CLI_VERSION)
-        .join(target)
-        .join(runners::artifact_file_name("runner", target));
-    build::ensure_runner(&runner_path, runner)?;
+    let cache = std::fs::canonicalize(&cache).unwrap_or(cache);
     let snapshot_path = cache.join(format!("{}.snapshot", project.manifest.package.name));
-    let snapshot_path = match std::fs::canonicalize(&cache) {
-        Ok(dir) => dir.join(format!("{}.snapshot", project.manifest.package.name)),
-        Err(_) => snapshot_path,
-    };
     let snapshot_len = build::write_snapshot(&project, target, &snapshot_path)?;
+    let mut runner_path = dev_runner(&project, resolved, &cache, quiet)?;
     if !quiet {
         eprintln!(
-            "dev: wrote {} ({} bytes) and extracted the host runner",
+            "dev: wrote {} ({} bytes), host {}",
             snapshot_path.display(),
-            snapshot_len
+            snapshot_len,
+            runner_path.display()
         );
     }
 
     let mut project = project;
+    let mut fingerprint = dev_fingerprint(&project);
     let mut child = spawn_runner(&runner_path, &snapshot_path)?;
     if no_watch {
         return wait_child(&runner_path, &mut child);
@@ -285,14 +280,12 @@ pub fn dev(root: &Path, no_watch: bool, quiet: bool) -> Result<u8, CommandError>
                 continue;
             }
         };
-        if next.files == project.files && next.manifest == project.manifest {
+        let next_fingerprint = dev_fingerprint(&next);
+        if next_fingerprint == fingerprint {
             continue;
         }
-        if let Err(error) = build::require_basic(&next, None) {
-            report_once(&mut last_failure, &error.to_string());
-            continue;
-        }
-        if let Err(error) = check::verify_project(&next) {
+        let next_resolved = next.manifest.resolved_mode(None);
+        if let Err(error) = check::verify_project(&next, next_resolved == Mode::Full) {
             report_once(&mut last_failure, &error.to_string());
             continue;
         }
@@ -300,7 +293,15 @@ pub fn dev(root: &Path, no_watch: bool, quiet: bool) -> Result<u8, CommandError>
             report_once(&mut last_failure, &error.to_string());
             continue;
         }
+        match dev_runner(&next, next_resolved, &cache, quiet) {
+            Ok(path) => runner_path = path,
+            Err(error) => {
+                report_once(&mut last_failure, &error.to_string());
+                continue;
+            }
+        }
         project = next;
+        fingerprint = next_fingerprint;
         last_failure = None;
         if !quiet {
             eprintln!("dev: change detected, restarting");
@@ -312,6 +313,69 @@ pub fn dev(root: &Path, no_watch: bool, quiet: bool) -> Result<u8, CommandError>
             report_once(&mut last_failure, &format!("cannot wait for the running app: {error}"));
         }
         child = spawn_runner(&runner_path, &snapshot_path)?;
+    }
+}
+
+/// The runner binary for `dev`: an embedded runner extracted to the cache in
+/// basic mode, or a Cargo dev build of the host crate in full mode.
+fn dev_runner(project: &Project, resolved: Mode, cache: &Path, quiet: bool) -> Result<PathBuf, CommandError> {
+    if resolved == Mode::Full {
+        return Ok(full::build_host(project, Profile::Dev, quiet)?);
+    }
+    let target = runners::host_target();
+    let runner = runners::runner_for(target).ok_or_else(|| BuildError::missing_runner(target))?;
+    let runner_path = cache
+        .join("runner")
+        .join(snapshot::CLI_VERSION)
+        .join(target)
+        .join(runners::artifact_file_name("runner", target));
+    build::ensure_runner(&runner_path, runner)?;
+    Ok(runner_path)
+}
+
+/// The watched inputs: the manifest, the included files and (in full mode) the
+/// user host crate's sources.
+fn dev_fingerprint(project: &Project) -> Vec<(String, Vec<u8>)> {
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    entries.push((
+        manifest::MANIFEST_FILE.to_owned(),
+        std::fs::read(project.root.join(manifest::MANIFEST_FILE)).unwrap_or_default(),
+    ));
+    for file in &project.files {
+        entries.push((file.path.clone(), file.bytes.clone()));
+    }
+    if let Some(host) = project.manifest.full.as_ref().and_then(|full| full.host.as_deref()) {
+        collect_host_files(&project.root.join(host), "host", &mut entries);
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    entries
+}
+
+fn collect_host_files(directory: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) {
+    let Ok(reader) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = reader
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    paths.sort();
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name == "target" || name == ".git" {
+            continue;
+        }
+        let key = format!("{prefix}/{name}");
+        match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => collect_host_files(&path, &key, out),
+            Ok(metadata) if metadata.is_file() => {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    out.push((key, bytes));
+                }
+            }
+            _ => {}
+        }
     }
 }
 

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+use crate::full::{self, Profile};
 use crate::manifest::Mode;
 use crate::project::{Project, ProjectError};
 use crate::runners;
@@ -19,6 +20,7 @@ pub struct BuildOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuiltApp {
     pub path: PathBuf,
+    pub mode: &'static str,
     pub target: String,
     pub files: usize,
     pub runner_len: usize,
@@ -32,8 +34,21 @@ pub enum BuildError {
     Project(#[from] ProjectError),
     #[error(transparent)]
     Snapshot(#[from] SnapshotError),
-    #[error("full mode builds a host crate with Cargo and is not implemented yet; use `--mode basic`")]
-    FullModeNotImplemented,
+    #[error("`--profile` only applies to full mode")]
+    ProfileRequiresFull,
+    #[error("invalid `[full] host` crate at `{path}`: {reason}")]
+    HostCrate { path: PathBuf, reason: String },
+    #[error("invalid `[full] korvid` path `{path}`: {reason}")]
+    KorvidPath { path: PathBuf, reason: String },
+    #[error("cannot start cargo: {source}")]
+    CargoSpawn {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{0}")]
+    CargoFailed(String),
+    #[error("cargo did not produce the host binary at `{path}`")]
+    MissingHostBinary { path: PathBuf },
     #[error(
         "no embedded runner for target `{target}`; embedded runners: {embedded}; rebuild the CLI with KORVID_RUNNERS_DIR or use `--mode full`"
     )]
@@ -92,17 +107,27 @@ impl BuildError {
     }
 }
 
-/// Reject a mode that resolves to `full` until the full-mode milestone lands.
-pub fn require_basic(project: &Project, requested: Option<Mode>) -> Result<(), BuildError> {
-    if project.manifest.resolved_mode(requested) == Mode::Full {
-        return Err(BuildError::FullModeNotImplemented);
+/// Build the app in the mode its manifest resolves to (or `requested`), using
+/// the embedded runner for basic mode and Cargo for full mode.
+pub fn build_project(
+    project: &Project,
+    options: &BuildOptions,
+    requested: Option<Mode>,
+    profile: Option<Profile>,
+) -> Result<BuiltApp, BuildError> {
+    match project.manifest.resolved_mode(requested) {
+        Mode::Full => full::build_full(project, options, profile.unwrap_or(Profile::Release)),
+        Mode::Basic | Mode::Auto => {
+            if profile.is_some() {
+                return Err(BuildError::ProfileRequiresFull);
+            }
+            build_basic(project, options)
+        }
     }
-    Ok(())
 }
 
 /// Build a basic-mode executable using the embedded runner for the target.
-pub fn build_basic(project: &Project, options: &BuildOptions, requested: Option<Mode>) -> Result<BuiltApp, BuildError> {
-    require_basic(project, requested)?;
+pub fn build_basic(project: &Project, options: &BuildOptions) -> Result<BuiltApp, BuildError> {
     let target = options
         .target
         .clone()
@@ -121,14 +146,7 @@ pub fn build_with_runner(
 ) -> Result<BuiltApp, BuildError> {
     let snapshot = snapshot::encode_snapshot(project, target)?;
     let payload_len = snapshot.len() - snapshot::FOOTER_LEN;
-    let path = match out {
-        Some(out) if out.is_absolute() => out.to_path_buf(),
-        Some(out) => project.root.join(out),
-        None => project
-            .root
-            .join("dist")
-            .join(runners::artifact_file_name(&project.manifest.package.name, target)),
-    };
+    let path = output_path(project, target, out);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -147,6 +165,7 @@ pub fn build_with_runner(
     set_executable(&path)?;
     Ok(BuiltApp {
         path,
+        mode: "basic",
         target: target.to_owned(),
         files: project.files.len(),
         runner_len: runner.len(),
@@ -155,11 +174,25 @@ pub fn build_with_runner(
     })
 }
 
+/// The output path for a packaged app: `--out` (resolved against the project
+/// root), or `dist/<name>[.exe]` for the target platform.
+pub(crate) fn output_path(project: &Project, target: &str, out: Option<&Path>) -> PathBuf {
+    match out {
+        Some(out) if out.is_absolute() => out.to_path_buf(),
+        Some(out) => project.root.join(out),
+        None => project
+            .root
+            .join("dist")
+            .join(runners::artifact_file_name(&project.manifest.package.name, target)),
+    }
+}
+
 /// The human-readable build summary printed unless `--quiet`.
 pub fn summary(built: &BuiltApp) -> String {
     format!(
-        "built {} (basic, {})\n  {} files, runner {} bytes, payload {} bytes, output {} bytes",
+        "built {} ({}, {})\n  {} files, runner {} bytes, payload {} bytes, output {} bytes",
         built.path.display(),
+        built.mode,
         built.target,
         built.files,
         built.runner_len,
@@ -208,7 +241,7 @@ pub fn ensure_runner(path: &Path, runner: &[u8]) -> Result<(), BuildError> {
 }
 
 #[cfg(unix)]
-fn set_executable(path: &Path) -> Result<(), BuildError> {
+pub(crate) fn set_executable(path: &Path) -> Result<(), BuildError> {
     use std::os::unix::fs::PermissionsExt;
     let mut permissions = std::fs::metadata(path)
         .map_err(|source| BuildError::Read {
@@ -224,14 +257,14 @@ fn set_executable(path: &Path) -> Result<(), BuildError> {
 }
 
 #[cfg(not(unix))]
-fn set_executable(_path: &Path) -> Result<(), BuildError> {
+pub(crate) fn set_executable(_path: &Path) -> Result<(), BuildError> {
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::{MANIFEST_FILE, Manifest};
+    use crate::manifest::Manifest;
     use crate::project::FileKind;
     use std::path::Path;
 
@@ -260,6 +293,7 @@ mod tests {
         let built = build_with_runner(&project(dir.path()), "x86_64-unknown-linux-gnu", None, b"RUNNER")
             .map_err(|error| error.to_string())?;
         assert_eq!(built.path, dir.path().join("dist").join("demo"));
+        assert_eq!(built.mode, "basic");
         assert_eq!(built.runner_len, 6);
         assert_eq!(built.files, 1);
         let bytes = std::fs::read(&built.path).map_err(|error| error.to_string())?;
@@ -299,23 +333,41 @@ mod tests {
     }
 
     #[test]
-    fn missing_runner_error_names_the_target_and_the_alternative() {
+    fn missing_runner_and_profile_rules_follow_the_resolved_mode() {
         let dir = match tempfile::tempdir() {
             Ok(dir) => dir,
             Err(error) => panic!("temp dir: {error}"),
         };
-        let error = BuildError::missing_runner("riscv64-unknown-none");
+        let project = project(dir.path());
+        let options = BuildOptions {
+            target: Some("riscv64-unknown-none".to_owned()),
+            out: None,
+            quiet: false,
+        };
+        let error = match build_basic(&project, &options) {
+            Ok(_) => panic!("a missing embedded runner must fail"),
+            Err(error) => error,
+        };
         let text = error.to_string();
         assert!(text.contains("riscv64-unknown-none"), "{text}");
         assert!(text.contains("--mode full"), "{text}");
-        let mut project = project(dir.path());
-        project.manifest.full = Some(crate::manifest::FullSection {
+
+        let error = match build_project(&project, &BuildOptions::default(), None, Some(Profile::Release)) {
+            Ok(_) => panic!("--profile on a basic build must fail"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, BuildError::ProfileRequiresFull));
+
+        let mut full = project;
+        full.manifest.full = Some(crate::manifest::FullSection {
             host: Some("rust".to_owned()),
-            features: Vec::new(),
+            ..Default::default()
         });
-        let full = build_basic(&project, &BuildOptions::default(), None);
-        assert!(matches!(full, Err(BuildError::FullModeNotImplemented)));
-        let _ = MANIFEST_FILE;
+        let error = match build_project(&full, &BuildOptions::default(), None, None) {
+            Ok(_) => panic!("a missing host crate must fail before cargo runs"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, BuildError::HostCrate { .. }), "{error}");
     }
 
     #[test]

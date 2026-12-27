@@ -24,6 +24,7 @@ toml.workspace = true
 
 [dev-dependencies]
 # Round-trip conformance: the CLI encodes a snapshot and the runner's decoder
-# reads it back.
+# reads it back; the example host crate is compiled and registered headlessly.
 korvid.workspace = true
+host-demo-host.workspace = true
 tempfile.workspace = true

@@ -8,6 +8,7 @@ use cli::check;
 use cli::project::{FileKind, Project};
 use cli::snapshot;
 use korvid::snapshot::{Snapshot, SnapshotFs};
+use korvid::{Bundle, Headless, HostBuilder};
 
 fn write(root: &Path, relative: &str, bytes: &[u8]) {
     let path = root.join(relative);
@@ -145,6 +146,7 @@ fn example_projects_check_cleanly() -> Result<(), String> {
     let expected = [
         ("examples/counter", "counter", 1, FileKind::Js),
         ("examples/assets", "assets", 4, FileKind::Js),
+        ("examples/host", "host-demo", 1, FileKind::Js),
     ];
     for (relative, name, file_count, entry_kind) in expected {
         let root = repository.join(relative);
@@ -160,5 +162,38 @@ fn example_projects_check_cleanly() -> Result<(), String> {
             .ok_or_else(|| format!("{relative}: entry missing"))?;
         assert_eq!(entry.kind, entry_kind, "{relative}");
     }
+    Ok(())
+}
+
+fn to_korvid_kind(kind: FileKind) -> korvid::FileKind {
+    match kind {
+        FileKind::Js => korvid::FileKind::Js,
+        FileKind::Json => korvid::FileKind::Json,
+        FileKind::Text => korvid::FileKind::Text,
+        FileKind::Bytes => korvid::FileKind::Bytes,
+    }
+}
+
+#[test]
+fn example_host_crate_registers_through_the_headless_host() -> Result<(), String> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("examples")
+        .join("host");
+    let project = Project::load(&root).map_err(|error| error.to_string())?;
+    let mut bundle = Bundle::new(project.entry());
+    for file in &project.files {
+        bundle = bundle.add_file(file.path.clone(), to_korvid_kind(file.kind), file.bytes.clone());
+    }
+    let mut host = HostBuilder::new();
+    host_demo_host::register(&mut host).map_err(|error| format!("register failed: {error}"))?;
+    let app = Headless::launch_with_host(&bundle, host).map_err(|error| error.to_string())?;
+    let tree = app.render(1)?;
+    assert!(tree.contains(&format!("platform: {}", std::env::consts::OS)), "{tree}");
+    assert!(tree.contains(&format!("arch: {}", std::env::consts::ARCH)), "{tree}");
+    assert!(tree.contains(&format!("pid: {}", std::process::id())), "{tree}");
+    assert!(tree.contains("hook: installed by the host launch hook"), "{tree}");
+    assert!(tree.contains("Clicks: 0"), "{tree}");
     Ok(())
 }

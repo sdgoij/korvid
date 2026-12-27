@@ -89,10 +89,6 @@ fn init_check_doctor_and_failed_basic_build() {
     );
     assert!(text.contains("--mode full"), "{text}");
 
-    let full = korvid(&project, &["build", "--mode", "full"]);
-    assert_eq!(code(&full), 1);
-    assert!(stderr(&full).contains("not implemented"), "{}", stderr(&full));
-
     let profile = korvid(&project, &["build", "--profile", "release"]);
     assert_eq!(code(&profile), 1);
     assert!(
@@ -189,6 +185,50 @@ fn clean_requires_yes_and_removes_the_cache() {
     let nothing = korvid(&project, &["clean", "--yes"]);
     assert_eq!(code(&nothing), 0);
     assert!(stdout(&nothing).contains("nothing to clean"), "{}", stdout(&nothing));
+}
+
+#[test]
+fn full_mode_errors_before_cargo_for_bad_host_configuration() {
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => panic!("temp dir: {error}"),
+    };
+    let project = init_project(dir.path(), "full-demo");
+    let manifest = match std::fs::read_to_string(project.join("korvid.toml")) {
+        Ok(text) => text,
+        Err(error) => panic!("read manifest: {error}"),
+    };
+    let manifest = format!("{manifest}\n[full]\nhost = \"rust\"\nmodules = [\"host_info\"]\n");
+    if let Err(error) = std::fs::write(project.join("korvid.toml"), manifest) {
+        panic!("write manifest: {error}");
+    }
+    if let Err(error) = std::fs::write(
+        project.join("src/main.js"),
+        "import { pid } from \"host_info\";\nexport default function main() {}\n",
+    ) {
+        panic!("write main.js: {error}");
+    }
+
+    // The manifest's resolved mode is full, so `check` accepts the declared
+    // host module.
+    let check = korvid(&project, &["check"]);
+    assert_eq!(code(&check), 0, "check failed: {}", stderr(&check));
+
+    for invocation in [vec!["build"], vec!["run"], vec!["dev", "--no-watch"]] {
+        let output = korvid(&project, &invocation);
+        assert_eq!(code(&output), 1, "{invocation:?}: {}", stdout(&output));
+        let text = stderr(&output);
+        assert!(text.contains("invalid `[full] host` crate"), "{invocation:?}: {text}");
+        assert!(text.contains("Cargo.toml"), "{invocation:?}: {text}");
+    }
+
+    let basic = korvid(&project, &["build", "--mode", "basic"]);
+    assert_eq!(code(&basic), 1);
+    assert!(
+        stderr(&basic).contains("only available in full mode"),
+        "{}",
+        stderr(&basic)
+    );
 }
 
 #[test]

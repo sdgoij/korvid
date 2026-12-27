@@ -70,8 +70,16 @@ include = ["src/**", "assets/**"]
 host = "rust"
 # Cargo features of the `korvid` crate compiled into the host.
 features = []
-# Path/git override for hacking on the bindings (default: crate version = CLI version).
-# korvid = { path = "../korvid/crates/korvid" }
+# Bare module specifiers the host crate registers as built-in ES modules
+# (`HostBuilder::register_module`). `check` accepts imports of these only when
+# the build resolves to full mode.
+modules = ["host_info"]
+# Where the generated host crate gets `korvid` from; the default is the exact
+# CLI version. A `path` is relative to the project root; `git` takes an optional
+# `rev`; `version` pins an exact version.
+# korvid = { path = "../../crates/korvid" }
+# korvid = { git = "https://github.com/sdgoij/korvid", rev = "..." }
+# korvid = { version = "0.1.0" }
 
 [capabilities]
 # `true` (default) installs Slag's `fs` global with full access.
@@ -88,6 +96,10 @@ Rules:
 - Every file in the snapshot is available as an asset by its project-relative
   POSIX path; every file also has a module kind determined by extension
   (below).
+- `[full] modules` entries are bare specifiers (`korvid` is reserved) of host
+  modules; `[full] korvid` sets exactly one of `path`, `git` or `version`, and
+  `rev` only with `git`. `features` entries are unique non-empty Cargo feature
+  names.
 - The manifest is strict: unknown keys and capabilities are errors.
 
 ## Snapshot artifact
@@ -294,25 +306,37 @@ iteration on JS does not recompile the host.
 
 ### Generated host crate
 
-The CLI generates a small crate under `target/korvid/host/` (wiped by
-`korvid clean`) with:
+The CLI generates a small standalone crate (`[workspace]`) under
+`target/korvid/host/` (wiped by `korvid clean`) with:
 
-- a `Cargo.toml` depending on `korvid = "=<cli version>"` with the manifest's
-  `[full] features`, and on the user host crate (`[full] host`) when present;
+- a `Cargo.toml` for package `korvid-host`, binary `host`, depending on
+  `korvid` from `[full] korvid` (default: `version = "=<cli version>"`) with the
+  manifest's `[full] features`, and, when `[full] host` is set, on that crate
+  renamed `app_host` (its Cargo package name is read from its `Cargo.toml` and
+  its path is resolved against the project root);
 - a `src/main.rs` that constructs a `HostBuilder`, calls the user crate's
-  `register` function when configured, and starts the runner:
+  `register` function when configured, and starts the runner. `runner::run`
+  accepts either a `Bundle` or a `HostBuilder`; a host loads the snapshot from
+  the executable (or `KORVID_PAYLOAD_FILE`) like `run_default` does:
 
 ```rust
 fn main() {
     let mut host = korvid::HostBuilder::new();
-    // generated only when [full] host is set:
-    app_host::register(&mut host).expect("host registration failed");
-    korvid::runner::run(host);
+    if let Err(error) = app_host::register(&mut host) {
+        eprintln!("host registration failed: {error}");
+        std::process::exit(1);
+    }
+    if let Err(error) = korvid::runner::run(host) {
+        eprintln!("korvid host: {error}");
+        std::process::exit(1);
+    }
 }
 ```
 
-The crate's target dir is kept under `target/korvid/full` so Cargo caches
-dependencies there without disturbing the project root.
+Both files are rewritten only when their content changes, so Cargo's
+fingerprints survive JS-only rebuilds. The crate's target dir is kept under
+`target/korvid/full` so Cargo caches dependencies there without disturbing the
+project root.
 
 ### User host crate contract
 
@@ -320,43 +344,71 @@ A `[full] host` crate is an ordinary Rust library with one required function:
 
 ```rust
 // rust/src/lib.rs
-use korvid::{HostBuilder, HostResult};
+use korvid::HostBuilder;
+use korvid::slag::JsValue;
 
-pub fn register(host: &mut HostBuilder) -> HostResult {
+pub fn register(host: &mut HostBuilder) -> korvid::HostResult {
     host.register_fn("host_platform", 0, |_call| {
-        Ok(slag::JsValue::string(std::env::consts::OS))
+        Ok(JsValue::string(std::env::consts::OS))
     })?;
-    // host.register_module("my_native", |module| { ... })?;
+    host.register_module("host_info", |module| {
+        module.export_fn("host_pid", 0, |_call| {
+            Ok(JsValue::number(f64::from(std::process::id())))
+        })?;
+        Ok(())
+    })?;
+    host.on_launch(|context| {
+        context
+            .set_global("host_note", JsValue::string("ready"))
+            .map_err(|error| error.message.clone())
+    })?;
     Ok(())
 }
 ```
 
-`HostBuilder` exposes the parts of the embedding API a host needs: registering
-global functions/modules using `slag::FunctionCall`/`JsValue` directly,
-installing launch hooks with access to the Slag `Context`, and adding
-capabilities. The exact shape of `HostBuilder` is sketched here and should be
-settled alongside the first full-mode implementation. Host functions are
-documented as running on the UI thread, same as everything else.
+`HostBuilder` is the settled extension surface:
+
+- `register_fn(name, arity, callback)` installs a global function on
+  `globalThis`. The callback receives Slag's `FunctionCall` and returns
+  `Result<JsValue, JsError>`; `korvid` re-exports the engine crate as
+  `korvid::slag` so a host crate does not pin a second copy.
+- `register_module(specifier, |module| ...)` defines a built-in ES module
+  importable as `specifier`; `module.export_fn(name, arity, callback)` adds an
+  identifier-named export. The specifier must also be listed in
+  `[full] modules` so `check` accepts the import.
+- `on_launch(|context| ...)` runs once with the Slag `Context` after the
+  prelude is evaluated and before the app's entry module is compiled; it can
+  install extra globals/module sources directly. The `fs` capability policy
+  and `process.argv` still come from the snapshot manifest.
+
+All registrations run on GPUI's UI thread. Invalid or duplicate names and
+specifiers, and failing launch hooks, abort startup with a diagnostic naming
+the registration.
 
 The generated host crate uses the published `korvid` crate version that
-matches the CLI. In-repo development can point `[full] korvid` at a path or git
-checkout.
+matches the CLI by default. In-repo development can point `[full] korvid` at a
+path or git checkout (see `examples/host`).
 
 ### Building a full app
 
 `korvid build --mode full`:
 
-1. Validate and build the snapshot payload (same as basic).
+1. Validate and build the snapshot payload (same as basic; host module imports
+   are accepted when the build resolves to full).
 2. Ensure `target/korvid/host/` matches the manifest; run
-   `cargo build --release [--target T]` and stream Cargo output through.
-3. Copy the produced binary to `dist/<name>[.exe]`.
+   `cargo build --manifest-path <host>/Cargo.toml --bin host --target <T>
+   --target-dir <project>/target/korvid/full [--release] [--quiet]` and stream
+   Cargo output through.
+3. Copy the produced binary to `dist/<name>[.exe]` (or `--out`).
 4. Append `payload + footer` to the copy. Never modify Cargo's target artifact.
 
 If only project JS/assets changed, step 2 is a near-instant Cargo no-op and only
-the append runs. `--profile dev` (used by `dev`) keeps a separate debug build.
-Cross-compilation is delegated to Cargo: the user supplies the target toolchain
-and platform libraries; the CLI only passes `--target` and looks in the right
-directory.
+the append runs. `--profile dev` (used by `dev`) keeps a separate debug build
+under `target/korvid/full/<target>/debug/`. Cross-compilation is delegated to
+Cargo: the user supplies the target toolchain and platform libraries; the CLI
+only passes `--target` and looks in the right directory. `dev` in a full-mode
+project builds the host with the dev profile and restarts it when either the
+snapshot files or the `[full] host` crate's sources change.
 
 For power users who need to change the runner's own main, the realistic path is
 to skip the CLI: depend on the `korvid` crate directly in their own binary and
@@ -536,8 +588,12 @@ Target matrix ([ADR 0005](adr/0005-basic-runner-matrix.md)):
 3. **`fs` defaults and capability surface**: full fs access by default (as
    proposed) versus opt-in per project; what is the first additional capability
    (dialogs/clipboard/network)?
-4. **Full-mode host API**: settle `HostBuilder` shape and whether `korvid`
-   crates are published to crates.io or consumed from git for full mode.
+4. **Full-mode distribution**: the `HostBuilder` surface is settled (see
+   above), but the generated host crate pins `korvid = "=<CLI version>"` by
+   default, which assumes a published crate. Decide whether `korvid` is
+   published to crates.io, or whether the default should be a git rev or
+   require `[full] korvid` in the manifest; local use today sets
+   `[full] korvid = { path = "..." }` (as `examples/host` does).
 5. **TypeScript template**: `korvid init` currently scaffolds the `.js` counter
    fixture plus a `tsconfig.json` for checking; decide whether it should also
    offer a `.ts` template with a documented compile step.

@@ -18,6 +18,7 @@ use slag::{
 };
 
 use crate::assets::Assets;
+use crate::host_builder::{HostBuilder, HostResult};
 use crate::options::{AppAction, DEFAULT_HEIGHT, DEFAULT_WIDTH, WindowAction, WindowOptionsSpec};
 use crate::paths;
 use crate::runner::{Bundle, FileKind, FsCapability, RunnerError};
@@ -119,25 +120,34 @@ enum Action {
 }
 
 #[derive(Debug)]
-struct ModuleResolver;
+struct ModuleResolver {
+    host_modules: HashSet<String>,
+}
 
 impl HostHooks for ModuleResolver {
     fn resolve_imported_specifier(&self, specifier: &JsString, referrer: Option<&JsString>) -> Option<JsString> {
+        let specifier = specifier.to_string_lossy();
+        if self.host_modules.contains(&specifier) {
+            return Some(JsString::from_utf8(&specifier));
+        }
         let referrer = referrer.map(JsString::to_string_lossy);
-        let resolved = paths::resolve_specifier(&specifier.to_string_lossy(), referrer.as_deref())?;
+        let resolved = paths::resolve_specifier(&specifier, referrer.as_deref())?;
         Some(JsString::from_utf8(&resolved))
     }
 }
 
 impl Shared {
-    /// Create the engine, install the bridge and the prelude, register the
-    /// bundle's files and compile/link the entry module. Evaluation and
-    /// `main(app)` happen inside GPUI's launch callback (`launch`).
-    pub(crate) fn prepare(bundle: &Bundle) -> Result<(Self, JsModule), RunnerError> {
+    /// Create the engine, install the bridge, the host extensions and the
+    /// prelude, register the bundle's files and compile/link the entry module.
+    /// Evaluation and `main(app)` happen inside GPUI's launch callback
+    /// (`launch`).
+    pub(crate) fn prepare(bundle: &Bundle, host: HostBuilder) -> Result<(Self, JsModule), RunnerError> {
         let mut context = JsContext::new()
             .map_err(|error| RunnerError::Engine(format!("Slag context creation failed: {}", error.message)))?;
         context.set_host_callbacks(host_callbacks());
-        context.set_host_hooks(Box::new(ModuleResolver));
+        context.set_host_hooks(Box::new(ModuleResolver {
+            host_modules: host.module_specifiers(),
+        }));
         match bundle.fs() {
             FsCapability::Full => context
                 .install_fs()
@@ -164,45 +174,47 @@ impl Shared {
             assets: Assets::from_bundle(bundle),
         };
 
-        {
-            let mut context = engine.borrow_mut();
-            if let Err(error) = install_bridge(&mut context, &shared) {
+        let mut context = engine.borrow_mut();
+        if let Err(error) = install_bridge(&mut context, &shared) {
+            return Err(RunnerError::Engine(format!(
+                "native bridge installation failed: {}",
+                error.message
+            )));
+        }
+        for file in bundle.files() {
+            context.add_module_source(&file.path, &file.bytes, module_kind(file.kind));
+        }
+        let launch_hooks = install_host(&mut context, host)?;
+        let compiled = context.compile_module("korvid", Some("korvid"), PRELUDE_SOURCE);
+        let prelude = match compiled {
+            Ok(module) => module,
+            Err(error) => {
                 return Err(RunnerError::Engine(format!(
-                    "native bridge installation failed: {}",
-                    error.message
-                )));
-            }
-            for file in bundle.files() {
-                context.add_module_source(&file.path, &file.bytes, module_kind(file.kind));
-            }
-            let compiled = context.compile_module("korvid", Some("korvid"), PRELUDE_SOURCE);
-            let prelude = match compiled {
-                Ok(module) => module,
-                Err(error) => {
-                    return Err(RunnerError::Engine(format!(
-                        "prelude compile failed: {}",
-                        describe_js_error(&mut context, &error)
-                    )));
-                }
-            };
-            if let Err(error) = context.register_module("korvid", &prelude) {
-                return Err(RunnerError::Engine(format!(
-                    "prelude registration failed: {}",
+                    "prelude compile failed: {}",
                     describe_js_error(&mut context, &error)
                 )));
             }
-            if let Err(error) = context.instantiate_module(&prelude) {
-                return Err(RunnerError::Engine(format!(
-                    "prelude linking failed: {}",
-                    describe_js_error(&mut context, &error)
-                )));
-            }
-            if let Err(error) = context.evaluate_module(&prelude) {
-                return Err(RunnerError::Engine(format!(
-                    "prelude evaluation failed: {}",
-                    describe_js_error(&mut context, &error)
-                )));
-            }
+        };
+        if let Err(error) = context.register_module("korvid", &prelude) {
+            return Err(RunnerError::Engine(format!(
+                "prelude registration failed: {}",
+                describe_js_error(&mut context, &error)
+            )));
+        }
+        if let Err(error) = context.instantiate_module(&prelude) {
+            return Err(RunnerError::Engine(format!(
+                "prelude linking failed: {}",
+                describe_js_error(&mut context, &error)
+            )));
+        }
+        if let Err(error) = context.evaluate_module(&prelude) {
+            return Err(RunnerError::Engine(format!(
+                "prelude evaluation failed: {}",
+                describe_js_error(&mut context, &error)
+            )));
+        }
+        for hook in launch_hooks {
+            hook(&mut context).map_err(|message| RunnerError::Host(format!("launch hook failed: {message}")))?;
         }
 
         let entry = bundle
@@ -213,7 +225,6 @@ impl Shared {
         let entry_source = std::str::from_utf8(&entry.bytes)
             .map_err(|error| RunnerError::Entry(format!("entry module `{}` is not UTF-8: {error}", bundle.entry())))?;
 
-        let mut context = engine.borrow_mut();
         let compiled = context.compile_module(bundle.entry(), Some(bundle.entry()), entry_source);
         let module = match compiled {
             Ok(module) => module,
@@ -1186,6 +1197,77 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     Ok(())
 }
 
+type LaunchHook = Box<dyn FnOnce(&mut JsContext) -> HostResult>;
+
+/// Install the host crate's globals, built-in ES modules and return its launch
+/// hooks (run after the prelude, before the entry module is compiled).
+fn install_host(context: &mut JsContext, host: HostBuilder) -> Result<Vec<LaunchHook>, RunnerError> {
+    let HostBuilder {
+        globals,
+        modules,
+        launch_hooks,
+    } = host;
+    for global in globals {
+        let name = global.name.clone();
+        context
+            .register_fn(&name, global.arity, global.callback)
+            .map_err(|error| {
+                RunnerError::Host(format!("cannot register global function `{name}`: {}", error.message))
+            })?;
+    }
+    if !modules.is_empty() {
+        let modules_object = context
+            .create_object()
+            .map_err(|error| RunnerError::Host(format!("cannot create the host module table: {}", error.message)))?;
+        for module in modules {
+            let namespace = context.create_object().map_err(|error| {
+                RunnerError::Host(format!(
+                    "cannot create host module `{}`: {}",
+                    module.specifier, error.message
+                ))
+            })?;
+            let has_exports = !module.exports.is_empty();
+            let literal = serde_json::to_string(&module.specifier)
+                .map_err(|error| RunnerError::Host(format!("cannot encode host module specifier: {error}")))?;
+            let mut source = format!("const ns = globalThis.__korvid_host_modules[{literal}];\n");
+            for export in module.exports {
+                let name = export.name.clone();
+                let function = context
+                    .create_function(&name, export.arity, export.callback)
+                    .map_err(|error| {
+                        RunnerError::Host(format!(
+                            "cannot create `{}` export `{name}`: {}",
+                            module.specifier, error.message
+                        ))
+                    })?;
+                namespace.set(&name, function).map_err(|error| {
+                    RunnerError::Host(format!(
+                        "cannot define `{}` export `{name}`: {}",
+                        module.specifier, error.message
+                    ))
+                })?;
+                source.push_str(&format!("export const {name} = ns.{name};\n"));
+            }
+            if !has_exports {
+                source.push_str("export {};\n");
+            }
+            modules_object
+                .set(&module.specifier, namespace.as_value())
+                .map_err(|error| {
+                    RunnerError::Host(format!(
+                        "cannot install host module `{}`: {}",
+                        module.specifier, error.message
+                    ))
+                })?;
+            context.add_module_source(&module.specifier, source.as_bytes(), ModuleSourceKind::Js);
+        }
+        context
+            .set_global("__korvid_host_modules", modules_object.as_value())
+            .map_err(|error| RunnerError::Host(format!("cannot install the host module table: {}", error.message)))?;
+    }
+    Ok(launch_hooks)
+}
+
 fn type_error(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::TypeError, message.into())
 }
@@ -1354,7 +1436,7 @@ mod tests {
 
     fn prepared() -> Result<(Shared, JsModule), RunnerError> {
         let bundle = Bundle::new("src/main.js").add_source("src/main.js", "export default function main() {}");
-        Shared::prepare(&bundle)
+        Shared::prepare(&bundle, HostBuilder::new())
     }
 
     fn eval_error(shared: &Shared, source: &str) -> String {

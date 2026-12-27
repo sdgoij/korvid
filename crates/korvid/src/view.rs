@@ -68,6 +68,7 @@ mod tests {
     use gpui::{Modifiers, VisualTestContext, point, px};
 
     use crate::host::Shared;
+    use crate::host_builder::HostBuilder;
     use crate::runner::{Bundle, FileKind};
 
     const CLICK_APP: &str = r#"
@@ -91,7 +92,7 @@ export default async function main(app) {
     #[gpui::test]
     fn clicking_reaches_js_state_and_the_next_render_sees_it(cx: &mut gpui::TestAppContext) {
         let bundle = Bundle::new("src/main.js").add_source("src/main.js", CLICK_APP);
-        let (shared, entry) = match Shared::prepare(&bundle) {
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
             Ok(prepared) => prepared,
             Err(error) => panic!("host preparation failed: {error}"),
         };
@@ -148,7 +149,7 @@ export default async function main(app) {
     #[gpui::test]
     fn effects_run_after_render_and_entity_updates_rerender(cx: &mut gpui::TestAppContext) {
         let bundle = Bundle::new("src/main.js").add_source("src/main.js", EFFECTS_APP);
-        let (shared, entry) = match Shared::prepare(&bundle) {
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
             Ok(prepared) => prepared,
             Err(error) => panic!("host preparation failed: {error}"),
         };
@@ -223,7 +224,7 @@ export default async function main(app) {
     #[gpui::test]
     fn focused_elements_dispatch_focus_and_key_events(cx: &mut gpui::TestAppContext) {
         let bundle = Bundle::new("src/main.js").add_source("src/main.js", FOCUS_APP);
-        let (shared, entry) = match Shared::prepare(&bundle) {
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
             Ok(prepared) => prepared,
             Err(error) => panic!("host preparation failed: {error}"),
         };
@@ -329,7 +330,7 @@ export default async function main(app) {
             .add_source("src/main.js", MEDIA_APP)
             .add_file("assets/pixel.png", FileKind::Bytes, png)
             .add_file("icons/check.svg", FileKind::Bytes, CHECK_SVG.as_bytes().to_vec());
-        let (shared, entry) = match Shared::prepare(&bundle) {
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
             Ok(prepared) => prepared,
             Err(error) => panic!("host preparation failed: {error}"),
         };

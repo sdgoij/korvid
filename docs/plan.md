@@ -37,7 +37,7 @@ crates/
   cli/             # `korvid` CLI
 types/korvid.d.ts  # JS API contract (source of truth for the bindings)
 docs/               # plan, design proposals and ADRs
-examples/           # fixture apps (counter, assets, wasm)
+examples/           # fixture apps (counter, assets, wasm, host with Rust crate)
 ```
 
 A crate is created when its first real content exists: `korvid` landed in M0;
@@ -71,8 +71,11 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
 - **In-process JS reload** in `dev`: priority for v1 or a later milestone?
 - **`fs` defaults and capabilities**: full fs access by default versus opt-in
   per project; the first additional capability beyond `fs`.
-- **Full-mode host API**: settle the `HostBuilder` surface and how `korvid`
-  crates are consumed for full mode (crates.io or git).
+- **Full-mode distribution**: the `HostBuilder` surface is settled; decide
+  how `korvid` is consumed by generated host crates by default (published
+  crates.io version, git rev, or requiring `[full] korvid`), since the
+  default currently pins the exact CLI version and local projects use
+  `[full] korvid = { path = "..." }`.
 - **TypeScript template**: `korvid init` ships the `.js` counter fixture and a
   `tsconfig.json` for checking; decide whether a `.ts` template with a
   compile step is worth adding.
@@ -94,7 +97,8 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
 | 5 | CLI full mode: generated host crate, `HostBuilder`, Cargo build caching, user host crate example. |
 | 6 | Rich apps (M3): text input/IME, accessibility, virtualization, animations, actions/keymaps, DevTools; CLI `test` and cross-target matrix. |
 
-**Status (2026-12-27):** M0, M1 and the bindings half of M2 are done in
+**Status (2026-12-27):** M0, M1, the bindings half of M2, CLI basic mode and
+CLI full mode are done. Bindings live in
 `crates/korvid`: the full `Style` method surface,
 `div`/`hFlex`/`vFlex`/`text`/`h`, component-local hooks (`useState`,
 `useReducer`, `useRef`, `useMemo`, `useCallback`, `useEffect`), contexts, the
@@ -114,5 +118,11 @@ manifest, include globs and file collection, snapshot payload/footer encoding
 `KORVID_RUNNERS_DIR` embedding build script, and `init`/`check`/`build`/`run`/
 `dev`/`doctor`/`clean` with exit codes; `crates/runner` is the embedded host
 binary. `build`/`run`/`dev` were verified end to end with an embedded host
-runner. Full mode (generated host crate, `HostBuilder`) is the next CLI
-milestone.
+runner. Full mode is in place too: `korvid::HostBuilder` (globals, host
+modules, launch hooks), the generated standalone host crate under
+`target/korvid/host`, `[full]` manifest validation and host-module gating,
+Cargo build caching with `dev`/`release` profiles, host-source watching in
+`dev`, and `examples/host` (a project with its own Rust crate) as the
+end-to-end fixture. `build --mode full` compiles the host crate once and only
+re-runs Cargo when the host crate or `[full]` inputs change; `korvid test`
+is the next CLI item.

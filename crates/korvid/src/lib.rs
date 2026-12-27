@@ -13,8 +13,16 @@ mod paths;
 mod view;
 
 pub mod headless;
+pub mod host_builder;
 pub mod runner;
 pub mod snapshot;
 
+/// Re-exported so host crates can name `JsValue`/`FunctionCall`/`JsError`
+/// without a second copy of the engine pin.
+pub use slag;
+
 pub use headless::Headless;
-pub use runner::{Bundle, FileKind, FsCapability, RunnerError, SourceFile, run};
+pub use host_builder::{HostBuilder, HostModule, HostResult};
+pub use runner::{
+    Bundle, FileKind, FsCapability, Launch, RunnerError, SourceFile, run, run_bundle, run_default, run_default_with,
+};

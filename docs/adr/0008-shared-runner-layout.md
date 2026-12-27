@@ -20,9 +20,9 @@ Both modes produce the **same artifact** — `[runner executable][payload][foote
   005); the CLI concatenates them with the newly built payload and footer.
 - **Full:** the CLI generates a small host crate under `target/korvid/host/`
   (depending on `korvid` at the CLI version, plus the project's optional
-  `[full] host` crate), runs `cargo build --release [--target T]`, copies the
-  produced binary to the output path, and appends the payload and footer to
-  that copy. Cargo's own target artifact is never modified.
+  `[full] host` crate), runs `cargo build --release|--profile dev [--target T]`,
+  copies the produced binary to the output path, and appends the payload and
+  footer to that copy. Cargo's own target artifact is never modified.
 - The host crate's `src/main.rs` constructs a `HostBuilder`, calls the user
   crate's `register(&mut host)` when configured, and calls
   `korvid::runner::run(host)`. The prebuilt `runner` binary is the same
@@ -34,8 +34,9 @@ Both modes produce the **same artifact** — `[runner executable][payload][foote
   no-op followed by a file copy/append; it does not relink the host.
 - The user host crate contract is a library exposing
   `pub fn register(host: &mut korvid::HostBuilder) -> korvid::HostResult`.
-  The exact `HostBuilder` surface is settled with the full-mode milestone; its
-  existence and the `register` boundary are fixed here.
+  The `register` boundary and the settled `HostBuilder` surface
+  (`register_fn`, `register_module`, `on_launch`; see `docs/cli.md`) are fixed
+  here.
 - The mode is chosen from `korvid.toml` (`mode = "auto" | "basic" | "full"`;
   `auto` selects `full` when a `[full] host` is configured, otherwise `basic`)
   and overridable with `--mode`.
@@ -63,4 +64,6 @@ Both modes produce the **same artifact** — `[runner executable][payload][foote
 
 ## Amendment log
 
-None.
+- 2026-12-27: full mode supports `--profile dev|release` (`build` defaults to
+  release, `dev` uses dev); the `HostBuilder` surface is settled and recorded
+  in `docs/cli.md`.

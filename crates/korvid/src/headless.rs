@@ -15,6 +15,7 @@ use gpui::{ClickEvent, Modifiers, MouseButton, MouseClickEvent, MouseDownEvent, 
 
 use crate::convert;
 use crate::host::Shared;
+use crate::host_builder::HostBuilder;
 use crate::runner::{Bundle, RunnerError};
 
 /// A Korvid app running on the real host and prelude with no GPUI window.
@@ -26,8 +27,14 @@ impl Headless {
     /// Validate the bundle, prepare the host and run its `main(app)` without a
     /// display. Startup errors are returned like `runner::run` reports them.
     pub fn launch(bundle: &Bundle) -> Result<Self, RunnerError> {
+        Self::launch_with_host(bundle, HostBuilder::new())
+    }
+
+    /// Like [`Headless::launch`], applying a host crate's [`HostBuilder`]
+    /// (native globals, built-in modules and launch hooks) before `main(app)`.
+    pub fn launch_with_host(bundle: &Bundle, host: HostBuilder) -> Result<Self, RunnerError> {
         bundle.validate()?;
-        let (shared, entry) = Shared::prepare(bundle)?;
+        let (shared, entry) = Shared::prepare(bundle, host)?;
         shared.launch_headless(entry).map_err(RunnerError::Startup)?;
         Ok(Self { shared })
     }

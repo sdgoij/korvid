@@ -326,7 +326,7 @@ explains what changed and why.
 | `crates/runner` | Thin binary over `korvid::runner::run_default()` for prebuilt (basic) runners |
 | `crates/cli` | The `korvid` binary: manifest, module collection, snapshot encode/decode, basic/full build, dev workflows |
 | `crates/testkit` | Dev-only fakes and golden helpers (created when the first shared fixture needs one) |
-| `examples/` | Fixture apps (counter, assets, wasm) used by tests and docs |
+| `examples/` | Fixture apps (counter, assets, host with its own Rust crate) used by tests and docs |
 | `Justfile` | The one place for gate commands |
 | `.githooks/pre-commit` | Formatting/lint/dependency floor; installed with `just hooks` |
 | `.agents/skills/` | Proven procedures, one area per skill |

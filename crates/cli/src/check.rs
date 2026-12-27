@@ -7,6 +7,7 @@ use std::path::Path;
 use slag::Context;
 use thiserror::Error;
 
+use crate::manifest::Mode;
 use crate::paths::resolve_relative;
 use crate::project::{FileKind, Project, ProjectError};
 use crate::runners;
@@ -42,7 +43,8 @@ pub enum CheckError {
 /// Validate a project directory and measure its snapshot payload.
 pub fn check(root: &Path) -> Result<CheckReport, CheckError> {
     let project = Project::load(root)?;
-    verify_project(&project)?;
+    let allow_host_modules = project.manifest.resolved_mode(None) == Mode::Full;
+    verify_project(&project, allow_host_modules)?;
     let payload = snapshot::encode_payload(&project, runners::host_target())?;
     Ok(CheckReport {
         name: project.manifest.package.name.clone(),
@@ -52,13 +54,28 @@ pub fn check(root: &Path) -> Result<CheckReport, CheckError> {
 }
 
 /// The build gate: validate every collected file's syntax, imports, JSON and
-/// WebAssembly before a snapshot is written.
-pub fn verify_project(project: &Project) -> Result<(), CheckError> {
+/// WebAssembly before a snapshot is written. `allow_host_modules` accepts bare
+/// import specifiers declared in `[full] modules` (only a full-mode host
+/// provides them).
+pub fn verify_project(project: &Project, allow_host_modules: bool) -> Result<(), CheckError> {
     let known: HashSet<&str> = project.files.iter().map(|file| file.path.as_str()).collect();
+    let declared: HashSet<&str> = project
+        .manifest
+        .full
+        .as_ref()
+        .map(|full| full.modules.iter().map(String::as_str).collect())
+        .unwrap_or_default();
     let mut context = Context::new().map_err(|error| CheckError::Context(error.message.clone()))?;
     for file in &project.files {
         match file.kind {
-            FileKind::Js => verify_js(&mut context, &file.path, &file.bytes, &known)?,
+            FileKind::Js => verify_js(
+                &mut context,
+                &file.path,
+                &file.bytes,
+                &known,
+                &declared,
+                allow_host_modules,
+            )?,
             FileKind::Json => {
                 if let Err(error) = serde_json::from_slice::<serde_json::Value>(&file.bytes) {
                     return Err(CheckError::JsonSyntax {
@@ -83,7 +100,14 @@ pub fn verify_project(project: &Project) -> Result<(), CheckError> {
     Ok(())
 }
 
-fn verify_js(context: &mut Context, path: &str, bytes: &[u8], known: &HashSet<&str>) -> Result<(), CheckError> {
+fn verify_js(
+    context: &mut Context,
+    path: &str,
+    bytes: &[u8],
+    known: &HashSet<&str>,
+    declared_host_modules: &HashSet<&str>,
+    allow_host_modules: bool,
+) -> Result<(), CheckError> {
     let source = std::str::from_utf8(bytes).map_err(|error| CheckError::Utf8 {
         path: path.to_owned(),
         message: error.to_string(),
@@ -110,6 +134,17 @@ fn verify_js(context: &mut Context, path: &str, bytes: &[u8], known: &HashSet<&s
             None => String::new(),
         };
         if !(specifier.starts_with("./") || specifier.starts_with("../")) {
+            if allow_host_modules && declared_host_modules.contains(specifier.as_str()) {
+                continue;
+            }
+            if declared_host_modules.contains(specifier.as_str()) {
+                return Err(CheckError::Import {
+                    importer: path.to_owned(),
+                    message: format!(
+                        "{position}host module `{specifier}` is only available in full mode; build with `--mode full`"
+                    ),
+                });
+            }
             return Err(CheckError::Import {
                 importer: path.to_owned(),
                 message: format!(
@@ -338,6 +373,56 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("in `src/main.js`: 2:"), "{text}");
         assert!(text.contains("./missing.js"), "{text}");
+    }
+
+    #[test]
+    fn host_modules_are_allowed_only_in_full_mode() {
+        let manifest = "[package]\nname = \"demo\"\n[build]\ninclude = [\"src/**\"]\n[full]\nhost = \"rust\"\nmodules = [\"my_native\"]\n";
+        let dir = match project(
+            &[(
+                "src/main.js",
+                b"import { pid } from \"my_native\";\nexport default function main() {}\n",
+            )],
+            manifest,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let report = match check(dir.path()) {
+            Ok(report) => report,
+            Err(error) => panic!("a declared host module should be accepted in full mode: {error}"),
+        };
+        assert_eq!(report.files, 1);
+        let loaded = match Project::load(dir.path()) {
+            Ok(project) => project,
+            Err(error) => panic!("load failed: {error}"),
+        };
+        assert!(verify_project(&loaded, true).is_ok());
+        let error = match verify_project(&loaded, false) {
+            Ok(()) => panic!("basic mode must reject a host module import"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("only available in full mode"), "{error}");
+
+        let dir = match project(
+            &[(
+                "src/main.js",
+                b"import x from \"undeclared\";\nexport default function main() {}\n",
+            )],
+            manifest,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let loaded = match Project::load(dir.path()) {
+            Ok(project) => project,
+            Err(error) => panic!("load failed: {error}"),
+        };
+        let error = match verify_project(&loaded, true) {
+            Ok(()) => panic!("an undeclared bare import must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("bare import `undeclared`"), "{error}");
     }
 
     #[test]

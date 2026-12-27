@@ -10,6 +10,7 @@ use slag::JsModule;
 use thiserror::Error;
 
 use crate::host::Shared;
+use crate::host_builder::HostBuilder;
 use crate::paths;
 use crate::snapshot::{Snapshot, SnapshotError};
 
@@ -179,17 +180,44 @@ pub enum RunnerError {
     Snapshot(#[from] SnapshotError),
     #[error("capabilities: {0}")]
     Capability(String),
+    #[error("host: {0}")]
+    Host(String),
+}
+
+/// What `run` launches: an in-memory bundle, or a `HostBuilder` that loads the
+/// snapshot from the running executable (or `KORVID_PAYLOAD_FILE`).
+pub enum Launch {
+    Bundle(Bundle),
+    Host(HostBuilder),
+}
+
+impl From<Bundle> for Launch {
+    fn from(bundle: Bundle) -> Self {
+        Launch::Bundle(bundle)
+    }
+}
+
+impl From<HostBuilder> for Launch {
+    fn from(host: HostBuilder) -> Self {
+        Launch::Host(host)
+    }
 }
 
 /// The runtime entry point for a packaged app: load the snapshot appended to
 /// the running executable (or the snapshot file named by `KORVID_PAYLOAD_FILE`
 /// for dev runs) and run it on a new GPUI application.
 pub fn run_default() -> Result<(), RunnerError> {
+    run_default_with(HostBuilder::new())
+}
+
+/// Like [`run_default`], with a host crate's [`HostBuilder`] applied to the
+/// app (the generated full-mode host's entry point).
+pub fn run_default_with(host: HostBuilder) -> Result<(), RunnerError> {
     let (snapshot, base_dir) = load_default_snapshot()?;
     let argv: Vec<String> = std::env::args_os()
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
-    run(snapshot.into_bundle(&base_dir, argv))
+    run_bundle(snapshot.into_bundle(&base_dir, argv), host)
 }
 
 fn load_default_snapshot() -> Result<(Snapshot, PathBuf), RunnerError> {
@@ -207,10 +235,24 @@ fn load_default_snapshot() -> Result<(Snapshot, PathBuf), RunnerError> {
     Ok((snapshot, base_dir))
 }
 
-/// Run a Korvid app in a new GPUI application. Blocks until the last window
+/// Run a Korvid app in a new GPUI application. A `Bundle` is launched as-is;
+/// a `HostBuilder` loads the snapshot from the running executable (or
+/// `KORVID_PAYLOAD_FILE`) like [`run_default`]. Blocks until the last window
 /// closes or the app quits; startup failures are returned after the loop ends.
-pub fn run(bundle: Bundle) -> Result<(), RunnerError> {
-    run_with(gpui::Application::with_platform(platform(false)?), bundle)
+pub fn run(launch: impl Into<Launch>) -> Result<(), RunnerError> {
+    match launch.into() {
+        Launch::Bundle(bundle) => run_in_application(bundle, HostBuilder::new()),
+        Launch::Host(host) => run_default_with(host),
+    }
+}
+
+/// Run an in-memory bundle with a host crate's [`HostBuilder`] applied.
+pub fn run_bundle(bundle: Bundle, host: HostBuilder) -> Result<(), RunnerError> {
+    run_in_application(bundle, host)
+}
+
+fn run_in_application(bundle: Bundle, host: HostBuilder) -> Result<(), RunnerError> {
+    run_with(gpui::Application::with_platform(platform(false)?), bundle, host)
 }
 
 /// The GPUI backend for the host target (ADR 010).
@@ -243,9 +285,9 @@ fn platform(headless: bool) -> Result<Rc<dyn Platform>, RunnerError> {
     }
 }
 
-pub(crate) fn run_with(application: gpui::Application, bundle: Bundle) -> Result<(), RunnerError> {
+pub(crate) fn run_with(application: gpui::Application, bundle: Bundle, host: HostBuilder) -> Result<(), RunnerError> {
     bundle.validate()?;
-    let (shared, entry_module): (Shared, JsModule) = Shared::prepare(&bundle)?;
+    let (shared, entry_module): (Shared, JsModule) = Shared::prepare(&bundle, host)?;
     let application = application.with_assets(shared.assets().clone());
     let shared_for_run = shared.clone();
     application.run(move |cx| {

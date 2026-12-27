@@ -108,6 +108,24 @@ pub struct FullSection {
     pub host: Option<String>,
     #[serde(default)]
     pub features: Vec<String>,
+    #[serde(default)]
+    pub modules: Vec<String>,
+    #[serde(default)]
+    pub korvid: Option<KorvidSource>,
+}
+
+/// Where the generated host crate gets `korvid` from (docs/cli.md).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KorvidSource {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub git: Option<String>,
+    #[serde(default)]
+    pub rev: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
@@ -210,13 +228,68 @@ impl Manifest {
                 "capabilities.fs directory must not be empty".to_owned(),
             ));
         }
-        if let Some(full) = &self.full
-            && let Some(host) = &full.host
-            && host.trim().is_empty()
-        {
-            return Err(ManifestError::Invalid(
-                "full.host must name a crate directory".to_owned(),
-            ));
+        if let Some(full) = &self.full {
+            if let Some(host) = &full.host
+                && host.trim().is_empty()
+            {
+                return Err(ManifestError::Invalid(
+                    "full.host must name a crate directory".to_owned(),
+                ));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for feature in &full.features {
+                if feature.is_empty() || feature.chars().any(char::is_whitespace) {
+                    return Err(ManifestError::Invalid(format!(
+                        "full.features entry `{feature}` is not a valid Cargo feature name"
+                    )));
+                }
+                if !seen.insert(feature.as_str()) {
+                    return Err(ManifestError::Invalid(format!(
+                        "full.features lists `{feature}` more than once"
+                    )));
+                }
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for module in &full.modules {
+                if !is_valid_host_module(module) {
+                    return Err(ManifestError::Invalid(format!(
+                        "full.modules entry `{module}` is not a valid host module specifier"
+                    )));
+                }
+                if !seen.insert(module.as_str()) {
+                    return Err(ManifestError::Invalid(format!(
+                        "full.modules lists `{module}` more than once"
+                    )));
+                }
+            }
+            if let Some(source) = &full.korvid {
+                let choices = [source.path.as_ref(), source.git.as_ref(), source.version.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .count();
+                if choices != 1 {
+                    return Err(ManifestError::Invalid(
+                        "full.korvid must set exactly one of path, git or version".to_owned(),
+                    ));
+                }
+                if source.rev.is_some() && source.git.is_none() {
+                    return Err(ManifestError::Invalid(
+                        "full.korvid.rev only applies with full.korvid.git".to_owned(),
+                    ));
+                }
+                for (name, value) in [
+                    ("path", source.path.as_deref()),
+                    ("git", source.git.as_deref()),
+                    ("rev", source.rev.as_deref()),
+                    ("version", source.version.as_deref()),
+                ] {
+                    if let Some(value) = value
+                        && value.trim().is_empty()
+                    {
+                        return Err(ManifestError::Invalid(format!("full.korvid.{name} must not be empty")));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -261,6 +334,22 @@ fn is_valid_version(version: &str) -> bool {
         && version
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '+' | '_'))
+}
+
+/// Bare module specifiers the full-mode host can register (ADR 006 built-in
+/// modules): non-empty, not `korvid`, `/`-separated safe segments.
+pub fn is_valid_host_module(specifier: &str) -> bool {
+    if specifier.is_empty() || specifier == "korvid" {
+        return false;
+    }
+    specifier.split('/').all(|segment| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '$'))
+    })
 }
 
 #[cfg(test)]
@@ -380,6 +469,82 @@ fs = "data"
                 "invalid include glob",
             ),
             ("[package]\nname = \"demo\"\n[full]\nhost = \"\"\n", "full.host"),
+        ];
+        for (text, expected) in cases {
+            let error = match Manifest::parse(text) {
+                Ok(manifest) => match manifest.validate() {
+                    Ok(()) => panic!("`{text}` should be rejected"),
+                    Err(error) => error.to_string(),
+                },
+                Err(error) => panic!("`{text}` did not parse: {error}"),
+            };
+            assert!(error.contains(expected), "`{text}`: {error}");
+        }
+    }
+
+    #[test]
+    fn parses_full_host_modules_features_and_korvid_source() {
+        let manifest = match Manifest::parse(
+            "[package]\nname = \"demo\"\n[full]\nhost = \"rust\"\nfeatures = [\"wasm\", \"extra\"]\nmodules = [\"host_info\", \"vendor/native\"]\nkorvid = { git = \"https://github.com/sdgoij/korvid\", rev = \"abc123\" }\n",
+        ) {
+            Ok(manifest) => manifest,
+            Err(error) => panic!("parse failed: {error}"),
+        };
+        let full = match &manifest.full {
+            Some(full) => full,
+            None => panic!("missing full section"),
+        };
+        assert_eq!(full.host.as_deref(), Some("rust"));
+        assert_eq!(full.features, ["wasm", "extra"]);
+        assert_eq!(full.modules, ["host_info", "vendor/native"]);
+        let korvid = match &full.korvid {
+            Some(korvid) => korvid,
+            None => panic!("missing korvid source"),
+        };
+        assert_eq!(korvid.git.as_deref(), Some("https://github.com/sdgoij/korvid"));
+        assert_eq!(korvid.rev.as_deref(), Some("abc123"));
+        assert!(manifest.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_full_sections() {
+        let cases = [
+            (
+                "[package]\nname = \"demo\"\n[full]\nmodules = [\"korvid\"]\n",
+                "full.modules",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[full]\nmodules = [\"bad name\"]\n",
+                "full.modules",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[full]\nmodules = [\"a\", \"a\"]\n",
+                "more than once",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[full]\nfeatures = [\"\"]\n",
+                "full.features",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[full]\nfeatures = [\"a\", \"a\"]\n",
+                "more than once",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[full]\nkorvid = { rev = \"abc\" }\n",
+                "exactly one of path, git or version",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[full]\nkorvid = { path = \"a\", version = \"0.1.0\" }\n",
+                "exactly one of path, git or version",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[full]\nkorvid = { path = \"a\", rev = \"abc\" }\n",
+                "rev only applies with",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[full]\nkorvid = { version = \"\" }\n",
+                "must not be empty",
+            ),
         ];
         for (text, expected) in cases {
             let error = match Manifest::parse(text) {

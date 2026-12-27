@@ -887,6 +887,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 name = "cli"
 version = "0.1.0"
 dependencies = [
+ "host-demo-host",
  "korvid",
  "serde",
  "serde_json",
@@ -2572,6 +2573,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
  "digest",
+]
+
+[[package]]
+name = "host-demo-host"
+version = "0.1.0"
+dependencies = [
+ "korvid",
 ]
 
 [[package]]

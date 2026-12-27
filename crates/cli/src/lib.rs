@@ -4,6 +4,7 @@
 pub mod build;
 pub mod check;
 pub mod commands;
+pub mod full;
 pub mod glob;
 pub mod manifest;
 pub mod paths;
@@ -15,6 +16,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use crate::build::BuildOptions;
+use crate::full::Profile;
 use crate::manifest::Mode;
 use crate::project::Project;
 
@@ -66,8 +68,8 @@ Commands:
   help, version
 
 Build options:
-  --mode auto|basic|full  Override build.mode (full mode is not implemented yet)
-  --target <triple>       Target for the embedded runner (default: host target)
+  --mode auto|basic|full  Override build.mode (auto picks full when [full] host is set)
+  --target <triple>       Target for the runner (default: host target; passed to Cargo in full mode)
   --out <path>            Output path (default: dist/<name>[.exe], project-relative)
   --profile dev|release   Full mode only
   --quiet                 Suppress the build summary
@@ -166,7 +168,7 @@ struct BuildFlags {
     mode: Option<Mode>,
     target: Option<String>,
     out: Option<PathBuf>,
-    profile: Option<String>,
+    profile: Option<Profile>,
     quiet: bool,
     app_args: Vec<String>,
 }
@@ -181,9 +183,11 @@ fn parse_build_flags(args: &[String], command: &str, allow_app_args: bool) -> Re
             "--target" => flags.target = Some(take_value(args, &mut index, "--target")?),
             "--out" => flags.out = Some(PathBuf::from(take_value(args, &mut index, "--out")?)),
             "--profile" => {
-                let profile = take_value(args, &mut index, "--profile")?;
-                validate_profile(&profile)?;
-                flags.profile = Some(profile);
+                let value = take_value(args, &mut index, "--profile")?;
+                flags.profile = Some(
+                    Profile::parse(&value)
+                        .ok_or_else(|| Error::Usage(format!("unknown profile `{value}`; expected dev or release")))?,
+                );
             }
             "--quiet" => flags.quiet = true,
             "--" if allow_app_args => {
@@ -202,42 +206,18 @@ fn parse_build_flags(args: &[String], command: &str, allow_app_args: bool) -> Re
     Ok(flags)
 }
 
-fn validate_profile(profile: &str) -> Result<(), Error> {
-    if matches!(profile, "dev" | "release") {
-        Ok(())
-    } else {
-        Err(Error::Usage(format!(
-            "unknown profile `{profile}`; expected dev or release"
-        )))
-    }
-}
-
-fn check_profile(flags: &BuildFlags, resolved: Mode) -> Result<(), Error> {
-    let Some(profile) = &flags.profile else {
-        return Ok(());
-    };
-    validate_profile(profile)?;
-    if resolved == Mode::Basic {
-        return Err(Error::Failure(
-            "`--profile` only applies to full mode, which is not implemented yet".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 fn command_build(args: &[String]) -> Result<u8, Error> {
     let flags = parse_build_flags(args, "build", false)?;
     let dir = current_dir()?;
     let project = Project::load(&dir).map_err(Error::failure)?;
-    check_profile(&flags, project.manifest.resolved_mode(flags.mode))?;
-    build::require_basic(&project, flags.mode).map_err(Error::failure)?;
-    check::verify_project(&project).map_err(Error::failure)?;
+    let resolved = project.manifest.resolved_mode(flags.mode);
+    check::verify_project(&project, resolved == Mode::Full).map_err(Error::failure)?;
     let options = BuildOptions {
         target: flags.target,
         out: flags.out,
         quiet: flags.quiet,
     };
-    let built = build::build_basic(&project, &options, flags.mode).map_err(Error::failure)?;
+    let built = build::build_project(&project, &options, flags.mode, flags.profile).map_err(Error::failure)?;
     if !flags.quiet {
         println!("{}", build::summary(&built));
     }
@@ -248,15 +228,14 @@ fn command_run(args: &[String]) -> Result<u8, Error> {
     let flags = parse_build_flags(args, "run", true)?;
     let dir = current_dir()?;
     let project = Project::load(&dir).map_err(Error::failure)?;
-    check_profile(&flags, project.manifest.resolved_mode(flags.mode))?;
-    build::require_basic(&project, flags.mode).map_err(Error::failure)?;
-    check::verify_project(&project).map_err(Error::failure)?;
+    let resolved = project.manifest.resolved_mode(flags.mode);
+    check::verify_project(&project, resolved == Mode::Full).map_err(Error::failure)?;
     let options = BuildOptions {
         target: flags.target,
         out: flags.out,
         quiet: flags.quiet,
     };
-    let built = build::build_basic(&project, &options, flags.mode).map_err(Error::failure)?;
+    let built = build::build_project(&project, &options, flags.mode, flags.profile).map_err(Error::failure)?;
     if !flags.quiet {
         println!("{}", build::summary(&built));
     }
@@ -362,21 +341,20 @@ mod tests {
     }
 
     #[test]
-    fn profile_is_full_mode_only() {
-        let flags = BuildFlags {
-            profile: Some("release".to_owned()),
-            ..BuildFlags::default()
+    fn profile_flag_accepts_dev_and_release_only() {
+        let flags = match parse_build_flags(&args(&["--profile", "release"]), "build", false) {
+            Ok(flags) => flags,
+            Err(error) => panic!("parse failed: {error}"),
         };
-        let error = match check_profile(&flags, Mode::Basic) {
-            Ok(()) => panic!("a basic build must reject --profile"),
-            Err(error) => error,
+        assert_eq!(flags.profile, Some(Profile::Release));
+        let flags = match parse_build_flags(&args(&["--profile", "dev"]), "build", false) {
+            Ok(flags) => flags,
+            Err(error) => panic!("parse failed: {error}"),
         };
-        assert!(error.to_string().contains("only applies to full mode"), "{error}");
-        assert!(check_profile(&flags, Mode::Full).is_ok());
-        let bad = BuildFlags {
-            profile: Some("turbo".to_owned()),
-            ..BuildFlags::default()
-        };
-        assert!(matches!(check_profile(&bad, Mode::Full), Err(Error::Usage(_))));
+        assert_eq!(flags.profile, Some(Profile::Dev));
+        assert!(matches!(
+            parse_build_flags(&args(&["--profile", "turbo"]), "build", false),
+            Err(Error::Usage(_))
+        ));
     }
 }
