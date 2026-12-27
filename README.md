@@ -83,10 +83,10 @@ arguments to the app as `process.argv`.
 | Path | Holds |
 |---|---|
 | `crates/korvid` | Bindings library: host bootstrap, JS prelude, conversion, dispatch, `HostBuilder`, runner runtime, disk source and dev reload |
-| `crates/korvid-glob` | Shared include-glob patterns for the manifest and disk source |
+| `crates/glob` | Shared include-glob patterns for the manifest and disk source |
 | `crates/runner` | Thin binary over `korvid::runner::run_with_plugin(NullPlugin)` used as the prebuilt runner |
 | `crates/cli` | The `korvid` binary: manifest, snapshot encode/decode, stock/plugin builds, dev and test workflows |
-| `crates/korvid-macros` | `#[korvid::plugin]` proc macro exporting the plugin symbol the generated host links |
+| `crates/macros` | `#[korvid::plugin]` proc macro exporting the plugin symbol the generated host links |
 | `types/korvid.d.ts` | The JS API contract (source of truth for the bindings) |
 | `docs/` | Plan, design docs and the accepted [ADRs](docs/adr/README.md) |
 | `examples/` | Fixture apps: `counter`, `assets`, `input`, `list`, `host` |

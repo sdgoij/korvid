@@ -35,8 +35,8 @@ first implementation milestone.
 | Crate | Responsibility |
 |---|---|
 | `korvid` | Bindings library: Slag host bootstrap, JS prelude (`"korvid"` module), element conversion, event dispatch, job pump, `HostPlugin`/`HostBuilder`, runner runtime (`korvid::runner::run_with_plugin`), disk source and dev reload |
-| `korvid-glob` | Include-glob patterns shared by the CLI manifest and the runtime disk source |
-| `korvid-macros` | `#[korvid::plugin]` proc macro exporting the `korvid_plugin()` symbol |
+| `glob` | Include-glob patterns shared by the CLI manifest and the runtime disk source |
+| `macros` | `#[korvid::plugin]` proc macro exporting the `korvid_plugin()` symbol |
 | `runner` | Thin binary over `korvid::runner::run_with_plugin(NullPlugin)` used for prebuilt/stock runners |
 | `cli` | The `korvid` CLI: manifest, plugin discovery, module collection, snapshot payload/footer encoding, runner selection, dev/build/plugin-host workflows; may use Slag's parser/wasm validation for `check` |
 | `testkit` | Dev-only fakes/helpers when a test needs shared fixtures; never a production dependency |
@@ -86,7 +86,7 @@ first implementation milestone.
   `Context::loaded_modules`, `JsModule::requested_exports`, module kinds in
   module snapshot records, and restored functions keeping their declaring
   script/module name and source line/column (ADR 017).
-- 2026-12-27: The workspace gained `korvid-macros` and the `HostPlugin`
+- 2026-12-27: The workspace gained `macros` (originally `korvid-macros`) and the `HostPlugin`
   extension point for host plugins (ADR 015); dependency pins are unchanged.
-- 2026-12-27: The workspace gained `korvid-glob` so the CLI manifest and the
+- 2026-12-27: The workspace gained `glob` (originally `korvid-glob`) so the CLI manifest and the
   runtime's disk source share one include-glob implementation (ADR 016).

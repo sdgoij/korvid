@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use korvid_glob::Pattern;
+use glob::Pattern;
 use serde::{Deserialize, Serialize};
 
 use crate::runner::{Bundle, FileKind, FsCapability, RunnerError};

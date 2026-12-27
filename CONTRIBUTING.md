@@ -269,8 +269,8 @@ tests pass.
   with a module-level allow and a `SAFETY:` note per call.
 - **The crate ring is the architecture** (ADR 009): `korvid` owns the host,
   prelude, conversion, event dispatch, disk source/reload and runner runtime;
-  `korvid-glob` owns include-glob patterns shared by the manifest and disk
-  source; `korvid-macros` owns the `#[korvid::plugin]` proc macro; `runner` is
+  `glob` owns include-glob patterns shared by the manifest and disk source;
+  `macros` owns the `#[korvid::plugin]` proc macro; `runner` is
   a thin binary over it; `cli` owns project/manifest/snapshot/host-build
   tooling; `testkit` is dev-only; `types/korvid.d.ts` is the JS contract. An
   edge that bypasses this is a design error, not a `Cargo.toml` edit.
@@ -341,8 +341,8 @@ explains what changed and why.
 | `CONTRIBUTING.md` | This working agreement |
 | `AGENTS.md` | Pointer to this file for tools that look for the name |
 | `crates/korvid` | Bindings library: host bootstrap, JS prelude, conversion, dispatch, job pump, `HostPlugin`/`HostBuilder`, runner runtime, disk source and dev reload |
-| `crates/korvid-glob` | Include-glob patterns shared by the CLI manifest and the runtime disk source |
-| `crates/korvid-macros` | `#[korvid::plugin]` proc macro that exports `korvid_plugin()` |
+| `crates/glob` | Include-glob patterns shared by the CLI manifest and the runtime disk source |
+| `crates/macros` | `#[korvid::plugin]` proc macro that exports `korvid_plugin()` |
 | `crates/runner` | Thin binary over `korvid::runner::run_with_plugin(NullPlugin)` for prebuilt stock runners |
 | `crates/cli` | The `korvid` binary: manifest, module collection, plugin discovery, snapshot encode/decode, build-time Slag compile, stock/plugin builds, dev and test workflows |
 | `crates/testkit` | Dev-only fakes and golden helpers (created when the first shared fixture needs one) |

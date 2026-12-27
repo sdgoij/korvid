@@ -90,5 +90,5 @@ changes; only a build embeds anything.
   realm before swapping, keeps the old realm on any error, reuses GPUI windows
   by open order and closes unclaimed ones. The CLI's `run` is `dev --no-watch`,
   `dev` watches only manifest/root `Cargo.toml`/plugin sources for restarts, and
-  `test` passes test globs in the disk config; `korvid-glob` shares include
-  patterns between the CLI and runtime.
+  `test` passes test globs in the disk config; `glob` shares include patterns
+  between the CLI and runtime.

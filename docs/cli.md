@@ -592,7 +592,8 @@ Proposed workspace:
 ```text
 crates/
   korvid/         # bindings library, JS prelude, runner runtime, HostPlugin/HostBuilder
-  korvid-macros/  # `#[korvid::plugin]` proc macro exporting `korvid_plugin()`
+  glob/           # include-glob patterns shared by the CLI and runtime disk source
+  macros/         # `#[korvid::plugin]` proc macro exporting `korvid_plugin()`
   runner/         # thin binary `korvid::runner::run_with_plugin(NullPlugin)` for stock runners
   cli/            # `korvid` binary; build.rs embeds runner table
 types/korvid.d.ts

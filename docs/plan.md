@@ -34,7 +34,8 @@ graph LR
 ```text
 crates/
   korvid/          # bindings library: host, JS prelude, runner runtime, HostPlugin/HostBuilder
-  korvid-macros/   # `#[korvid::plugin]` proc macro exporting `korvid_plugin()`
+  glob/            # include-glob patterns shared by the CLI and runtime disk source
+  macros/          # `#[korvid::plugin]` proc macro exporting `korvid_plugin()`
   runner/          # thin binary used for prebuilt (stock) runners
   cli/             # `korvid` CLI
 types/korvid.d.ts  # JS API contract (source of truth for the bindings)
@@ -43,8 +44,8 @@ examples/           # fixture apps (counter, assets, input, host with plugin cra
 ```
 
 A crate is created when its first real content exists: `korvid` landed in M0;
-`runner` and `cli` land with the CLI milestone; `korvid-macros` landed with
-host plugins (ADR 015).
+`runner` and `cli` land with the CLI milestone; `macros` landed with host
+plugins (ADR 015); `glob` landed with the disk source (ADR 016).
 
 Dependencies: Slag at
 `rev = "baa9810b9b38506038986a0ee5d946dfeb8ad0df"`, GPUI `0.3` through the
@@ -170,4 +171,4 @@ bindings work is actions/keymaps, animations, menus/dialogs/notifications,
 drag and drop, DevTools, and the text-input/accessibility/list follow-ups,
 plus optional test-runner conveniences.
 
-Accepted after this status: [ADR 015](adr/0015-host-plugins-replace-build-modes.md) removes the `basic`/`full` modes in favour of stock runners and host plugins, [ADR 016](adr/0016-disk-execution-and-live-reload.md) moves `run`/`dev`/`test` onto a disk source with in-process reload, and [ADR 017](adr/0017-compiled-slag-snapshots.md) makes `build` compile JavaScript to a Slag snapshot. ADR 015 and ADR 017 are implemented: `crates/korvid` exposes `HostPlugin`/`NullPlugin`, `crates/korvid-macros` provides `#[korvid::plugin]`, the CLI discovers a root-`Cargo.toml` plugin crate and builds a generated host under `target/korvid/host/` with `target/korvid/plugin` as its Cargo cache, `[build].mode`/`[full]`/`--mode` are removed with plugin-discovery diagnostics, and bare imports are accepted when a plugin is present; `korvid build` embeds a compiled Slag realm snapshot (payload format v1 reshaped in place, `program_len` section, no JS file entries), `check` runs the compile step with named refusals for build-time host calls, host modules are carried as placeholders forwarding to `__korvid_host_modules`, and the runtime restores the program before launch; the Slag additions landed upstream at `baa9810b`. ADR 016 is implemented too: `run`/`dev`/`test` read the project from disk via `KORVID_DISK_CONFIG` (`korvid::disk::DiskConfig`), `KORVID_PAYLOAD_FILE` is gone, the runner watches included files in process and reloads the Slag realm with reused GPUI windows (a failed reload keeps the previous realm; `Shared::reload` is the seam), and the CLI restarts the process only for manifest/plugin changes. `crates/korvid-glob` shares the include-glob implementation between the CLI manifest and the disk source. State-preserving hot reload remains out of scope and open for the future.
+Accepted after this status: [ADR 015](adr/0015-host-plugins-replace-build-modes.md) removes the `basic`/`full` modes in favour of stock runners and host plugins, [ADR 016](adr/0016-disk-execution-and-live-reload.md) moves `run`/`dev`/`test` onto a disk source with in-process reload, and [ADR 017](adr/0017-compiled-slag-snapshots.md) makes `build` compile JavaScript to a Slag snapshot. ADR 015 and ADR 017 are implemented: `crates/korvid` exposes `HostPlugin`/`NullPlugin`, `crates/macros` provides `#[korvid::plugin]`, the CLI discovers a root-`Cargo.toml` plugin crate and builds a generated host under `target/korvid/host/` with `target/korvid/plugin` as its Cargo cache, `[build].mode`/`[full]`/`--mode` are removed with plugin-discovery diagnostics, and bare imports are accepted when a plugin is present; `korvid build` embeds a compiled Slag realm snapshot (payload format v1 reshaped in place, `program_len` section, no JS file entries), `check` runs the compile step with named refusals for build-time host calls, host modules are carried as placeholders forwarding to `__korvid_host_modules`, and the runtime restores the program before launch; the Slag additions landed upstream at `baa9810b`. ADR 016 is implemented too: `run`/`dev`/`test` read the project from disk via `KORVID_DISK_CONFIG` (`korvid::disk::DiskConfig`), `KORVID_PAYLOAD_FILE` is gone, the runner watches included files in process and reloads the Slag realm with reused GPUI windows (a failed reload keeps the previous realm; `Shared::reload` is the seam), and the CLI restarts the process only for manifest/plugin changes. `crates/glob` shares the include-glob implementation between the CLI manifest and the disk source. State-preserving hot reload remains out of scope and open for the future.

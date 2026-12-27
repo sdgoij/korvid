@@ -887,8 +887,8 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 name = "cli"
 version = "0.1.0"
 dependencies = [
+ "glob",
  "korvid",
- "korvid-glob",
  "serde",
  "serde_json",
  "slag",
@@ -2037,6 +2037,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "glob"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "glow"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3008,33 +3015,17 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 name = "korvid"
 version = "0.1.0"
 dependencies = [
+ "glob",
  "gpui",
  "gpui_platform_linux",
  "gpui_platform_macos",
  "gpui_platform_windows",
- "korvid-glob",
- "korvid-macros",
+ "macros",
  "serde",
  "serde_json",
  "slag",
  "tempfile",
  "thiserror 2.0.24",
-]
-
-[[package]]
-name = "korvid-glob"
-version = "0.1.0"
-dependencies = [
- "thiserror 2.0.24",
-]
-
-[[package]]
-name = "korvid-macros"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -3237,6 +3228,15 @@ name = "macro_rules_attribute-proc_macro"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
+
+[[package]]
+name = "macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "maybe-rayon"
