@@ -148,6 +148,7 @@ fn example_projects_check_cleanly() -> Result<(), String> {
         ("examples/assets", "assets", 4, FileKind::Js),
         ("examples/host", "host-demo", 1, FileKind::Js),
         ("examples/input", "input-demo", 1, FileKind::Js),
+        ("examples/list", "list-demo", 1, FileKind::Js),
     ];
     for (relative, name, file_count, entry_kind) in expected {
         let root = repository.join(relative);
@@ -181,7 +182,7 @@ fn repository() -> PathBuf {
 
 #[test]
 fn example_tests_run_through_the_headless_test_runner() -> Result<(), String> {
-    for (relative, expected_passed) in [("examples/counter", 3), ("examples/input", 2)] {
+    for (relative, expected_passed) in [("examples/counter", 3), ("examples/input", 2), ("examples/list", 2)] {
         let root = repository().join(relative);
         let project = Project::load(&root).map_err(|error| error.to_string())?;
         let tests = cli::project::discover_test_files(&root).map_err(|error| error.to_string())?;

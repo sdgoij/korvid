@@ -153,6 +153,28 @@ fn dispatch_json(context: &mut Context, window_id: u64, handler_id: u64, event: 
     Ok(())
 }
 
+fn render_items(
+    context: &mut Context,
+    window_id: u64,
+    handler_id: u64,
+    start: u64,
+    end: u64,
+) -> Result<Value, Box<dyn Error>> {
+    let text = call_global(
+        context,
+        "__korvid_render_item",
+        &[
+            JsValue::number(window_id as f64),
+            JsValue::number(handler_id as f64),
+            JsValue::number(start as f64),
+            JsValue::number(end as f64),
+        ],
+    )?
+    .as_string()
+    .ok_or("render items did not return JSON")?;
+    Ok(serde_json::from_str(&text)?)
+}
+
 fn dispatch(context: &mut Context, window_id: u64, handler_id: u64) -> Result<(), Box<dyn Error>> {
     let event = r#"{"button":"left","position":{"x":1.0,"y":2.0},"modifiers":{"alt":false,"control":false,"shift":true,"platform":false,"function":false},"clickCount":1}"#;
     dispatch_json(context, window_id, handler_id, event)
@@ -345,6 +367,277 @@ fn input_builder_validates_its_arguments() -> Result<(), Box<dyn Error>> {
         let function = context.get_property(namespace.clone(), JsValue::string(name))?;
         let error = match context.call(&function, &JsValue::undefined(), &[]) {
             Ok(_) => panic!("input.{name} must throw"),
+            Err(error) => error,
+        };
+        let message = describe(&mut context, &error);
+        assert!(message.contains(expected), "{name}: unexpected error: {message}");
+    }
+    Ok(())
+}
+
+const A11Y_APP: &str = r#"
+import { div } from "korvid";
+
+function App() {
+  return div()
+    .id("surface")
+    .role("region")
+    .accessibilityId("main-surface")
+    .ariaLabel("Main")
+    .ariaDescription("The main area")
+    .ariaKeyshortcuts("Ctrl+M")
+    .ariaActiveDescendant()
+    .ariaSelected(true)
+    .ariaExpanded(false)
+    .ariaToggled("mixed")
+    .ariaValue("half")
+    .ariaPlaceholder("type here")
+    .ariaNumericValue(2.5)
+    .ariaNumericValueStep(0.5)
+    .ariaMinNumericValue(0)
+    .ariaMaxNumericValue(10)
+    .ariaOrientation("vertical")
+    .ariaLevel(2)
+    .ariaPositionInSet(1)
+    .ariaSizeOfSet(4)
+    .ariaRowIndex(0)
+    .ariaColumnIndex(1)
+    .ariaRowCount(3)
+    .ariaColumnCount(2)
+    .child(div().id("plain"));
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn accessibility_builders_reach_the_descriptor() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, A11Y_APP)?;
+    let tree = render(&mut context, 1)?;
+    let accessibility = &tree["accessibility"];
+    assert_eq!(accessibility["role"], "region");
+    assert_eq!(accessibility["accessibilityId"], "main-surface");
+    assert_eq!(accessibility["label"], "Main");
+    assert_eq!(accessibility["description"], "The main area");
+    assert_eq!(accessibility["keyshortcuts"], "Ctrl+M");
+    assert_eq!(accessibility["activeDescendant"], true);
+    assert_eq!(accessibility["selected"], true);
+    assert_eq!(accessibility["expanded"], false);
+    assert_eq!(accessibility["toggled"], "mixed");
+    assert_eq!(accessibility["value"], "half");
+    assert_eq!(accessibility["placeholder"], "type here");
+    assert_eq!(accessibility["numericValue"], 2.5);
+    assert_eq!(accessibility["numericValueStep"], 0.5);
+    assert_eq!(accessibility["minNumericValue"], 0.0);
+    assert_eq!(accessibility["maxNumericValue"], 10.0);
+    assert_eq!(accessibility["orientation"], "vertical");
+    assert_eq!(accessibility["level"], 2);
+    assert_eq!(accessibility["positionInSet"], 1);
+    assert_eq!(accessibility["sizeOfSet"], 4);
+    assert_eq!(accessibility["rowIndex"], 0);
+    assert_eq!(accessibility["columnIndex"], 1);
+    assert_eq!(accessibility["rowCount"], 3);
+    assert_eq!(accessibility["columnCount"], 2);
+    assert!(tree["children"][0].get("accessibility").is_none());
+    Ok(())
+}
+
+const BAD_A11Y: &str = r#"
+import { div } from "korvid";
+export function badRole() { return div().role(3); }
+export function badLabel() { return div().ariaLabel(4); }
+export function badSelected() { return div().ariaSelected("yes"); }
+export function badToggled() { return div().ariaToggled("maybe"); }
+export function badOrientation() { return div().ariaOrientation("diagonal"); }
+export function badLevel() { return div().ariaLevel(-1); }
+export function badFraction() { return div().ariaRowCount(1.5); }
+export function badNumeric() { return div().ariaNumericValue(Infinity); }
+export function badId() { return div().accessibilityId(5); }
+"#;
+
+#[test]
+fn accessibility_builders_validate_their_arguments() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let namespace = evaluate(&mut context, "bad_a11y.js", BAD_A11Y)?;
+    let cases = [
+        ("badRole", "role expects a string"),
+        ("badLabel", "ariaLabel expects a string"),
+        ("badSelected", "ariaSelected expects a boolean"),
+        ("badToggled", "ariaToggled expects a boolean or \"mixed\""),
+        (
+            "badOrientation",
+            "ariaOrientation expects \"horizontal\" or \"vertical\"",
+        ),
+        ("badLevel", "ariaLevel expects a non-negative integer"),
+        ("badFraction", "ariaRowCount expects a non-negative integer"),
+        ("badNumeric", "ariaNumericValue expects a finite number"),
+        ("badId", "accessibilityId expects a string"),
+    ];
+    for (name, expected) in cases {
+        let function = context.get_property(namespace.clone(), JsValue::string(name))?;
+        let error = match context.call(&function, &JsValue::undefined(), &[]) {
+            Ok(_) => panic!("{name} must throw"),
+            Err(error) => error,
+        };
+        let message = describe(&mut context, &error);
+        assert!(message.contains(expected), "{name}: unexpected error: {message}");
+    }
+    Ok(())
+}
+
+const UNIFORM_LIST_APP: &str = r#"
+import { createEntity, div, h, uniformList, useEffect, useState } from "korvid";
+
+const total = createEntity(10);
+
+function Row(props) {
+  const [clicks, setClicks] = useState(0);
+  const value = total.get();
+  useEffect(() => {
+    globalThis.__list_effects.push(props.index);
+  }, []);
+  return div()
+    .id("row-" + props.index)
+    .child("row " + props.index + " clicks " + clicks + " total " + value)
+    .onClick(() => setClicks((n) => n + 1));
+}
+
+function App() {
+  return div()
+    .child(
+      uniformList()
+        .id("rows")
+        .h(100)
+        .count(5)
+        .renderItem((index) => h(Row, { index })),
+    )
+    .child(div().id("bump").onClick(() => total.set((n) => n + 1)).child("bump"));
+}
+
+export default async function main(app) {
+  globalThis.__list_effects = [];
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn uniform_list_renders_visible_items_and_keeps_item_state() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, UNIFORM_LIST_APP)?;
+    let tree = render(&mut context, 1)?;
+    let list = &tree["children"][0];
+    assert_eq!(list["type"], "uniformList");
+    assert_eq!(list["id"], "rows");
+    assert_eq!(list["props"]["count"], 5);
+    assert_eq!(list["children"], serde_json::json!([]));
+    let render_handler = list["props"]["renderItem"]
+        .as_u64()
+        .ok_or("list has no renderItem handler id")?;
+
+    let items = render_items(&mut context, 1, render_handler, 0, 2)?;
+    let items = items.as_array().ok_or("items are not an array")?;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["id"], "row-0");
+    assert_eq!(items[0]["children"][0], "row 0 clicks 0 total 10");
+    assert_eq!(items[1]["children"][0], "row 1 clicks 0 total 10");
+    assert!(items[0]["path"].as_str().ok_or("item path")?.contains(".i0"));
+
+    let again = render_items(&mut context, 1, render_handler, 0, 2)?;
+    assert_eq!(again[0]["id"], "row-0");
+    flush_effects(&mut context, 1)?;
+    assert_eq!(
+        global_json(&mut context, "globalThis.__list_effects")?,
+        serde_json::json!([0, 1])
+    );
+
+    let click = event_id(&items[0], "click")?;
+    dispatch(&mut context, 1, click)?;
+    let tree = render(&mut context, 1)?;
+    let render_handler = tree["children"][0]["props"]["renderItem"]
+        .as_u64()
+        .ok_or("renderItem id")?;
+    let items = render_items(&mut context, 1, render_handler, 0, 1)?;
+    assert_eq!(items[0]["children"][0], "row 0 clicks 1 total 10");
+    assert_eq!(
+        global_json(&mut context, "globalThis.__list_effects")?,
+        serde_json::json!([0, 1])
+    );
+
+    context.eval("globalThis.__calls.notifies.length = 0")?;
+    let bump = event_id(&tree["children"][1], "click")?;
+    dispatch(&mut context, 1, bump)?;
+    let notifies = calls(&mut context, "notifies")?;
+    let notifies = notifies.as_array().ok_or("notifies is not an array")?;
+    assert!(
+        !notifies.is_empty() && notifies.iter().all(|id| *id == serde_json::json!(1)),
+        "item frames must keep their entity dependency: {notifies:?}"
+    );
+    let tree = render(&mut context, 1)?;
+    let render_handler = tree["children"][0]["props"]["renderItem"]
+        .as_u64()
+        .ok_or("renderItem id")?;
+    let items = render_items(&mut context, 1, render_handler, 0, 1)?;
+    assert_eq!(items[0]["children"][0], "row 0 clicks 1 total 11");
+    Ok(())
+}
+
+const LIST_ERRORS_APP: &str = r#"
+import { div, uniformList } from "korvid";
+
+function App() {
+  if (globalThis.__list_mode === "noCount") {
+    return uniformList().renderItem(() => div());
+  }
+  if (globalThis.__list_mode === "noRenderer") {
+    return uniformList().count(2);
+  }
+  return div();
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+const BAD_UNIFORM_LIST: &str = r#"
+import { uniformList } from "korvid";
+export function badCountNegative() { return uniformList().count(-1); }
+export function badCountFraction() { return uniformList().count(1.5); }
+export function badCountType() { return uniformList().count("3"); }
+export function badRender() { return uniformList().count(1).renderItem(5); }
+"#;
+
+#[test]
+fn uniform_list_requires_count_render_item_and_valid_arguments() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, LIST_ERRORS_APP)?;
+    for (mode, expected) in [
+        ("noCount", "requires count(...)"),
+        ("noRenderer", "requires renderItem(...)"),
+    ] {
+        context.eval(&format!("globalThis.__list_mode = \"{mode}\""))?;
+        let error = expect_error(render(&mut context, 1));
+        let message = match error.downcast_ref::<JsError>() {
+            Some(js_error) => describe(&mut context, js_error),
+            None => error.to_string(),
+        };
+        assert!(message.contains(expected), "{mode}: unexpected error: {message}");
+    }
+
+    let namespace = evaluate(&mut context, "bad_list.js", BAD_UNIFORM_LIST)?;
+    let cases = [
+        ("badCountNegative", "uniformList.count expects a non-negative integer"),
+        ("badCountFraction", "uniformList.count expects a non-negative integer"),
+        ("badCountType", "uniformList.count expects a non-negative integer"),
+        ("badRender", "uniformList.renderItem expects a function"),
+    ];
+    for (name, expected) in cases {
+        let function = context.get_property(namespace.clone(), JsValue::string(name))?;
+        let error = match context.call(&function, &JsValue::undefined(), &[]) {
+            Ok(_) => panic!("{name} must throw"),
             Err(error) => error,
         };
         let message = describe(&mut context, &error);
@@ -663,7 +956,18 @@ globalThis.__korvid_probe = Object.keys(ns).sort();
             "the prelude exports `{name}` but types/korvid.d.ts does not declare it"
         );
     }
-    for expected in ["div", "h", "hFlex", "text", "useState", "vFlex", "px", "rem", "rgb"] {
+    for expected in [
+        "div",
+        "h",
+        "hFlex",
+        "text",
+        "uniformList",
+        "useState",
+        "vFlex",
+        "px",
+        "rem",
+        "rgb",
+    ] {
         assert!(
             runtime_names.iter().any(|name| name == expected),
             "the prelude is missing the {expected} export"

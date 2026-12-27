@@ -52,7 +52,7 @@ impl Render for JsView {
     }
 }
 
-fn error_element(message: &str) -> AnyElement {
+pub(crate) fn error_element(message: &str) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -613,6 +613,290 @@ export default async function main(app) {
         });
         visual.run_until_parked();
         cx.run_until_parked();
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    const A11Y_APP: &str = r#"
+import { div } from "korvid";
+
+function App() {
+  return div()
+    .flex()
+    .flexCol()
+    .size(400, 300)
+    .child(
+      div()
+        .id("save")
+        .role("button")
+        .accessibilityId("save-button")
+        .ariaLabel("Save document")
+        .ariaDescription("Saves the file")
+        .ariaKeyshortcuts("Ctrl+S")
+        .ariaSelected(true)
+        .ariaExpanded(false)
+        .ariaToggled("mixed")
+        .ariaValue("draft")
+        .ariaPlaceholder("hint")
+        .ariaNumericValue(1.5)
+        .ariaNumericValueStep(0.5)
+        .ariaMinNumericValue(0)
+        .ariaMaxNumericValue(10)
+        .ariaOrientation("vertical")
+        .ariaLevel(2)
+        .ariaPositionInSet(1)
+        .ariaSizeOfSet(2)
+        .ariaRowIndex(0)
+        .ariaColumnIndex(1)
+        .ariaRowCount(2)
+        .ariaColumnCount(3)
+        .size(200, 40)
+        .child("Save"),
+    );
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Accessibility", width: 400, height: 300 }, App);
+}
+"#;
+
+    fn a11y_tree(cx: &mut gpui::VisualTestContext) -> serde_json::Value {
+        let json = match cx.update(|window, _cx| window.debug_a11y_tree_json()) {
+            Some(json) => json,
+            None => panic!("accessibility tree was not captured"),
+        };
+        match serde_json::from_str(&json) {
+            Ok(value) => value,
+            Err(error) => panic!("accessibility tree is not JSON: {error}: {json}"),
+        }
+    }
+
+    fn launch_with_accessibility(cx: &mut gpui::TestAppContext, source: &str) -> (Shared, gpui::VisualTestContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", source);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.simulate_accessibility_activation();
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+        (shared, visual)
+    }
+
+    #[gpui::test]
+    fn accessibility_properties_reach_the_accesskit_tree(cx: &mut gpui::TestAppContext) {
+        let (_shared, mut visual) = launch_with_accessibility(cx, A11Y_APP);
+        let tree = a11y_tree(&mut visual);
+        let nodes = match tree["nodes"].as_object() {
+            Some(nodes) => nodes,
+            None => panic!("a11y tree has no nodes: {tree}"),
+        };
+        let save = match nodes.values().find(|node| node["aria"]["label"] == "Save document") {
+            Some(node) => node,
+            None => panic!("labeled node not in a11y tree: {tree}"),
+        };
+        assert_eq!(save["aria"]["role"], "Button");
+        assert_eq!(save["aria"]["description"], "Saves the file");
+        assert_eq!(save["aria"]["keyboard_shortcut"], "Ctrl+S");
+        assert_eq!(save["aria"]["selected"], true);
+        assert_eq!(save["aria"]["expanded"], false);
+        assert_eq!(save["aria"]["toggled"], "Mixed");
+        assert_eq!(save["aria"]["value"], "draft");
+        assert_eq!(save["aria"]["placeholder"], "hint");
+        assert_eq!(save["aria"]["numeric_value"], 1.5);
+        assert_eq!(save["aria"]["numeric_value_step"], 0.5);
+        assert_eq!(save["aria"]["min_numeric_value"], 0.0);
+        assert_eq!(save["aria"]["max_numeric_value"], 10.0);
+        assert_eq!(save["aria"]["orientation"], "Vertical");
+        assert_eq!(save["aria"]["level"], 2);
+        assert_eq!(save["aria"]["position_in_set"], 1);
+        assert_eq!(save["aria"]["size_of_set"], 2);
+        assert_eq!(save["aria"]["row_index"], 0);
+        assert_eq!(save["aria"]["column_index"], 1);
+        assert_eq!(save["aria"]["row_count"], 2);
+        assert_eq!(save["aria"]["column_count"], 3);
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    const INPUT_A11Y_APP: &str = r#"
+import { div, input } from "korvid";
+
+function App() {
+  return div()
+    .flex()
+    .flexCol()
+    .size(400, 300)
+    .child(
+      input()
+        .id("name")
+        .w(300)
+        .h(30)
+        .ariaLabel("Your name field")
+        .defaultValue("Ada")
+        .placeholder("Type a name"),
+    );
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Input a11y", width: 400, height: 300 }, App);
+}
+"#;
+
+    #[gpui::test]
+    fn text_input_exposes_its_role_value_and_placeholder(cx: &mut gpui::TestAppContext) {
+        let (_shared, mut visual) = launch_with_accessibility(cx, INPUT_A11Y_APP);
+        let tree = a11y_tree(&mut visual);
+        let nodes = match tree["nodes"].as_object() {
+            Some(nodes) => nodes,
+            None => panic!("a11y tree has no nodes: {tree}"),
+        };
+        let field = match nodes.values().find(|node| node["aria"]["label"] == "Your name field") {
+            Some(node) => node,
+            None => panic!("input node not in a11y tree: {tree}"),
+        };
+        assert_eq!(field["aria"]["role"], "TextInput");
+        assert_eq!(field["aria"]["value"], "Ada");
+        assert_eq!(field["aria"]["placeholder"], "Type a name");
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    const LIST_APP: &str = r#"
+import { div, h, uniformList, useState } from "korvid";
+
+let renderCount = 0;
+const rowTexts = {};
+
+function Row(props) {
+  const [clicks, setClicks] = useState(0);
+  renderCount += 1;
+  const label = "row " + props.index + " clicks " + clicks;
+  rowTexts[props.index] = label;
+  return div()
+    .id("row-" + props.index)
+    .h(20)
+    .w(200)
+    .child(label)
+    .onClick(() => {
+      props.onPick(props.index);
+      setClicks((n) => n + 1);
+    });
+}
+
+function App() {
+  const [reported, setReported] = useState("none");
+  return div()
+    .flex()
+    .flexCol()
+    .size(400, 300)
+    .child(
+      uniformList()
+        .id("rows")
+        .w(200)
+        .h(100)
+        .count(1000)
+        .renderItem((index) =>
+          h(Row, { index, onPick: (picked) => setReported("picked " + picked) }),
+        ),
+    )
+    .child(
+      div()
+        .id("report")
+        .h(30)
+        .w(200)
+        .onClick(() => setReported("renders=" + renderCount + " row0=" + rowTexts[0]))
+        .child("reported=" + reported),
+    );
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "List", width: 400, height: 300 }, App);
+}
+"#;
+
+    fn rendered_report(shared: &Shared) -> String {
+        let json = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed: {error}"),
+        };
+        let tree: serde_json::Value = match serde_json::from_str(&json) {
+            Ok(tree) => tree,
+            Err(error) => panic!("render json is not valid: {error}: {json}"),
+        };
+        match tree["children"][1]["children"][0].as_str() {
+            Some(text) => text.to_owned(),
+            None => panic!("report element has no text: {json}"),
+        }
+    }
+
+    fn redraw(cx: &mut gpui::VisualTestContext) {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn uniform_list_virtualizes_rows_and_keeps_item_state(cx: &mut gpui::TestAppContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", LIST_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+
+        visual.simulate_click(point(px(50.0), px(115.0)), Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        let report = rendered_report(&shared);
+        let rest = match report.strip_prefix("reported=renders=") {
+            Some(rest) => rest,
+            None => panic!("unexpected report text: {report}"),
+        };
+        let (rendered, row0) = match rest.split_once(" row0=") {
+            Some(parts) => parts,
+            None => panic!("unexpected report text: {report}"),
+        };
+        let rendered: usize = match rendered.parse() {
+            Ok(count) => count,
+            Err(_) => panic!("unexpected render count: {report}"),
+        };
+        assert!(
+            rendered > 0 && rendered < 100,
+            "1000 rows must not all render: {report}"
+        );
+        assert_eq!(row0, "row 0 clicks 0", "unexpected row zero: {report}");
+
+        redraw(&mut visual);
+        visual.simulate_click(point(px(50.0), px(10.0)), Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        let picked = rendered_report(&shared);
+        assert_eq!(picked, "reported=picked 0", "row click did not reach JS: {picked}");
+
+        redraw(&mut visual);
+        visual.simulate_click(point(px(50.0), px(115.0)), Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        let report = rendered_report(&shared);
+        assert!(
+            report.ends_with(" row0=row 0 clicks 1"),
+            "item hook state did not survive the parent re-render: {report}"
+        );
         drop(visual);
         cx.run_until_parked();
     }

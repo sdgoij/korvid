@@ -64,6 +64,8 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
 | [010](adr/0010-direct-gpui-platform-backends.md) | GPUI backends are selected per target, not through `gpui_platform` |
 | [011](adr/0011-headless-js-tests.md) | Headless JS tests run on the host runner via the `"korvid/test"` module |
 | [012](adr/0012-native-single-line-text-input.md) | Single-line `input()` backed by GPUI `EntityInputHandler` |
+| [013](adr/0013-accessibility-properties.md) | Accessibility properties on interactive elements |
+| [014](adr/0014-virtualized-uniform-list.md) | Virtualized lists with `uniformList` |
 
 ## Remaining open questions
 
@@ -85,6 +87,9 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
   prebuilding.
 - **Text input follow-ups**: multi-line (`textarea`), word navigation, undo/redo,
   composition underlines and controlled selection.
+- **Accessibility actions and list follow-ups**: `on_a11y_action`, programmatic
+  list scrolling, list decorations and materializing list items in
+  `korvid test`.
 - **Signing/notarization**: deferred (ADR 005); define before a release needs
   it.
 - **Test runner conveniences**: filters, watch mode, async test timeouts and
@@ -115,8 +120,8 @@ console routing, snapshot assets (`assets.read/readText/has/list` and a GPUI
 `AssetSource`), `img`/`svg` elements, `canvas` with `path()` custom painting,
 and `korvid::Headless` (the display-free test renderer: launch, render,
 dispatch, click). Every runtime name in `types/korvid.d.ts` is implemented and
-covered by the API-surface, type-check and prelude tests; `examples/counter`, `examples/assets` and `examples/input` are the fixture
-apps, each with a `korvid.toml`. The
+covered by the API-surface, type-check and prelude tests; `examples/counter`, `examples/assets`, `examples/input` and `examples/list`
+are the fixture apps, each with a `korvid.toml`. The
 basic-mode CLI is in place: `crates/cli` implements the strict `korvid.toml`
 manifest, include globs and file collection, snapshot payload/footer encoding
 (round-tripped through `korvid::snapshot` by conformance tests), the
@@ -135,14 +140,23 @@ and `dispatch` on isolated headless test windows, discovery of
 `*.test.js`/`*.test.mjs` plus `tests/**` helpers in a test snapshot, test-mode
 runs through the embedded runner (basic) or dev host (full, with host
 extensions), `check` validation of test modules, and fixtures in
-`examples/counter/tests`, `examples/host/tests` and `examples/input/tests`.
+`examples/counter/tests`, `examples/host/tests`, `examples/input/tests` and
+`examples/list/tests`.
 Single-line text input (`input()`) is also in place: controlled and
 uncontrolled values, placeholder and disabled state, `onInput`/`onSubmit`
 payloads with UTF-16 selection offsets, native typing and IME through GPUI's
 `EntityInputHandler`, selection/caret painting with horizontal scrolling,
 clipboard shortcuts, and editing/navigation keys, covered by editing-model
 unit tests, prelude contract tests and real-keystroke GPUI integration tests.
-The remaining M3 bindings work is accessibility props, virtualization
-(`uniformList`), actions/keymaps, animations, menus/dialogs/notifications,
-drag and drop, DevTools, and the text-input follow-ups, plus optional
-test-runner conveniences.
+Accessibility properties are in place as well: `role`, `accessibilityId`,
+`ariaLabel`/`ariaDescription`/`ariaKeyshortcuts`, the state/value/numeric/set
+ARIA setters and `ariaOrientation`/`ariaLevel`, mapped to AccessKit through
+GPUI's `StatefulInteractiveElement`, with `input()` defaulting to the `textbox`
+role and live value/placeholder; covered by prelude contract tests, converter
+unit tests and an AccessKit tree test. Virtualization is in place via
+`uniformList()`: GPUI's `uniform_list` renders only the visible range through
+`__korvid_render_item`, keeping item component hooks and entity dependencies
+while rows are visible, with `examples/list` as the fixture. The remaining M3
+bindings work is actions/keymaps, animations, menus/dialogs/notifications,
+drag and drop, DevTools, and the text-input/accessibility/list follow-ups,
+plus optional test-runner conveniences.

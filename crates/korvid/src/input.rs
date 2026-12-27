@@ -392,6 +392,11 @@ impl TextInputState {
         }
     }
 
+    /// The current text, for the accessible value of the input wrapper.
+    pub(crate) fn text(&self) -> &str {
+        self.model.text()
+    }
+
     fn payload(&self) -> String {
         let (range, _) = self.model.selection_utf16();
         serde_json::json!({

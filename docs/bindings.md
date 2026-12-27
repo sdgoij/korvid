@@ -108,13 +108,14 @@ The JS prelude lowers builders/components into a small plain tree, roughly:
 
 ```js
 {
-  type: "div" | "text" | "img" | "svg" | "canvas" | "input",
+  type: "div" | "text" | "img" | "svg" | "canvas" | "input" | "uniformList",
   key: "row-3",            // sibling identity, null when unkeyed
   id: "inc",               // explicit-ish element id (or derived path)
   style: { display: "flex", flex_direction: "column", gap: ..., bg: ... },
   states: { hover: {...}, active: {...}, focus: {...}, focusVisible: {...}, groupHover: {...} },
   focusable: { tabIndex: 2 }, // omitted when not focusable; tabIndex is null when unset
   group: "card",
+  accessibility: { role: "button", label: "Save", ... }, // omitted when no a11y props
   children: [ ... ],
   events: { click: 12, mouseDown: 13, keyDown: 14, ... }, // callback table ids
   props: { src: "assets/logo.png", ... }
@@ -131,8 +132,10 @@ change freely.
 `{ externalPath }` or `{ data }` (base64-encoded SVG bytes), `canvas`
 takes `{ paint: handlerId }` where the id is registered in the same handler
 table as event callbacks, and `input` takes `{ value?, defaultValue?,
-placeholder?, disabled? }` (see Text input below). `img`, `svg`, `canvas` and
-`input` are leaf elements: children on them are a render error.
+placeholder?, disabled? }` (see Text input below), and `uniformList` takes
+`{ count, renderItem }` where `renderItem` is a callback-table id (see
+Virtualization below). `img`, `svg`, `canvas`, `input` and `uniformList` are
+leaf elements: children on them are a render error.
 
 ### Conversion to GPUI
 
@@ -161,15 +164,19 @@ Inside `Render for JsView`:
    - `input` → a stateful `div` carrying the descriptor style and
      interactivity around a custom text element; the converter keeps one
      `Entity<TextInputState>` per window and element id (see Text input).
+   - `uniformList` → GPUI's `uniform_list` with the descriptor id and style;
+     its render closure calls back into JS for the visible range (see
+     Virtualization below).
    - event listener closures capture a callback id and a shared
      `Rc<RefCell<Dispatcher>>`; when GPUI invokes them, the dispatcher enters JS
      with the serialized event and the active `App`/`Window` handles, then
      drains Slag jobs.
 3. Apply state styles with GPUI's `hover/active/focus/focus_visible/group(hover)`
-   style refinements. Stateful elements get `.id(...)` automatically when an
-   explicit id is absent; the id is derived from the tree path plus the child
-   `key`, so GPUI's retained state (hover, focus, scroll, inspector) survives
-   re-renders and follows keyed rows across reorders.
+   style refinements and the accessibility properties (role, label, ARIA
+   state). Stateful elements get `.id(...)` automatically when an explicit id
+   is absent; the id is derived from the tree path plus the child `key`, so
+   GPUI's retained state (hover, focus, scroll, inspector) survives re-renders
+   and follows keyed rows across reorders.
 4. Return the root as an `AnyElement`.
 
 Explicit `id()` wins over the derived id. Duplicate explicit ids in the same
@@ -232,8 +239,78 @@ the platform does not also insert their `key_char`; printable text, IME
 commits and platform paste arrive through `EntityInputHandler`, and both paths
 emit `onInput` with the resulting value and selection. Clicking positions the
 caret from the shaped line's geometry. Multi-line editing, undo/redo, word
-navigation, composition underlines, controlled selection and accessibility
-roles/values on the input element are follow-ups.
+navigation, composition underlines and controlled selection are follow-ups.
+The input wrapper exposes the `textbox` accessibility role by default, with
+its live text as the accessible value and its placeholder (see Accessibility).
+
+### Accessibility
+
+Interactive elements (`div`, `img`, `input`, `uniformList`) expose the ARIA
+surface through chained builders that mirror GPUI's `StatefulInteractiveElement`
+(ADR 013):
+
+- `role(name)` sets the accessibility role from the ARIA names listed in the
+  d.ts `Role` type (`button`, `list`, `listitem`, `checkbox`, `tab`, `slider`,
+  `textbox`, `heading`, ...); each maps to the AccessKit role of the same
+  meaning. `generic` is not accepted because GPUI drops generic containers.
+- `accessibilityId(id)` sets the author-provided id exposed to platform
+  accessibility clients (UIA `AutomationId`, macOS `AXIdentifier`, AT-SPI
+  `AccessibleId`).
+- `ariaLabel`, `ariaDescription` and `ariaKeyshortcuts` carry the accessible
+  name, supplementary description and declared shortcut text.
+- State and value setters: `ariaSelected`, `ariaExpanded`, `ariaToggled`
+  (`true`, `false` or `"mixed"`), `ariaValue`, `ariaPlaceholder`,
+  `ariaActiveDescendant`, `ariaNumericValue`, `ariaNumericValueStep`,
+  `ariaMinNumericValue`, `ariaMaxNumericValue`, `ariaOrientation`, `ariaLevel`,
+  `ariaPositionInSet`, `ariaSizeOfSet`, `ariaRowIndex`, `ariaColumnIndex`,
+  `ariaRowCount` and `ariaColumnCount`.
+
+The builders record a `descriptor.accessibility` object; the converter
+validates role names, orientation, toggled values and counts with the element
+path and `accessibility.<property>` in errors, then applies them to the GPUI
+stateful element. An element with accessibility properties is stateful even
+with no events or styles, because an accessibility node requires an element id
+and a role. `input()` fills in the `textbox` role, the live value and the
+placeholder when the app does not set them. Accessibility actions
+(`on_a11y_action`) are not exposed yet.
+
+The accessibility tree is verified through GPUI's test platform
+(`VisualTestContext::simulate_accessibility_activation` and
+`Window::debug_a11y_tree_json`).
+
+### Virtualization
+
+`uniformList()` wraps GPUI's `uniform_list` (ADR 014) for large lists of
+uniform-height rows:
+
+```js
+uniformList()
+  .id("rows")
+  .h(240)
+  .count(items.length)
+  .renderItem((index) => h(Row, { item: items[index] }));
+```
+
+- `count(n)` sets the row count and `renderItem(fn)` supplies the renderer;
+  both are required before the list renders. The list takes the normal style
+  and interactive surface (events, state styles, focus, accessibility) and
+  needs a bounded height so GPUI can compute the visible range.
+- The descriptor carries `props: { count, renderItem: handlerId }`. During
+  layout GPUI calls the converter's closure for the visible range (and the
+  measured item); Rust calls `__korvid_render_item(windowId, handlerId, start,
+  end)`, JS runs the renderer for those indices and returns item descriptors,
+  and Rust converts them to elements.
+- `renderItem` runs during layout, not during the component render that
+  returned the list, so it cannot call hooks; it receives `(index, { app,
+  window })` and returns a `Child`. Components it returns own hooks per item
+  path and keep their state while the item stays visible; frames the previous
+  layout did not render (scrolled-out rows) are unmounted when the next layout
+  starts. Item components may read entities and are notified when they change.
+- Item effects are flushed after each range render and applied on the next
+  frame; `useEffect` is deduplicated per slot because GPUI renders the measured
+  item several times per frame.
+- A throwing renderer or invalid item descriptor renders an error element for
+  that item and logs `korvid: render error: ...`; the list never panics.
 
 ### Host bridge surface
 
@@ -460,12 +537,17 @@ handles as its third argument.
    headless platform to open a window, render, click and verify state; this
    exercises the converter, ids, event dispatch and job pump.
 5. **Example apps**: `examples/counter`, `examples/assets` (images, SVG,
-   `assets.readText` and canvas painting) and `examples/input` (controlled text
-   input and submit) are built by CI in both CLI modes; the assets fixture is
-   also rendered and clicked through `Headless`, and the counter, input and
-   host fixtures carry `korvid test` suites (`tests/*.test.js`). The input and
-   assets/interaction paths are driven through real GPUI test windows
-   (`text_input_focuses_edits_and_submits`, `text_input_handles_uncontrolled_selection_and_disabled_fields`).
+   `assets.readText` and canvas painting), `examples/input` (controlled text
+   input and submit) and `examples/list` (virtualized `uniformList` with
+   accessibility) are built by CI in both CLI modes; the assets fixture is
+   also rendered and clicked through `Headless`, and the counter, input, list
+   and host fixtures carry `korvid test` suites (`tests/*.test.js`). The input,
+   list and assets/interaction paths are driven through real GPUI test windows
+   (`text_input_focuses_edits_and_submits`,
+   `text_input_handles_uncontrolled_selection_and_disabled_fields`,
+   `uniform_list_virtualizes_rows_and_keeps_item_state`) and the accessibility
+   props through
+   `accessibility_properties_reach_the_accesskit_tree`.
 
 ## Milestones
 
@@ -474,12 +556,15 @@ handles as its third argument.
 | **M0 — spike** | `korvid` crate with host bootstrap, prelude `"korvid"` module, `main(app)`, `div/vFlex/hFlex`, text children, basic style subset, `onClick`, `useState`, one window, job pump, `console.log`, d.ts skeleton. |
 | **M1 — core API** | Full d.ts style surface, `h()` components, `key`/ids, `Entity`, hover/active/focus/groupHover, focusable + key events, `App`/`Window` handles, `openWindow` promise, `useEffect`/context. |
 | **M2 — assets & paint** | Snapshot asset source, `img`/`svg`, `text` helper, canvas + path builder, effects cleanup, error reporting, headless test renderer, API surface tests, example apps. |
-| **M3 — rich apps** | Single-line text input (IME + clipboard + selection), accessibility props, virtualization (`uniformList`), actions/keymaps, animations (GPUI `Animation`), menus/dialogs/notifications, drag & drop, DevTools via Slag's inspector/CDP. |
+| **M3 — rich apps** | Single-line text input (IME + clipboard + selection), accessibility props, virtualization (`uniformList`), actions/keymaps, animations (GPUI `Animation`), menus/dialogs/notifications, drag & drop, DevTools via Slag's inspector/CDP. Single-line input, accessibility props and `uniformList` have landed; the rest remain. |
 
 ## Open questions
 
 - Multi-line text input (`textarea`), word navigation, undo/redo, composition
-  underlines and controlled selection are text-input follow-ups.
+  underlines, controlled selection and accessibility actions are follow-ups.
+- Programmatic list scrolling (`UniformListScrollHandle`), list decorations
+  and a JS test helper for materializing `uniformList` items in `korvid test`
+  are virtualization follow-ups.
 - Whether to expose `Application` configuration (quit mode, asset source
   overrides) to JS or only through the full-mode Rust host.
 - When remote image URLs should be supported by `img()`/`svg()` (v1 resolves

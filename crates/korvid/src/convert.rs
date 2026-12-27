@@ -9,9 +9,9 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Background, Bounds, BoxShadow, ClickEvent, Corners, CursorStyle, Edges, FontWeight, Hsla,
     KeyDownEvent, KeyUpEvent, Length, Modifiers, MouseButton, MouseMoveEvent, NavigationDirection, ObjectFit,
-    PaintQuad, Path as GpuiPath, PathBuilder, Pixels, Point, Refineable, Rgba, ScrollDelta, ScrollEvent, SharedString,
-    Stateful, StyleRefinement, Styled, TextAlign, Window, auto, canvas, div, fill, img, point, px, relative, rems,
-    size as gpui_size, svg, transparent_black,
+    Orientation, PaintQuad, Path as GpuiPath, PathBuilder, Pixels, Point, Refineable, Rgba, Role, ScrollDelta,
+    ScrollEvent, SharedString, Stateful, StyleRefinement, Styled, TextAlign, Toggled, Window, auto, canvas, div, fill,
+    img, point, px, relative, rems, size as gpui_size, svg, transparent_black, uniform_list,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -88,6 +88,8 @@ struct NodeDesc {
     focusable: Option<FocusableDesc>,
     #[serde(default)]
     group: Option<String>,
+    #[serde(default)]
+    accessibility: Option<Map<String, Value>>,
     #[serde(default)]
     props: Map<String, Value>,
 }
@@ -175,7 +177,10 @@ fn build_node(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<AnyElement, ConvertError> {
-    if !matches!(node.kind.as_str(), "div" | "text" | "img" | "svg" | "canvas" | "input") {
+    if !matches!(
+        node.kind.as_str(),
+        "div" | "text" | "img" | "svg" | "canvas" | "input" | "uniformList"
+    ) {
         return Err(ConvertError::new(
             &node.path,
             "type",
@@ -208,6 +213,7 @@ fn build_node(
         "svg" => build_svg(node, style, flags, shared, window_id, window, cx),
         "canvas" => build_canvas(node, style, flags, shared),
         "input" => build_input(node, style, flags, shared, window_id, window, cx),
+        "uniformList" => build_uniform_list(node, style, flags, shared, window_id, window, cx),
         _ => Err(ConvertError::new(
             &node.path,
             "type",
@@ -385,7 +391,12 @@ fn build_canvas(
             ));
         }
     };
-    if !node.events.is_empty() || !node.states.is_empty() || node.focusable.is_some() || node.group.is_some() {
+    if !node.events.is_empty()
+        || !node.states.is_empty()
+        || node.focusable.is_some()
+        || node.group.is_some()
+        || node.accessibility.is_some()
+    {
         return Err(ConvertError::new(
             &node.path,
             "type",
@@ -409,6 +420,426 @@ fn build_canvas(
     );
     element.style().refine(&style);
     Ok(element.into_any_element())
+}
+
+/// ARIA role names mapped to AccessKit roles. The same table is the list in
+/// `types/korvid.d.ts` (`Role`); `generic` is omitted because GPUI filters
+/// `GenericContainer` out of the accessibility tree.
+const ROLE_TABLE: &[(&str, Role)] = &[
+    ("abbr", Role::Abbr),
+    ("alert", Role::Alert),
+    ("alertdialog", Role::AlertDialog),
+    ("application", Role::Application),
+    ("article", Role::Article),
+    ("banner", Role::Banner),
+    ("blockquote", Role::Blockquote),
+    ("button", Role::Button),
+    ("caption", Role::Caption),
+    ("cell", Role::Cell),
+    ("checkbox", Role::CheckBox),
+    ("code", Role::Code),
+    ("columnheader", Role::ColumnHeader),
+    ("combobox", Role::ComboBox),
+    ("complementary", Role::Complementary),
+    ("contentinfo", Role::ContentInfo),
+    ("definition", Role::Definition),
+    ("dialog", Role::Dialog),
+    ("document", Role::Document),
+    ("emphasis", Role::Emphasis),
+    ("feed", Role::Feed),
+    ("figure", Role::Figure),
+    ("footer", Role::Footer),
+    ("form", Role::Form),
+    ("grid", Role::Grid),
+    ("gridcell", Role::GridCell),
+    ("group", Role::Group),
+    ("heading", Role::Heading),
+    ("img", Role::Image),
+    ("link", Role::Link),
+    ("list", Role::List),
+    ("listbox", Role::ListBox),
+    ("listitem", Role::ListItem),
+    ("log", Role::Log),
+    ("main", Role::Main),
+    ("mark", Role::Mark),
+    ("marquee", Role::Marquee),
+    ("math", Role::Math),
+    ("menu", Role::Menu),
+    ("menubar", Role::MenuBar),
+    ("menuitem", Role::MenuItem),
+    ("menuitemcheckbox", Role::MenuItemCheckBox),
+    ("menuitemradio", Role::MenuItemRadio),
+    ("meter", Role::Meter),
+    ("navigation", Role::Navigation),
+    ("note", Role::Note),
+    ("option", Role::ListBoxOption),
+    ("paragraph", Role::Paragraph),
+    ("progressbar", Role::ProgressIndicator),
+    ("radio", Role::RadioButton),
+    ("radiogroup", Role::RadioGroup),
+    ("region", Role::Region),
+    ("row", Role::Row),
+    ("rowgroup", Role::RowGroup),
+    ("rowheader", Role::RowHeader),
+    ("scrollbar", Role::ScrollBar),
+    ("search", Role::Search),
+    ("searchbox", Role::SearchInput),
+    ("section", Role::Section),
+    ("sectionfooter", Role::SectionFooter),
+    ("sectionheader", Role::SectionHeader),
+    ("separator", Role::Splitter),
+    ("slider", Role::Slider),
+    ("spinbutton", Role::SpinButton),
+    ("status", Role::Status),
+    ("strong", Role::Strong),
+    ("suggestion", Role::Suggestion),
+    ("svg", Role::SvgRoot),
+    ("switch", Role::Switch),
+    ("tab", Role::Tab),
+    ("table", Role::Table),
+    ("tablist", Role::TabList),
+    ("tabpanel", Role::TabPanel),
+    ("term", Role::Term),
+    ("textbox", Role::TextInput),
+    ("time", Role::Time),
+    ("timer", Role::Timer),
+    ("titlebar", Role::TitleBar),
+    ("toolbar", Role::Toolbar),
+    ("tooltip", Role::Tooltip),
+    ("tree", Role::Tree),
+    ("treegrid", Role::TreeGrid),
+    ("treeitem", Role::TreeItem),
+    ("video", Role::Video),
+    ("window", Role::Window),
+];
+
+#[derive(Default)]
+struct ParsedAccessibility {
+    role: Option<Role>,
+    accessibility_id: Option<String>,
+    label: Option<String>,
+    description: Option<String>,
+    keyshortcuts: Option<String>,
+    active_descendant: bool,
+    selected: Option<bool>,
+    expanded: Option<bool>,
+    toggled: Option<Toggled>,
+    value: Option<String>,
+    placeholder: Option<String>,
+    numeric_value: Option<f64>,
+    numeric_value_step: Option<f64>,
+    min_numeric_value: Option<f64>,
+    max_numeric_value: Option<f64>,
+    orientation: Option<Orientation>,
+    level: Option<usize>,
+    position_in_set: Option<usize>,
+    size_of_set: Option<usize>,
+    row_index: Option<usize>,
+    column_index: Option<usize>,
+    row_count: Option<usize>,
+    column_count: Option<usize>,
+}
+
+fn parse_node_accessibility(node: &NodeDesc) -> Result<ParsedAccessibility, ConvertError> {
+    match &node.accessibility {
+        Some(map) => parse_accessibility(map, &node.path),
+        None => Ok(ParsedAccessibility::default()),
+    }
+}
+
+fn decode_role(value: &Value, path: &str) -> Result<Role, ConvertError> {
+    let name = decode_string(value, path, "accessibility.role")?;
+    ROLE_TABLE
+        .iter()
+        .find(|(role_name, _)| *role_name == name)
+        .map(|(_, role)| *role)
+        .ok_or_else(|| ConvertError::invalid(path, "accessibility.role", value))
+}
+
+fn accessibility_flag(value: &Value, path: &str, property: &str) -> Result<bool, ConvertError> {
+    value
+        .as_bool()
+        .ok_or_else(|| ConvertError::wrong_type(path, property, "a boolean", value))
+}
+
+fn accessibility_number(value: &Value, path: &str, property: &str) -> Result<f64, ConvertError> {
+    let number = value
+        .as_f64()
+        .ok_or_else(|| ConvertError::wrong_type(path, property, "a finite number", value))?;
+    if !number.is_finite() {
+        return Err(ConvertError::invalid(path, property, value));
+    }
+    Ok(number)
+}
+
+fn accessibility_count(value: &Value, path: &str, property: &str) -> Result<usize, ConvertError> {
+    let number = value
+        .as_u64()
+        .ok_or_else(|| ConvertError::wrong_type(path, property, "a non-negative integer", value))?;
+    usize::try_from(number).map_err(|_| ConvertError::invalid(path, property, value))
+}
+
+fn decode_toggled(value: &Value, path: &str) -> Result<Toggled, ConvertError> {
+    match value {
+        Value::Bool(true) => Ok(Toggled::True),
+        Value::Bool(false) => Ok(Toggled::False),
+        Value::String(text) if text == "mixed" => Ok(Toggled::Mixed),
+        _ => Err(ConvertError::wrong_type(
+            path,
+            "accessibility.toggled",
+            "a boolean or \"mixed\"",
+            value,
+        )),
+    }
+}
+
+fn decode_orientation(value: &Value, path: &str) -> Result<Orientation, ConvertError> {
+    match decode_string(value, path, "accessibility.orientation")?.as_str() {
+        "horizontal" => Ok(Orientation::Horizontal),
+        "vertical" => Ok(Orientation::Vertical),
+        _ => Err(ConvertError::invalid(path, "accessibility.orientation", value)),
+    }
+}
+
+fn parse_accessibility(map: &Map<String, Value>, path: &str) -> Result<ParsedAccessibility, ConvertError> {
+    let mut parsed = ParsedAccessibility::default();
+    for (key, value) in map {
+        match key.as_str() {
+            "role" => parsed.role = Some(decode_role(value, path)?),
+            "accessibilityId" => {
+                parsed.accessibility_id = Some(decode_string(value, path, "accessibility.accessibilityId")?);
+            }
+            "label" => parsed.label = Some(decode_string(value, path, "accessibility.label")?),
+            "description" => {
+                parsed.description = Some(decode_string(value, path, "accessibility.description")?);
+            }
+            "keyshortcuts" => {
+                parsed.keyshortcuts = Some(decode_string(value, path, "accessibility.keyshortcuts")?);
+            }
+            "activeDescendant" => {
+                parsed.active_descendant = accessibility_flag(value, path, "accessibility.activeDescendant")?;
+            }
+            "selected" => parsed.selected = Some(accessibility_flag(value, path, "accessibility.selected")?),
+            "expanded" => parsed.expanded = Some(accessibility_flag(value, path, "accessibility.expanded")?),
+            "toggled" => parsed.toggled = Some(decode_toggled(value, path)?),
+            "value" => parsed.value = Some(decode_string(value, path, "accessibility.value")?),
+            "placeholder" => {
+                parsed.placeholder = Some(decode_string(value, path, "accessibility.placeholder")?);
+            }
+            "numericValue" => {
+                parsed.numeric_value = Some(accessibility_number(value, path, "accessibility.numericValue")?);
+            }
+            "numericValueStep" => {
+                parsed.numeric_value_step = Some(accessibility_number(value, path, "accessibility.numericValueStep")?);
+            }
+            "minNumericValue" => {
+                parsed.min_numeric_value = Some(accessibility_number(value, path, "accessibility.minNumericValue")?);
+            }
+            "maxNumericValue" => {
+                parsed.max_numeric_value = Some(accessibility_number(value, path, "accessibility.maxNumericValue")?);
+            }
+            "orientation" => parsed.orientation = Some(decode_orientation(value, path)?),
+            "level" => parsed.level = Some(accessibility_count(value, path, "accessibility.level")?),
+            "positionInSet" => {
+                parsed.position_in_set = Some(accessibility_count(value, path, "accessibility.positionInSet")?);
+            }
+            "sizeOfSet" => parsed.size_of_set = Some(accessibility_count(value, path, "accessibility.sizeOfSet")?),
+            "rowIndex" => parsed.row_index = Some(accessibility_count(value, path, "accessibility.rowIndex")?),
+            "columnIndex" => {
+                parsed.column_index = Some(accessibility_count(value, path, "accessibility.columnIndex")?);
+            }
+            "rowCount" => parsed.row_count = Some(accessibility_count(value, path, "accessibility.rowCount")?),
+            "columnCount" => {
+                parsed.column_count = Some(accessibility_count(value, path, "accessibility.columnCount")?);
+            }
+            other => {
+                return Err(ConvertError::new(
+                    path,
+                    "accessibility",
+                    format!("unsupported accessibility property `{other}`"),
+                ));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+struct UniformListProps {
+    count: usize,
+    render_item: u64,
+}
+
+fn parse_uniform_list_props(map: &Map<String, Value>, path: &str) -> Result<UniformListProps, ConvertError> {
+    for key in map.keys() {
+        if !matches!(key.as_str(), "count" | "renderItem") {
+            return Err(ConvertError::new(
+                path,
+                key,
+                format!("unsupported uniformList property `{key}`"),
+            ));
+        }
+    }
+    let count = match map.get("count") {
+        Some(value) => {
+            let count = value
+                .as_u64()
+                .ok_or_else(|| ConvertError::wrong_type(path, "count", "a non-negative integer", value))?;
+            usize::try_from(count).map_err(|_| ConvertError::invalid(path, "count", value))?
+        }
+        None => return Err(ConvertError::new(path, "count", "uniformList requires a count")),
+    };
+    let render_item = match map.get("renderItem") {
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| ConvertError::wrong_type(path, "renderItem", "a renderItem handler id", value))?,
+        None => {
+            return Err(ConvertError::new(
+                path,
+                "renderItem",
+                "uniformList requires a renderItem function",
+            ));
+        }
+    };
+    Ok(UniformListProps { count, render_item })
+}
+
+fn build_uniform_list(
+    node: &NodeDesc,
+    style: StyleRefinement,
+    flags: StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    ensure_leaf(node)?;
+    let props = parse_uniform_list_props(&node.props, &node.path)?;
+    let list_shared = shared.clone();
+    let handler_id = props.render_item;
+    let mut element = uniform_list(node.id.clone(), props.count, move |range, window, cx| {
+        render_list_items(&list_shared, window_id, handler_id, range, window, cx)
+    });
+    element.style().refine(&style);
+    decorate_interactive(element, node, &flags, shared, window_id, window, cx)
+}
+
+fn render_list_items(
+    shared: &Shared,
+    window_id: u64,
+    handler_id: u64,
+    range: std::ops::Range<usize>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<AnyElement> {
+    if range.is_empty() {
+        return Vec::new();
+    }
+    let json = match shared.render_items(window_id, handler_id, range.start, range.end) {
+        Ok(json) => json,
+        Err(error) => {
+            eprintln!("korvid: render error: {error}");
+            return vec![crate::view::error_element(&error)];
+        }
+    };
+    let nodes: Vec<NodeDesc> = match serde_json::from_str(&json) {
+        Ok(nodes) => nodes,
+        Err(error) => {
+            let message = format!("malformed uniformList item description: {error}");
+            eprintln!("korvid: render error: {message}");
+            return vec![crate::view::error_element(&message)];
+        }
+    };
+    let mut items = Vec::with_capacity(nodes.len());
+    for node in &nodes {
+        match build_node(node, shared, window_id, window, cx) {
+            Ok(element) => items.push(element),
+            Err(error) => {
+                eprintln!("korvid: render error: {error}");
+                items.push(crate::view::error_element(&error.to_string()));
+            }
+        }
+    }
+    if let Err(error) = shared.flush_effects(window_id) {
+        eprintln!("korvid: effect error: {error}");
+    }
+    shared.schedule_effects_if_pending(cx);
+    items
+}
+
+fn apply_accessibility<E>(mut stateful: Stateful<E>, accessibility: ParsedAccessibility) -> Stateful<E>
+where
+    E: Element + InteractiveElement + Styled + 'static,
+{
+    if let Some(role) = accessibility.role {
+        stateful = stateful.role(role);
+    }
+    if let Some(id) = accessibility.accessibility_id {
+        stateful = stateful.accessibility_id(id);
+    }
+    if let Some(label) = accessibility.label {
+        stateful = stateful.aria_label(label);
+    }
+    if let Some(description) = accessibility.description {
+        stateful = stateful.aria_description(description);
+    }
+    if let Some(keyshortcuts) = accessibility.keyshortcuts {
+        stateful = stateful.aria_keyshortcuts(keyshortcuts);
+    }
+    if accessibility.active_descendant {
+        stateful = stateful.aria_active_descendant();
+    }
+    if let Some(selected) = accessibility.selected {
+        stateful = stateful.aria_selected(selected);
+    }
+    if let Some(expanded) = accessibility.expanded {
+        stateful = stateful.aria_expanded(expanded);
+    }
+    if let Some(toggled) = accessibility.toggled {
+        stateful = stateful.aria_toggled(toggled);
+    }
+    if let Some(value) = accessibility.value {
+        stateful = stateful.aria_value(value);
+    }
+    if let Some(placeholder) = accessibility.placeholder {
+        stateful = stateful.aria_placeholder(placeholder);
+    }
+    if let Some(value) = accessibility.numeric_value {
+        stateful = stateful.aria_numeric_value(value);
+    }
+    if let Some(step) = accessibility.numeric_value_step {
+        stateful = stateful.aria_numeric_value_step(step);
+    }
+    if let Some(value) = accessibility.min_numeric_value {
+        stateful = stateful.aria_min_numeric_value(value);
+    }
+    if let Some(value) = accessibility.max_numeric_value {
+        stateful = stateful.aria_max_numeric_value(value);
+    }
+    if let Some(orientation) = accessibility.orientation {
+        stateful = stateful.aria_orientation(orientation);
+    }
+    if let Some(level) = accessibility.level {
+        stateful = stateful.aria_level(level);
+    }
+    if let Some(position) = accessibility.position_in_set {
+        stateful = stateful.aria_position_in_set(position);
+    }
+    if let Some(size) = accessibility.size_of_set {
+        stateful = stateful.aria_size_of_set(size);
+    }
+    if let Some(index) = accessibility.row_index {
+        stateful = stateful.aria_row_index(index);
+    }
+    if let Some(index) = accessibility.column_index {
+        stateful = stateful.aria_column_index(index);
+    }
+    if let Some(count) = accessibility.row_count {
+        stateful = stateful.aria_row_count(count);
+    }
+    if let Some(count) = accessibility.column_count {
+        stateful = stateful.aria_column_count(count);
+    }
+    stateful
 }
 
 struct InputProps {
@@ -477,18 +908,29 @@ fn build_input(
     let spec = InputSpec {
         value: props.value,
         default_value: props.default_value,
-        placeholder: props.placeholder,
+        placeholder: props.placeholder.clone(),
         disabled: props.disabled,
         input_handler: node.events.get("input").copied(),
         submit_handler: node.events.get("submit").copied(),
     };
     let focus_handle = shared.focus_handle_for(window_id, &node.id, cx);
     let entity = shared.input_entity_for(window_id, &node.id, focus_handle.clone(), spec, window, cx);
+    let mut accessibility = parse_node_accessibility(node)?;
+    if accessibility.role.is_none() {
+        accessibility.role = Some(Role::TextInput);
+    }
+    if accessibility.value.is_none() {
+        accessibility.value = Some(entity.read(cx).text().to_owned());
+    }
+    if accessibility.placeholder.is_none() && !props.placeholder.is_empty() {
+        accessibility.placeholder = Some(props.placeholder);
+    }
     let inner = InputElement::new(entity.clone(), focus_handle);
     let mut outer = div();
     outer.style().refine(&style);
     outer = outer.child(inner);
     let stateful = decorate_stateful(outer.id(node.id.clone()), node, &flags, shared, window_id, window, cx)?;
+    let stateful = apply_accessibility(stateful, accessibility);
     let key_entity = entity.clone();
     let stateful = stateful.on_key_down(move |event, window, cx| {
         let handled = key_entity.update(cx, |input, cx| input.handle_key_down(event, window, cx));
@@ -510,6 +952,7 @@ fn has_interactivity(node: &NodeDesc, flags: &StyleFlags) -> bool {
         || !node.states.is_empty()
         || node.focusable.is_some()
         || node.group.is_some()
+        || node.accessibility.is_some()
         || flags.occlude
         || flags.block_mouse_except_scroll
         || flags.overflow_x_scroll
@@ -531,8 +974,10 @@ where
     if !has_interactivity(node, flags) {
         return Ok(element.into_any_element());
     }
+    let accessibility = parse_node_accessibility(node)?;
     let stateful = element.id(node.id.clone());
-    Ok(decorate_stateful(stateful, node, flags, shared, window_id, window, cx)?.into_any_element())
+    let stateful = decorate_stateful(stateful, node, flags, shared, window_id, window, cx)?;
+    Ok(apply_accessibility(stateful, accessibility).into_any_element())
 }
 
 fn decorate_stateful<E>(
@@ -2150,5 +2595,145 @@ mod tests {
         let error = err(decode_object_fit(&serde_json::json!(3), "el"));
         assert_eq!(error.property, "objectFit");
         assert!(error.message.contains("a string"), "{}", error.message);
+    }
+
+    #[test]
+    fn decodes_the_supported_roles() {
+        for (name, role) in ROLE_TABLE {
+            let decoded = ok(decode_role(&Value::String((*name).to_owned()), "el"));
+            assert_eq!(decoded, *role, "role `{name}`");
+        }
+        assert!(ROLE_TABLE.iter().all(|(name, _)| *name != "generic"));
+        let error = err(decode_role(&serde_json::json!("generic"), "el"));
+        assert_eq!(error.property, "accessibility.role");
+        assert!(error.message.contains("invalid value"), "{}", error.message);
+        let error = err(decode_role(&serde_json::json!(3), "el"));
+        assert_eq!(error.property, "accessibility.role");
+        assert!(error.message.contains("expected a string"), "{}", error.message);
+    }
+
+    #[test]
+    fn parses_accessibility_properties_and_rejects_bad_values() {
+        let parsed = ok(parse_accessibility(
+            &object(
+                r#"{
+                    "role": "button",
+                    "accessibilityId": "save",
+                    "label": "Save",
+                    "description": "Save the file",
+                    "keyshortcuts": "Ctrl+S",
+                    "activeDescendant": true,
+                    "selected": false,
+                    "expanded": true,
+                    "toggled": "mixed",
+                    "value": "draft",
+                    "placeholder": "p",
+                    "numericValue": 1.5,
+                    "numericValueStep": 0.5,
+                    "minNumericValue": 0,
+                    "maxNumericValue": 10,
+                    "orientation": "horizontal",
+                    "level": 2,
+                    "positionInSet": 1,
+                    "sizeOfSet": 3,
+                    "rowIndex": 4,
+                    "columnIndex": 5,
+                    "rowCount": 6,
+                    "columnCount": 7
+                }"#,
+                "el",
+            ),
+            "el",
+        ));
+        assert_eq!(parsed.role, Some(Role::Button));
+        assert_eq!(parsed.accessibility_id.as_deref(), Some("save"));
+        assert_eq!(parsed.label.as_deref(), Some("Save"));
+        assert_eq!(parsed.description.as_deref(), Some("Save the file"));
+        assert_eq!(parsed.keyshortcuts.as_deref(), Some("Ctrl+S"));
+        assert!(parsed.active_descendant);
+        assert_eq!(parsed.selected, Some(false));
+        assert_eq!(parsed.expanded, Some(true));
+        assert_eq!(parsed.toggled, Some(Toggled::Mixed));
+        assert_eq!(parsed.value.as_deref(), Some("draft"));
+        assert_eq!(parsed.placeholder.as_deref(), Some("p"));
+        assert_eq!(parsed.numeric_value, Some(1.5));
+        assert_eq!(parsed.numeric_value_step, Some(0.5));
+        assert_eq!(parsed.min_numeric_value, Some(0.0));
+        assert_eq!(parsed.max_numeric_value, Some(10.0));
+        assert_eq!(parsed.orientation, Some(Orientation::Horizontal));
+        assert_eq!(parsed.level, Some(2));
+        assert_eq!(parsed.position_in_set, Some(1));
+        assert_eq!(parsed.size_of_set, Some(3));
+        assert_eq!(parsed.row_index, Some(4));
+        assert_eq!(parsed.column_index, Some(5));
+        assert_eq!(parsed.row_count, Some(6));
+        assert_eq!(parsed.column_count, Some(7));
+
+        assert_eq!(
+            ok(parse_accessibility(&object(r#"{"toggled": true}"#, "el"), "el")).toggled,
+            Some(Toggled::True)
+        );
+        assert_eq!(
+            ok(parse_accessibility(
+                &object(r#"{"orientation": "vertical"}"#, "el"),
+                "el"
+            ))
+            .orientation,
+            Some(Orientation::Vertical)
+        );
+
+        let bad = |json: &str| -> ConvertError { err(parse_accessibility(&object(json, "el"), "el")) };
+        assert!(bad(r#"{"role":"generic"}"#).message.contains("invalid value"));
+        assert!(bad(r#"{"orientation":"diagonal"}"#).message.contains("invalid value"));
+        assert!(bad(r#"{"toggled":"maybe"}"#).message.contains("a boolean or \"mixed\""));
+        assert!(bad(r#"{"selected":"yes"}"#).message.contains("a boolean"));
+        assert!(bad(r#"{"activeDescendant":1}"#).message.contains("a boolean"));
+        assert!(bad(r#"{"label":4}"#).message.contains("a string"));
+        assert!(bad(r#"{"level":-1}"#).message.contains("a non-negative integer"));
+        assert!(bad(r#"{"level":1.5}"#).message.contains("a non-negative integer"));
+        assert!(bad(r#"{"numericValue":"big"}"#).message.contains("a finite number"));
+        let error = bad(r#"{"role":"bogus","label":"x"}"#);
+        assert_eq!(error.property, "accessibility.role");
+        assert!(error.message.contains("bogus"));
+        assert!(
+            bad(r#"{"bogus":true}"#)
+                .message
+                .contains("unsupported accessibility property `bogus`")
+        );
+    }
+
+    #[test]
+    fn parses_uniform_list_props_and_rejects_bad_values() {
+        let parsed = ok(parse_uniform_list_props(
+            &object(r#"{"count":1000,"renderItem":7}"#, "el"),
+            "el",
+        ));
+        assert_eq!(parsed.count, 1000);
+        assert_eq!(parsed.render_item, 7);
+
+        let bad = |json: &str| -> ConvertError { err(parse_uniform_list_props(&object(json, "el"), "el")) };
+        assert!(bad(r#"{"renderItem":7}"#).message.contains("requires a count"));
+        assert!(bad(r#"{"count":3}"#).message.contains("requires a renderItem function"));
+        assert!(
+            bad(r#"{"count":-1,"renderItem":7}"#)
+                .message
+                .contains("non-negative integer")
+        );
+        assert!(
+            bad(r#"{"count":1.5,"renderItem":7}"#)
+                .message
+                .contains("non-negative integer")
+        );
+        assert!(
+            bad(r#"{"count":"3","renderItem":7}"#)
+                .message
+                .contains("non-negative integer")
+        );
+        assert!(bad(r#"{"count":3,"renderItem":"x"}"#).message.contains("handler id"));
+        assert!(
+            bad(r#"{"count":3,"renderItem":7,"height":10}"#)
+                .message
+                .contains("unsupported uniformList property `height`")
+        );
     }
 }

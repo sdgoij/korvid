@@ -18,6 +18,8 @@ and what was rejected.
 | [010](0010-direct-gpui-platform-backends.md) | GPUI backends are selected per target, not through `gpui_platform` |
 | [011](0011-headless-js-tests.md) | Headless JS tests run on the host runner via the `"korvid/test"` module |
 | [012](0012-native-single-line-text-input.md) | Single-line `input()` backed by GPUI `EntityInputHandler` |
+| [013](0013-accessibility-properties.md) | Accessibility properties on interactive elements |
+| [014](0014-virtualized-uniform-list.md) | Virtualized lists with `uniformList` |
 
 A superseded ADR stays in the tree with its status changed; the replacement
 names it. Do not silently edit an accepted decision: write the new one and link

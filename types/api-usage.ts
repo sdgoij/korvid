@@ -9,6 +9,8 @@ import {
   EventContext,
   Input,
   InputEvent,
+  Role,
+  UniformList,
   Window,
   assets,
   auto,
@@ -32,6 +34,7 @@ import {
   rgba,
   svg,
   text,
+  uniformList,
   useContext,
   useEffect,
   useMemo,
@@ -134,6 +137,65 @@ function NameField() {
 }
 
 void NameField;
+
+const rowRole: Role = "listitem";
+
+function Rows() {
+  const [picked, setPicked] = useState("none");
+  const rows: UniformList = uniformList()
+    .id("rows")
+    .h(200)
+    .role("list")
+    .ariaLabel("Rows")
+    .accessibilityId("rows-list")
+    .count(1000)
+    .renderItem((index, ctx) =>
+      div()
+        .id(`row-${index}`)
+        .h(20)
+        .role(rowRole)
+        .ariaSelected(picked === `row-${index}`)
+        .ariaLabel(`Row ${index}`)
+        .onClick((_event, eventCtx) => {
+          setPicked(`row-${index}`);
+          void ctx.app;
+          void eventCtx.window;
+        }),
+    );
+  return vFlex().child(rows).child(`picked=${picked}`);
+}
+
+void Rows;
+
+function Accessible() {
+  return div()
+    .id("card")
+    .role("group")
+    .accessibilityId("card-1")
+    .ariaLabel("Card")
+    .ariaDescription("A card")
+    .ariaKeyshortcuts("Ctrl+K")
+    .ariaActiveDescendant()
+    .ariaSelected(true)
+    .ariaExpanded(false)
+    .ariaToggled("mixed")
+    .ariaValue("v")
+    .ariaPlaceholder("p")
+    .ariaNumericValue(1.5)
+    .ariaNumericValueStep(0.5)
+    .ariaMinNumericValue(0)
+    .ariaMaxNumericValue(10)
+    .ariaOrientation("vertical")
+    .ariaLevel(2)
+    .ariaPositionInSet(1)
+    .ariaSizeOfSet(3)
+    .ariaRowIndex(0)
+    .ariaColumnIndex(1)
+    .ariaRowCount(2)
+    .ariaColumnCount(2);
+}
+
+void Accessible;
 
 const data: Child = null;
 void data;

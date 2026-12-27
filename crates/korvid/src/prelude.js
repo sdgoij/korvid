@@ -18,6 +18,27 @@ function requireString(value, label) {
   return value;
 }
 
+function requireBoolean(value, label) {
+  if (typeof value !== "boolean") {
+    throw new TypeError("korvid: " + label + " expects a boolean");
+  }
+  return value;
+}
+
+function requireFiniteNumber(value, label) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new TypeError("korvid: " + label + " expects a finite number");
+  }
+  return value;
+}
+
+function requireNonNegativeInteger(value, label) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new TypeError("korvid: " + label + " expects a non-negative integer");
+  }
+  return value;
+}
+
 // ---------------------------------------------------------------------------
 // Base64 (binary assets cross the JSON descriptor boundary as base64 text)
 // ---------------------------------------------------------------------------
@@ -744,10 +765,14 @@ for (const name of Object.keys(styleMethods)) {
 let nextHandlerId = 1;
 const handlers = new Map();
 
-function registerHandler(fn) {
+function registerHandler(fn, itemPath) {
   const id = nextHandlerId++;
   const windowId = renderState === null ? null : renderState.windowId;
-  handlers.set(id, { fn: fn, windowId: windowId });
+  handlers.set(id, {
+    fn: fn,
+    windowId: windowId,
+    itemPath: itemPath === undefined ? null : itemPath,
+  });
   if (renderState !== null) {
     renderState.usedHandlers.add(id);
   }
@@ -797,6 +822,134 @@ class ElementBase extends StyleRecorder {
 }
 
 class InteractiveBase extends ElementBase {
+  constructor(type) {
+    super(type);
+    this._accessibility = {};
+  }
+
+  _accessible(key, value) {
+    this._accessibility[key] = value;
+    return this;
+  }
+
+  role(role) {
+    requireString(role, "role");
+    return this._accessible("role", role);
+  }
+
+  accessibilityId(id) {
+    requireString(id, "accessibilityId");
+    return this._accessible("accessibilityId", id);
+  }
+
+  ariaLabel(label) {
+    requireString(label, "ariaLabel");
+    return this._accessible("label", label);
+  }
+
+  ariaDescription(description) {
+    requireString(description, "ariaDescription");
+    return this._accessible("description", description);
+  }
+
+  ariaKeyshortcuts(keyshortcuts) {
+    requireString(keyshortcuts, "ariaKeyshortcuts");
+    return this._accessible("keyshortcuts", keyshortcuts);
+  }
+
+  ariaActiveDescendant() {
+    return this._accessible("activeDescendant", true);
+  }
+
+  ariaSelected(selected) {
+    requireBoolean(selected, "ariaSelected");
+    return this._accessible("selected", selected);
+  }
+
+  ariaExpanded(expanded) {
+    requireBoolean(expanded, "ariaExpanded");
+    return this._accessible("expanded", expanded);
+  }
+
+  ariaToggled(toggled) {
+    if (toggled !== "mixed" && typeof toggled !== "boolean") {
+      throw new TypeError('korvid: ariaToggled expects a boolean or "mixed"');
+    }
+    return this._accessible("toggled", toggled);
+  }
+
+  ariaValue(value) {
+    requireString(value, "ariaValue");
+    return this._accessible("value", value);
+  }
+
+  ariaPlaceholder(placeholder) {
+    requireString(placeholder, "ariaPlaceholder");
+    return this._accessible("placeholder", placeholder);
+  }
+
+  ariaNumericValue(value) {
+    requireFiniteNumber(value, "ariaNumericValue");
+    return this._accessible("numericValue", value);
+  }
+
+  ariaNumericValueStep(step) {
+    requireFiniteNumber(step, "ariaNumericValueStep");
+    return this._accessible("numericValueStep", step);
+  }
+
+  ariaMinNumericValue(value) {
+    requireFiniteNumber(value, "ariaMinNumericValue");
+    return this._accessible("minNumericValue", value);
+  }
+
+  ariaMaxNumericValue(value) {
+    requireFiniteNumber(value, "ariaMaxNumericValue");
+    return this._accessible("maxNumericValue", value);
+  }
+
+  ariaOrientation(orientation) {
+    if (orientation !== "horizontal" && orientation !== "vertical") {
+      throw new TypeError('korvid: ariaOrientation expects "horizontal" or "vertical"');
+    }
+    return this._accessible("orientation", orientation);
+  }
+
+  ariaLevel(level) {
+    requireNonNegativeInteger(level, "ariaLevel");
+    return this._accessible("level", level);
+  }
+
+  ariaPositionInSet(position) {
+    requireNonNegativeInteger(position, "ariaPositionInSet");
+    return this._accessible("positionInSet", position);
+  }
+
+  ariaSizeOfSet(size) {
+    requireNonNegativeInteger(size, "ariaSizeOfSet");
+    return this._accessible("sizeOfSet", size);
+  }
+
+  ariaRowIndex(index) {
+    requireNonNegativeInteger(index, "ariaRowIndex");
+    return this._accessible("rowIndex", index);
+  }
+
+  ariaColumnIndex(index) {
+    requireNonNegativeInteger(index, "ariaColumnIndex");
+    return this._accessible("columnIndex", index);
+  }
+
+  ariaRowCount(count) {
+    requireNonNegativeInteger(count, "ariaRowCount");
+    return this._accessible("rowCount", count);
+  }
+
+  ariaColumnCount(count) {
+    requireNonNegativeInteger(count, "ariaColumnCount");
+    return this._accessible("columnCount", count);
+  }
+
   _onEvent(name, handler, label) {
     if (typeof handler !== "function") {
       throw new TypeError("korvid: " + label + " expects a function");
@@ -1082,6 +1235,32 @@ export function input() {
   return new InputElement();
 }
 
+class UniformListElement extends InteractiveBase {
+  constructor() {
+    super("uniformList");
+    this._count = null;
+    this._renderItem = null;
+  }
+
+  count(count) {
+    requireNonNegativeInteger(count, "uniformList.count");
+    this._count = count;
+    return this;
+  }
+
+  renderItem(render) {
+    if (typeof render !== "function") {
+      throw new TypeError("korvid: uniformList.renderItem expects a function");
+    }
+    this._renderItem = render;
+    return this;
+  }
+}
+
+export function uniformList() {
+  return new UniformListElement();
+}
+
 // ---------------------------------------------------------------------------
 // Paths (for canvas painting)
 // ---------------------------------------------------------------------------
@@ -1324,12 +1503,21 @@ export function useEffect(effect, deps) {
   }
   const changed = deps === undefined || !slot.hasDeps || !depsEqual(slot.deps, deps);
   if (changed) {
-    renderState.pendingEffects.push({
+    // A renderItem component can render more than once in one frame (measure
+    // and visible range); the effect must still run only once per commit.
+    const entry = {
       slot: slot,
       effect: effect,
       deps: deps === undefined ? null : deps.slice(),
       hasDeps: deps !== undefined,
-    });
+    };
+    const pending = renderState.pendingEffects;
+    const existing = pending.findIndex((item) => item.slot === slot);
+    if (existing === -1) {
+      pending.push(entry);
+    } else {
+      pending[existing] = entry;
+    }
   }
 }
 
@@ -1595,8 +1783,23 @@ function renderElement(element, path) {
   };
   if (element._type === "canvas") {
     descriptor.props = { paint: registerHandler(element._paint) };
+  } else if (element._type === "uniformList") {
+    if (element._count === null) {
+      throw new Error("korvid: uniformList at " + path + " requires count(...)");
+    }
+    if (element._renderItem === null) {
+      throw new Error("korvid: uniformList at " + path + " requires renderItem(...)");
+    }
+    descriptor.props = {
+      count: element._count,
+      renderItem: registerHandler(element._renderItem, path),
+    };
+    renderState.uniformLists.add(path);
   } else if (element._props !== undefined) {
     descriptor.props = element._props;
+  }
+  if (element._accessibility !== undefined && Object.keys(element._accessibility).length > 0) {
+    descriptor.accessibility = element._accessibility;
   }
   if (element._focusable !== null) {
     descriptor.focusable = element._focusable;
@@ -1650,11 +1853,29 @@ function renderChildList(children, parentPath, out) {
   }
 }
 
+// Frames rendered by uniformList items in the current layout round. A root
+// render only opens a new round: the first item render of the frame prunes the
+// frames the previous layout did not render, so scrolled-out items unmount.
+const itemSeenByWindow = new Map();
+const itemRoundPending = new Set();
+
+function pruneStaleItemFrames(windowId) {
+  const seen = itemSeenByWindow.get(windowId);
+  itemSeenByWindow.delete(windowId);
+  for (const [frameKey, frame] of Array.from(frames)) {
+    if (frame.windowId === windowId && frame.item === true && (seen === undefined || !seen.has(frameKey))) {
+      frames.delete(frameKey);
+      unmountFrame(frame);
+    }
+  }
+}
+
 function renderWindow(windowId) {
   const record = windows.get(windowId);
   if (record === undefined) {
     throw new Error("korvid: render requested for unknown window " + windowId);
   }
+  itemRoundPending.add(windowId);
   pendingEffectsByWindow.delete(windowId);
   const state = {
     windowId: windowId,
@@ -1663,6 +1884,7 @@ function renderWindow(windowId) {
     usedHandlers: new Set(),
     explicitIds: new Map(),
     pendingEffects: [],
+    uniformLists: new Set(),
     frame: null,
   };
   renderState = state;
@@ -1694,12 +1916,19 @@ function renderWindow(windowId) {
   }
   for (const [frameKey, frame] of Array.from(frames)) {
     if (frame.windowId === windowId && !state.usedFrames.has(frameKey)) {
+      if (frame.item === true) {
+        // Item frames are rendered during GPUI's layout pass, after this
+        // root render, and are pruned by the next frame's item renders.
+        if (frame.listPath !== undefined && listStillPresent(state.uniformLists, frame.listPath)) {
+          continue;
+        }
+      }
       frames.delete(frameKey);
       unmountFrame(frame);
     }
   }
   for (const frame of frames.values()) {
-    if (frame.windowId === windowId) {
+    if (frame.windowId === windowId && frame.item !== true) {
       commitDependencies(frame);
     }
   }
@@ -1712,12 +1941,104 @@ function renderWindow(windowId) {
   return JSON.stringify(root);
 }
 
+function listStillPresent(uniformLists, listPath) {
+  for (const present of uniformLists) {
+    if (listPath === present || listPath.startsWith(present + ".")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function flushWindowEffects(windowId) {
   const pending = pendingEffectsByWindow.get(windowId);
   pendingEffectsByWindow.delete(windowId);
   if (pending !== undefined) {
     flushEffects(pending);
   }
+}
+
+function appendPendingEffects(windowId, effects) {
+  if (effects.length === 0) {
+    return;
+  }
+  let pending = pendingEffectsByWindow.get(windowId);
+  if (pending === undefined) {
+    pending = [];
+    pendingEffectsByWindow.set(windowId, pending);
+  }
+  for (const effect of effects) {
+    const index = pending.findIndex((item) => item.slot === effect.slot);
+    if (index === -1) {
+      pending.push(effect);
+    } else {
+      pending[index] = effect;
+    }
+  }
+}
+
+function renderItemDescriptors(windowId, handlerId, start, end) {
+  const entry = handlers.get(handlerId);
+  const record = windows.get(windowId);
+  if (entry === undefined || entry.itemPath === null || record === undefined) {
+    return [];
+  }
+  const state = {
+    windowId: windowId,
+    windowHandle: record.window,
+    usedFrames: new Set(),
+    usedHandlers: new Set(),
+    explicitIds: new Map(),
+    pendingEffects: [],
+    uniformLists: new Set(),
+    frame: null,
+  };
+  if (itemRoundPending.has(windowId)) {
+    itemRoundPending.delete(windowId);
+    pruneStaleItemFrames(windowId);
+  }
+  const previous = renderState;
+  renderState = state;
+  const items = [];
+  try {
+    for (let index = start; index < end; index++) {
+      const itemPath = entry.itemPath + ".i" + index;
+      const result = entry.fn(index, { app: app, window: record.window });
+      const output = [];
+      renderChildList([result], itemPath, output);
+      if (output.length === 1 && typeof output[0] === "object") {
+        items.push(output[0]);
+      } else {
+        const rootPath = itemPath + ".root";
+        items.push({
+          type: "div",
+          path: rootPath,
+          id: rootPath,
+          style: { flex: true, flexCol: true },
+          events: {},
+          children: output,
+        });
+      }
+    }
+  } finally {
+    renderState = previous;
+  }
+  let seen = itemSeenByWindow.get(windowId);
+  if (seen === undefined) {
+    seen = new Set();
+    itemSeenByWindow.set(windowId, seen);
+  }
+  for (const frameKey of state.usedFrames) {
+    const frame = frames.get(frameKey);
+    if (frame !== undefined && frame.windowId === windowId) {
+      frame.item = true;
+      frame.listPath = entry.itemPath;
+      seen.add(frameKey);
+      commitDependencies(frame);
+    }
+  }
+  appendPendingEffects(windowId, state.pendingEffects);
+  return items;
 }
 
 // ---------------------------------------------------------------------------
@@ -1730,6 +2051,8 @@ let nextWindowId = 1;
 function forgetWindow(windowId) {
   windows.delete(windowId);
   pendingEffectsByWindow.delete(windowId);
+  itemSeenByWindow.delete(windowId);
+  itemRoundPending.delete(windowId);
   dirtyWindows.delete(windowId);
   for (const [frameKey, frame] of Array.from(frames)) {
     if (frame.windowId === windowId) {
@@ -1912,6 +2235,10 @@ globalThis.__korvid_run_main = function (mainFn) {
 
 globalThis.__korvid_render = function (windowId) {
   return renderWindow(windowId);
+};
+
+globalThis.__korvid_render_item = function (windowId, handlerId, start, end) {
+  return JSON.stringify(renderItemDescriptors(windowId, handlerId, start, end));
 };
 
 globalThis.__korvid_paint_canvas = function (handlerId, boundsJson) {
@@ -2187,6 +2514,9 @@ function buildTestNode(view, raw) {
   }
   if (raw.states !== undefined) {
     node.states = raw.states;
+  }
+  if (raw.accessibility !== undefined) {
+    node.accessibility = raw.accessibility;
   }
   Object.defineProperty(node, "text", {
     enumerable: true,

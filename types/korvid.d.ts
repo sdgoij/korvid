@@ -383,6 +383,131 @@ declare module "korvid" {
   export type Key = string | number;
 
   /**
+   * ARIA role names accepted by `role()` (ADR 013). Each maps to the matching
+   * AccessKit role. `generic` is not listed: GPUI filters generic containers
+   * out of the accessibility tree.
+   */
+  export type Role =
+    | "abbr"
+    | "alert"
+    | "alertdialog"
+    | "application"
+    | "article"
+    | "banner"
+    | "blockquote"
+    | "button"
+    | "caption"
+    | "cell"
+    | "checkbox"
+    | "code"
+    | "columnheader"
+    | "combobox"
+    | "complementary"
+    | "contentinfo"
+    | "definition"
+    | "dialog"
+    | "document"
+    | "emphasis"
+    | "feed"
+    | "figure"
+    | "footer"
+    | "form"
+    | "grid"
+    | "gridcell"
+    | "group"
+    | "heading"
+    | "img"
+    | "link"
+    | "list"
+    | "listbox"
+    | "listitem"
+    | "log"
+    | "main"
+    | "mark"
+    | "marquee"
+    | "math"
+    | "menu"
+    | "menubar"
+    | "menuitem"
+    | "menuitemcheckbox"
+    | "menuitemradio"
+    | "meter"
+    | "navigation"
+    | "note"
+    | "option"
+    | "paragraph"
+    | "progressbar"
+    | "radio"
+    | "radiogroup"
+    | "region"
+    | "row"
+    | "rowgroup"
+    | "rowheader"
+    | "scrollbar"
+    | "search"
+    | "searchbox"
+    | "section"
+    | "sectionfooter"
+    | "sectionheader"
+    | "separator"
+    | "slider"
+    | "spinbutton"
+    | "status"
+    | "strong"
+    | "suggestion"
+    | "svg"
+    | "switch"
+    | "tab"
+    | "table"
+    | "tablist"
+    | "tabpanel"
+    | "term"
+    | "textbox"
+    | "time"
+    | "timer"
+    | "titlebar"
+    | "toolbar"
+    | "tooltip"
+    | "tree"
+    | "treegrid"
+    | "treeitem"
+    | "video"
+    | "window";
+
+  export type Orientation = "horizontal" | "vertical";
+
+  /**
+   * The accessibility properties recorded on a descriptor element. The prelude
+   * emits this object as `descriptor.accessibility`; the converter applies
+   * each field to the GPUI element.
+   */
+  export interface AccessibilityProps {
+    role?: Role;
+    accessibilityId?: string;
+    label?: string;
+    description?: string;
+    keyshortcuts?: string;
+    activeDescendant?: boolean;
+    selected?: boolean;
+    expanded?: boolean;
+    toggled?: boolean | "mixed";
+    value?: string;
+    placeholder?: string;
+    numericValue?: number;
+    numericValueStep?: number;
+    minNumericValue?: number;
+    maxNumericValue?: number;
+    orientation?: Orientation;
+    level?: number;
+    positionInSet?: number;
+    sizeOfSet?: number;
+    rowIndex?: number;
+    columnIndex?: number;
+    rowCount?: number;
+    columnCount?: number;
+  }
+
+  /**
    * Content a component or element can contain. Booleans, null and undefined
    * are skipped, numbers become text, and arrays are flattened recursively.
    */
@@ -410,6 +535,59 @@ declare module "korvid" {
      * handle for the element; `window.focus(id)` focuses it by its element id.
      */
     focusable(tabIndex?: number): this;
+
+    /**
+     * Expose this element in the accessibility tree with an ARIA role. The
+     * element also gets an accessibility node id from its element id, so
+     * `window.focus()` targets the same node assistive technology sees.
+     */
+    role(role: Role): this;
+    /**
+     * Stable author-provided identifier exposed to accessibility clients (UIA
+     * `AutomationId`, macOS `AXIdentifier`, AT-SPI `AccessibleId`).
+     */
+    accessibilityId(id: string): this;
+    /** Accessible name announced for this element. */
+    ariaLabel(label: string): this;
+    /** Supplementary description announced after name, role and value. */
+    ariaDescription(description: string): this;
+    /**
+     * Keyboard shortcut(s) that activate this element, e.g. `"Ctrl+S"`.
+     * Declarative only: it tells assistive technology the shortcut; it does
+     * not bind a keymap.
+     */
+    ariaKeyshortcuts(keyshortcuts: string): this;
+    /**
+     * Report this element as the active descendant of a focused composite
+     * widget (for example the selected option in a focused listbox). Ignored
+     * unless an ancestor currently holds focus.
+     */
+    ariaActiveDescendant(): this;
+    /** Selection state for options, tabs and rows. */
+    ariaSelected(selected: boolean): this;
+    /** Expanded state for disclosures, comboboxes and tree items. */
+    ariaExpanded(expanded: boolean): this;
+    /** Toggle state; `"mixed"` is the indeterminate tri-state. */
+    ariaToggled(toggled: boolean | "mixed"): this;
+    /** String value, for example the text content of a text field. */
+    ariaValue(value: string): this;
+    /** Placeholder text announced for an empty field. */
+    ariaPlaceholder(placeholder: string): this;
+    /** Numeric value for sliders, spin buttons, meters and progress bars. */
+    ariaNumericValue(value: number): this;
+    /** Step by which the numeric value changes. */
+    ariaNumericValueStep(step: number): this;
+    ariaMinNumericValue(value: number): this;
+    ariaMaxNumericValue(value: number): this;
+    ariaOrientation(orientation: Orientation): this;
+    /** Heading level. */
+    ariaLevel(level: number): this;
+    ariaPositionInSet(position: number): this;
+    ariaSizeOfSet(size: number): this;
+    ariaRowIndex(index: number): this;
+    ariaColumnIndex(index: number): this;
+    ariaRowCount(count: number): this;
+    ariaColumnCount(count: number): this;
 
     hover(style: StyleRefinement): this;
     active(style: StyleRefinement): this;
@@ -501,6 +679,35 @@ declare module "korvid" {
 
   /** A single-line native text input (see `Input`). */
   export function input(): Input;
+
+  /**
+   * A virtualized list of uniform-height items, backed by GPUI's
+   * `uniform_list`. Only the visible range (plus the item used for measuring)
+   * is rendered each frame; give the list a bounded height so GPUI can compute
+   * the visible range.
+   *
+   * `renderItem` runs during layout, not during the component render that
+   * returned the list, so it must not call hooks directly: return elements or
+   * `h(Component, props)` and let components own their state. A component
+   * rendered for an item keeps its hook state while the item stays visible.
+   *
+   * ```js
+   * uniformList()
+   *   .id("rows")
+   *   .h(240)
+   *   .count(items.length)
+   *   .renderItem((index, ctx) => h(Row, { item: items[index] }));
+   * ```
+   */
+  export interface UniformList extends InteractiveElement {
+    /** Number of items in the list. */
+    count(count: number): this;
+    /** Render the item at `index` for the visible range; receives `{ app, window }`. */
+    renderItem(render: (index: number, ctx: EventContext) => Child): this;
+  }
+
+  /** A virtualized list of uniform-height items (see `UniformList`). */
+  export function uniformList(): UniformList;
 
   export type ObjectFit = "cover" | "contain" | "fill" | "none" | "scale-down";
 
@@ -918,7 +1125,7 @@ declare module "korvid" {
 }
 
 declare module "korvid/test" {
-  import { Component } from "korvid";
+  import { AccessibilityProps, Component } from "korvid";
 
   /**
    * The headless test renderer used by `*.test.js` / `*.test.mjs` modules run
@@ -942,6 +1149,7 @@ declare module "korvid/test" {
     focusable?: number;
     group?: string;
     states?: Record<string, unknown>;
+    accessibility?: AccessibilityProps;
   }
 
   /** A rendered element node with tree queries and text access. */

@@ -437,6 +437,30 @@ impl Shared {
             .ok_or_else(|| "prelude render returned a non-string".to_owned())
     }
 
+    /// Render the items of a uniform list for one visible range. Called from
+    /// GPUI's layout pass, so the root render for this window already ran and
+    /// its frames and handlers are kept alive until the next root render.
+    pub(crate) fn render_items(
+        &self,
+        window_id: u64,
+        handler_id: u64,
+        start: usize,
+        end: usize,
+    ) -> Result<String, String> {
+        let value = self.call_global(
+            "__korvid_render_item",
+            &[
+                JsValue::number(window_id as f64),
+                JsValue::number(handler_id as f64),
+                JsValue::number(start as f64),
+                JsValue::number(end as f64),
+            ],
+        )?;
+        value
+            .as_string()
+            .ok_or_else(|| "prelude renderItem returned a non-string".to_owned())
+    }
+
     pub(crate) fn assets(&self) -> &Assets {
         &self.assets
     }
@@ -779,6 +803,16 @@ impl Shared {
     pub(crate) fn flush_effects(&self, window_id: u64) -> Result<(), String> {
         self.call_global("__korvid_flush_effects", &[JsValue::number(window_id as f64)])
             .map(|_| ())
+    }
+
+    /// Apply actions queued while rendering list items (notifications, opens,
+    /// clipboard writes) after the current GPUI update finishes.
+    pub(crate) fn schedule_effects_if_pending(&self, cx: &mut App) {
+        if !self.has_pending_effects() {
+            return;
+        }
+        let shared = self.clone();
+        cx.defer(move |cx| shared.process_effects_app(cx));
     }
 
     /// Start collecting the focusable elements of one render. Handler ids are
@@ -1634,7 +1668,7 @@ mod tests {
         let mut engine = shared.engine.borrow_mut();
         let value = engine
             .eval(
-                "typeof __korvid_render === 'function' && typeof __korvid_dispatch === 'function' && typeof __korvid_flush_effects === 'function' && typeof __korvid_window_gone === 'function'",
+                "typeof __korvid_render === 'function' && typeof __korvid_render_item === 'function' && typeof __korvid_dispatch === 'function' && typeof __korvid_flush_effects === 'function' && typeof __korvid_window_gone === 'function'",
             )
             .map_err(|error| RunnerError::Engine(describe_js_error(&mut engine, &error)))?;
         assert_eq!(value.as_boolean(), Some(true));

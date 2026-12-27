@@ -511,8 +511,9 @@ linked twice; either way the validation logic lives in one place.
 - **Manifest/glob tests**: default includes, path normalisation, duplicate or
   escaping paths, unknown keys/capabilities.
 - **Example apps**: `examples/counter`, `examples/input` (controlled text
-  input and submit), `examples/assets` and `examples/host` are built in CI in
-  basic mode on all supported targets and in full mode on the host. A headless
+  input and submit), `examples/list` (virtualized `uniformList`), `examples/assets`
+  and `examples/host` are built in CI in basic mode on all supported targets
+  and in full mode on the host. A headless
   smoke path is desirable: a runner `--check`/`--smoke` mode that loads the
   snapshot, evaluates the entry module and renders the first frame without
   presenting a window, so CI catches runtime wiring errors without a display. The engine-level half exists as `korvid::Headless`
