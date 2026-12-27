@@ -12,6 +12,8 @@ mod options;
 mod paths;
 mod view;
 
+pub mod headless;
 pub mod runner;
 
+pub use headless::Headless;
 pub use runner::{Bundle, FileKind, RunnerError, SourceFile, run};

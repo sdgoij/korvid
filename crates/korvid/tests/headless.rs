@@ -1,0 +1,298 @@
+//! The headless test renderer: the real Slag host and JS prelude running
+//! without a GPUI window, driven through the public `korvid::Headless` API.
+
+use korvid::{Bundle, FileKind, Headless, RunnerError};
+use serde_json::Value;
+
+fn parse(json: &str) -> Value {
+    match serde_json::from_str(json) {
+        Ok(value) => value,
+        Err(error) => panic!("tree is not valid JSON: {error}: {json}"),
+    }
+}
+
+fn texts(tree: &Value) -> Vec<String> {
+    match tree["children"].as_array() {
+        Some(children) => children.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+        None => Vec::new(),
+    }
+}
+
+fn handler(tree: &Value, index: usize, event: &str) -> Result<u64, String> {
+    tree["children"][index]["events"][event]
+        .as_u64()
+        .ok_or_else(|| format!("child {index} has no {event} handler: {tree}"))
+}
+
+fn launch(source: &str) -> Result<Headless, RunnerError> {
+    Headless::launch(&Bundle::new("src/main.js").add_source("src/main.js", source))
+}
+
+const COUNTER_APP: &str = r#"
+import { div, useEffect, useWindow, useState } from "korvid";
+
+function Counter() {
+  const window = useWindow();
+  const [count, setCount] = useState(0);
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    setReady(true);
+  }, []);
+  return div()
+    .id("root")
+    .size(400, 300)
+    .child("title=" + window.title)
+    .child("size=" + window.bounds.size.width + "x" + window.viewportSize.height)
+    .child("active=" + window.isActive)
+    .child("ready=" + ready)
+    .child("count=" + count)
+    .child(div().id("inc").onClick(() => setCount((n) => n + 1)));
+}
+
+export default async function main(app) {
+  const win = await app.openWindow({ title: "Counter", width: 400, height: 300 }, Counter);
+  win.setTitle("Renamed");
+}
+"#;
+
+#[test]
+fn renders_clicks_pumps_effects_and_applies_window_actions() -> Result<(), String> {
+    let app = launch(COUNTER_APP).map_err(|error| error.to_string())?;
+    assert_eq!(app.window_ids(), vec![1]);
+
+    let first = parse(&app.render(1)?);
+    assert_eq!(
+        texts(&first),
+        vec!["title=Renamed", "size=400x300", "active=true", "ready=false", "count=0"],
+        "unexpected first tree: {first}"
+    );
+
+    let second = parse(&app.render(1)?);
+    assert_eq!(
+        texts(&second),
+        vec!["title=Renamed", "size=400x300", "active=true", "ready=true", "count=0"],
+        "the effect did not reach the next render: {second}"
+    );
+
+    let inc = handler(&second, 5, "click")?;
+    app.click(1, inc)?;
+
+    let after = parse(&app.render(1)?);
+    assert_eq!(
+        texts(&after),
+        vec!["title=Renamed", "size=400x300", "active=true", "ready=true", "count=1"],
+        "the click did not reach JS state: {after}"
+    );
+    Ok(())
+}
+
+const GLOBALS_APP: &str = r#"
+import { div, useApp, useState } from "korvid";
+
+let summary = "";
+
+function Panel() {
+  const app = useApp();
+  const [delta, setDelta] = useState("none");
+  const remaining = app.windows().map((window) => String(window.id)).join(",");
+  const active = app.activeWindow();
+  return div()
+    .child(summary)
+    .child("remaining=" + remaining)
+    .child("active=" + (active === null ? "none" : String(active.id)))
+    .child("delta=" + delta)
+    .child(div().id("scroll").onScroll((event) => setDelta(event.deltaX + "," + event.deltaY)));
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "One", width: 300, height: 200 }, Panel);
+  const second = await app.openWindow({ title: "Two", width: 500, height: 400 }, Panel);
+  summary =
+    "opened=" +
+    app.windows().length +
+    ";activeBefore=" +
+    app.activeWindow().id +
+    ";secondTitle=" +
+    second.title;
+  second.close();
+}
+"#;
+
+#[test]
+fn window_handles_follow_open_close_and_activation() -> Result<(), String> {
+    let app = launch(GLOBALS_APP).map_err(|error| error.to_string())?;
+    assert_eq!(app.window_ids(), vec![1]);
+
+    let tree = parse(&app.render(1)?);
+    assert_eq!(
+        texts(&tree),
+        vec![
+            "opened=2;activeBefore=2;secondTitle=Two",
+            "remaining=1",
+            "active=1",
+            "delta=none"
+        ],
+        "unexpected tree: {tree}"
+    );
+
+    let scroll = handler(&tree, 4, "scroll")?;
+    app.dispatch(
+        1,
+        scroll,
+        r#"{"position":{"x":1.0,"y":2.0},"deltaX":3.0,"deltaY":-4.0,"modifiers":{"alt":false,"control":false,"shift":false,"platform":false,"function":false}}"#,
+    )?;
+    let after = parse(&app.render(1)?);
+    assert_eq!(
+        texts(&after),
+        vec![
+            "opened=2;activeBefore=2;secondTitle=Two",
+            "remaining=1",
+            "active=1",
+            "delta=3,-4"
+        ],
+        "the scroll payload did not reach JS: {after}"
+    );
+    Ok(())
+}
+
+#[test]
+fn startup_bundle_and_render_errors_are_returned() {
+    match launch("export default 42;") {
+        Ok(_) => panic!("a non-function default export must fail"),
+        Err(RunnerError::Startup(message)) => {
+            assert!(message.contains("must default-export a function"), "{message}");
+        }
+        Err(other) => panic!("expected a startup error, got {other}"),
+    }
+
+    let missing_entry = Bundle::new("src/main.js").add_source("src/other.js", "export default function main() {}");
+    match Headless::launch(&missing_entry) {
+        Ok(_) => panic!("a missing entry must fail"),
+        Err(RunnerError::InvalidBundle(message)) => {
+            assert!(message.contains("src/main.js"), "{message}");
+        }
+        Err(other) => panic!("expected an invalid bundle error, got {other}"),
+    }
+
+    let app = match launch(
+        r#"
+export default async function main(app) {
+  await app.openWindow({}, () => {
+    throw new Error("render boom");
+  });
+}
+"#,
+    ) {
+        Ok(app) => app,
+        Err(error) => panic!("launch failed: {error}"),
+    };
+    let error = match app.render(1) {
+        Ok(_) => panic!("a throwing component must fail the render"),
+        Err(error) => error,
+    };
+    assert!(error.contains("render boom"), "{error}");
+
+    let unknown = match app.render(99) {
+        Ok(_) => panic!("an unknown window must fail the render"),
+        Err(error) => error,
+    };
+    assert!(unknown.contains("unknown window 99"), "{unknown}");
+}
+
+#[test]
+fn handler_errors_are_returned_by_dispatch() -> Result<(), String> {
+    let app = launch(
+        r#"
+import { div } from "korvid";
+
+function App() {
+  return div().child(
+    div()
+      .id("boom")
+      .onClick(() => {
+        throw new Error("handler boom");
+      }),
+  );
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#,
+    )
+    .map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    let id = handler(&tree, 0, "click")?;
+    let error = match app.click(1, id) {
+        Ok(()) => panic!("a throwing handler must fail the dispatch"),
+        Err(error) => error,
+    };
+    assert!(error.contains("handler boom"), "{error}");
+    Ok(())
+}
+
+const ASSETS_APP: &str = include_str!("../../../examples/assets/src/main.js");
+
+fn assets_bundle() -> Bundle {
+    Bundle::new("src/main.js")
+        .add_source("src/main.js", ASSETS_APP)
+        .add_file(
+            "assets/logo.png",
+            FileKind::Bytes,
+            include_bytes!("../../../examples/assets/assets/logo.png").to_vec(),
+        )
+        .add_file(
+            "assets/icon.svg",
+            FileKind::Text,
+            include_str!("../../../examples/assets/assets/icon.svg")
+                .as_bytes()
+                .to_vec(),
+        )
+        .add_file(
+            "assets/message.txt",
+            FileKind::Text,
+            include_str!("../../../examples/assets/assets/message.txt")
+                .as_bytes()
+                .to_vec(),
+        )
+}
+
+#[test]
+fn assets_example_renders_and_clicks_headlessly() -> Result<(), String> {
+    let app = Headless::launch(&assets_bundle()).map_err(|error| error.to_string())?;
+    assert_eq!(app.window_ids(), vec![1]);
+
+    let tree = parse(&app.render(1)?);
+    assert_eq!(tree["type"], "div");
+    let children = tree["children"].as_array().ok_or("root has no children")?;
+    assert_eq!(children.len(), 4, "unexpected children: {tree}");
+    assert_eq!(children[0]["type"], "text");
+    assert_eq!(children[0]["children"][0], "Korvid assets example");
+
+    let row = children[1]["children"].as_array().ok_or("row has no children")?;
+    assert_eq!(row.len(), 3, "unexpected row: {tree}");
+    assert_eq!(row[0]["type"], "img");
+    assert_eq!(row[0]["props"]["src"], "assets/logo.png");
+    assert_eq!(row[0]["props"]["objectFit"], "contain");
+    assert_eq!(row[1]["type"], "svg");
+    assert_eq!(row[1]["props"]["path"], "assets/icon.svg");
+    assert_eq!(row[2]["type"], "text");
+    let message = row[2]["children"][0].as_str().ok_or("message is not text")?;
+    assert_eq!(message.trim(), "Loaded from the snapshot!");
+
+    assert_eq!(children[2]["type"], "canvas");
+    assert!(
+        children[2]["props"]["paint"].as_u64().is_some(),
+        "canvas paint id: {tree}"
+    );
+    assert_eq!(children[3]["id"], "toggle");
+    assert_eq!(children[3]["children"][0], "Clicks: 0");
+
+    let toggle = children[3]["events"]["click"]
+        .as_u64()
+        .ok_or("toggle has no click handler")?;
+    app.click(1, toggle)?;
+    let after = parse(&app.render(1)?);
+    assert_eq!(after["children"][3]["children"][0], "Clicks: 1");
+    Ok(())
+}

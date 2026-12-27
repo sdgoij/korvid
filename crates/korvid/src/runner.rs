@@ -77,7 +77,7 @@ impl Bundle {
 
     /// Reject a bundle the host cannot load: non-canonical paths, duplicates,
     /// or an entry that is missing or not JavaScript.
-    fn validate(&self) -> Result<(), RunnerError> {
+    pub(crate) fn validate(&self) -> Result<(), RunnerError> {
         if !paths::is_canonical_bundle_path(&self.entry) {
             return Err(RunnerError::InvalidBundle(format!(
                 "entry path `{}` is not a project-relative canonical path",

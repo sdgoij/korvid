@@ -431,14 +431,16 @@ linked twice; either way the validation logic lives in one place.
   built in CI in basic mode on all supported targets and in full mode on the
   host. A headless smoke path is desirable: a runner `--check`/`--smoke` mode
   that loads the snapshot, evaluates the entry module and renders the first
-  frame without presenting a window (GPUI's `test-support` headless platform
-  where available), so CI catches runtime wiring errors without a display.
+  frame without presenting a window, so CI catches runtime wiring errors
+  without a display. The engine-level half exists as `korvid::Headless`
+  (launch, render, dispatch, click on the real host and prelude, no GPUI).
 - **Bindings headless tests**: component/hook tests against the vnode layer
-  need no GPUI window and can run anywhere.
+  need no GPUI window and can run anywhere (`korvid::Headless`).
 - **App tests (`korvid test`, future)**: discover `*.test.js` files, run them
-  with a test renderer for components (`render(Component)` → element tree
-  assertions, `dispatch(element, "click")` → state changes). GPUI-level
-  integration tests can follow once the headless platform supports them.
+  with the test renderer for components (`render(Component)` → element tree
+  assertions, `dispatch(element, "click")` → state changes) built on
+  `korvid::Headless`. GPUI-level integration tests can follow once the
+  headless platform supports them.
 
 ## Versioning and compatibility
 

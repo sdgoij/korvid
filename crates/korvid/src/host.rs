@@ -18,12 +18,16 @@ use slag::{
 };
 
 use crate::assets::Assets;
-use crate::options::{AppAction, WindowAction, WindowOptionsSpec};
+use crate::options::{AppAction, DEFAULT_HEIGHT, DEFAULT_WIDTH, WindowAction, WindowOptionsSpec};
 use crate::paths;
 use crate::runner::{Bundle, FileKind, RunnerError};
 use crate::view::JsView;
 
 const PRELUDE_SOURCE: &str = include_str!("prelude.js");
+
+/// A headless app whose effects and jobs keep re-queueing without settling is a
+/// runaway loop: fail the call instead of hanging the test process.
+const MAX_HEADLESS_SETTLE_ROUNDS: usize = 100;
 
 #[derive(Clone)]
 pub(crate) struct Shared {
@@ -865,6 +869,172 @@ impl Shared {
             cx.update(|cx| shared.timer_tick(cx));
         })
         .detach();
+    }
+
+    /// Run `main(app)` and settle its effects without GPUI (the headless test
+    /// renderer). Window opens resolve immediately with a synthesized window
+    /// whose geometry comes from the options.
+    pub(crate) fn launch_headless(&self, entry: JsModule) -> Result<(), String> {
+        let main = self.evaluate_entry(entry)?;
+        self.call_global("__korvid_run_main", &[main])
+            .map_err(|error| format!("main(app) failed: {error}"))?;
+        self.process_effects_headless()
+    }
+
+    pub(crate) fn headless_window_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.state.borrow().windows.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Render a window's element description, then run the effects that render
+    /// queued and pump jobs, matching the order of a GPUI frame.
+    pub(crate) fn render_headless(&self, window_id: u64) -> Result<String, String> {
+        let tree = self.render_json(window_id)?;
+        self.flush_effects(window_id)?;
+        self.process_effects_headless()?;
+        Ok(tree)
+    }
+
+    pub(crate) fn dispatch_headless(&self, window_id: u64, handler_id: u64, event_json: &str) -> Result<(), String> {
+        self.call_global(
+            "__korvid_dispatch",
+            &[
+                JsValue::number(window_id as f64),
+                JsValue::number(handler_id as f64),
+                JsValue::string(event_json),
+            ],
+        )?;
+        self.process_effects_headless()
+    }
+
+    fn process_effects_headless(&self) -> Result<(), String> {
+        for _ in 0..MAX_HEADLESS_SETTLE_ROUNDS {
+            let (actions, opens) = {
+                let mut state = self.state.borrow_mut();
+                // Nothing renders implicitly in headless mode; dirty marks are
+                // consumed by the next explicit `render`.
+                state.dirty.clear();
+                (
+                    std::mem::take(&mut state.actions),
+                    std::mem::take(&mut state.pending_opens),
+                )
+            };
+            for open in opens {
+                self.open_window_headless(open)?;
+            }
+            for action in actions {
+                self.apply_action_headless(action)?;
+            }
+            self.run_jobs_headless()?;
+            let pending = {
+                let state = self.state.borrow();
+                !state.actions.is_empty() || !state.pending_opens.is_empty()
+            };
+            if !pending {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "headless host did not settle after {MAX_HEADLESS_SETTLE_ROUNDS} rounds of queued actions or windows"
+        ))
+    }
+
+    fn open_window_headless(&self, open: PendingOpen) -> Result<(), String> {
+        let PendingOpen { window_id, options } = open;
+        let width = options.width.unwrap_or(DEFAULT_WIDTH) as f32;
+        let height = options.height.unwrap_or(DEFAULT_HEIGHT) as f32;
+        {
+            let mut state = self.state.borrow_mut();
+            for slot in state.windows.values_mut() {
+                slot.info.is_active = false;
+            }
+            state.windows.insert(
+                window_id,
+                WindowSlot {
+                    handle: None,
+                    info: WindowInfo {
+                        title: options.title.clone().unwrap_or_default(),
+                        origin_x: options.x.unwrap_or(0.0) as f32,
+                        origin_y: options.y.unwrap_or(0.0) as f32,
+                        width,
+                        height,
+                        viewport_width: width,
+                        viewport_height: height,
+                        is_active: true,
+                    },
+                },
+            );
+        }
+        self.call_global("__korvid_resolve_open", &[JsValue::number(window_id as f64)])
+            .map(|_| ())
+    }
+
+    fn apply_action_headless(&self, action: Action) -> Result<(), String> {
+        match action {
+            Action::Window { window_id, action } => {
+                if !self.state.borrow().windows.contains_key(&window_id) {
+                    return Ok(());
+                }
+                match action {
+                    WindowAction::SetTitle(title) => {
+                        if let Some(slot) = self.state.borrow_mut().windows.get_mut(&window_id) {
+                            slot.info.title = title;
+                        }
+                    }
+                    WindowAction::Close => self.forget_window_headless(window_id)?,
+                    // There is no frame loop to invalidate and no focus system
+                    // to move; the next explicit render sees the latest state.
+                    WindowAction::Refresh | WindowAction::Focus(_) => {}
+                    WindowAction::Activate => {
+                        let mut state = self.state.borrow_mut();
+                        for (id, slot) in state.windows.iter_mut() {
+                            slot.info.is_active = *id == window_id;
+                        }
+                    }
+                }
+            }
+            Action::App(AppAction::Quit) => {
+                self.state.borrow_mut().quitting = true;
+            }
+            Action::App(AppAction::Activate(_)) => {}
+            Action::App(AppAction::ClipboardWrite(text)) => {
+                self.state.borrow_mut().clipboard = Some(text);
+            }
+        }
+        Ok(())
+    }
+
+    fn forget_window_headless(&self, window_id: u64) -> Result<(), String> {
+        {
+            let mut state = self.state.borrow_mut();
+            let was_active = state.windows.remove(&window_id).is_some_and(|slot| slot.info.is_active);
+            state.focus.remove(&window_id);
+            if was_active {
+                let next = state.windows.keys().min().copied();
+                if let Some(next) = next
+                    && let Some(slot) = state.windows.get_mut(&next)
+                {
+                    slot.info.is_active = true;
+                }
+            }
+        }
+        self.call_global("__korvid_window_gone", &[JsValue::number(window_id as f64)])
+            .map(|_| ())
+    }
+
+    fn run_jobs_headless(&self) -> Result<(), String> {
+        let error = {
+            let mut engine = self.engine.borrow_mut();
+            match engine.run_jobs() {
+                Ok(()) => None,
+                Err(error) => Some(describe_js_error(&mut engine, &error)),
+            }
+        };
+        match error {
+            None => Ok(()),
+            Some(error) => Err(format!("unhandled error in a job: {error}")),
+        }
     }
 }
 

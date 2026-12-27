@@ -100,7 +100,7 @@ rule, and do not leave a JS API export without a contract case.
 | Integration | `crates/<crate>/tests/` | manifest+glob+module graph → payload; runner loads payload from a file; `HostBuilder` registration; the JS prelude runs on a real Slag `Context`; GPUI theme/asset access |
 | Acceptance | `crates/cli/tests/acceptance/` | every CLI command, flag, exit code, error code, manifest violation, missing runner, `--mode`/`--target`/`--out`, destructive `clean` confirmation |
 | End-to-end | `crates/cli/tests/e2e/` | `init` → `check` → `build` → run in basic mode; full-mode build with a host crate; JS-only rebuild does not invoke a Rust rebuild; `dev` payload path |
-| Headless UI | bindings crate tests with a vnode test renderer or GPUI `test-support` | component/hook rendering, keyed state, event dispatch, focus/key mapping, re-render coalescing; no display required |
+| Headless UI | `korvid::Headless` (vnode test renderer) or GPUI `test-support` | component/hook rendering, keyed state, event dispatch, focus/key mapping, re-render coalescing; no display required |
 | Host-gated | `#![cfg(...)]` or a crate feature | real-window smoke tests, platform runner startup (Windows/Linux/macOS), macOS signing (when it exists); compiled out on other hosts |
 | Fuzz | `fuzz/fuzz_targets/` | snapshot/footer decoder, manifest parser, specifier/path normaliser, any bytes from outside the process |
 | Long-running | `#[ignore]` in the owning module | large payloads, runner startup/measurement, cross-target packaging; run by `just test-long`, not correctness gates |

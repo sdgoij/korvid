@@ -53,7 +53,9 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
 - bridges GPUI callbacks/tasks to JS (callbacks via a handler table, promises
   via `Context::promise_capability` + `promise_settle`);
 - pumps the Slag job queue so promises and timers keep working while GPUI's
-  loop is idle/running.
+  loop is idle/running;
+- offers a display-free mode (`korvid::Headless`) that drives the same host
+  bridge and prelude without GPUI windows for tests and smoke checks.
 
 ### 2. JS prelude (`"korvid"` module)
 
@@ -404,14 +406,20 @@ handles as its third argument.
    compiled with `tsc --noEmit` against `types/korvid.d.ts` in CI. This catches
    missing methods, wrong return types and accidental `any` leaks.
 3. **Headless tree tests**: the JS prelude is backend-agnostic, so component/hook
-   tests can run through Slag without GPUI and assert the element description
-   (structure, styles, event names). A `korvid` "test renderer" can live in
-   the prelude or a test helper.
+   tests run through Slag without GPUI. `korvid::Headless` is the vnode test
+   renderer: `Headless::launch(bundle)` runs the real host and prelude with no
+   GPUI window, `render(window_id)` returns the element description JSON and
+   runs the effects and jobs of a frame, `dispatch`/`click` invoke handler ids
+   with contract payloads, and `app.openWindow` resolves immediately with a
+   synthesized window whose title and geometry come from the options. Window
+   actions update the cached window state (`setTitle`, `close`, activation),
+   while focus/blur and live GPUI routing stay in the GPUI integration tests.
 4. **GPUI integration tests**: a small fixture app uses GPUI's `test-support`
    headless platform to open a window, render, click and verify state; this
    exercises the converter, ids, event dispatch and job pump.
-5. **Example apps**: the counter and a few showcase apps under `examples/` are
-   built by CI in both CLI modes.
+5. **Example apps**: `examples/counter` and `examples/assets` (images, SVG,
+   `assets.readText` and canvas painting) are built by CI in both CLI modes;
+   the assets fixture is also rendered and clicked through `Headless`.
 
 ## Milestones
 
