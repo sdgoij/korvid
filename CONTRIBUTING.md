@@ -249,7 +249,7 @@ tests pass.
 ### Dependencies and workspace
 
 - **Slag is pinned** to
-  `rev = "3d84375db69728565047fac4bbea8c20cd7720bc"`; **GPUI is `0.3`** through
+  `rev = "7e4208e88be68551458927d54d1e72d9115f26b9"`; **GPUI is `0.3`** through
   the per-target `gpui_platform_*` backend crates (with `wayland`/`x11` on Linux
   and `font-kit` on macOS; ADR 010); **Rust is pinned to `1.100.1`** in
   `rust-toolchain.toml` (ADR 009).

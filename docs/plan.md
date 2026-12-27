@@ -44,7 +44,7 @@ A crate is created when its first real content exists: `korvid` landed in M0;
 `runner` and `cli` land with the CLI milestone.
 
 Dependencies: Slag at
-`rev = "3d84375db69728565047fac4bbea8c20cd7720bc"`, GPUI `0.3` through the
+`rev = "7e4208e88be68551458927d54d1e72d9115f26b9"`, GPUI `0.3` through the
 per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-runtime-stack.md),
 [ADR 010](adr/0010-direct-gpui-platform-backends.md)).
 
@@ -75,10 +75,10 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
 - **State-preserving hot reload**: ADR 016 ships the state-reset realm swap
   with reused windows; decide later whether hook/entity state should survive
   reloads.
-- **Slag module snapshots**: the compiled build (ADR 017) needs module records
-  and module environments carried through Slag's snapshot write/read and
-  exposed through the `slag` facade. Do the work in a local Slag checkout,
-  test, push upstream, then bump the pin.
+- **Slag module snapshots**: the Slag embed API for module snapshot items
+  landed upstream (`7e4208e`): `Context::write_snapshot_with_modules`,
+  `Context::read_snapshot_with_modules` and `JsModule::name`, and the pin moved
+  to it. The Korvid build compile step using it (ADR 017) is still pending.
 - **Plugin module validation**: with no manifest module list, `check` accepts
   bare specifiers when the project carries a host plugin; decide whether
   inspecting the plugin can restore early diagnostics.

@@ -474,7 +474,7 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 mod tests {
     use super::*;
 
-    const MANIFEST: &str = r#"{"name":"demo","version":"0.1.0","entry":"src/main.js","capabilities":{"fs":true},"build":{"cli":"0.1.0","slag_rev":"3d84375db69728565047fac4bbea8c20cd7720bc","target":"x86_64-unknown-linux-gnu"}}"#;
+    const MANIFEST: &str = r#"{"name":"demo","version":"0.1.0","entry":"src/main.js","capabilities":{"fs":true},"build":{"cli":"0.1.0","slag_rev":"7e4208e88be68551458927d54d1e72d9115f26b9","target":"x86_64-unknown-linux-gnu"}}"#;
 
     fn manifest_with(fs: &str) -> String {
         format!(

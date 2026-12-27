@@ -16,7 +16,7 @@ first implementation milestone.
 ### Dependencies
 
 - **Slag** is pinned to
-  `{ git = "https://github.com/sdgoij/slag", rev = "3d84375db69728565047fac4bbea8c20cd7720bc" }`.
+  `{ git = "https://github.com/sdgoij/slag", rev = "7e4208e88be68551458927d54d1e72d9115f26b9" }`.
   Changing the rev is a deliberate dependency change with a reason in the
   commit (and a test run against the embedding API it touches).
 - **GPUI** is `0.3.0`. On Linux the `wayland` and `x11` features are named
@@ -78,3 +78,5 @@ first implementation milestone.
 - 2026-12-27: The GPUI platform selection changed from `gpui_platform` to the
   per-target backend crates; see ADR 010. The dependency pins and workspace
   boundaries above are unchanged.
+- 2026-12-27: The Slag pin moved to `7e4208e` for the module snapshot embed API
+  (ADR 017).

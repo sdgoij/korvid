@@ -102,4 +102,7 @@ as well as the Korvid build step.
 
 ## Amendment log
 
-None.
+- 2026-12-27: the Slag work landed upstream as `7e4208e` (module snapshot
+  items surfaced as `Context::write_snapshot_with_modules`,
+  `Context::read_snapshot_with_modules` and `JsModule::name`) and the
+  workspace pin moved to it. The Korvid build compile step is still pending.
