@@ -1,8 +1,9 @@
 # ADR 008 — Basic and full modes share one runner/snapshot layout
 
-- Status: Accepted
+- Status: Superseded by ADR 015
 - Date: 2026-12-27
-- Related: `docs/cli.md`, ADR 005 (basic runners), ADR 007 (snapshot format)
+- Related: `docs/cli.md`, ADR 005 (basic runners), ADR 007 (snapshot format),
+  ADR 015 (host plugins)
 
 ## Context
 
@@ -69,3 +70,6 @@ Both modes produce the **same artifact** — `[runner executable][payload][foote
   in `docs/cli.md`.
 - 2026-12-27: host binaries enter through `korvid::runner::run_host`, which
   also serves headless test runs when `KORVID_TEST` is set (ADR 011).
+- 2026-12-27: superseded by ADR 015. The shared `[runner][payload][footer]`
+  artifact and the copy-then-append rule survive for stock and plugin runners;
+  the `basic`/`full` mode split and the `[full]` manifest section are removed.

@@ -118,4 +118,8 @@ identical project inputs produce an identical payload.
 
 ## Amendment log
 
-None.
+- 2026-12-27: the format is not frozen before the `v0.1.0` tag. Format v1
+  changes land in place without a format-version bump; ADR 017 replaces JS
+  sources in the payload with a compiled Slag snapshot. From `v0.1.0` onward,
+  any change to this format again requires a new ADR and a format-version
+  bump.

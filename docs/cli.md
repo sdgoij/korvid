@@ -1,5 +1,14 @@
 # CLI design proposal
 
+> **Superseded directions (2026-12-27).** [ADR 015](adr/0015-host-plugins-replace-build-modes.md)
+> replaces the `basic`/`full` mode split with stock runners and host plugins,
+> [ADR 016](adr/0016-disk-execution-and-live-reload.md) moves `run`/`dev`/`test`
+> onto a disk source with in-process reload, and
+> [ADR 017](adr/0017-compiled-slag-snapshots.md) compiles build JavaScript to a
+> Slag snapshot. The mode, dev and payload material below records the initial
+> design until the implementation rewrites it; the ADRs are the authority where
+> they disagree.
+
 Name: **`korvid`** (crate `cli`, binary `korvid`; [ADR 0001](adr/0001-name-korvid.md)).
 The tool packages a Korvid project — JavaScript modules, WebAssembly modules and
 assets — together with a runner into a single executable. It is modelled on the
@@ -540,6 +549,9 @@ linked twice; either way the validation logic lives in one place.
 
 ## Versioning and compatibility
 
+- Format and API versions are only tracked from the `v0.1.0` tag onward;
+  before it the format is not frozen and changes land in place (ADR 007
+  amendment). After `v0.1.0`, a payload/format change bumps `format_version`.
 - The CLI version, `korvid` crate version and embedded runners are released
   together. A basic-mode app always uses the runner embedded in the CLI that
   built it, so runner/prelude/snapshot versions match by construction.
@@ -605,27 +617,19 @@ Target matrix ([ADR 0005](adr/0005-basic-runner-matrix.md)):
 
 ## Open questions
 
-1. **Dev payload override hardening**: runners currently honour
-   `KORVID_PAYLOAD_FILE` unconditionally; decide whether release runners compile
-   that hook behind a dev-only feature.
-2. **In-process JS reload** in `dev` (keeping the window alive) — priority for
-   v1 or a later milestone?
-3. **`fs` defaults and capability surface**: full fs access by default (as
+The `basic`/`full` mode, dev payload override and full-mode distribution
+questions were resolved by ADRs 015–017; remaining:
+
+1. **`fs` defaults and capability surface**: full fs access by default (as
    proposed) versus opt-in per project; what is the first additional capability
    (dialogs/clipboard/network)?
-4. **Full-mode distribution**: the `HostBuilder` surface is settled (see
-   above), but the generated host crate pins `korvid = "=<CLI version>"` by
-   default, which assumes a published crate. Decide whether `korvid` is
-   published to crates.io, or whether the default should be a git rev or
-   require `[full] korvid` in the manifest; local use today sets
-   `[full] korvid = { path = "..." }` (as `examples/host` does).
-5. **TypeScript template**: `korvid init` currently scaffolds the `.js` counter
+2. **TypeScript template**: `korvid init` currently scaffolds the `.js` counter
    fixture plus a `tsconfig.json` for checking; decide whether it should also
    offer a `.ts` template with a documented compile step.
-6. **Runner variants**: beyond the default embedded runner, are lighter
+3. **Runner variants**: beyond the default embedded runner, are lighter
    variants (JIT off) or per-app feature selection worth prebuilding?
-7. **Signing/notarization** (deferred): define the macOS and Windows signing
+4. **Signing/notarization** (deferred): define the macOS and Windows signing
    story before a release needs it; see ADR 0005.
-8. **Test runner conveniences**: filters (name/file), watch mode, timeouts for
+5. **Test runner conveniences**: filters (name/file), watch mode, timeouts for
    async tests and snapshot testing are not part of v1; decide which are worth
    adding based on real app tests.

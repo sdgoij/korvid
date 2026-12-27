@@ -13,13 +13,16 @@ and what was rejected.
 | [005](0005-basic-runner-matrix.md) | Basic mode embeds runners for the supported target matrix; no signing in v1 |
 | [006](0006-js-module-resolution.md) | Relative ES modules plus the built-in `korvid` module; no npm resolution |
 | [007](0007-snapshot-format-v1.md) | Snapshot format v1: 64-byte footer and payload table |
-| [008](0008-shared-runner-layout.md) | Basic and full modes share one runner/snapshot layout |
+| [008](0008-shared-runner-layout.md) | Basic and full modes share one runner/snapshot layout (superseded by ADR 015) |
 | [009](0009-runtime-stack.md) | Runtime stack: Slag pin, GPUI 0.3 and workspace boundaries |
 | [010](0010-direct-gpui-platform-backends.md) | GPUI backends are selected per target, not through `gpui_platform` |
 | [011](0011-headless-js-tests.md) | Headless JS tests run on the host runner via the `"korvid/test"` module |
 | [012](0012-native-single-line-text-input.md) | Single-line `input()` backed by GPUI `EntityInputHandler` |
 | [013](0013-accessibility-properties.md) | Accessibility properties on interactive elements |
 | [014](0014-virtualized-uniform-list.md) | Virtualized lists with `uniformList` |
+| [015](0015-host-plugins-replace-build-modes.md) | Host plugins replace the basic/full build modes |
+| [016](0016-disk-execution-and-live-reload.md) | Run and dev execute from disk; dev reloads the realm in process |
+| [017](0017-compiled-slag-snapshots.md) | Build compiles JavaScript to a Slag snapshot before embedding |
 
 A superseded ADR stays in the tree with its status changed; the replacement
 names it. Do not silently edit an accepted decision: write the new one and link

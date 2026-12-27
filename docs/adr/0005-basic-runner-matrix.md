@@ -62,4 +62,6 @@ macOS, where appending bytes invalidates an existing signature).
 
 ## Amendment log
 
-None.
+- 2026-12-27: the `basic` name and `--mode full` escape hatch are replaced by
+  the stock runner and host plugins (ADR 015). The embedded target matrix,
+  `KORVID_RUNNERS_DIR` build pipeline and no-signing rule remain unchanged.

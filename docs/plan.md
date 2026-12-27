@@ -59,27 +59,34 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
 | [005](adr/0005-basic-runner-matrix.md) | Basic mode embeds runners for the supported target matrix; no signing in v1 |
 | [006](adr/0006-js-module-resolution.md) | Relative ES modules plus the built-in `korvid` module; no npm resolution |
 | [007](adr/0007-snapshot-format-v1.md) | Snapshot format v1: 64-byte footer and payload table |
-| [008](adr/0008-shared-runner-layout.md) | Basic and full modes share one runner/snapshot layout |
+| [008](adr/0008-shared-runner-layout.md) | Basic and full modes share one runner/snapshot layout (superseded by ADR 015) |
 | [009](adr/0009-runtime-stack.md) | Runtime stack: Slag pin, GPUI 0.3 and workspace boundaries |
 | [010](adr/0010-direct-gpui-platform-backends.md) | GPUI backends are selected per target, not through `gpui_platform` |
 | [011](adr/0011-headless-js-tests.md) | Headless JS tests run on the host runner via the `"korvid/test"` module |
 | [012](adr/0012-native-single-line-text-input.md) | Single-line `input()` backed by GPUI `EntityInputHandler` |
 | [013](adr/0013-accessibility-properties.md) | Accessibility properties on interactive elements |
 | [014](adr/0014-virtualized-uniform-list.md) | Virtualized lists with `uniformList` |
+| [015](adr/0015-host-plugins-replace-build-modes.md) | Host plugins replace the basic/full build modes |
+| [016](adr/0016-disk-execution-and-live-reload.md) | Run and dev execute from disk; dev reloads the realm in process |
+| [017](adr/0017-compiled-slag-snapshots.md) | Build compiles JavaScript to a Slag snapshot before embedding |
 
 ## Remaining open questions
 
-- **Dev payload override hardening**: runners honour `KORVID_PAYLOAD_FILE`
-  unconditionally today; decide whether release runners compile that hook
-  behind a dev-only feature.
-- **In-process JS reload** in `dev`: priority for v1 or a later milestone?
+- **State-preserving hot reload**: ADR 016 ships the state-reset realm swap
+  with reused windows; decide later whether hook/entity state should survive
+  reloads.
+- **Slag module snapshots**: the compiled build (ADR 017) needs module records
+  and module environments carried through Slag's snapshot write/read and
+  exposed through the `slag` facade. Do the work in a local Slag checkout,
+  test, push upstream, then bump the pin.
+- **Plugin module validation**: with no manifest module list, `check` accepts
+  bare specifiers when the project carries a host plugin; decide whether
+  inspecting the plugin can restore early diagnostics.
+- **`run` after `build`**: `run` is currently an alias for `dev --no-watch`
+  and always runs source; revisit whether a fresh `dist/` build should be
+  preferred.
 - **`fs` defaults and capabilities**: full fs access by default versus opt-in
   per project; the first additional capability beyond `fs`.
-- **Full-mode distribution**: the `HostBuilder` surface is settled; decide
-  how `korvid` is consumed by generated host crates by default (published
-  crates.io version, git rev, or requiring `[full] korvid`), since the
-  default currently pins the exact CLI version and local projects use
-  `[full] korvid = { path = "..." }`.
 - **TypeScript template**: `korvid init` ships the `.js` counter fixture and a
   `tsconfig.json` for checking; decide whether a `.ts` template with a
   compile step is worth adding.
@@ -106,6 +113,8 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
 | 4 | Bindings M2: assets, `img`/`svg`, canvas, error reporting, headless test renderer, API surface + `tsc` checks. |
 | 5 | CLI full mode: generated host crate, `HostBuilder`, Cargo build caching, user host crate example. |
 | 6 | Rich apps (M3): text input/IME, accessibility, virtualization, animations, actions/keymaps, DevTools; test runner watch/filters and cross-target matrix. |
+| 7 | Host plugins and disk development: `HostPlugin` trait + `#[korvid::plugin]` discovery, generated host binary, `run`/`dev`/`test` from a disk source, in-process realm reload with reused windows. |
+| 8 | Compiled build: Slag module snapshot work upstreamed and pinned; `build` embeds a compiled realm snapshot and the payload no longer ships JS sources. |
 
 **Status (2026-12-27):** M0, M1, the bindings half of M2, CLI basic mode and
 CLI full mode are done. Bindings live in
@@ -160,3 +169,5 @@ while rows are visible, with `examples/list` as the fixture. The remaining M3
 bindings work is actions/keymaps, animations, menus/dialogs/notifications,
 drag and drop, DevTools, and the text-input/accessibility/list follow-ups,
 plus optional test-runner conveniences.
+
+Accepted after this status: [ADR 015](adr/0015-host-plugins-replace-build-modes.md) removes the `basic`/`full` modes in favour of stock runners and host plugins, [ADR 016](adr/0016-disk-execution-and-live-reload.md) moves `run`/`dev`/`test` onto a disk source with in-process reload, and [ADR 017](adr/0017-compiled-slag-snapshots.md) makes `build` compile JavaScript to a Slag snapshot. The mode-based CLI, dev snapshot/restart loop and source-based payload described above are the current code and are pending replacement.

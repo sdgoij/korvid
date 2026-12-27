@@ -120,8 +120,10 @@ docs for the host bridge, and `types/korvid.d.ts` for the JS API.
   stable error code appears at least once with its hint.
 - **Every snapshot format change gets a round-trip and a refusal test**:
   a version mismatch, a bad magic, a truncated payload and a bad checksum each
-  fail with the named diagnostic. Golden pins are compatibility boundaries;
-  moving one is a deliberate version bump, not a fix-up.
+  fail with the named diagnostic. From the `v0.1.0` tag onward golden pins are
+  compatibility boundaries and moving one is a deliberate version bump, not a
+  fix-up; before `v0.1.0` formats are not frozen and pins move in the same
+  commit (ADR 007 amendment).
 - **Every JS API change updates `types/korvid.d.ts`, the API surface test, and
   `types/api-usage.ts` in the same commit.** An export not in the d.ts is a bug
   even if it runs.
@@ -224,8 +226,10 @@ tests pass.
 - **The v1 snapshot format is fixed by ADR 007.** Footer is 64 bytes,
   little-endian, magic `KORVID-SNAP` padded with NULs; payload magic
   `KORVID-PAYLOAD` padded with NULs; FNV-1a 64-bit checksum over the payload;
-  API major/minor and format version checked before any JS runs. Changing any
-  of these is a new ADR and a format-version bump.
+  API major/minor and format version checked before any JS runs. Before the
+  `v0.1.0` tag the format is not frozen and changes land in place (ADR 007
+  amendment); from `v0.1.0` onward, changing any of these is a new ADR and a
+  format-version bump.
 - **Determinism:** file table sorted by path, 8-byte aligned file offsets,
   deterministic manifest serialization; identical inputs give identical
   payload bytes.
