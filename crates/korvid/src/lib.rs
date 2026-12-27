@@ -4,6 +4,8 @@
 //! prelude), element conversion, event dispatch, the job pump and the runner
 //! runtime. The JS API contract is `types/korvid.d.ts` at the repository root.
 
+mod assets;
+mod base64;
 mod convert;
 mod host;
 mod options;

@@ -170,6 +170,7 @@ fn platform(headless: bool) -> Result<Rc<dyn Platform>, RunnerError> {
 pub(crate) fn run_with(application: gpui::Application, bundle: Bundle) -> Result<(), RunnerError> {
     bundle.validate()?;
     let (shared, entry_module): (Shared, JsModule) = Shared::prepare(&bundle)?;
+    let application = application.with_assets(shared.assets().clone());
     let shared_for_run = shared.clone();
     application.run(move |cx| {
         shared_for_run.launch(cx, entry_module);

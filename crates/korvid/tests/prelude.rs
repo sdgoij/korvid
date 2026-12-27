@@ -29,6 +29,12 @@ globalThis.__window_info = {
 };
 globalThis.__clipboard = null;
 globalThis.__active_window = 1;
+globalThis.__assets = {
+  "assets/logo.png": { base64: "AQID", text: null },
+  "assets/note.txt": { base64: "aGVsbG8=", text: "hello" },
+  "assets/raw.bin": { base64: "AP/+", text: null },
+  "icons/check.svg": { base64: "PHN2Zy8+", text: "<svg/>" },
+};
 globalThis.__korvid = {
   openWindow(windowId, optionsJson) {
     globalThis.__calls.opens.push([windowId, optionsJson]);
@@ -55,6 +61,20 @@ globalThis.__korvid = {
   },
   activeWindow() {
     return globalThis.__active_window;
+  },
+  assetList() {
+    return JSON.stringify(Object.keys(globalThis.__assets).sort());
+  },
+  assetHas(path) {
+    return globalThis.__assets[path] !== undefined;
+  },
+  assetReadBase64(path) {
+    const asset = globalThis.__assets[path];
+    return asset === undefined ? null : asset.base64;
+  },
+  assetReadText(path) {
+    const asset = globalThis.__assets[path];
+    return asset === undefined ? null : asset.text;
   },
 };
 "#;
@@ -1083,5 +1103,313 @@ fn duplicate_explicit_element_ids_are_rejected() -> Result<(), Box<dyn Error>> {
         None => error.to_string(),
     };
     assert!(message.contains("duplicate element id \"dup\""), "{message}");
+    Ok(())
+}
+
+const ASSETS_APP: &str = r#"
+import { assets } from "korvid";
+
+export default async function main() {
+  const raw = assets.read("assets/raw.bin");
+  const hello = assets.read("assets/note.txt");
+  globalThis.__assets_probe = {
+    list: assets.list(),
+    hasNote: assets.has("assets/note.txt"),
+    hasMissing: assets.has("assets/missing.txt"),
+    text: assets.readText("assets/note.txt"),
+    raw: [raw.length, raw[0], raw[1], raw[2]],
+    rawIsBytes: raw instanceof Uint8Array,
+    hello: [hello.length, hello[0]],
+  };
+  const errors = [];
+  const capture = (fn) => {
+    try {
+      fn();
+    } catch (error) {
+      errors.push(error.message);
+    }
+  };
+  capture(() => assets.read("assets/missing.txt"));
+  capture(() => assets.readText("assets/missing.txt"));
+  capture(() => assets.read(5));
+  capture(() => assets.has(null));
+  capture(() => assets.readText(5));
+  capture(() => assets.has(undefined));
+  globalThis.__assets_errors = errors;
+}
+"#;
+
+#[test]
+fn assets_read_has_list_and_refuse_missing_paths() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, ASSETS_APP)?;
+    let probe = global_json(&mut context, "globalThis.__assets_probe")?;
+    assert_eq!(
+        probe["list"],
+        serde_json::json!([
+            "assets/logo.png",
+            "assets/note.txt",
+            "assets/raw.bin",
+            "icons/check.svg"
+        ])
+    );
+    assert_eq!(probe["hasNote"], true);
+    assert_eq!(probe["hasMissing"], false);
+    assert_eq!(probe["text"], "hello");
+    assert_eq!(probe["raw"], serde_json::json!([3, 0, 255, 254]));
+    assert_eq!(probe["rawIsBytes"], true);
+    assert_eq!(probe["hello"], serde_json::json!([5, 104]));
+
+    let errors = global_json(&mut context, "globalThis.__assets_errors")?;
+    let errors = errors.as_array().ok_or("errors array")?;
+    assert_eq!(errors.len(), 6, "unexpected errors: {errors:?}");
+    let missing = "korvid: asset \"assets/missing.txt\" is not in the snapshot";
+    assert_eq!(errors[0], missing);
+    assert_eq!(errors[1], missing);
+    assert!(
+        errors[2]
+            .as_str()
+            .ok_or("message")?
+            .contains("assets.read expects a string"),
+        "{}",
+        errors[2]
+    );
+    assert!(
+        errors[3]
+            .as_str()
+            .ok_or("message")?
+            .contains("assets.has expects a string"),
+        "{}",
+        errors[3]
+    );
+    assert!(
+        errors[4]
+            .as_str()
+            .ok_or("message")?
+            .contains("assets.readText expects a string"),
+        "{}",
+        errors[4]
+    );
+    assert!(
+        errors[5]
+            .as_str()
+            .ok_or("message")?
+            .contains("assets.has expects a string"),
+        "{}",
+        errors[5]
+    );
+    Ok(())
+}
+
+const MEDIA_APP: &str = r#"
+import { canvas, div, img, path, rgb, svg } from "korvid";
+
+function App() {
+  return div()
+    .id("root")
+    .child(img("assets/logo.png").objectFit("cover"))
+    .child(svg("icons/check.svg"))
+    .child(svg().externalPath("/tmp/icon.svg"))
+    .child(svg().data(new Uint8Array([1, 2, 3])))
+    .child(
+      canvas({
+        paint(bounds, painter, ctx) {
+          globalThis.__paint_ctx = { app: typeof ctx.app, window: typeof ctx.window };
+          painter.paintRect(
+            { origin: { x: 10, y: 20 }, size: { width: 30, height: 40 } },
+            { background: rgb(0xff0000), cornerRadii: 4, borderWidths: { top: 1, left: 2 } },
+          );
+          painter.paintPath(
+            bounds,
+            path()
+              .moveTo(0, 0)
+              .lineTo(10, 0)
+              .curveTo(10, 10, 5, 0)
+              .cubicBezierTo(0, 10, 2, 4, 3, 5)
+              .close()
+              .build(),
+            rgb(0x00ff00),
+          );
+        },
+      }),
+    );
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn img_svg_and_canvas_reach_the_descriptor() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, MEDIA_APP)?;
+    resolve_open(&mut context, 1)?;
+    let tree = render(&mut context, 1)?;
+    let children = tree["children"].as_array().ok_or("children array")?;
+    assert_eq!(children.len(), 5);
+    assert_eq!(children[0]["type"], "img");
+    assert_eq!(children[0]["props"]["src"], "assets/logo.png");
+    assert_eq!(children[0]["props"]["objectFit"], "cover");
+    assert_eq!(children[1]["type"], "svg");
+    assert_eq!(children[1]["props"]["path"], "icons/check.svg");
+    assert_eq!(children[2]["props"]["externalPath"], "/tmp/icon.svg");
+    assert_eq!(children[3]["props"]["data"], "AQID");
+    assert_eq!(children[4]["type"], "canvas");
+    let paint_id = children[4]["props"]["paint"].as_u64().ok_or("paint handler id")?;
+
+    let ops_json = call_global(
+        &mut context,
+        "__korvid_paint_canvas",
+        &[
+            JsValue::number(paint_id as f64),
+            JsValue::string(r#"{"origin":{"x":0.0,"y":0.0},"size":{"width":100.0,"height":50.0}}"#),
+        ],
+    )?
+    .as_string()
+    .ok_or("paint ops string")?;
+    let ops: Value = serde_json::from_str(&ops_json)?;
+    let ops = ops.as_array().ok_or("ops array")?;
+    assert_eq!(ops.len(), 2, "unexpected paint ops: {ops:?}");
+    assert_eq!(ops[0]["op"], "rect");
+    assert_eq!(ops[0]["bounds"]["origin"]["x"], 10.0);
+    assert_eq!(ops[0]["bounds"]["size"]["height"], 40.0);
+    assert_eq!(ops[0]["style"]["background"]["r"], 1.0);
+    assert_eq!(ops[0]["style"]["background"]["g"], 0.0);
+    assert_eq!(ops[0]["style"]["cornerRadii"], 4.0);
+    assert_eq!(ops[0]["style"]["borderWidths"]["left"], 2.0);
+    assert_eq!(ops[1]["op"], "path");
+    assert_eq!(ops[1]["bounds"]["size"]["width"], 100.0);
+    assert_eq!(
+        ops[1]["path"],
+        serde_json::json!([
+            ["M", 0, 0],
+            ["L", 10, 0],
+            ["Q", 10, 10, 5, 0],
+            ["C", 0, 10, 2, 4, 3, 5],
+            ["Z"]
+        ])
+    );
+    assert_eq!(ops[1]["color"]["r"], 0.0);
+    assert_eq!(ops[1]["color"]["g"], 1.0);
+    assert_eq!(ops[1]["color"]["b"], 0.0);
+    assert_eq!(ops[1]["color"]["a"], 1.0);
+
+    let ctx = global_json(&mut context, "globalThis.__paint_ctx")?;
+    assert_eq!(ctx["app"], "object");
+    assert_eq!(ctx["window"], "object");
+
+    let unknown = call_global(
+        &mut context,
+        "__korvid_paint_canvas",
+        &[JsValue::number(9999.0), JsValue::string("{}")],
+    )?
+    .as_string()
+    .ok_or("unknown handler ops string")?;
+    assert_eq!(unknown, "[]");
+    Ok(())
+}
+
+const MEDIA_ERRORS_APP: &str = r#"
+import { canvas, img, path, red, svg } from "korvid";
+
+export default async function main(app) {
+  const messages = [];
+  const capture = (fn) => {
+    try {
+      fn();
+    } catch (error) {
+      messages.push(error.message);
+    }
+  };
+  capture(() => img(5));
+  capture(() => img("assets/logo.png").objectFit("bogus"));
+  capture(() => svg("icons/check.svg").data("not bytes"));
+  capture(() => canvas({}));
+  capture(() => path().moveTo("a", 0));
+  capture(() => path().curveTo(1, 2, 3));
+  globalThis.__media_errors = messages;
+
+  await app.openWindow(
+    {},
+    () =>
+      canvas({
+        paint(bounds, painter) {
+          const paintErrors = [];
+          try {
+            painter.paintRect(null, {});
+          } catch (error) {
+            paintErrors.push(error.message);
+          }
+          try {
+            painter.paintPath(bounds, {}, red());
+          } catch (error) {
+            paintErrors.push(error.message);
+          }
+          globalThis.__paint_errors = paintErrors;
+          painter.paintRect(bounds, {});
+        },
+      }),
+  );
+}
+"#;
+
+#[test]
+fn media_constructors_and_painter_validate_arguments() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, MEDIA_ERRORS_APP)?;
+    resolve_open(&mut context, 1)?;
+    let messages = global_json(&mut context, "globalThis.__media_errors")?;
+    let messages = messages.as_array().ok_or("messages array")?;
+    let texts: Vec<&str> = messages.iter().filter_map(Value::as_str).collect();
+    assert_eq!(texts.len(), 6, "unexpected messages: {texts:?}");
+    assert!(texts[0].contains("img expects a string"), "{}", texts[0]);
+    assert!(
+        texts[1].contains("objectFit expects cover, contain, fill, none or scale-down"),
+        "{}",
+        texts[1]
+    );
+    assert!(texts[2].contains("svg.data expects a Uint8Array"), "{}", texts[2]);
+    assert!(
+        texts[3].contains("canvas expects an options object with a paint function"),
+        "{}",
+        texts[3]
+    );
+    assert!(texts[4].contains("moveTo x expects a finite number"), "{}", texts[4]);
+    assert!(
+        texts[5].contains("curveTo ctrlY expects a finite number"),
+        "{}",
+        texts[5]
+    );
+
+    let tree = render(&mut context, 1)?;
+    let paint_id = tree["props"]["paint"].as_u64().ok_or("paint handler id")?;
+    let ops_json = call_global(
+        &mut context,
+        "__korvid_paint_canvas",
+        &[
+            JsValue::number(paint_id as f64),
+            JsValue::string(r#"{"origin":{"x":0.0,"y":0.0},"size":{"width":10.0,"height":10.0}}"#),
+        ],
+    )?
+    .as_string()
+    .ok_or("paint ops string")?;
+    let ops: Value = serde_json::from_str(&ops_json)?;
+    assert_eq!(ops[0]["style"], serde_json::json!({}));
+
+    let paint_errors = global_json(&mut context, "globalThis.__paint_errors")?;
+    let paint_errors = paint_errors.as_array().ok_or("paint errors array")?;
+    let paint_texts: Vec<&str> = paint_errors.iter().filter_map(Value::as_str).collect();
+    assert_eq!(paint_texts.len(), 2, "unexpected paint errors: {paint_texts:?}");
+    assert!(
+        paint_texts[0].contains("painter.paintRect expects a bounds object"),
+        "{}",
+        paint_texts[0]
+    );
+    assert!(
+        paint_texts[1].contains("painter.paintPath expects a path from path().build()"),
+        "{}",
+        paint_texts[1]
+    );
     Ok(())
 }

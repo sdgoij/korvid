@@ -118,6 +118,8 @@ void assets.has("x");
 void assets.read("x");
 void assets.readText("x");
 void assets.list();
+void svg().data(assets.read("icons/check.svg"));
+void svg().externalPath("icons/check.svg");
 
 export default async function main(app: App): Promise<void> {
   const win: Window = await app.openWindow({ title: "Counter", width: 400, height: 300 }, Counter);

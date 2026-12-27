@@ -17,6 +17,7 @@ use slag::{
     ModuleNamespacePhase, ModuleSourceKind,
 };
 
+use crate::assets::Assets;
 use crate::options::{AppAction, WindowAction, WindowOptionsSpec};
 use crate::paths;
 use crate::runner::{Bundle, FileKind, RunnerError};
@@ -28,6 +29,7 @@ const PRELUDE_SOURCE: &str = include_str!("prelude.js");
 pub(crate) struct Shared {
     engine: Rc<RefCell<JsContext>>,
     state: Rc<RefCell<HostState>>,
+    assets: Assets,
 }
 
 #[derive(Default)]
@@ -141,6 +143,7 @@ impl Shared {
         let shared = Self {
             engine: engine.clone(),
             state,
+            assets: Assets::from_bundle(bundle),
         };
 
         {
@@ -341,6 +344,23 @@ impl Shared {
         value
             .as_string()
             .ok_or_else(|| "prelude render returned a non-string".to_owned())
+    }
+
+    pub(crate) fn assets(&self) -> &Assets {
+        &self.assets
+    }
+
+    /// Run a canvas paint callback in JS and return the drawing operations it
+    /// recorded as JSON. Called from GPUI's paint phase, so the JS side only
+    /// records commands; the caller applies them to the window.
+    pub(crate) fn paint_canvas(&self, handler_id: u64, bounds_json: &str) -> Result<String, String> {
+        let value = self.call_global(
+            "__korvid_paint_canvas",
+            &[JsValue::number(handler_id as f64), JsValue::string(bounds_json)],
+        )?;
+        value
+            .as_string()
+            .ok_or_else(|| "canvas paint returned a non-string".to_owned())
     }
 
     pub(crate) fn clear_dirty(&self, window_id: u64) {
@@ -949,6 +969,35 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("activeWindow", active_window)?;
 
+    let list_shared = shared.clone();
+    let asset_list = context.create_function(
+        "assetList",
+        0,
+        Box::new(move |call| native_asset_list(call, &list_shared)),
+    )?;
+    bridge.set("assetList", asset_list)?;
+
+    let has_shared = shared.clone();
+    let asset_has =
+        context.create_function("assetHas", 1, Box::new(move |call| native_asset_has(call, &has_shared)))?;
+    bridge.set("assetHas", asset_has)?;
+
+    let read_shared = shared.clone();
+    let asset_read = context.create_function(
+        "assetReadBase64",
+        1,
+        Box::new(move |call| native_asset_read_base64(call, &read_shared)),
+    )?;
+    bridge.set("assetReadBase64", asset_read)?;
+
+    let text_shared = shared.clone();
+    let asset_read_text = context.create_function(
+        "assetReadText",
+        1,
+        Box::new(move |call| native_asset_read_text(call, &text_shared)),
+    )?;
+    bridge.set("assetReadText", asset_read_text)?;
+
     context.set_global("__korvid", bridge.as_value())?;
     Ok(())
 }
@@ -1078,6 +1127,40 @@ fn native_active_window(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsV
     match active {
         Some(window_id) => Ok(JsValue::number(window_id as f64)),
         None => Ok(JsValue::null()),
+    }
+}
+
+fn asset_path(call: &FunctionCall<'_>, what: &str) -> Result<String, JsError> {
+    call.arg(0)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error(format!("{what}: expected a path string")))
+}
+
+fn native_asset_list(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let paths = shared.assets.list();
+    let json = serde_json::to_string(&paths).map_err(|error| type_error(format!("assetList: {error}")))?;
+    Ok(JsValue::string(json))
+}
+
+fn native_asset_has(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let path = asset_path(call, "assetHas")?;
+    Ok(JsValue::boolean(shared.assets.has(&path)))
+}
+
+fn native_asset_read_base64(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let path = asset_path(call, "assetReadBase64")?;
+    match shared.assets.base64(&path) {
+        Some(encoded) => Ok(JsValue::string(encoded)),
+        None => Ok(JsValue::null()),
+    }
+}
+
+fn native_asset_read_text(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let path = asset_path(call, "assetReadText")?;
+    match shared.assets.read_text(&path) {
+        Ok(Some(text)) => Ok(JsValue::string(text)),
+        Ok(None) => Ok(JsValue::null()),
+        Err(message) => Err(JsError::new(ErrorKind::Error, format!("assetReadText: {message}"))),
     }
 }
 

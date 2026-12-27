@@ -124,6 +124,13 @@ are encoded as numbers/tags and decoded back into `Length`, `Pixels`, `Hsla`,
 etc. The d.ts is the only place users see types; the internal wire shape can
 change freely.
 
+`props` carries element-specific data and is validated by the converter:
+`img` takes `{ src, objectFit? }`, `svg` takes exactly one of `{ path }`,
+`{ externalPath }` or `{ data }` (base64-encoded SVG bytes), and `canvas`
+takes `{ paint: handlerId }` where the id is registered in the same handler
+table as event callbacks. `img`, `svg` and `canvas` are leaf elements:
+children on them are a render error.
+
 ### Conversion to GPUI
 
 Inside `Render for JsView`:
@@ -137,8 +144,17 @@ Inside `Render for JsView`:
    - `text`/string children → GPUI text styled by the parent's text style
      (strings and numbers become text, matching GPUI's `IntoElement` for
      strings);
-   - `img` → `gpui::img(path)`; `svg` → `gpui::svg().path(path)`; `canvas` →
-     `gpui::canvas(prepaint, paint)`.
+   - `img` → `gpui::img(src)` with `.object_fit(...)` when `objectFit` is set;
+     `src` must name an asset in the snapshot;
+   - `svg` → `gpui::svg()` with `.path(asset)`, `.external_path(path)` or
+     `.data(bytes)`; `path` must exist in the snapshot, `data` is decoded from
+     base64 in the descriptor, and SVGs default to a black text colour because
+     GPUI paints SVG masks with `style.text.color`;
+   - `canvas` → `gpui::canvas(prepaint, paint)`; the paint pass calls back into
+     JS for operations and applies them with `Window::paint_quad` and
+     `Window::paint_path`. Canvas is paint-only, so events, state styles,
+     focus, hover groups and scroll/occlude styles on a canvas are render
+     errors; wrap the canvas in a `div()` for interactivity.
    - event listener closures capture a callback id and a shared
      `Rc<RefCell<Dispatcher>>`; when GPUI invokes them, the dispatcher enters JS
      with the serialized event and the active `App`/`Window` handles, then
@@ -193,6 +209,16 @@ compiled; the prelude only talks to GPUI through it:
 | `windowInfo(windowId)` | Cached window JSON (`title`, `bounds`, `viewportSize`, `isActive`) or `null`. |
 | `clipboardRead()` / `clipboardWrite(text)` | Snapshot read / queued write. |
 | `activeWindow()` | The id of the cached active window, or `null`. |
+| `assetList()` | JSON array of every snapshot path, sorted. |
+| `assetHas(path)` | Whether the path exists in the snapshot. |
+| `assetReadBase64(path)` | Base64 bytes, or `null` when the path is missing. |
+| `assetReadText(path)` | UTF-8 text, or `null` when missing; throws for non-UTF-8 bytes. |
+
+Binary asset data crosses the JSON bridge as base64 text because the pinned
+Slag callback surface has no ergonomic way to hand a Rust-owned buffer to a
+JS caller. The prelude decodes the base64 with its own small implementation
+(this Slag pin has no `atob`/`TextDecoder`), and `assets.read`/`assets.readText`
+turn a `null` reply into a "not in the snapshot" error naming the path.
 
 Window state is cached from the live `Window` when `openWindow` resolves and on
 every `JsView::render`, because native callbacks run inside Slag without a
@@ -297,6 +323,18 @@ and `paint_path` through `painter.paintRect` and `painter.paintPath`.
 so event handling is done by wrapping it in a `div()`; bounds and path
 coordinates are window coordinates, as in GPUI.
 
+During GPUI's paint pass the converter calls
+`globalThis.__korvid_paint_canvas(handlerId, boundsJson)`. The prelude looks up
+the paint callback, invokes it with the canvas bounds and a recording
+`painter`, and returns a JSON array of operations: `rect` (bounds plus
+background, border colour, border widths and corner radii) and `path` (bounds,
+recorded path commands and a colour). The converter decodes each operation and
+paints it. A paint callback that throws, or an operation with malformed
+bounds, style, path or colour, is logged as a canvas paint error and skipped
+rather than panicking the host; unknown commands and missing coordinates are
+reported the same way. The paint callback receives the current `{ app, window }`
+handles as its third argument.
+
 ## Assets and WebAssembly
 
 - Every file in the snapshot is available by project-relative logical path
@@ -304,7 +342,9 @@ coordinates are window coordinates, as in GPUI.
   `assets.list()`.
 - `img(path)` and `svg(path)` resolve through a GPUI `AssetSource`
   implementation backed by the same snapshot bytes, so images and icons are
-  embedded in the executable without extraction. External URLs are not in v1.
+  embedded in the executable without extraction. `svg()` without a path can
+  instead load from a path on disk (`externalPath`) or inline bytes (`data`,
+  for example `assets.read("icons/check.svg")`). External URLs are not in v1.
 - `.wasm` files are registered as `ModuleSourceKind::Bytes` modules and can be
   imported directly:
   ```js

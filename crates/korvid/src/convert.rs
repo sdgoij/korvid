@@ -7,13 +7,16 @@ use std::fmt;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, BoxShadow, ClickEvent, CursorStyle, FontWeight, Hsla, KeyDownEvent, KeyUpEvent, Length, Modifiers,
-    MouseButton, MouseMoveEvent, NavigationDirection, Pixels, Point, Refineable, Rgba, ScrollDelta, ScrollEvent,
-    SharedString, StyleRefinement, Styled, TextAlign, Window, auto, div, point, px, relative, rems,
+    AnyElement, App, Background, Bounds, BoxShadow, ClickEvent, Corners, CursorStyle, Edges, FontWeight, Hsla,
+    KeyDownEvent, KeyUpEvent, Length, Modifiers, MouseButton, MouseMoveEvent, NavigationDirection, ObjectFit,
+    PaintQuad, Path as GpuiPath, PathBuilder, Pixels, Point, Refineable, Rgba, ScrollDelta, ScrollEvent, SharedString,
+    StyleRefinement, Styled, TextAlign, Window, auto, canvas, div, fill, img, point, px, relative, rems,
+    size as gpui_size, svg, transparent_black,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::base64;
 use crate::host::Shared;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +87,8 @@ struct NodeDesc {
     focusable: Option<FocusableDesc>,
     #[serde(default)]
     group: Option<String>,
+    #[serde(default)]
+    props: Map<String, Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -165,7 +170,7 @@ fn build_node(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<AnyElement, ConvertError> {
-    if node.kind != "div" && node.kind != "text" {
+    if !matches!(node.kind.as_str(), "div" | "text" | "img" | "svg" | "canvas") {
         return Err(ConvertError::new(
             &node.path,
             "type",
@@ -191,6 +196,39 @@ fn build_node(
     }
 
     let (style, flags) = decode_style(&node.style, &node.path)?;
+    match node.kind.as_str() {
+        "div" | "text" => build_box(node, style, flags, shared, window_id, window, cx),
+        "img" => build_img(node, style, flags, shared, window_id, window, cx),
+        "svg" => build_svg(node, style, flags, shared, window_id, window, cx),
+        "canvas" => build_canvas(node, style, flags, shared),
+        _ => Err(ConvertError::new(
+            &node.path,
+            "type",
+            format!("unknown element type `{}`", node.kind),
+        )),
+    }
+}
+
+fn ensure_leaf(node: &NodeDesc) -> Result<(), ConvertError> {
+    if !node.children.is_empty() {
+        return Err(ConvertError::new(
+            &node.path,
+            "children",
+            format!("`{}` elements cannot have children", node.kind),
+        ));
+    }
+    Ok(())
+}
+
+fn build_box(
+    node: &NodeDesc,
+    style: StyleRefinement,
+    flags: StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
     let mut element = div();
     element.style().refine(&style);
     for child in &node.children {
@@ -199,7 +237,185 @@ fn build_node(
             ChildDesc::Element(child) => element.child(build_node(child, shared, window_id, window, cx)?),
         };
     }
+    decorate_interactive(element, node, &flags, shared, window_id, window, cx)
+}
 
+fn build_img(
+    node: &NodeDesc,
+    style: StyleRefinement,
+    flags: StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    ensure_leaf(node)?;
+    for key in node.props.keys() {
+        if !matches!(key.as_str(), "src" | "objectFit") {
+            return Err(ConvertError::new(
+                &node.path,
+                key,
+                format!("unsupported img property `{key}`"),
+            ));
+        }
+    }
+    let src = match node.props.get("src") {
+        Some(Value::String(src)) if !src.is_empty() => src.clone(),
+        Some(value) => {
+            return Err(ConvertError::wrong_type(
+                &node.path,
+                "src",
+                "a non-empty asset path",
+                value,
+            ));
+        }
+        None => {
+            return Err(ConvertError::new(&node.path, "src", "img requires an asset path"));
+        }
+    };
+    if !shared.assets().has(&src) {
+        return Err(ConvertError::new(
+            &node.path,
+            "src",
+            format!("asset `{src}` is not in the snapshot"),
+        ));
+    }
+    let object_fit = match node.props.get("objectFit") {
+        Some(value) => Some(decode_object_fit(value, &node.path)?),
+        None => None,
+    };
+    let mut element = img(src);
+    element.style().refine(&style);
+    if let Some(fit) = object_fit {
+        element = element.object_fit(fit);
+    }
+    decorate_interactive(element, node, &flags, shared, window_id, window, cx)
+}
+
+fn build_svg(
+    node: &NodeDesc,
+    style: StyleRefinement,
+    flags: StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    ensure_leaf(node)?;
+    for key in node.props.keys() {
+        if !matches!(key.as_str(), "path" | "externalPath" | "data") {
+            return Err(ConvertError::new(
+                &node.path,
+                key,
+                format!("unsupported svg property `{key}`"),
+            ));
+        }
+    }
+    let sources = ["path", "externalPath", "data"]
+        .iter()
+        .filter(|key| node.props.contains_key(**key))
+        .count();
+    if sources != 1 {
+        return Err(ConvertError::new(
+            &node.path,
+            "props",
+            "svg requires exactly one of `path`, `externalPath` or `data`",
+        ));
+    }
+    let mut element = svg();
+    if let Some(value) = node.props.get("path") {
+        let asset_path = decode_string(value, &node.path, "path")?;
+        if !shared.assets().has(&asset_path) {
+            return Err(ConvertError::new(
+                &node.path,
+                "path",
+                format!("asset `{asset_path}` is not in the snapshot"),
+            ));
+        }
+        element = element.path(asset_path);
+    } else if let Some(value) = node.props.get("externalPath") {
+        element = element.external_path(decode_string(value, &node.path, "externalPath")?);
+    } else if let Some(value) = node.props.get("data") {
+        let encoded = decode_string(value, &node.path, "data")?;
+        let bytes = base64::decode(&encoded)
+            .map_err(|error| ConvertError::new(&node.path, "data", format!("invalid base64 SVG data: {error}")))?;
+        element = element.data(&bytes);
+    }
+    let style = if style.text.color.is_none() {
+        style.text_color(gpui::black())
+    } else {
+        style
+    };
+    element.style().refine(&style);
+    decorate_interactive(element, node, &flags, shared, window_id, window, cx)
+}
+
+fn build_canvas(
+    node: &NodeDesc,
+    style: StyleRefinement,
+    flags: StyleFlags,
+    shared: &Shared,
+) -> Result<AnyElement, ConvertError> {
+    ensure_leaf(node)?;
+    for key in node.props.keys() {
+        if key != "paint" {
+            return Err(ConvertError::new(
+                &node.path,
+                key,
+                format!("unsupported canvas property `{key}`"),
+            ));
+        }
+    }
+    let handler_id = match node.props.get("paint") {
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| ConvertError::wrong_type(&node.path, "paint", "a paint handler id", value))?,
+        None => {
+            return Err(ConvertError::new(
+                &node.path,
+                "paint",
+                "canvas requires a paint function",
+            ));
+        }
+    };
+    if !node.events.is_empty() || !node.states.is_empty() || node.focusable.is_some() || node.group.is_some() {
+        return Err(ConvertError::new(
+            &node.path,
+            "type",
+            "canvas elements do not support interactivity",
+        ));
+    }
+    if flags.occlude || flags.block_mouse_except_scroll || flags.overflow_x_scroll || flags.overflow_y_scroll {
+        return Err(ConvertError::new(
+            &node.path,
+            "style",
+            "canvas elements do not support occlude, blockMouseExceptScroll or overflow scroll styles",
+        ));
+    }
+    let shared = shared.clone();
+    let element_path = node.path.clone();
+    let mut element: gpui::Canvas<()> = canvas(
+        move |_bounds, _window, _cx| (),
+        move |bounds, _state, window, _cx| {
+            paint_canvas(&shared, handler_id, &element_path, bounds, window);
+        },
+    );
+    element.style().refine(&style);
+    Ok(element.into_any_element())
+}
+
+fn decorate_interactive<E>(
+    element: E,
+    node: &NodeDesc,
+    flags: &StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError>
+where
+    E: Element + InteractiveElement + Styled + 'static,
+{
     let interactive = !node.events.is_empty()
         || !node.states.is_empty()
         || node.focusable.is_some()
@@ -346,7 +562,7 @@ fn build_node(
             shared.dispatch(window_id, handler_id, &payload, cx);
         });
     }
-    if has_focus_events {
+    if node.events.contains_key("focus") || node.events.contains_key("blur") {
         shared.set_focus_handlers(
             window_id,
             &node.id,
@@ -357,6 +573,295 @@ fn build_node(
         );
     }
     Ok(stateful.into_any_element())
+}
+
+fn decode_object_fit(value: &Value, path: &str) -> Result<ObjectFit, ConvertError> {
+    match decode_string(value, path, "objectFit")?.as_str() {
+        "cover" => Ok(ObjectFit::Cover),
+        "contain" => Ok(ObjectFit::Contain),
+        "fill" => Ok(ObjectFit::Fill),
+        "none" => Ok(ObjectFit::None),
+        "scale-down" => Ok(ObjectFit::ScaleDown),
+        _ => Err(ConvertError::invalid(path, "objectFit", value)),
+    }
+}
+
+fn paint_canvas(shared: &Shared, handler_id: u64, element_path: &str, bounds: Bounds<Pixels>, window: &mut Window) {
+    let bounds_json = bounds_json_value(bounds).to_string();
+    let ops_json = match shared.paint_canvas(handler_id, &bounds_json) {
+        Ok(ops) => ops,
+        Err(error) => {
+            eprintln!("korvid: canvas paint error: {error}");
+            return;
+        }
+    };
+    let ops: Vec<Value> = match serde_json::from_str(&ops_json) {
+        Ok(ops) => ops,
+        Err(error) => {
+            eprintln!(
+                "korvid: canvas paint error: element `{element_path}` returned malformed paint operations: {error}"
+            );
+            return;
+        }
+    };
+    for op in &ops {
+        if let Err(error) = apply_canvas_op(op, element_path, window) {
+            eprintln!("korvid: canvas paint error: {error}");
+        }
+    }
+}
+
+fn apply_canvas_op(op: &Value, element_path: &str, window: &mut Window) -> Result<(), ConvertError> {
+    let object = op
+        .as_object()
+        .ok_or_else(|| ConvertError::new(element_path, "paint", "each paint operation must be an object"))?;
+    let kind = object
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ConvertError::new(element_path, "paint", "paint operation is missing `op`"))?;
+    match kind {
+        "rect" => {
+            let bounds_value = object
+                .get("bounds")
+                .ok_or_else(|| ConvertError::new(element_path, "paintRect", "missing `bounds`"))?;
+            let bounds = decode_bounds(bounds_value, element_path, "paintRect.bounds")?;
+            let empty = Map::new();
+            let style = match object.get("style") {
+                Some(Value::Object(map)) => map,
+                Some(other) => {
+                    return Err(ConvertError::wrong_type(
+                        element_path,
+                        "paintRect.style",
+                        "a style object",
+                        other,
+                    ));
+                }
+                None => &empty,
+            };
+            let quad = decode_paint_quad(bounds, style, element_path)?;
+            window.paint_quad(quad);
+        }
+        "path" => {
+            let path_ops = object
+                .get("path")
+                .and_then(Value::as_array)
+                .ok_or_else(|| ConvertError::new(element_path, "paintPath", "missing `path` operations"))?;
+            let path = decode_path(path_ops, element_path)?;
+            let color_value = object
+                .get("color")
+                .ok_or_else(|| ConvertError::new(element_path, "paintPath", "missing `color`"))?;
+            let color = decode_color(color_value, element_path, "paintPath.color")?;
+            window.paint_path(path, color);
+        }
+        other => {
+            return Err(ConvertError::new(
+                element_path,
+                "paint",
+                format!("unknown paint operation `{other}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_bounds(value: &Value, path: &str, property: &str) -> Result<Bounds<Pixels>, ConvertError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| ConvertError::wrong_type(path, property, "a bounds object", value))?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "origin" | "size") {
+            return Err(ConvertError::new(
+                path,
+                property,
+                format!("unsupported bounds field `{key}`"),
+            ));
+        }
+    }
+    let origin = object
+        .get("origin")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ConvertError::new(path, property, "bounds need an `origin` object"))?;
+    let bounds_size = object
+        .get("size")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ConvertError::new(path, property, "bounds need a `size` object"))?;
+    let x = bounds_number(origin, "x", path, property)?;
+    let y = bounds_number(origin, "y", path, property)?;
+    let width = bounds_size_number(bounds_size, "width", path, property)?;
+    let height = bounds_size_number(bounds_size, "height", path, property)?;
+    Ok(Bounds {
+        origin: point(px(x), px(y)),
+        size: gpui_size(px(width), px(height)),
+    })
+}
+
+fn bounds_number(object: &Map<String, Value>, key: &str, path: &str, property: &str) -> Result<f32, ConvertError> {
+    let value = object
+        .get(key)
+        .ok_or_else(|| ConvertError::new(path, property, format!("missing `{key}`")))?;
+    decode_number(value, path, property)
+}
+
+fn bounds_size_number(object: &Map<String, Value>, key: &str, path: &str, property: &str) -> Result<f32, ConvertError> {
+    let value = object
+        .get(key)
+        .ok_or_else(|| ConvertError::new(path, property, format!("missing `{key}`")))?;
+    decode_non_negative(value, path, property)
+}
+
+fn decode_paint_quad(
+    bounds: Bounds<Pixels>,
+    style: &Map<String, Value>,
+    path: &str,
+) -> Result<PaintQuad, ConvertError> {
+    for key in style.keys() {
+        if !matches!(
+            key.as_str(),
+            "background" | "borderColor" | "borderWidths" | "cornerRadii"
+        ) {
+            return Err(ConvertError::new(
+                path,
+                "paintRect.style",
+                format!("unsupported property `{key}`"),
+            ));
+        }
+    }
+    let background: Background = match style.get("background") {
+        Some(value) => decode_color(value, path, "paintRect.background")?.into(),
+        None => transparent_black().into(),
+    };
+    let border_color = match style.get("borderColor") {
+        Some(value) => decode_color(value, path, "paintRect.borderColor")?,
+        None => transparent_black(),
+    };
+    let border_widths = match style.get("borderWidths") {
+        Some(value) => decode_edges(value, path, "paintRect.borderWidths")?,
+        None => Edges::default(),
+    };
+    let corner_radii = match style.get("cornerRadii") {
+        Some(value) => decode_corners(value, path, "paintRect.cornerRadii")?,
+        None => Corners::default(),
+    };
+    let mut quad = fill(bounds, background);
+    quad.border_color = border_color;
+    quad.border_widths = border_widths;
+    quad.corner_radii = corner_radii;
+    Ok(quad)
+}
+
+fn decode_edges(value: &Value, path: &str, property: &str) -> Result<Edges<Pixels>, ConvertError> {
+    if let Some(object) = value.as_object() {
+        for key in object.keys() {
+            if !matches!(key.as_str(), "top" | "right" | "bottom" | "left") {
+                return Err(ConvertError::new(path, property, format!("unsupported edge `{key}`")));
+            }
+        }
+        return Ok(Edges {
+            top: edge_value(object, "top", path, property)?,
+            right: edge_value(object, "right", path, property)?,
+            bottom: edge_value(object, "bottom", path, property)?,
+            left: edge_value(object, "left", path, property)?,
+        });
+    }
+    let width = decode_non_negative_pixels(value, path, property)?;
+    Ok(Edges {
+        top: width,
+        right: width,
+        bottom: width,
+        left: width,
+    })
+}
+
+fn edge_value(object: &Map<String, Value>, key: &str, path: &str, property: &str) -> Result<Pixels, ConvertError> {
+    match object.get(key) {
+        Some(value) => decode_non_negative_pixels(value, path, property),
+        None => Ok(px(0.0)),
+    }
+}
+
+fn decode_corners(value: &Value, path: &str, property: &str) -> Result<Corners<Pixels>, ConvertError> {
+    if let Some(object) = value.as_object() {
+        for key in object.keys() {
+            if !matches!(key.as_str(), "topLeft" | "topRight" | "bottomRight" | "bottomLeft") {
+                return Err(ConvertError::new(path, property, format!("unsupported corner `{key}`")));
+            }
+        }
+        return Ok(Corners {
+            top_left: edge_value(object, "topLeft", path, property)?,
+            top_right: edge_value(object, "topRight", path, property)?,
+            bottom_right: edge_value(object, "bottomRight", path, property)?,
+            bottom_left: edge_value(object, "bottomLeft", path, property)?,
+        });
+    }
+    let radius = decode_non_negative_pixels(value, path, property)?;
+    Ok(Corners {
+        top_left: radius,
+        top_right: radius,
+        bottom_right: radius,
+        bottom_left: radius,
+    })
+}
+
+fn decode_path(ops: &[Value], path: &str) -> Result<GpuiPath, ConvertError> {
+    let mut builder = PathBuilder::fill();
+    for op in ops {
+        let parts = op
+            .as_array()
+            .ok_or_else(|| ConvertError::new(path, "paintPath.path", "path operation must be an array"))?;
+        let Some(Value::String(tag)) = parts.first() else {
+            return Err(ConvertError::new(
+                path,
+                "paintPath.path",
+                "path operation is missing a command",
+            ));
+        };
+        let coordinate = |index: usize| -> Result<Pixels, ConvertError> {
+            let value = parts.get(index).ok_or_else(|| {
+                ConvertError::new(
+                    path,
+                    "paintPath.path",
+                    format!("path command `{tag}` is missing coordinate {index}"),
+                )
+            })?;
+            Ok(px(decode_number(value, path, "paintPath.path")?))
+        };
+        match tag.as_str() {
+            "M" => builder.move_to(point(coordinate(1)?, coordinate(2)?)),
+            "L" => builder.line_to(point(coordinate(1)?, coordinate(2)?)),
+            "Q" => {
+                let to = point(coordinate(1)?, coordinate(2)?);
+                let ctrl = point(coordinate(3)?, coordinate(4)?);
+                builder.curve_to(to, ctrl);
+            }
+            "C" => {
+                let to = point(coordinate(1)?, coordinate(2)?);
+                let ctrl_a = point(coordinate(3)?, coordinate(4)?);
+                let ctrl_b = point(coordinate(5)?, coordinate(6)?);
+                builder.cubic_bezier_to(to, ctrl_a, ctrl_b);
+            }
+            "Z" => builder.close(),
+            other => {
+                return Err(ConvertError::new(
+                    path,
+                    "paintPath.path",
+                    format!("unknown path command `{other}`"),
+                ));
+            }
+        }
+    }
+    builder
+        .build()
+        .map_err(|error| ConvertError::new(path, "paintPath.path", format!("invalid path: {error:?}")))
+}
+
+fn bounds_json_value(bounds: Bounds<Pixels>) -> Value {
+    serde_json::json!({
+        "origin": position_json(bounds.origin),
+        "size": {
+            "width": f32::from(bounds.size.width),
+            "height": f32::from(bounds.size.height),
+        },
+    })
 }
 
 fn decode_state_style(map: &Map<String, Value>, path: &str, property: &str) -> Result<StyleRefinement, ConvertError> {
@@ -1247,5 +1752,251 @@ mod tests {
         assert_eq!(payload["key"], "a");
         assert!(payload.get("isHeld").is_none());
         assert!(payload.get("character").is_none());
+    }
+
+    fn object(json: &str, path: &str) -> Map<String, Value> {
+        match serde_json::from_str(json) {
+            Ok(map) => map,
+            Err(error) => panic!("bad fixture for {path}: {error}"),
+        }
+    }
+
+    #[test]
+    fn decodes_bounds_edges_and_corners_for_painting() {
+        let bounds = ok(decode_bounds(
+            &serde_json::json!({
+                "origin": {"x": -1.5, "y": 2.0},
+                "size": {"width": 30.0, "height": 40.0}
+            }),
+            "el",
+            "paintRect.bounds",
+        ));
+        assert_eq!(bounds.origin, point(px(-1.5), px(2.0)));
+        assert_eq!(bounds.size, gpui_size(px(30.0), px(40.0)));
+
+        let error = err(decode_bounds(
+            &serde_json::json!({
+                "origin": {"x": 0, "y": 0},
+                "size": {"width": -1, "height": 1}
+            }),
+            "el",
+            "paintRect.bounds",
+        ));
+        assert_eq!(error.property, "paintRect.bounds");
+        let error = err(decode_bounds(
+            &serde_json::json!({
+                "origin": {"x": 0, "y": 0},
+                "size": {"width": 1, "height": 1},
+                "extra": 1
+            }),
+            "el",
+            "paintRect.bounds",
+        ));
+        assert!(error.message.contains("unsupported bounds field"), "{}", error.message);
+        let error = err(decode_bounds(
+            &serde_json::json!({"origin": {"x": 0}, "size": {"width": 1, "height": 1}}),
+            "el",
+            "paintRect.bounds",
+        ));
+        assert!(error.message.contains("missing `y`"), "{}", error.message);
+
+        let uniform = ok(decode_edges(&serde_json::json!(2), "el", "paintRect.borderWidths"));
+        assert_eq!(
+            uniform,
+            Edges {
+                top: px(2.0),
+                right: px(2.0),
+                bottom: px(2.0),
+                left: px(2.0)
+            }
+        );
+        let partial = ok(decode_edges(
+            &serde_json::json!({"top": 1, "left": 2.5}),
+            "el",
+            "paintRect.borderWidths",
+        ));
+        assert_eq!(
+            partial,
+            Edges {
+                top: px(1.0),
+                right: px(0.0),
+                bottom: px(0.0),
+                left: px(2.5)
+            }
+        );
+        let error = err(decode_edges(
+            &serde_json::json!({"middle": 1}),
+            "el",
+            "paintRect.borderWidths",
+        ));
+        assert!(error.message.contains("unsupported edge `middle`"), "{}", error.message);
+        let error = err(decode_edges(&serde_json::json!(-2), "el", "paintRect.borderWidths"));
+        assert_eq!(error.property, "paintRect.borderWidths");
+
+        let corners = ok(decode_corners(&serde_json::json!(4), "el", "paintRect.cornerRadii"));
+        assert_eq!(
+            corners,
+            Corners {
+                top_left: px(4.0),
+                top_right: px(4.0),
+                bottom_right: px(4.0),
+                bottom_left: px(4.0)
+            }
+        );
+        let mixed = ok(decode_corners(
+            &serde_json::json!({"topLeft": 1, "bottomRight": 2}),
+            "el",
+            "paintRect.cornerRadii",
+        ));
+        assert_eq!(
+            mixed,
+            Corners {
+                top_left: px(1.0),
+                top_right: px(0.0),
+                bottom_right: px(2.0),
+                bottom_left: px(0.0)
+            }
+        );
+        let error = err(decode_corners(
+            &serde_json::json!({"top": 1}),
+            "el",
+            "paintRect.cornerRadii",
+        ));
+        assert!(error.message.contains("unsupported corner `top`"), "{}", error.message);
+    }
+
+    #[test]
+    fn builds_paint_quads_from_rect_styles() {
+        let bounds = Bounds {
+            origin: point(px(1.0), px(2.0)),
+            size: gpui_size(px(10.0), px(20.0)),
+        };
+        let quad = ok(decode_paint_quad(
+            bounds,
+            &object(
+                r#"{
+                    "background": {"r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0},
+                    "borderColor": {"h": 0.5, "s": 1.0, "l": 0.5, "a": 1.0},
+                    "borderWidths": 2,
+                    "cornerRadii": {"topLeft": 3}
+                }"#,
+                "el",
+            ),
+            "el",
+        ));
+        assert_eq!(quad.bounds, bounds);
+        let red = Hsla::from(Rgba {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        });
+        assert_eq!(format!("{:?}", quad.background), format!("{:?}", Background::from(red)));
+        assert_eq!(
+            quad.border_color,
+            Hsla {
+                h: 0.5,
+                s: 1.0,
+                l: 0.5,
+                a: 1.0
+            }
+        );
+        assert_eq!(
+            quad.border_widths,
+            Edges {
+                top: px(2.0),
+                right: px(2.0),
+                bottom: px(2.0),
+                left: px(2.0)
+            }
+        );
+        assert_eq!(
+            quad.corner_radii,
+            Corners {
+                top_left: px(3.0),
+                top_right: px(0.0),
+                bottom_right: px(0.0),
+                bottom_left: px(0.0)
+            }
+        );
+
+        let plain = ok(decode_paint_quad(bounds, &Map::new(), "el"));
+        assert_eq!(plain.bounds, bounds);
+        assert_eq!(plain.border_color, transparent_black());
+        assert_eq!(plain.border_widths, Edges::default());
+        assert_eq!(plain.corner_radii, Corners::default());
+
+        let error = err(decode_paint_quad(bounds, &object(r#"{"gradient": 1}"#, "el"), "el"));
+        assert!(
+            error.message.contains("unsupported property `gradient`"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn decodes_canvas_path_commands() {
+        let operations = vec![
+            serde_json::json!(["M", 0, 0]),
+            serde_json::json!(["L", 10, 0]),
+            serde_json::json!(["Q", 10, 10, 5, 0]),
+            serde_json::json!(["C", 0, 10, 2, 4, 3, 5]),
+            serde_json::json!(["Z"]),
+        ];
+        let built = ok(decode_path(&operations, "el"));
+        let mut builder = PathBuilder::fill();
+        builder.move_to(point(px(0.0), px(0.0)));
+        builder.line_to(point(px(10.0), px(0.0)));
+        builder.curve_to(point(px(10.0), px(10.0)), point(px(5.0), px(0.0)));
+        builder.cubic_bezier_to(
+            point(px(0.0), px(10.0)),
+            point(px(2.0), px(4.0)),
+            point(px(3.0), px(5.0)),
+        );
+        builder.close();
+        let expected = match builder.build() {
+            Ok(path) => path,
+            Err(error) => panic!("expected path failed: {error}"),
+        };
+        assert_eq!(format!("{built:?}"), format!("{expected:?}"));
+
+        let error = err(decode_path(&[serde_json::json!(["X", 0, 0])], "el"));
+        assert!(error.message.contains("unknown path command `X`"), "{}", error.message);
+        let error = err(decode_path(&[serde_json::json!(["M", 0])], "el"));
+        assert!(error.message.contains("missing coordinate 2"), "{}", error.message);
+        let error = err(decode_path(&[serde_json::json!(42)], "el"));
+        assert!(
+            error.message.contains("path operation must be an array"),
+            "{}",
+            error.message
+        );
+        let error = err(decode_path(&[serde_json::json!([])], "el"));
+        assert!(
+            error.message.contains("path operation is missing a command"),
+            "{}",
+            error.message
+        );
+        let error = err(decode_path(&[serde_json::json!(["M", "a", 0])], "el"));
+        assert_eq!(error.property, "paintPath.path");
+    }
+
+    #[test]
+    fn decodes_object_fit_names() {
+        let name = |fit: ObjectFit| match fit {
+            ObjectFit::Cover => "cover",
+            ObjectFit::Contain => "contain",
+            ObjectFit::Fill => "fill",
+            ObjectFit::None => "none",
+            ObjectFit::ScaleDown => "scale-down",
+        };
+        for expected in ["cover", "contain", "fill", "none", "scale-down"] {
+            let fit = ok(decode_object_fit(&Value::String(expected.to_owned()), "el"));
+            assert_eq!(name(fit), expected);
+        }
+        let error = err(decode_object_fit(&serde_json::json!("stretch"), "el"));
+        assert_eq!(error.property, "objectFit");
+        let error = err(decode_object_fit(&serde_json::json!(3), "el"));
+        assert_eq!(error.property, "objectFit");
+        assert!(error.message.contains("a string"), "{}", error.message);
     }
 }

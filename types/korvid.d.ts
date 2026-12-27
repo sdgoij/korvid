@@ -851,8 +851,9 @@ declare module "korvid" {
   /**
    * An SVG from the snapshot asset store (e.g. `svg("icons/check.svg")`).
    * The path argument is the same logical asset path `assets.read` accepts.
+   * Omit it to build the source with `externalPath()` or `data()` instead.
    */
-  export function svg(path: string): Svg;
+  export function svg(path?: string): Svg;
 
   /**
    * A custom-painted element. Wrap it in a `div()` if it needs pointer or key

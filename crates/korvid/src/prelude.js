@@ -11,6 +11,119 @@ if (!native) {
   throw new Error("korvid: the native host bridge is not installed");
 }
 
+function requireString(value, label) {
+  if (typeof value !== "string") {
+    throw new TypeError("korvid: " + label + " expects a string");
+  }
+  return value;
+}
+
+// ---------------------------------------------------------------------------
+// Base64 (binary assets cross the JSON descriptor boundary as base64 text)
+// ---------------------------------------------------------------------------
+
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+function encodeBase64(bytes) {
+  let out = "";
+  for (let index = 0; index < bytes.length; index += 3) {
+    const b0 = bytes[index];
+    const has1 = index + 1 < bytes.length;
+    const has2 = index + 2 < bytes.length;
+    const b1 = has1 ? bytes[index + 1] : 0;
+    const b2 = has2 ? bytes[index + 2] : 0;
+    const n = (b0 << 16) | (b1 << 8) | b2;
+    out += BASE64_ALPHABET[(n >> 18) & 63];
+    out += BASE64_ALPHABET[(n >> 12) & 63];
+    out += has1 ? BASE64_ALPHABET[(n >> 6) & 63] : "=";
+    out += has2 ? BASE64_ALPHABET[n & 63] : "=";
+  }
+  return out;
+}
+
+function base64Value(character) {
+  const value = BASE64_ALPHABET.indexOf(character);
+  if (value < 0) {
+    throw new Error("korvid: invalid base64 data");
+  }
+  return value;
+}
+
+function decodeBase64(text) {
+  if (typeof text !== "string" || text.length % 4 !== 0) {
+    throw new Error("korvid: invalid base64 data");
+  }
+  const padding = text.endsWith("==") ? 2 : text.endsWith("=") ? 1 : 0;
+  const length = (text.length / 4) * 3 - padding;
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (let index = 0; index < text.length; index += 4) {
+    const last = index + 4 === text.length;
+    const a = base64Value(text[index]);
+    const b = base64Value(text[index + 1]);
+    const cChar = text[index + 2];
+    const dChar = text[index + 3];
+    const padC = cChar === "=";
+    const padD = dChar === "=";
+    if (padC && !padD) {
+      throw new Error("korvid: invalid base64 data");
+    }
+    if ((padC || padD) && !last) {
+      throw new Error("korvid: invalid base64 data");
+    }
+    const c = padC ? 0 : base64Value(cChar);
+    const d = padD ? 0 : base64Value(dChar);
+    const n = (a << 18) | (b << 12) | (c << 6) | d;
+    if (offset < length) {
+      bytes[offset++] = (n >> 16) & 255;
+    }
+    if (!padC && offset < length) {
+      bytes[offset++] = (n >> 8) & 255;
+    }
+    if (!padD && offset < length) {
+      bytes[offset++] = n & 255;
+    }
+  }
+  return bytes;
+}
+
+function missingAsset(path) {
+  return new Error('korvid: asset "' + path + '" is not in the snapshot');
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot assets
+// ---------------------------------------------------------------------------
+
+export const assets = {
+  read(path) {
+    requireString(path, "assets.read");
+    const encoded = native.assetReadBase64(path);
+    if (typeof encoded !== "string") {
+      throw missingAsset(path);
+    }
+    return decodeBase64(encoded);
+  },
+
+  readText(path) {
+    requireString(path, "assets.readText");
+    const text = native.assetReadText(path);
+    if (typeof text !== "string") {
+      throw missingAsset(path);
+    }
+    return text;
+  },
+
+  has(path) {
+    requireString(path, "assets.has");
+    return native.assetHas(path) === true;
+  },
+
+  list() {
+    return JSON.parse(native.assetList());
+  },
+};
+
 // ---------------------------------------------------------------------------
 // Units, geometry and colour
 // ---------------------------------------------------------------------------
@@ -840,6 +953,141 @@ export function text(content) {
   return new TextElement(content);
 }
 
+const OBJECT_FITS = ["cover", "contain", "fill", "none", "scale-down"];
+
+class ImgElement extends InteractiveBase {
+  constructor(src) {
+    super("img");
+    requireString(src, "img");
+    this._props = { src: src };
+  }
+
+  objectFit(fit) {
+    if (!OBJECT_FITS.includes(fit)) {
+      throw new TypeError("korvid: objectFit expects cover, contain, fill, none or scale-down");
+    }
+    this._props.objectFit = fit;
+    return this;
+  }
+}
+
+class SvgElement extends ElementBase {
+  constructor() {
+    super("svg");
+    this._props = {};
+  }
+
+  path(path) {
+    requireString(path, "svg.path");
+    this._props = { path: path };
+    return this;
+  }
+
+  externalPath(path) {
+    requireString(path, "svg.externalPath");
+    this._props = { externalPath: path };
+    return this;
+  }
+
+  data(data) {
+    if (!(data instanceof Uint8Array)) {
+      throw new TypeError("korvid: svg.data expects a Uint8Array");
+    }
+    this._props = { data: encodeBase64(data) };
+    return this;
+  }
+}
+
+class CanvasElement extends ElementBase {
+  constructor(options) {
+    super("canvas");
+    if (options === null || typeof options !== "object" || typeof options.paint !== "function") {
+      throw new TypeError("korvid: canvas expects an options object with a paint function");
+    }
+    this._paint = options.paint;
+  }
+}
+
+export function img(path) {
+  return new ImgElement(path);
+}
+
+export function svg(path) {
+  if (path === undefined) {
+    return new SvgElement();
+  }
+  requireString(path, "svg");
+  return new SvgElement().path(path);
+}
+
+export function canvas(options) {
+  return new CanvasElement(options);
+}
+
+// ---------------------------------------------------------------------------
+// Paths (for canvas painting)
+// ---------------------------------------------------------------------------
+
+function requireCoordinate(value, label) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new TypeError("korvid: " + label + " expects a finite number");
+  }
+  return value;
+}
+
+class PathRecorder {
+  constructor() {
+    this._ops = [];
+  }
+
+  moveTo(x, y) {
+    this._ops.push(["M", requireCoordinate(x, "moveTo x"), requireCoordinate(y, "moveTo y")]);
+    return this;
+  }
+
+  lineTo(x, y) {
+    this._ops.push(["L", requireCoordinate(x, "lineTo x"), requireCoordinate(y, "lineTo y")]);
+    return this;
+  }
+
+  curveTo(toX, toY, ctrlX, ctrlY) {
+    this._ops.push([
+      "Q",
+      requireCoordinate(toX, "curveTo toX"),
+      requireCoordinate(toY, "curveTo toY"),
+      requireCoordinate(ctrlX, "curveTo ctrlX"),
+      requireCoordinate(ctrlY, "curveTo ctrlY"),
+    ]);
+    return this;
+  }
+
+  cubicBezierTo(toX, toY, ctrl1X, ctrl1Y, ctrl2X, ctrl2Y) {
+    this._ops.push([
+      "C",
+      requireCoordinate(toX, "cubicBezierTo toX"),
+      requireCoordinate(toY, "cubicBezierTo toY"),
+      requireCoordinate(ctrl1X, "cubicBezierTo ctrl1X"),
+      requireCoordinate(ctrl1Y, "cubicBezierTo ctrl1Y"),
+      requireCoordinate(ctrl2X, "cubicBezierTo ctrl2X"),
+      requireCoordinate(ctrl2Y, "cubicBezierTo ctrl2Y"),
+    ]);
+    return this;
+  }
+
+  close() {
+    this._ops.push(["Z"]);
+    return this;
+  }
+
+  build() {
+    return { __korvidPath: true, ops: this._ops.slice() };
+  }
+}
+
+export function path() {
+  return new PathRecorder();
+}
+
 export function h(component, props, ...children) {
   if (typeof component !== "function") {
     throw new TypeError("korvid: h expects a component function");
@@ -1278,6 +1526,11 @@ function renderElement(element, path) {
     events: element._events,
     children: children,
   };
+  if (element._type === "canvas") {
+    descriptor.props = { paint: registerHandler(element._paint) };
+  } else if (element._props !== undefined) {
+    descriptor.props = element._props;
+  }
   if (element._focusable !== null) {
     descriptor.focusable = element._focusable;
   }
@@ -1591,6 +1844,46 @@ globalThis.__korvid_run_main = function (mainFn) {
 
 globalThis.__korvid_render = function (windowId) {
   return renderWindow(windowId);
+};
+
+globalThis.__korvid_paint_canvas = function (handlerId, boundsJson) {
+  const entry = handlers.get(handlerId);
+  if (entry === undefined) {
+    return "[]";
+  }
+  const record = windows.get(entry.windowId);
+  if (record === undefined) {
+    return "[]";
+  }
+  const bounds = JSON.parse(boundsJson);
+  const ops = [];
+  const painter = {
+    paintRect(rectBounds, style) {
+      if (rectBounds === null || typeof rectBounds !== "object") {
+        throw new TypeError("korvid: painter.paintRect expects a bounds object");
+      }
+      if (style === undefined || style === null) {
+        ops.push({ op: "rect", bounds: rectBounds, style: {} });
+        return;
+      }
+      if (typeof style !== "object") {
+        throw new TypeError("korvid: painter.paintRect expects a style object");
+      }
+      ops.push({ op: "rect", bounds: rectBounds, style: style });
+    },
+    paintPath(pathBounds, builtPath, color) {
+      if (
+        builtPath === null ||
+        typeof builtPath !== "object" ||
+        builtPath.__korvidPath !== true
+      ) {
+        throw new TypeError("korvid: painter.paintPath expects a path from path().build()");
+      }
+      ops.push({ op: "path", bounds: pathBounds, path: builtPath.ops, color: color });
+    },
+  };
+  entry.fn(bounds, painter, { app: app, window: record.window });
+  return JSON.stringify(ops);
 };
 
 globalThis.__korvid_dispatch = function (windowId, handlerId, eventJson) {
