@@ -17,9 +17,10 @@ The name is intentionally decoupled from Slag ([ADR 001](docs/adr/0001-name-korv
   virtualized `uniformList`. The contract is
   [`types/korvid.d.ts`](types/korvid.d.ts).
 - **CLI** (`korvid`): `init`, `check`, `build`, `run`, `dev`, `test`, `doctor`
-  and `clean` over a strict `korvid.toml` manifest. `korvid build` produces
-  `dist/<name>` by appending the target-independent snapshot payload to a
-  runner binary, so iterating on JavaScript never rebuilds Rust.
+  and `clean` over a strict `korvid.toml` manifest. `korvid build` compiles
+  the JavaScript module graph and prelude into a Slag realm snapshot and
+  appends the target-independent payload to a runner binary, so iterating on
+  JavaScript never rebuilds Rust.
 - **Two build modes**: `basic` embeds prebuilt runners at CLI build time and
   needs no Rust toolchain; `full` builds a generated host crate with Cargo so
   the project can bring its own Rust through `HostBuilder`.

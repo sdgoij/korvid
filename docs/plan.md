@@ -44,7 +44,7 @@ A crate is created when its first real content exists: `korvid` landed in M0;
 `runner` and `cli` land with the CLI milestone.
 
 Dependencies: Slag at
-`rev = "7e4208e88be68551458927d54d1e72d9115f26b9"`, GPUI `0.3` through the
+`rev = "baa9810b9b38506038986a0ee5d946dfeb8ad0df"`, GPUI `0.3` through the
 per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-runtime-stack.md),
 [ADR 010](adr/0010-direct-gpui-platform-backends.md)).
 
@@ -75,10 +75,7 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
 - **State-preserving hot reload**: ADR 016 ships the state-reset realm swap
   with reused windows; decide later whether hook/entity state should survive
   reloads.
-- **Slag module snapshots**: the Slag embed API for module snapshot items
-  landed upstream (`7e4208e`): `Context::write_snapshot_with_modules`,
-  `Context::read_snapshot_with_modules` and `JsModule::name`, and the pin moved
-  to it. The Korvid build compile step using it (ADR 017) is still pending.
+
 - **Plugin module validation**: with no manifest module list, `check` accepts
   bare specifiers when the project carries a host plugin; decide whether
   inspecting the plugin can restore early diagnostics.
@@ -170,4 +167,4 @@ bindings work is actions/keymaps, animations, menus/dialogs/notifications,
 drag and drop, DevTools, and the text-input/accessibility/list follow-ups,
 plus optional test-runner conveniences.
 
-Accepted after this status: [ADR 015](adr/0015-host-plugins-replace-build-modes.md) removes the `basic`/`full` modes in favour of stock runners and host plugins, [ADR 016](adr/0016-disk-execution-and-live-reload.md) moves `run`/`dev`/`test` onto a disk source with in-process reload, and [ADR 017](adr/0017-compiled-slag-snapshots.md) makes `build` compile JavaScript to a Slag snapshot. The mode-based CLI, dev snapshot/restart loop and source-based payload described above are the current code and are pending replacement.
+Accepted after this status: [ADR 015](adr/0015-host-plugins-replace-build-modes.md) removes the `basic`/`full` modes in favour of stock runners and host plugins, [ADR 016](adr/0016-disk-execution-and-live-reload.md) moves `run`/`dev`/`test` onto a disk source with in-process reload, and [ADR 017](adr/0017-compiled-slag-snapshots.md) makes `build` compile JavaScript to a Slag snapshot. The compiled build (ADR 017) is implemented: `korvid build` embeds a compiled Slag realm snapshot (payload format v1 reshaped in place, `program_len` section, no JS file entries), `check` runs the compile step with named refusals for build-time host calls, host modules are carried as placeholders forwarding to `__korvid_host_modules`, and the runtime restores the program before launch; the Slag additions landed upstream at `baa9810b`. The mode-based CLI, dev snapshot/restart loop and source-based dev/test payload described above are still the current code and are pending ADR 015/016.

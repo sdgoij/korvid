@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+use crate::compile::{self, CompileError};
 use crate::full::{self, Profile};
 use crate::manifest::Mode;
 use crate::project::{Project, ProjectError};
@@ -34,6 +35,8 @@ pub enum BuildError {
     Project(#[from] ProjectError),
     #[error(transparent)]
     Snapshot(#[from] SnapshotError),
+    #[error(transparent)]
+    Compile(#[from] CompileError),
     #[error("`--profile` only applies to full mode")]
     ProfileRequiresFull,
     #[error("invalid `[full] host` crate at `{path}`: {reason}")]
@@ -144,7 +147,8 @@ pub fn build_with_runner(
     out: Option<&Path>,
     runner: &[u8],
 ) -> Result<BuiltApp, BuildError> {
-    let snapshot = snapshot::encode_snapshot(project, target)?;
+    let program = compile::compile_project(project)?;
+    let snapshot = snapshot::encode_snapshot(project, target, Some(&program))?;
     let payload_len = snapshot.len() - snapshot::FOOTER_LEN;
     let path = output_path(project, target, out);
     if let Some(parent) = path.parent()
@@ -203,7 +207,7 @@ pub fn summary(built: &BuiltApp) -> String {
 
 /// Write `[payload][footer]` for `dev`.
 pub fn write_snapshot(project: &Project, target: &str, path: &Path) -> Result<usize, BuildError> {
-    let snapshot = snapshot::encode_snapshot(project, target)?;
+    let snapshot = snapshot::encode_snapshot(project, target, None)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {

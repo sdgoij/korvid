@@ -70,6 +70,8 @@ pub enum SnapshotError {
     InvalidManifest(String),
     #[error("invalid snapshot file table: {0}")]
     InvalidTable(String),
+    #[error("invalid compiled program section: {0}")]
+    InvalidProgram(String),
 }
 
 /// The decoded 64-byte snapshot footer.
@@ -144,8 +146,9 @@ pub enum SnapshotFs {
     Rooted(String),
 }
 
-/// A validated snapshot payload: the manifest fields the runtime needs and the
-/// file table in sorted path order.
+/// A validated snapshot payload: the manifest fields the runtime needs, the
+/// file table in sorted path order, and the compiled Slag program snapshot a
+/// compiled build carries (ADR 017).
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub name: String,
@@ -153,6 +156,7 @@ pub struct Snapshot {
     pub entry: String,
     pub fs: SnapshotFs,
     pub files: Vec<SourceFile>,
+    pub program: Option<Vec<u8>>,
 }
 
 impl Snapshot {
@@ -170,6 +174,7 @@ impl Snapshot {
         }
         let file_count = cursor.u32("header")?;
         let manifest_len = cursor.u32("header")?;
+        let program_len = cursor.u32("header")? as usize;
         let manifest_bytes = cursor.take(manifest_len as usize, "manifest")?;
         let manifest: ManifestJson = serde_json::from_slice(manifest_bytes)
             .map_err(|error| SnapshotError::InvalidManifest(error.to_string()))?;
@@ -287,21 +292,46 @@ impl Snapshot {
                 kind: entry.kind,
             })
             .collect();
-        match files.iter().find(|file| file.path == manifest.entry) {
-            Some(file) if file.kind == FileKind::Js => {}
-            Some(_) => {
-                return Err(SnapshotError::InvalidManifest(format!(
-                    "entry `{}` is not a JavaScript module",
+        let program = if program_len > 0 {
+            if files.iter().any(|file| file.kind == FileKind::Js) {
+                return Err(SnapshotError::InvalidProgram(
+                    "a compiled payload must not carry JavaScript source files".to_owned(),
+                ));
+            }
+            if files.iter().any(|file| file.path == manifest.entry) {
+                return Err(SnapshotError::InvalidProgram(format!(
+                    "entry `{}` is compiled into the program and must not be a file entry",
                     manifest.entry
                 )));
             }
-            None => {
-                return Err(SnapshotError::InvalidManifest(format!(
-                    "entry `{}` is not in the file table",
-                    manifest.entry
+            let end = expected_offset
+                .checked_add(program_len)
+                .ok_or_else(|| SnapshotError::InvalidProgram("compiled program offset overflows".to_owned()))?;
+            if end != payload.len() {
+                return Err(SnapshotError::InvalidProgram(format!(
+                    "compiled program ends at offset {end} instead of the payload end {}",
+                    payload.len()
                 )));
             }
-        }
+            Some(payload[expected_offset..end].to_vec())
+        } else {
+            match files.iter().find(|file| file.path == manifest.entry) {
+                Some(file) if file.kind == FileKind::Js => {}
+                Some(_) => {
+                    return Err(SnapshotError::InvalidManifest(format!(
+                        "entry `{}` is not a JavaScript module",
+                        manifest.entry
+                    )));
+                }
+                None => {
+                    return Err(SnapshotError::InvalidManifest(format!(
+                        "entry `{}` is not in the file table",
+                        manifest.entry
+                    )));
+                }
+            }
+            None
+        };
 
         Ok(Self {
             name: manifest.name,
@@ -309,6 +339,7 @@ impl Snapshot {
             entry: manifest.entry,
             fs,
             files,
+            program,
         })
     }
 
@@ -381,6 +412,9 @@ impl Snapshot {
         let mut bundle = Bundle::new(self.entry).with_fs(fs).with_argv(argv);
         for file in self.files {
             bundle = bundle.add_source_file(file);
+        }
+        if let Some(program) = self.program {
+            bundle = bundle.with_program(program);
         }
         bundle
     }
@@ -474,7 +508,7 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 mod tests {
     use super::*;
 
-    const MANIFEST: &str = r#"{"name":"demo","version":"0.1.0","entry":"src/main.js","capabilities":{"fs":true},"build":{"cli":"0.1.0","slag_rev":"7e4208e88be68551458927d54d1e72d9115f26b9","target":"x86_64-unknown-linux-gnu"}}"#;
+    const MANIFEST: &str = r#"{"name":"demo","version":"0.1.0","entry":"src/main.js","capabilities":{"fs":true},"build":{"cli":"0.1.0","slag_rev":"baa9810b9b38506038986a0ee5d946dfeb8ad0df","target":"x86_64-unknown-linux-gnu"}}"#;
 
     fn manifest_with(fs: &str) -> String {
         format!(
@@ -485,7 +519,11 @@ mod tests {
     /// An independent encoder for tests: writes the ADR 007 layout from the
     /// spec's offsets rather than reusing the decoder.
     fn payload(manifest: &str, files: &[(&str, u8, &[u8])]) -> Vec<u8> {
-        let header_len = 16 + 4 + 4 + 4;
+        payload_with_program(manifest, files, None)
+    }
+
+    fn payload_with_program(manifest: &str, files: &[(&str, u8, &[u8])], program: Option<&[u8]>) -> Vec<u8> {
+        let header_len = 16 + 4 + 4 + 4 + 4;
         let table_len: usize = files.iter().map(|(path, _, _)| 4 + path.len() + 20).sum();
         let first_offset = align8(header_len + manifest.len() + table_len).unwrap_or(0);
         let mut offsets = Vec::with_capacity(files.len());
@@ -494,11 +532,13 @@ mod tests {
             offsets.push((cursor, data.len()));
             cursor = align8(cursor + data.len()).unwrap_or(cursor);
         }
+        let program_offset = program.map(|_| align8(cursor).unwrap_or(cursor));
         let mut bytes = Vec::with_capacity(cursor);
         bytes.extend_from_slice(PAYLOAD_MAGIC);
         bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         bytes.extend_from_slice(&(files.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&(manifest.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(program.map_or(0, |bytes| bytes.len()) as u32).to_le_bytes());
         bytes.extend_from_slice(manifest.as_bytes());
         for (index, (path, kind, _)) in files.iter().enumerate() {
             bytes.extend_from_slice(&(path.len() as u32).to_le_bytes());
@@ -521,6 +561,12 @@ mod tests {
                     bytes.push(0);
                 }
             }
+        }
+        if let (Some(program), Some(offset)) = (program, program_offset) {
+            while bytes.len() < offset {
+                bytes.push(0);
+            }
+            bytes.extend_from_slice(program);
         }
         bytes
     }
@@ -580,6 +626,10 @@ mod tests {
         assert_eq!(snapshot.entry, "src/main.js");
         assert_eq!(snapshot.fs, SnapshotFs::Full);
         assert_eq!(snapshot.files.len(), 2);
+        assert!(
+            snapshot.program.is_none(),
+            "a source payload carries no compiled program"
+        );
         assert_eq!(snapshot.files[0].path, "assets/note.txt");
         assert_eq!(snapshot.files[0].kind, FileKind::Bytes);
         assert_eq!(snapshot.files[0].bytes, b"hello");
@@ -633,6 +683,55 @@ mod tests {
         };
         assert_eq!(snapshot.entry, "src/main.js");
         assert_eq!(snapshot.files.len(), 1);
+    }
+
+    #[test]
+    fn decodes_a_compiled_payload_and_refuses_javascript_sources() {
+        let program = b"SLAG-PROGRAM";
+        let compiled = payload_with_program(
+            MANIFEST,
+            &[("assets/note.txt", 4, b"hello"), ("src/data.json", 2, b"{}")],
+            Some(program),
+        );
+        let snapshot = match Snapshot::parse(&compiled) {
+            Ok(snapshot) => snapshot,
+            Err(error) => panic!("compiled parse failed: {error}"),
+        };
+        assert_eq!(snapshot.entry, "src/main.js");
+        assert_eq!(snapshot.files.len(), 2);
+        assert_eq!(snapshot.program.as_deref(), Some(&program[..]));
+
+        let with_js = payload_with_program(
+            MANIFEST,
+            &[("src/main.js", 1, b"export default function main() {}")],
+            Some(program),
+        );
+        let error = match Snapshot::parse(&with_js) {
+            Ok(_) => panic!("a compiled payload carrying JavaScript must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("must not carry JavaScript"), "{error}");
+
+        let entry_as_file = payload_with_program(MANIFEST, &[("src/main.js", 4, b"x")], Some(program));
+        let error = match Snapshot::parse(&entry_as_file) {
+            Ok(_) => panic!("a compiled entry in the file table must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("must not be a file entry"), "{error}");
+
+        let mut truncated_program = compiled.clone();
+        let program_len = u32::from_le_bytes([
+            truncated_program[28],
+            truncated_program[29],
+            truncated_program[30],
+            truncated_program[31],
+        ]);
+        truncated_program[28..32].copy_from_slice(&(program_len + 1).to_le_bytes());
+        let error = match Snapshot::parse(&truncated_program) {
+            Ok(_) => panic!("a truncated compiled program must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("compiled program ends"), "{error}");
     }
 
     #[test]
@@ -730,7 +829,7 @@ mod tests {
             Err(SnapshotError::Truncated("header"))
         ));
         let mut truncated_manifest = good.clone();
-        let manifest_len = 16 + 4 + 4 + 4;
+        let manifest_len = 16 + 4 + 4 + 4 + 4;
         truncated_manifest.truncate(manifest_len + 5);
         assert!(matches!(
             Snapshot::parse(&truncated_manifest),
@@ -762,7 +861,7 @@ mod tests {
         assert!(error.to_string().contains("canonical path"), "{error}");
 
         let good = payload(MANIFEST, &[("src/main.js", 1, b"x")]);
-        let table_start = 16 + 4 + 4 + 4 + MANIFEST.len();
+        let table_start = 16 + 4 + 4 + 4 + 4 + MANIFEST.len();
         let kind_at = table_start + 4 + "src/main.js".len();
 
         let mut bad_kind = good.clone();

@@ -11,7 +11,7 @@ intentionally decoupled from Slag ([ADR 0001](adr/0001-name-korvid.md)).
   mental model: builders that read like Tailwind, a window that owns a root
   component, explicit shared state, and re-render on notification.
 - Run on the pinned Slag embedding surface
-  (`slag = { git = "https://github.com/sdgoij/slag", rev = "7e4208e88be68551458927d54d1e72d9115f26b9" }`)
+  (`slag = { git = "https://github.com/sdgoij/slag", rev = "baa9810b9b38506038986a0ee5d946dfeb8ad0df" }`)
   and GPUI `0.3` through the per-target backend crates ([ADR 010](adr/0010-direct-gpui-platform-backends.md)).
 - Keep the JS layer thin and portable: components, hooks and state live in a
   JS prelude; Rust converts a plain element description into GPUI elements.
@@ -315,7 +315,8 @@ uniformList()
 ### Host bridge surface
 
 `globalThis.__korvid` is installed by the Rust host before the prelude module is
-compiled; the prelude only talks to GPUI through it:
+compiled (or before a compiled program snapshot is restored); the prelude looks
+the bridge up lazily at call time and only talks to GPUI through it:
 
 | Function | Purpose |
 |---|---|

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use cli::build;
 use cli::check;
+use cli::compile;
 use cli::project::{FileKind, Project};
 use cli::snapshot;
 use korvid::snapshot::{Snapshot, SnapshotFs};
@@ -47,7 +48,7 @@ fn cli_snapshot_round_trips_through_the_runner_decoder() -> Result<(), String> {
     let dir = fixture_project()?;
     let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
     let target = "aarch64-apple-darwin";
-    let snapshot = snapshot::encode_snapshot(&project, target).map_err(|error| error.to_string())?;
+    let snapshot = snapshot::encode_snapshot(&project, target, None).map_err(|error| error.to_string())?;
     let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
 
     let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
@@ -100,7 +101,37 @@ fn cli_build_artifact_is_runner_payload_footer_and_loads_from_the_tail() -> Resu
 
     let loaded = Snapshot::load_file(&built.path).map_err(|error| error.to_string())?;
     assert_eq!(loaded.entry, "src/main.js");
-    assert_eq!(loaded.files.len(), 6);
+    assert_eq!(loaded.files.len(), 4, "JavaScript sources are compiled away");
+    let paths: Vec<&str> = loaded.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "assets/empty.wasm",
+            "assets/logo.png",
+            "assets/note.txt",
+            "src/data.json"
+        ]
+    );
+    assert!(loaded.program.is_some(), "the payload carries a compiled program");
+    Ok(())
+}
+
+#[test]
+fn compiled_payload_round_trips_and_launches_headlessly() -> Result<(), String> {
+    let dir = fixture_project()?;
+    std::fs::create_dir_all(dir.path().join("data")).map_err(|error| error.to_string())?;
+    let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot = snapshot::encode_snapshot(&project, "aarch64-apple-darwin", Some(&program))
+        .map_err(|error| error.to_string())?;
+    let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    assert_eq!(parsed.program.as_deref(), Some(program.as_slice()));
+    assert_eq!(parsed.files.len(), 4);
+    let bundle = parsed.into_bundle(dir.path(), Vec::new());
+    assert!(bundle.program().is_some());
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    assert!(app.window_ids().is_empty());
     Ok(())
 }
 
@@ -117,7 +148,7 @@ fn new_fs_and_disabled_fs_capabilities_round_trip() -> Result<(), String> {
         write(dir.path(), "korvid.toml", manifest.as_bytes());
         write(dir.path(), "src/main.js", b"export default function main() {}\n");
         let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
-        let snapshot = snapshot::encode_snapshot(&project, "t").map_err(|error| error.to_string())?;
+        let snapshot = snapshot::encode_snapshot(&project, "t", None).map_err(|error| error.to_string())?;
         let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
         let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
         assert_eq!(parsed.fs, expected);
@@ -129,13 +160,13 @@ fn new_fs_and_disabled_fs_capabilities_round_trip() -> Result<(), String> {
 fn changing_a_file_changes_the_payload_but_identical_inputs_do_not() -> Result<(), String> {
     let dir = fixture_project()?;
     let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
-    let first = snapshot::encode_snapshot(&project, "t").map_err(|error| error.to_string())?;
-    let second = snapshot::encode_snapshot(&project, "t").map_err(|error| error.to_string())?;
+    let first = snapshot::encode_snapshot(&project, "t", None).map_err(|error| error.to_string())?;
+    let second = snapshot::encode_snapshot(&project, "t", None).map_err(|error| error.to_string())?;
     assert_eq!(first, second);
 
     write(dir.path(), "assets/note.txt", b"different length");
     let changed = Project::load(dir.path()).map_err(|error| error.to_string())?;
-    let third = snapshot::encode_snapshot(&changed, "t").map_err(|error| error.to_string())?;
+    let third = snapshot::encode_snapshot(&changed, "t", None).map_err(|error| error.to_string())?;
     assert_ne!(first, third);
     Ok(())
 }
@@ -167,6 +198,71 @@ fn example_projects_check_cleanly() -> Result<(), String> {
     Ok(())
 }
 
+#[test]
+fn compiled_host_payload_loads_with_host_modules() -> Result<(), String> {
+    let root = repository().join("examples").join("host");
+    let project = Project::load(&root).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot = snapshot::encode_snapshot(&project, "x86_64-pc-windows-msvc", Some(&program))
+        .map_err(|error| error.to_string())?;
+    let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    let bundle = parsed.into_bundle(&root, Vec::new());
+    let mut host = HostBuilder::new();
+    host_demo_host::register(&mut host).map_err(|error| format!("register failed: {error}"))?;
+    let app = Headless::launch_with_host(&bundle, host).map_err(|error| error.to_string())?;
+    let window = app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the host demo must open a window".to_owned())?;
+    let tree = app.render(window)?;
+    assert!(tree.contains(&format!("platform: {}", std::env::consts::OS)), "{tree}");
+    assert!(tree.contains(&format!("pid: {}", std::process::id())), "{tree}");
+    assert!(tree.contains("hook: installed by the host launch hook"), "{tree}");
+    Ok(())
+}
+
+#[test]
+fn compiled_errors_keep_project_relative_paths() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    write(
+        dir.path(),
+        "korvid.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[build]\ninclude = [\"src/**\"]\n[capabilities]\nfs = false\n",
+    );
+    write(
+        dir.path(),
+        "src/main.js",
+        b"export default function main(app) {\n  throw new Error(\"boom\");\n}\n",
+    );
+    let source_bundle = korvid::Bundle::new("src/main.js").add_source(
+        "src/main.js",
+        "export default function main(app) {\n  throw new Error(\"boom\");\n}\n",
+    );
+    let source_error = Headless::launch(&source_bundle)
+        .map(|_| String::new())
+        .unwrap_or_else(|error| error.to_string());
+    let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot = snapshot::encode_snapshot(&project, "t", Some(&program)).map_err(|error| error.to_string())?;
+    let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    let bundle = parsed.into_bundle(dir.path(), Vec::new());
+    let error = match Headless::launch(&bundle) {
+        Ok(_) => return Err("main() throwing must fail startup".to_owned()),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("boom"), "{error}");
+    assert!(error.contains("2:"), "{error}");
+    assert_eq!(
+        error.replace("boom", ""),
+        source_error.replace("boom", ""),
+        "compiled stack matches source stack"
+    );
+    Ok(())
+}
+
 fn to_korvid_kind(kind: FileKind) -> korvid::FileKind {
     match kind {
         FileKind::Js => korvid::FileKind::Js,
@@ -194,8 +290,8 @@ fn example_tests_run_through_the_headless_test_runner() -> Result<(), String> {
             .ok_or_else(|| format!("{relative}: no test module discovered"))?;
         let test_path = test_module.path.clone();
         let test_snapshot = cli::test::test_project(&project, &tests);
-        let snapshot =
-            snapshot::encode_snapshot(&test_snapshot, "x86_64-pc-windows-msvc").map_err(|error| error.to_string())?;
+        let snapshot = snapshot::encode_snapshot(&test_snapshot, "x86_64-pc-windows-msvc", None)
+            .map_err(|error| error.to_string())?;
         let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
         let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
         assert!(
@@ -231,7 +327,7 @@ fn example_host_tests_use_the_host_crate_modules() -> Result<(), String> {
     check::verify_test_files(&project, &tests, true).map_err(|error| error.to_string())?;
     let test_snapshot = cli::test::test_project(&project, &tests);
     let snapshot =
-        snapshot::encode_snapshot(&test_snapshot, "x86_64-pc-windows-msvc").map_err(|error| error.to_string())?;
+        snapshot::encode_snapshot(&test_snapshot, "x86_64-pc-windows-msvc", None).map_err(|error| error.to_string())?;
     let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
     let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
     let bundle = parsed.into_bundle(&root, Vec::new());

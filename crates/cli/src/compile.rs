@@ -1,0 +1,314 @@
+//! Build-time compilation of a project's module graph into a Slag realm
+//! snapshot (ADR 017). `build` embeds the snapshot; `check` runs this step so a
+//! refusal fails before a build writes anything.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use slag::api::ModuleStatus;
+use slag::{Context as JsContext, HostHooks, JsError, JsModule, JsString, JsValue, ModuleSourceKind};
+use thiserror::Error;
+
+use crate::manifest::Mode;
+use crate::paths;
+use crate::project::{FileKind, Project};
+
+const PRELUDE_SOURCE: &str = include_str!("../../korvid/src/prelude.js");
+const TEST_MODULE_SOURCE: &str = include_str!("../../korvid/src/test_module.js");
+
+/// The bridge names the prelude calls, with the public API each stands for so
+/// a host call during module evaluation names what the author wrote.
+const BRIDGE_STUB_SOURCE: &str = r#"(() => {
+  const labels = {
+    openWindow: "app.openWindow",
+    notify: "window updates",
+    windowAction: "Window actions",
+    appAction: "app actions",
+    windowInfo: "Window info",
+    clipboardRead: "clipboard.readText",
+    clipboardWrite: "clipboard.writeText",
+    activeWindow: "app.activeWindow",
+    assetList: "assets.list",
+    assetHas: "assets.has",
+    assetReadBase64: "assets.read",
+    assetReadText: "assets.readText",
+  };
+  const stub = {};
+  for (const name of Object.keys(labels)) {
+    stub[name] = () => {
+      throw new Error(
+        "korvid: " + labels[name] + " is not available while modules evaluate at build time; move host calls into a component, effect or event handler",
+      );
+    };
+  }
+  globalThis.__korvid = stub;
+})();"#;
+
+/// The host-callback globals `Context::new` installs. A compiled realm must be
+/// free of host callbacks for the snapshot write to succeed, and module
+/// top-level code is host-free by contract (ADR 017).
+const STRIP_HOST_GLOBALS: &str = "delete globalThis.console; delete globalThis.setTimeout; delete globalThis.setInterval; delete globalThis.clearTimeout; delete globalThis.clearInterval;";
+
+#[derive(Debug, Error)]
+pub enum CompileError {
+    #[error("cannot create the Slag context for compiling: {0}")]
+    Context(String),
+    #[error("compiling `{path}`: {message}")]
+    Module { path: String, message: String },
+    #[error("in `{importer}`: {message}")]
+    Import { importer: String, message: String },
+    #[error("evaluating `{path}`: {message}")]
+    Evaluation { path: String, message: String },
+    #[error("cannot compile the project into a snapshot: {0}")]
+    Snapshot(String),
+}
+
+#[derive(Debug)]
+struct CompileResolver {
+    host_modules: HashSet<String>,
+}
+
+impl HostHooks for CompileResolver {
+    fn resolve_imported_specifier(&self, specifier: &JsString, referrer: Option<&JsString>) -> Option<JsString> {
+        let specifier = specifier.to_string_lossy();
+        if self.host_modules.contains(&specifier) || specifier == "korvid" || specifier == "korvid/test" {
+            return Some(JsString::from_utf8(&specifier));
+        }
+        let referrer = referrer.map(JsString::to_string_lossy);
+        let resolved = paths::resolve_relative(&specifier, referrer.as_deref()?)?;
+        Some(JsString::from_utf8(&resolved))
+    }
+}
+
+/// Compile a project into a Slag realm snapshot blob (ADR 017).
+pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
+    let host_modules: HashSet<String> = match project.manifest.resolved_mode(None) {
+        Mode::Full => project
+            .manifest
+            .full
+            .as_ref()
+            .map(|full| full.modules.iter().cloned().collect())
+            .unwrap_or_default(),
+        Mode::Auto | Mode::Basic => HashSet::new(),
+    };
+    let mut context = JsContext::new().map_err(|error| CompileError::Context(error.message.clone()))?;
+    context.set_host_hooks(Box::new(CompileResolver {
+        host_modules: host_modules.clone(),
+    }));
+    context
+        .eval(STRIP_HOST_GLOBALS)
+        .map_err(|error| CompileError::Context(describe_js_error(&mut context, &error, None)))?;
+    context
+        .eval(BRIDGE_STUB_SOURCE)
+        .map_err(|error| CompileError::Context(describe_js_error(&mut context, &error, None)))?;
+
+    let prelude = context
+        .compile_module("korvid", Some("korvid"), PRELUDE_SOURCE)
+        .map_err(|error| CompileError::Module {
+            path: "korvid".to_owned(),
+            message: describe_js_error(&mut context, &error, Some(PRELUDE_SOURCE)),
+        })?;
+    context
+        .register_module("korvid", &prelude)
+        .map_err(|error| CompileError::Module {
+            path: "korvid".to_owned(),
+            message: describe_js_error(&mut context, &error, Some(PRELUDE_SOURCE)),
+        })?;
+    context
+        .instantiate_module(&prelude)
+        .map_err(|error| CompileError::Module {
+            path: "korvid".to_owned(),
+            message: describe_js_error(&mut context, &error, Some(PRELUDE_SOURCE)),
+        })?;
+    evaluate_module(&mut context, &prelude, "korvid")?;
+    context.add_module_source("korvid/test", TEST_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
+
+    let mut modules: Vec<JsModule> = Vec::new();
+    let mut requested_host: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for file in &project.files {
+        match file.kind {
+            FileKind::Js => {
+                let source = std::str::from_utf8(&file.bytes).map_err(|error| CompileError::Module {
+                    path: file.path.clone(),
+                    message: format!("not valid UTF-8: {error}"),
+                })?;
+                let module = context
+                    .compile_module(&file.path, Some(&file.path), source)
+                    .map_err(|error| CompileError::Module {
+                        path: file.path.clone(),
+                        message: describe_js_error(&mut context, &error, Some(source)),
+                    })?;
+                context
+                    .register_module(&file.path, &module)
+                    .map_err(|error| CompileError::Module {
+                        path: file.path.clone(),
+                        message: describe_js_error(&mut context, &error, Some(source)),
+                    })?;
+                for index in 0..module.request_count() {
+                    let Some(specifier) = module.request_specifier(index) else {
+                        continue;
+                    };
+                    let specifier = specifier.to_string_lossy();
+                    if specifier == "korvid"
+                        || specifier == "korvid/test"
+                        || specifier.starts_with("./")
+                        || specifier.starts_with("../")
+                    {
+                        continue;
+                    }
+                    if host_modules.contains(&specifier) {
+                        let requested = module.requested_exports(&specifier);
+                        if requested.whole_module {
+                            return Err(CompileError::Import {
+                                importer: file.path.clone(),
+                                message: format!(
+                                    "host module `{specifier}` is imported or re-exported with a namespace or star form, which a compiled build cannot carry"
+                                ),
+                            });
+                        }
+                        let exports = requested_host.entry(specifier.clone()).or_default();
+                        for name in requested.names {
+                            if !is_valid_identifier(&name) {
+                                return Err(CompileError::Import {
+                                    importer: file.path.clone(),
+                                    message: format!(
+                                        "host module `{specifier}` export `{name}` is not a valid JavaScript identifier"
+                                    ),
+                                });
+                            }
+                            exports.insert(name);
+                        }
+                    } else {
+                        return Err(CompileError::Import {
+                            importer: file.path.clone(),
+                            message: format!(
+                                "bare import `{specifier}` is not allowed; bundle it into src/ or import \"korvid\""
+                            ),
+                        });
+                    }
+                }
+                modules.push(module);
+            }
+            FileKind::Json | FileKind::Text | FileKind::Bytes => {
+                context.add_module_source(&file.path, &file.bytes, module_source_kind(file.kind));
+            }
+        }
+    }
+
+    for (specifier, names) in &requested_host {
+        let literal = serde_json::to_string(specifier)
+            .map_err(|error| CompileError::Snapshot(format!("cannot encode host module specifier: {error}")))?;
+        let mut source = String::new();
+        for name in names {
+            if name == "default" {
+                source.push_str(&format!(
+                    "export default function (...args) {{ return globalThis.__korvid_host_modules[{literal}].default(...args); }}\n"
+                ));
+            } else {
+                source.push_str(&format!(
+                    "export function {name}(...args) {{ return globalThis.__korvid_host_modules[{literal}].{name}(...args); }}\n"
+                ));
+            }
+        }
+        if names.is_empty() {
+            source.push_str("export {};\n");
+        }
+        context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
+    }
+
+    let entry_index = modules
+        .iter()
+        .position(|module| module.name().as_deref() == Some(project.entry()))
+        .ok_or_else(|| CompileError::Module {
+            path: project.entry().to_owned(),
+            message: "the entry module is not in the project".to_owned(),
+        })?;
+    let entry = &modules[entry_index];
+    context
+        .instantiate_module(entry)
+        .map_err(|error| CompileError::Module {
+            path: project.entry().to_owned(),
+            message: describe_js_error(&mut context, &error, None),
+        })?;
+    evaluate_module(&mut context, entry, project.entry())?;
+
+    context
+        .eval("delete globalThis.__korvid;")
+        .map_err(|error| CompileError::Snapshot(describe_js_error(&mut context, &error, None)))?;
+    let loaded = context.loaded_modules().map_err(CompileError::Snapshot)?;
+    context
+        .write_snapshot_with_modules(&loaded)
+        .map_err(CompileError::Snapshot)
+}
+
+fn evaluate_module(context: &mut JsContext, module: &JsModule, path: &str) -> Result<(), CompileError> {
+    if let Err(error) = context.evaluate_module(module) {
+        return Err(CompileError::Evaluation {
+            path: path.to_owned(),
+            message: describe_js_error(context, &error, None),
+        });
+    }
+    match module.status() {
+        ModuleStatus::Evaluated => Ok(()),
+        ModuleStatus::Errored => {
+            let message = match module.exception() {
+                Some(value) => context.describe_thrown(&JsValue::from(value)),
+                None => "module evaluation failed".to_owned(),
+            };
+            Err(CompileError::Evaluation {
+                path: path.to_owned(),
+                message,
+            })
+        }
+        status => Err(CompileError::Evaluation {
+            path: path.to_owned(),
+            message: format!("module did not finish evaluating ({status:?})"),
+        }),
+    }
+}
+
+fn module_source_kind(kind: FileKind) -> ModuleSourceKind {
+    match kind {
+        FileKind::Js => ModuleSourceKind::Js,
+        FileKind::Json => ModuleSourceKind::Json,
+        FileKind::Text => ModuleSourceKind::Text,
+        FileKind::Bytes => ModuleSourceKind::Bytes,
+    }
+}
+
+fn describe_js_error(context: &mut JsContext, error: &JsError, source: Option<&str>) -> String {
+    if let Some(value) = error.value {
+        let rendered = context.describe_thrown(&JsValue::from(value));
+        if !rendered.is_empty() {
+            return rendered;
+        }
+    }
+    if let (Some(span), Some(source)) = (error.span, source) {
+        let mut line = 1u32;
+        let mut column = 1u32;
+        let limit = usize::try_from(span.start).unwrap_or(usize::MAX);
+        for (seen, unit) in source.encode_utf16().enumerate() {
+            if seen >= limit {
+                break;
+            }
+            if unit == u16::from(b'\n') {
+                line += 1;
+                column = 1;
+            } else {
+                column += 1;
+            }
+        }
+        return format!("{line}:{column}: {}", error.message);
+    }
+    error.message.clone()
+}
+
+fn is_valid_identifier(name: &str) -> bool {
+    let mut characters = name.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
+        return false;
+    }
+    characters.all(|character| character.is_ascii_alphanumeric() || character == '_' || character == '$')
+}

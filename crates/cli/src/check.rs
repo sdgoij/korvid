@@ -7,6 +7,7 @@ use std::path::Path;
 use slag::Context;
 use thiserror::Error;
 
+use crate::compile::{self, CompileError};
 use crate::manifest::Mode;
 use crate::paths::resolve_relative;
 use crate::project::{FileEntry, FileKind, Project, ProjectError, discover_test_files, is_test_module};
@@ -40,6 +41,8 @@ pub enum CheckError {
     Import { importer: String, message: String },
     #[error(transparent)]
     Snapshot(#[from] SnapshotError),
+    #[error(transparent)]
+    Compile(#[from] CompileError),
 }
 
 /// Validate a project directory (including its test modules) and measure its
@@ -51,7 +54,8 @@ pub fn check(root: &Path) -> Result<CheckReport, CheckError> {
     let tests = discover_test_files(&project.root)?;
     verify_test_files(&project, &tests, allow_host_modules)?;
     let test_count = tests.iter().filter(|file| is_test_module(&file.path)).count();
-    let payload = snapshot::encode_payload(&project, runners::host_target())?;
+    let program = compile::compile_project(&project)?;
+    let payload = snapshot::encode_payload(&project, runners::host_target(), Some(&program))?;
     Ok(CheckReport {
         name: project.manifest.package.name.clone(),
         files: project.files.len(),
@@ -508,6 +512,49 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("tests/syntax.test.js"), "{error}");
+    }
+
+    #[test]
+    fn compilation_refuses_top_level_host_calls_and_unsupported_host_forms() {
+        let dir = match project(
+            &[
+                (
+                    "src/main.js",
+                    b"import { assets } from \"korvid\";\nconst value = assets.read(\"assets/a.txt\");\nexport default function main() {}\n",
+                ),
+                ("assets/a.txt", b"hello"),
+            ],
+            MANIFEST,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let error = match check(dir.path()) {
+            Ok(_) => panic!("a top-level host call must fail check"),
+            Err(error) => error,
+        };
+        let text = error.to_string();
+        assert!(text.contains("assets.read"), "{text}");
+        assert!(text.contains("build time"), "{text}");
+
+        let manifest = "[package]\nname = \"demo\"\n[build]\ninclude = [\"src/**\"]\n[full]\nhost = \"rust\"\nmodules = [\"my_native\"]\n";
+        let dir = match project(
+            &[(
+                "src/main.js",
+                b"import * as ns from \"my_native\";\nexport default function main() { return ns; }\n",
+            )],
+            manifest,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let error = match check(dir.path()) {
+            Ok(_) => panic!("a host module namespace import must fail check"),
+            Err(error) => error,
+        };
+        let text = error.to_string();
+        assert!(text.contains("namespace or star form"), "{text}");
+        assert!(text.contains("my_native"), "{text}");
     }
 
     #[test]

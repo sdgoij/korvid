@@ -25,19 +25,11 @@ use crate::paths;
 use crate::runner::{Bundle, FileKind, FsCapability, RunnerError};
 use crate::view::JsView;
 
-const PRELUDE_SOURCE: &str = include_str!("prelude.js");
+pub(crate) const PRELUDE_SOURCE: &str = include_str!("prelude.js");
 
 /// The `"korvid/test"` module: the test API installed by the prelude under a
 /// hidden global, exposed as named ES module exports.
-const TEST_MODULE_SOURCE: &str = r#"const api = globalThis.__korvid_test;
-if (!api) {
-  throw new Error("korvid: the test runtime is not installed");
-}
-export const test = api.test;
-export const expect = api.expect;
-export const render = api.render;
-export const dispatch = api.dispatch;
-"#;
+pub(crate) const TEST_MODULE_SOURCE: &str = include_str!("test_module.js");
 
 /// A headless app whose effects and jobs keep re-queueing without settling is a
 /// runaway loop: fail the call instead of hanging the test process.
@@ -48,6 +40,13 @@ pub(crate) struct Shared {
     engine: Rc<RefCell<JsContext>>,
     state: Rc<RefCell<HostState>>,
     assets: Assets,
+}
+
+/// The entry module a prepared host will run: source that must be evaluated,
+/// or a module restored from a compiled program that is already evaluated.
+pub(crate) enum PreparedEntry {
+    Source(JsModule),
+    Compiled(JsModule),
 }
 
 #[derive(Default)]
@@ -135,8 +134,8 @@ enum Action {
 }
 
 #[derive(Debug)]
-struct ModuleResolver {
-    host_modules: HashSet<String>,
+pub(crate) struct ModuleResolver {
+    pub(crate) host_modules: HashSet<String>,
 }
 
 impl HostHooks for ModuleResolver {
@@ -155,8 +154,9 @@ impl Shared {
     /// Create the engine, install the bridge, the host extensions and the
     /// prelude, register the bundle's files and compile/link the entry module.
     /// Evaluation and `main(app)` happen inside GPUI's launch callback
-    /// (`launch`).
-    pub(crate) fn prepare(bundle: &Bundle, host: HostBuilder) -> Result<(Self, JsModule), RunnerError> {
+    /// (`launch`). A compiled bundle restores its program snapshot instead of
+    /// compiling the module graph (ADR 017).
+    pub(crate) fn prepare(bundle: &Bundle, host: HostBuilder) -> Result<(Self, PreparedEntry), RunnerError> {
         let mut context = JsContext::new()
             .map_err(|error| RunnerError::Engine(format!("Slag context creation failed: {}", error.message)))?;
         context.set_host_callbacks(host_callbacks());
@@ -200,6 +200,41 @@ impl Shared {
             context.add_module_source(&file.path, &file.bytes, module_kind(file.kind));
         }
         let launch_hooks = install_host(&mut context, host)?;
+        if let Some(program) = bundle.program() {
+            let restored = context
+                .read_snapshot_with_modules(program)
+                .map_err(|message| RunnerError::Engine(format!("compiled program restore failed: {message}")))?;
+            for module in &restored {
+                if let Some(name) = module.name() {
+                    context.register_module(&name, module).map_err(|error| {
+                        RunnerError::Engine(format!(
+                            "compiled module `{name}` registration failed: {}",
+                            describe_js_error(&mut context, &error)
+                        ))
+                    })?;
+                }
+            }
+            for hook in launch_hooks {
+                hook(&mut context).map_err(|message| RunnerError::Host(format!("launch hook failed: {message}")))?;
+            }
+            let entry = restored
+                .into_iter()
+                .find(|module| module.name().as_deref() == Some(bundle.entry()))
+                .ok_or_else(|| {
+                    RunnerError::Entry(format!(
+                        "compiled program does not contain entry module `{}`",
+                        bundle.entry()
+                    ))
+                })?;
+            if entry.status() != ModuleStatus::Evaluated {
+                return Err(RunnerError::Entry(format!(
+                    "compiled entry module `{}` is not evaluated ({:?})",
+                    bundle.entry(),
+                    entry.status()
+                )));
+            }
+            return Ok((shared, PreparedEntry::Compiled(entry)));
+        }
         let compiled = context.compile_module("korvid", Some("korvid"), PRELUDE_SOURCE);
         let prelude = match compiled {
             Ok(module) => module,
@@ -266,7 +301,7 @@ impl Shared {
                 describe_js_error(&mut context, &error)
             )));
         }
-        Ok((shared, module))
+        Ok((shared, PreparedEntry::Source(module)))
     }
 
     /// Compile, link and evaluate a snapshot module by path. Used by the
@@ -318,10 +353,10 @@ impl Shared {
     /// Evaluate the entry module, fetch its default export and call
     /// `main(app)` inside GPUI's launch callback. Startup failures are logged,
     /// stored and quit the application; `runner::run` returns them afterwards.
-    pub(crate) fn launch(&self, cx: &mut App, entry: JsModule) {
+    pub(crate) fn launch(&self, cx: &mut App, entry: PreparedEntry) {
         self.install_window_closed_observer(cx);
         self.sync_app_state(cx);
-        let main = match self.evaluate_entry(entry) {
+        let main = match self.entry_main(entry) {
             Ok(main) => main,
             Err(message) => {
                 self.fail_startup(cx, message);
@@ -347,31 +382,42 @@ impl Shared {
         cx.quit();
     }
 
-    fn evaluate_entry(&self, entry: JsModule) -> Result<JsValue, String> {
-        let entry_path = self.state.borrow().entry_path.clone();
-        let mut engine = self.engine.borrow_mut();
-        if let Err(error) = engine.evaluate_module(&entry) {
-            return Err(format!(
-                "entry module `{entry_path}` failed to evaluate: {}",
-                describe_js_error(&mut engine, &error)
-            ));
+    fn entry_main(&self, entry: PreparedEntry) -> Result<JsValue, String> {
+        match entry {
+            PreparedEntry::Source(module) => self.evaluate_entry(&module),
+            PreparedEntry::Compiled(module) => self.compiled_entry(&module),
         }
-        match entry.status() {
-            ModuleStatus::Evaluated => {}
-            ModuleStatus::Errored => {
-                let message = match entry.exception() {
-                    Some(value) => engine.describe_thrown(&JsValue::from(value)),
-                    None => "module evaluation failed".to_owned(),
-                };
-                return Err(format!("entry module `{entry_path}` failed to evaluate: {message}"));
-            }
-            status => {
+    }
+
+    fn evaluate_entry(&self, entry: &JsModule) -> Result<JsValue, String> {
+        let entry_path = self.state.borrow().entry_path.clone();
+        {
+            let mut engine = self.engine.borrow_mut();
+            if let Err(error) = engine.evaluate_module(entry) {
                 return Err(format!(
-                    "entry module `{entry_path}` did not finish evaluating ({status:?})"
+                    "entry module `{entry_path}` failed to evaluate: {}",
+                    describe_js_error(&mut engine, &error)
                 ));
             }
+            if entry.status() != ModuleStatus::Evaluated {
+                return Err(entry_failure(&mut engine, &entry_path, entry));
+            }
         }
-        let namespace = match engine.module_namespace(&entry, ModuleNamespacePhase::Evaluation) {
+        self.default_export(&entry_path, entry)
+    }
+
+    fn compiled_entry(&self, entry: &JsModule) -> Result<JsValue, String> {
+        let entry_path = self.state.borrow().entry_path.clone();
+        if entry.status() != ModuleStatus::Evaluated {
+            let mut engine = self.engine.borrow_mut();
+            return Err(entry_failure(&mut engine, &entry_path, entry));
+        }
+        self.default_export(&entry_path, entry)
+    }
+
+    fn default_export(&self, entry_path: &str, entry: &JsModule) -> Result<JsValue, String> {
+        let mut engine = self.engine.borrow_mut();
+        let namespace = match engine.module_namespace(entry, ModuleNamespacePhase::Evaluation) {
             Ok(namespace) => namespace,
             Err(error) => {
                 return Err(format!(
@@ -1041,8 +1087,8 @@ impl Shared {
     /// Run `main(app)` and settle its effects without GPUI (the headless test
     /// renderer). Window opens resolve immediately with a synthesized window
     /// whose geometry comes from the options.
-    pub(crate) fn launch_headless(&self, entry: JsModule) -> Result<(), String> {
-        let main = self.evaluate_entry(entry)?;
+    pub(crate) fn launch_headless(&self, entry: PreparedEntry) -> Result<(), String> {
+        let main = self.entry_main(entry)?;
         self.call_global("__korvid_run_main", &[main])
             .map_err(|error| format!("main(app) failed: {error}"))?;
         self.process_effects_headless()
@@ -1234,7 +1280,7 @@ fn module_kind(kind: FileKind) -> ModuleSourceKind {
     }
 }
 
-fn describe_js_error(context: &mut JsContext, error: &JsError) -> String {
+pub(crate) fn describe_js_error(context: &mut JsContext, error: &JsError) -> String {
     if let Some(value) = error.value {
         let rendered = context.describe_thrown(&JsValue::from(value));
         if !rendered.is_empty() {
@@ -1242,6 +1288,21 @@ fn describe_js_error(context: &mut JsContext, error: &JsError) -> String {
         }
     }
     error.message.clone()
+}
+
+/// The diagnostic for a module that did not finish evaluating: an errored
+/// module's thrown value, or the status it stopped in.
+fn entry_failure(engine: &mut JsContext, entry_path: &str, entry: &JsModule) -> String {
+    match entry.status() {
+        ModuleStatus::Errored => {
+            let message = match entry.exception() {
+                Some(value) => engine.describe_thrown(&JsValue::from(value)),
+                None => "module evaluation failed".to_owned(),
+            };
+            format!("entry module `{entry_path}` failed to evaluate: {message}")
+        }
+        status => format!("entry module `{entry_path}` did not finish evaluating ({status:?})"),
+    }
 }
 
 fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsError> {
@@ -1577,7 +1638,7 @@ fn native_asset_read_text(call: &FunctionCall<'_>, shared: &Shared) -> Result<Js
 mod tests {
     use super::*;
 
-    fn prepared() -> Result<(Shared, JsModule), RunnerError> {
+    fn prepared() -> Result<(Shared, PreparedEntry), RunnerError> {
         let bundle = Bundle::new("src/main.js").add_source("src/main.js", "export default function main() {}");
         Shared::prepare(&bundle, HostBuilder::new())
     }

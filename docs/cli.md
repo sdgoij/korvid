@@ -5,9 +5,10 @@
 > [ADR 016](adr/0016-disk-execution-and-live-reload.md) moves `run`/`dev`/`test`
 > onto a disk source with in-process reload, and
 > [ADR 017](adr/0017-compiled-slag-snapshots.md) compiles build JavaScript to a
-> Slag snapshot. The mode, dev and payload material below records the initial
-> design until the implementation rewrites it; the ADRs are the authority where
-> they disagree.
+> Slag snapshot. The payload section below already reflects the compiled
+> program section (ADR 007 amendment); the mode and dev material records the
+> initial design until ADR 015/016 are implemented. The ADRs are the authority
+> where they disagree.
 
 Name: **`korvid`** (crate `cli`, binary `korvid`; [ADR 0001](adr/0001-name-korvid.md)).
 The tool packages a Korvid project — JavaScript modules, WebAssembly modules and
@@ -122,7 +123,7 @@ The build output has the same shape in both modes:
 +----------------------------------+
 | runner executable                |  ELF / PE, unmodified
 +----------------------------------+
-| payload                          |  header + file table + file bytes
+| payload                          |  header + file table + file bytes + program
 +----------------------------------+
 | footer (64 bytes, fixed size)    |  magic, versions, length, checksum
 +----------------------------------+
@@ -160,6 +161,7 @@ payload:
   format_version   u32
   file_count       u32
   manifest_len     u32
+  program_len      u32        compiled Slag snapshot length (0 for a source payload)
   manifest_json    [u8; manifest_len]
   file_table: file_count entries
       path_len     u32
@@ -170,6 +172,7 @@ payload:
       offset       u64        relative to the payload start
       size         u64
   file_bytes       concatenated, 8-byte aligned between files
+  program_bytes    [u8; program_len], 8-byte aligned, ends the payload
 ```
 
 `manifest_json` is generated from the project manifest and contains the app
@@ -177,6 +180,12 @@ metadata (`name`, `version`), the entry module path, capabilities, and the
 build record (CLI version, Slag rev, target triple). The file table is sorted
 by path and offsets are deterministic so identical inputs produce identical
 payloads.
+
+`korvid build` compiles the JavaScript module graph and the prelude into the
+Slag realm snapshot carried in `program_bytes`; its file table keeps non-JS
+files only (assets, JSON/text, WebAssembly) and the entry is not a file entry
+(ADR 017). `dev` and `test` still write source payloads (`program_len = 0`)
+until ADR 016 lands.
 
 Module kinds by extension:
 

@@ -212,6 +212,12 @@ tests pass.
   module** (ADR 006). `"korvid"` always means the prelude/host module, never a
   file; relative specifiers normalise against the importer and may not escape
   the snapshot root; any other bare specifier is a build and runtime error.
+  Host-module imports are the full-mode exception declared in `[full] modules`.
+- **`build` compiles JavaScript into a Slag realm snapshot** (ADR 017). Module
+  top-level code is pure and host-free; build-time host calls fail with an
+  error naming the API, and `check` runs the compile step. Non-JS files stay
+  payload file entries; compiled payloads drop `.js` entries and carry the
+  entry inside the Slag program section.
 - **No npm resolution and no built-in bundler in v1.** Dependencies are
   pre-bundled or vendored into the included files by the user's toolchain.
 - **The snapshot is read-only data.** No extraction directory; the asset source
@@ -226,9 +232,12 @@ tests pass.
 - **The v1 snapshot format is fixed by ADR 007.** Footer is 64 bytes,
   little-endian, magic `KORVID-SNAP` padded with NULs; payload magic
   `KORVID-PAYLOAD` padded with NULs; FNV-1a 64-bit checksum over the payload;
-  API major/minor and format version checked before any JS runs. Before the
-  `v0.1.0` tag the format is not frozen and changes land in place (ADR 007
-  amendment); from `v0.1.0` onward, changing any of these is a new ADR and a
+  API major/minor and format version checked before any JS runs. The payload
+  header carries `program_len`; a compiled payload's program section is a Slag
+  realm snapshot and its file table carries no `js` entries (ADR 017), while a
+  source payload has `program_len = 0` and keeps all files. Before the `v0.1.0`
+  tag the format is not frozen and changes land in place (ADR 007 amendment);
+  from `v0.1.0` onward, changing any of these is a new ADR and a
   format-version bump.
 - **Determinism:** file table sorted by path, 8-byte aligned file offsets,
   deterministic manifest serialization; identical inputs give identical
@@ -249,7 +258,7 @@ tests pass.
 ### Dependencies and workspace
 
 - **Slag is pinned** to
-  `rev = "7e4208e88be68551458927d54d1e72d9115f26b9"`; **GPUI is `0.3`** through
+  `rev = "baa9810b9b38506038986a0ee5d946dfeb8ad0df"`; **GPUI is `0.3`** through
   the per-target `gpui_platform_*` backend crates (with `wayland`/`x11` on Linux
   and `font-kit` on macOS; ADR 010); **Rust is pinned to `1.100.1`** in
   `rust-toolchain.toml` (ADR 009).
@@ -328,7 +337,7 @@ explains what changed and why.
 | `AGENTS.md` | Pointer to this file for tools that look for the name |
 | `crates/korvid` | Bindings library: host bootstrap, JS prelude, conversion, dispatch, job pump, `HostBuilder`, runner runtime |
 | `crates/runner` | Thin binary over `korvid::runner::run_default()` for prebuilt (basic) runners |
-| `crates/cli` | The `korvid` binary: manifest, module collection, snapshot encode/decode, basic/full build, dev and test workflows |
+| `crates/cli` | The `korvid` binary: manifest, module collection, snapshot encode/decode, build-time Slag compile, basic/full build, dev and test workflows |
 | `crates/testkit` | Dev-only fakes and golden helpers (created when the first shared fixture needs one) |
 | `examples/` | Fixture apps (counter, assets, input, list, host with its own Rust crate; `tests/` suites for `korvid test`) used by tests and docs |
 | `Justfile` | The one place for gate commands |

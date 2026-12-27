@@ -79,9 +79,9 @@ as well as the Korvid build step.
 - Compiled apps restore the program instead of parsing and evaluating the
   module graph at startup; the payload carries a binary snapshot whose format
   version is tied to the Slag rev.
-- The build depends on the upstreamed Slag snapshot work; until the pin is
-  bumped, `build` keeps using the current source payload and `run`/`dev`
-  already use disk execution.
+- The build depends on the upstreamed Slag snapshot work (landed; see the
+  amendment log). Until ADR 016 lands, `dev` and `test` still use the source
+  payload variant (`program_len = 0`); `build` embeds a compiled program.
 - The source-purity rule becomes a visible build constraint: top-level host
   access (asset reads, `fs`, timers, `__korvid`) must move into
   render/effects. Apps that relied on top-level host calls fail at `check`
@@ -105,4 +105,22 @@ as well as the Korvid build step.
 - 2026-12-27: the Slag work landed upstream as `7e4208e` (module snapshot
   items surfaced as `Context::write_snapshot_with_modules`,
   `Context::read_snapshot_with_modules` and `JsModule::name`) and the
-  workspace pin moved to it. The Korvid build compile step is still pending.
+  workspace pin moved to it.
+- 2026-12-27: the remaining Slag work landed upstream through `baa9810b`:
+  `Context::loaded_modules` enumerates a realm's modules in specifier order,
+  `JsModule::requested_exports` reports the export names an import requests,
+  module snapshot records carry their kind (JSON/text/bytes restore as their
+  kind), and restored functions carry their declaring script/module name and
+  original line/column so stack traces match source execution.
+- 2026-12-27: the Korvid compile step landed in `crates/cli/src/compile.rs`:
+  it strips the `Context::new` host globals, installs a throwing `__korvid`
+  stub for named build-time refusals, evaluates the prelude (which now looks
+  up the bridge lazily), evaluates the entry module graph, and writes every
+  loaded module into the payload's trailing program section. Host modules are
+  represented by placeholder modules whose exports forward to
+  `globalThis.__korvid_host_modules` at call time; namespace and star forms of
+  host-module imports are refused. The runtime restores the program before
+  launch, registers the restored modules by name and runs host launch hooks.
+  `check` compiles the project so refusals fail before `build`; conformance
+  tests cover compiled round-trips, headless launch, host-module calls and
+  stack-trace parity with source execution.

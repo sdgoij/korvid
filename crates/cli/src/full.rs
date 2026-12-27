@@ -371,7 +371,8 @@ pub fn package(
         path: host_binary.to_path_buf(),
         source,
     })?;
-    let snapshot = snapshot::encode_snapshot(project, target)?;
+    let program = crate::compile::compile_project(project)?;
+    let snapshot = snapshot::encode_snapshot(project, target, Some(&program))?;
     let payload_len = snapshot.len() - snapshot::FOOTER_LEN;
     let path = build::output_path(project, target, out);
     if let Some(parent) = path.parent()

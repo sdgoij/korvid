@@ -54,6 +54,7 @@ magic          [u8; 16]  b"KORVID-PAYLOAD\0\0"
 format_version u32       = 1
 file_count     u32
 manifest_len   u32
+program_len    u32       length of the compiled Slag snapshot (0 in a source payload)
 manifest_json  [u8; manifest_len]   UTF-8 JSON
 file_table     file_count entries (sorted by path, byte order):
     path_len   u32
@@ -64,12 +65,22 @@ file_table     file_count entries (sorted by path, byte order):
     offset     u64  distance from the payload start to the file bytes
     size       u64
 file_bytes     concatenated in table order; each file starts 8-byte aligned
+program_bytes  [u8; program_len]  compiled Slag realm snapshot, 8-byte aligned
 ```
 
 `manifest_json` contains the app metadata (`name`, `version`), `entry` (module
 path), `capabilities` (e.g. `fs`), and the build record (`cli` version, Slag
-rev, target triple). It carries no paths not present in the file table. File
-bytes are uncompressed in v1; compression is a future format-version change.
+rev, target triple). File bytes are uncompressed in v1; compression is a future
+format-version change.
+
+A **compiled payload** (`program_len > 0`, ADR 017) carries the JS module graph
+and prelude as one Slag realm snapshot in `program_bytes`, which ends at the
+payload end. Its file table contains only non-JS files (assets, JSON/text,
+WebAssembly): JavaScript sources are compiled away and the entry module is not
+a file entry. A **source payload** (`program_len = 0`, used by dev/test until
+ADR 016 lands) keeps every file, including JavaScript, in the table and
+requires the entry to be a `js` file. The encoder and decoder reject a compiled
+payload carrying a `js` entry or an entry path in the file table.
 
 The checksum detects corruption, not tampering: the payload has no
 authentication (app authors are trusted).
@@ -83,9 +94,10 @@ authentication (app authors are trusted).
    payload, verifies the FNV-1a checksum, and validates the payload magic and
    `format_version`.
 3. It reads the file table and `manifest_json` into memory. No files are
-   extracted to disk; files are registered with Slag
-   (`Context::add_module_source`) and exposed to the asset source by their
-   logical paths.
+   extracted to disk; files are exposed to the asset source by their logical
+   paths. A source payload registers its files with Slag
+   (`Context::add_module_source`); a compiled payload installs the host surface
+   first and restores `program_bytes` with `Context::read_snapshot_with_modules`.
 4. Any failure (missing footer, wrong magic, length overrun, checksum mismatch,
    unsupported version, invalid manifest, table path escape) aborts startup
    with a diagnostic naming the check that failed.
@@ -101,7 +113,8 @@ identical project inputs produce an identical payload.
 - Compatibility failures happen before any JS runs, with both versions named.
 - The footer has room (flags/reserved) for future fields without a format bump
   only if interpreted as zero in v1; any new meaning bumps `format_version`.
-- Debuggers/source maps see project-relative paths from the table.
+- Debuggers/source maps see project-relative paths from the table and from
+  the module names carried in the compiled Slag snapshot.
 - Changing the magic, layout, checksum algorithm, or API-version rule requires a
   new ADR and `format_version` bump; apps built under v1 keep working on
   runners that support v1.
@@ -123,3 +136,7 @@ identical project inputs produce an identical payload.
   sources in the payload with a compiled Slag snapshot. From `v0.1.0` onward,
   any change to this format again requires a new ADR and a format-version
   bump.
+- 2026-12-27: ADR 017 landed: the payload header gained `program_len` and the
+  payload a trailing `program_bytes` section; a compiled payload drops `js`
+  entries and carries the entry inside the program, while a source payload
+  (`program_len = 0`) keeps the earlier shape.

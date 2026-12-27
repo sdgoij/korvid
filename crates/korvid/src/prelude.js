@@ -6,9 +6,15 @@
 // The exported names are the API contract in types/korvid.d.ts. Anything else
 // in this file is internal and may change between releases.
 
-const native = globalThis.__korvid;
-if (!native) {
-  throw new Error("korvid: the native host bridge is not installed");
+// The bridge is looked up at call time rather than captured here: a compiled
+// build evaluates this module once at build time, snapshots its environment and
+// restores it beside a fresh bridge in the running realm.
+function bridge() {
+  const native = globalThis.__korvid;
+  if (!native) {
+    throw new Error("korvid: the native host bridge is not installed");
+  }
+  return native;
 }
 
 function requireString(value, label) {
@@ -119,7 +125,7 @@ function missingAsset(path) {
 export const assets = {
   read(path) {
     requireString(path, "assets.read");
-    const encoded = native.assetReadBase64(path);
+    const encoded = bridge().assetReadBase64(path);
     if (typeof encoded !== "string") {
       throw missingAsset(path);
     }
@@ -128,7 +134,7 @@ export const assets = {
 
   readText(path) {
     requireString(path, "assets.readText");
-    const text = native.assetReadText(path);
+    const text = bridge().assetReadText(path);
     if (typeof text !== "string") {
       throw missingAsset(path);
     }
@@ -137,11 +143,11 @@ export const assets = {
 
   has(path) {
     requireString(path, "assets.has");
-    return native.assetHas(path) === true;
+    return bridge().assetHas(path) === true;
   },
 
   list() {
-    return JSON.parse(native.assetList());
+    return JSON.parse(bridge().assetList());
   },
 };
 
@@ -1366,12 +1372,12 @@ function requireRenderFrame(hook) {
 }
 
 // Windows whose JS state changed since the last render. The test renderer uses
-// it to know when to render again; GPUI reacts to native.notify instead.
+// it to know when to render again; GPUI reacts to the bridge's notify instead.
 const dirtyWindows = new Set();
 
 function notifyWindow(windowId) {
   dirtyWindows.add(windowId);
-  native.notify(windowId);
+  bridge().notify(windowId);
 }
 
 function nextHook(frame, kind, name) {
@@ -2068,7 +2074,7 @@ function forgetWindow(windowId) {
 }
 
 function parseWindowInfo(windowId) {
-  const text = native.windowInfo(windowId);
+  const text = bridge().windowInfo(windowId);
   if (text === null || text === undefined) {
     return null;
   }
@@ -2111,23 +2117,23 @@ function createWindowHandle(windowId) {
       return info !== null && info.isActive;
     },
     setTitle(title) {
-      native.windowAction(windowId, "setTitle", String(title));
+      bridge().windowAction(windowId, "setTitle", String(title));
     },
     close() {
-      native.windowAction(windowId, "close", "");
+      bridge().windowAction(windowId, "close", "");
       forgetWindow(windowId);
     },
     refresh() {
-      native.windowAction(windowId, "refresh", "");
+      bridge().windowAction(windowId, "refresh", "");
     },
     activate() {
-      native.windowAction(windowId, "activate", "");
+      bridge().windowAction(windowId, "activate", "");
     },
     focus(elementId) {
       if (typeof elementId !== "string") {
         throw new TypeError("korvid: window.focus expects an element id string");
       }
-      native.windowAction(windowId, "focus", elementId);
+      bridge().windowAction(windowId, "focus", elementId);
     },
   };
 }
@@ -2162,7 +2168,7 @@ const app = {
         pending: { resolve: resolve, reject: reject },
       });
       try {
-        native.openWindow(windowId, optionsJson);
+        bridge().openWindow(windowId, optionsJson);
       } catch (error) {
         forgetWindow(windowId);
         reject(error);
@@ -2171,15 +2177,15 @@ const app = {
   },
 
   quit() {
-    native.appAction("quit", false);
+    bridge().appAction("quit", false);
   },
 
   activate(ignoringOtherApps) {
-    native.appAction("activate", Boolean(ignoringOtherApps));
+    bridge().appAction("activate", Boolean(ignoringOtherApps));
   },
 
   activeWindow() {
-    const windowId = native.activeWindow();
+    const windowId = bridge().activeWindow();
     if (typeof windowId !== "number") {
       return null;
     }
@@ -2197,14 +2203,14 @@ const app = {
 
   clipboard: {
     readText() {
-      const text = native.clipboardRead();
+      const text = bridge().clipboardRead();
       return typeof text === "string" ? text : null;
     },
     writeText(text) {
       if (typeof text !== "string") {
         throw new TypeError("korvid: clipboard.writeText expects a string");
       }
-      native.clipboardWrite(text);
+      bridge().clipboardWrite(text);
     },
   },
 };

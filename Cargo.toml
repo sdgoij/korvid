@@ -15,7 +15,7 @@ publish = false
 [workspace.dependencies]
 # The JS engine pin (ADR 009). The `fs` feature backs the manifest's `fs`
 # capability (docs/cli.md): Slag leaves host filesystem globals off by default.
-slag = { git = "https://github.com/sdgoij/slag", rev = "7e4208e88be68551458927d54d1e72d9115f26b9", features = ["fs"] }
+slag = { git = "https://github.com/sdgoij/slag", rev = "baa9810b9b38506038986a0ee5d946dfeb8ad0df", features = ["fs"] }
 
 # Workspace crates, consumed by the runner, the CLI tests and full-mode hosts.
 korvid = { path = "crates/korvid" }

@@ -6,10 +6,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::Platform;
-use slag::JsModule;
 use thiserror::Error;
 
-use crate::host::Shared;
+use crate::host::{PreparedEntry, Shared};
 use crate::host_builder::HostBuilder;
 use crate::paths;
 use crate::snapshot::{Snapshot, SnapshotError};
@@ -56,6 +55,7 @@ pub struct Bundle {
     files: Vec<SourceFile>,
     fs: FsCapability,
     argv: Vec<String>,
+    program: Option<Vec<u8>>,
 }
 
 impl Bundle {
@@ -65,7 +65,21 @@ impl Bundle {
             files: Vec::new(),
             fs: FsCapability::Full,
             argv: Vec::new(),
+            program: None,
         }
+    }
+
+    /// Attach the compiled Slag snapshot a build embeds (ADR 017): the runtime
+    /// restores it instead of compiling the JavaScript sources, which a
+    /// compiled bundle does not carry.
+    pub fn with_program(mut self, program: Vec<u8>) -> Self {
+        self.program = Some(program);
+        self
+    }
+
+    /// The compiled Slag snapshot, when this bundle is a compiled build.
+    pub fn program(&self) -> Option<&[u8]> {
+        self.program.as_deref()
     }
 
     /// Set the `fs` capability policy.
@@ -124,7 +138,8 @@ impl Bundle {
     }
 
     /// Reject a bundle the host cannot load: non-canonical paths, duplicates,
-    /// or an entry that is missing or not JavaScript.
+    /// or an entry that is missing or not JavaScript. A compiled bundle carries
+    /// its program snapshot and assets instead of JavaScript sources.
     pub(crate) fn validate(&self) -> Result<(), RunnerError> {
         if !paths::is_canonical_bundle_path(&self.entry) {
             return Err(RunnerError::InvalidBundle(format!(
@@ -132,6 +147,7 @@ impl Bundle {
                 self.entry
             )));
         }
+        let compiled = self.program.is_some();
         let mut seen = HashSet::new();
         let mut entry_found = false;
         for file in &self.files {
@@ -147,7 +163,20 @@ impl Bundle {
                     file.path
                 )));
             }
-            if file.path == self.entry {
+            if compiled {
+                if file.kind == FileKind::Js {
+                    return Err(RunnerError::InvalidBundle(format!(
+                        "compiled bundle carries JavaScript source `{}`",
+                        file.path
+                    )));
+                }
+                if file.path == self.entry {
+                    return Err(RunnerError::InvalidBundle(format!(
+                        "compiled entry `{}` must not be a file entry",
+                        self.entry
+                    )));
+                }
+            } else if file.path == self.entry {
                 if file.kind != FileKind::Js {
                     return Err(RunnerError::InvalidBundle(format!(
                         "entry `{}` must be a JavaScript module",
@@ -156,6 +185,12 @@ impl Bundle {
                 }
                 entry_found = true;
             }
+        }
+        if compiled {
+            if self.program.as_ref().is_some_and(Vec::is_empty) {
+                return Err(RunnerError::InvalidBundle("compiled program is empty".to_owned()));
+            }
+            return Ok(());
         }
         if !entry_found {
             return Err(RunnerError::InvalidBundle(format!(
@@ -341,7 +376,7 @@ fn platform(headless: bool) -> Result<Rc<dyn Platform>, RunnerError> {
 
 pub(crate) fn run_with(application: gpui::Application, bundle: Bundle, host: HostBuilder) -> Result<(), RunnerError> {
     bundle.validate()?;
-    let (shared, entry_module): (Shared, JsModule) = Shared::prepare(&bundle, host)?;
+    let (shared, entry_module): (Shared, PreparedEntry) = Shared::prepare(&bundle, host)?;
     let application = application.with_assets(shared.assets().clone());
     let shared_for_run = shared.clone();
     application.run(move |cx| {

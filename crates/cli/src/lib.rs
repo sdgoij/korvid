@@ -4,6 +4,7 @@
 pub mod build;
 pub mod check;
 pub mod commands;
+pub mod compile;
 pub mod full;
 pub mod glob;
 pub mod manifest;
