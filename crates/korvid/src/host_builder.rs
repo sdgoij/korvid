@@ -12,6 +12,10 @@ use slag::{Context, FunctionCall, HostFn, JsError, JsValue};
 /// The result of a host registration call: an error message for diagnostics.
 pub type HostResult = Result<(), String>;
 
+/// Builds a fresh [`HostBuilder`] for one realm; dev reload calls it again so
+/// plugin registrations are reinstalled on the new realm (ADR 016).
+pub type HostFactory = std::rc::Rc<dyn Fn() -> Result<HostBuilder, String>>;
+
 /// A project's Rust extension (ADR 015): the trait a host plugin implements to
 /// add globals, built-in ES modules and launch hooks before an app runs.
 ///

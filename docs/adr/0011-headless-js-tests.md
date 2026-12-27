@@ -71,4 +71,7 @@ and full-mode tests need the project's `HostBuilder` extensions.
 
 ## Amendment log
 
-None.
+- 2026-12-27: ADR 016 retires `KORVID_PAYLOAD_FILE`; `korvid test` now passes
+  `KORVID_TEST=1` and a `KORVID_DISK_CONFIG` whose includes add the test globs,
+  so test modules and helpers are read from disk. The test API and runner test
+  mode are unchanged.

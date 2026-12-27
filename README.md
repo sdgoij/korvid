@@ -19,8 +19,9 @@ The name is intentionally decoupled from Slag ([ADR 001](docs/adr/0001-name-korv
 - **CLI** (`korvid`): `init`, `check`, `build`, `run`, `dev`, `test`, `doctor`
   and `clean` over a strict `korvid.toml` manifest. `korvid build` compiles
   the JavaScript module graph and prelude into a Slag realm snapshot and
-  appends the target-independent payload to a runner binary, so iterating on
-  JavaScript never rebuilds Rust.
+  appends the target-independent payload to a runner binary; `run`/`dev`/`test`
+  read the project from disk and `dev` reloads the JS realm in process while
+  reusing the window. Iterating on JavaScript never rebuilds Rust.
 - **Stock and plugin hosts**: by default the CLI embeds prebuilt runners at
   CLI build time and needs no Rust toolchain. A project with a root `Cargo.toml`
   carrying a `#[korvid::plugin]` library crate builds its own host with Cargo
@@ -69,18 +70,21 @@ export default async function main(app) {
 }
 ```
 
+`korvid dev` reloads JS and assets on save without restarting the window (app
+state resets); manifest or host-plugin Rust changes restart the process.
 `korvid build` writes the executable to `dist/<name>`: a project without Rust
 uses the embedded stock runner; a project with a host plugin builds its host
 crate with Cargo. `korvid build --profile dev` selects the debug profile for
-plugin hosts, and `korvid run -- --flag` forwards arguments to the app as
-`process.argv`.
+plugin hosts, and `korvid run -- --flag` runs once from source, forwarding
+arguments to the app as `process.argv`.
 
 ## Workspace
 
 | Path | Holds |
 |---|---|
-| `crates/korvid` | Bindings library: host bootstrap, JS prelude, conversion, dispatch, `HostBuilder`, runner runtime |
-| `crates/runner` | Thin binary over `korvid::runner::run_default()` used as the prebuilt runner |
+| `crates/korvid` | Bindings library: host bootstrap, JS prelude, conversion, dispatch, `HostBuilder`, runner runtime, disk source and dev reload |
+| `crates/korvid-glob` | Shared include-glob patterns for the manifest and disk source |
+| `crates/runner` | Thin binary over `korvid::runner::run_with_plugin(NullPlugin)` used as the prebuilt runner |
 | `crates/cli` | The `korvid` binary: manifest, snapshot encode/decode, stock/plugin builds, dev and test workflows |
 | `crates/korvid-macros` | `#[korvid::plugin]` proc macro exporting the plugin symbol the generated host links |
 | `types/korvid.d.ts` | The JS API contract (source of truth for the bindings) |
@@ -113,8 +117,9 @@ outputs and are not tracked.
 Korvid is pre-1.0 and both deliverables are usable today: the bindings cover
 styling, components and hooks, entities and contexts, events and focus, text
 input, assets and canvas, accessibility and virtualized lists; the CLI covers
-stock and plugin builds, `dev`, `check` and headless JS tests, with `examples/`
-as fixtures exercised in CI. Remaining work and open questions are tracked in
+stock and plugin builds, disk-run `dev` with in-process realm reload, `check`
+and headless JS tests, with `examples/` as fixtures exercised in CI. Remaining
+work and open questions are tracked in
 [`docs/plan.md`](docs/plan.md).
 
 ## Contributing

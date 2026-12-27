@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-use crate::build::{self, BuildError, BuiltApp};
+use crate::build::{self, BuildError};
 use crate::check::{self, CheckError};
 
-use crate::manifest::{self, ManifestError};
+use crate::manifest::{self, FsSetting, ManifestError};
 use crate::project::{Project, ProjectError};
 use crate::runners;
 use crate::snapshot;
@@ -217,48 +217,56 @@ fn tool_version(tool: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// Run a built app, forwarding `app_args`, and return its exit code.
-pub fn run_built(built: &BuiltApp, app_args: &[String]) -> Result<u8, CommandError> {
-    let status = Command::new(&built.path)
-        .args(app_args)
-        .status()
-        .map_err(|source| CommandError::Spawn {
-            path: built.path.clone(),
-            source,
-        })?;
-    Ok(exit_status_code(&status))
+/// The JSON config the runtime reads in `KORVID_DISK_CONFIG` (ADR 016).
+/// `extra_includes` adds the test globs for `korvid test`.
+pub(crate) fn disk_config(project: &Project, watch: bool, extra_includes: &[&str]) -> String {
+    let root = match std::fs::canonicalize(&project.root) {
+        Ok(root) => root,
+        Err(_) => project.root.clone(),
+    };
+    let mut includes = project.manifest.build.include.clone();
+    for extra in extra_includes {
+        if !includes.iter().any(|include| include == extra) {
+            includes.push((*extra).to_owned());
+        }
+    }
+    let fs = match &project.manifest.capabilities.fs {
+        FsSetting::Full => serde_json::Value::Bool(true),
+        FsSetting::Disabled => serde_json::Value::Bool(false),
+        FsSetting::Rooted(path) => serde_json::Value::String(path.clone()),
+    };
+    serde_json::json!({
+        "root": root.to_string_lossy(),
+        "entry": project.manifest.package.entry,
+        "includes": includes,
+        "fs": fs,
+        "watch": watch,
+    })
+    .to_string()
 }
 
-/// `dev`: write `[payload][footer]` to the cache, obtain the host runner
-/// (the embedded stock runner or a Cargo dev build of the generated host
-/// crate) and launch it with `KORVID_PAYLOAD_FILE`. Without `--no-watch`,
-/// reload and restart whenever the project's files (or the plugin crate's
-/// sources) change.
-pub fn dev(root: &Path, no_watch: bool, quiet: bool) -> Result<u8, CommandError> {
+/// `dev` (and `run --no-watch`): obtain the host runner (the embedded stock
+/// runner or a Cargo dev build of the generated host crate) and launch it with
+/// the project root in `KORVID_DISK_CONFIG`. The runner watches JS/assets and
+/// reloads its JS realm in process (ADR 016); the CLI watches the manifest and
+/// host-plugin inputs and restarts the process only when those change.
+pub fn dev(root: &Path, no_watch: bool, quiet: bool, app_args: &[String]) -> Result<u8, CommandError> {
     let project = Project::load(root)?;
     check::verify_project(&project)?;
-    let target = runners::host_target();
     let cache = project.root.join("target").join("korvid");
     std::fs::create_dir_all(&cache).map_err(|source| BuildError::CreateDir {
         path: cache.clone(),
         source,
     })?;
     let cache = std::fs::canonicalize(&cache).unwrap_or(cache);
-    let snapshot_path = cache.join(format!("{}.snapshot", project.manifest.package.name));
-    let snapshot_len = build::write_snapshot(&project, target, &snapshot_path)?;
     let mut runner_path = build::host_runner(&project, &cache, quiet)?;
     if !quiet {
-        eprintln!(
-            "dev: wrote {} ({} bytes), host {}",
-            snapshot_path.display(),
-            snapshot_len,
-            runner_path.display()
-        );
+        eprintln!("dev: host {}", runner_path.display());
     }
-
+    let mut config = disk_config(&project, !no_watch, &[]);
     let mut project = project;
-    let mut fingerprint = dev_fingerprint(&project);
-    let mut child = spawn_runner(&runner_path, &snapshot_path)?;
+    let mut fingerprint = restart_fingerprint(&project.root);
+    let mut child = spawn_runner(&runner_path, &config, app_args)?;
     if no_watch {
         return wait_child(&runner_path, &mut child);
     }
@@ -272,6 +280,10 @@ pub fn dev(root: &Path, no_watch: bool, quiet: bool) -> Result<u8, CommandError>
         if let Some(code) = try_wait_child(&runner_path, &mut child)? {
             return Ok(code);
         }
+        let next_fingerprint = restart_fingerprint(&project.root);
+        if next_fingerprint == fingerprint {
+            continue;
+        }
         let next = match Project::load(&project.root) {
             Ok(next) => next,
             Err(error) => {
@@ -279,15 +291,7 @@ pub fn dev(root: &Path, no_watch: bool, quiet: bool) -> Result<u8, CommandError>
                 continue;
             }
         };
-        let next_fingerprint = dev_fingerprint(&next);
-        if next_fingerprint == fingerprint {
-            continue;
-        }
         if let Err(error) = check::verify_project(&next) {
-            report_once(&mut last_failure, &error.to_string());
-            continue;
-        }
-        if let Err(error) = build::write_snapshot(&next, target, &snapshot_path) {
             report_once(&mut last_failure, &error.to_string());
             continue;
         }
@@ -298,11 +302,12 @@ pub fn dev(root: &Path, no_watch: bool, quiet: bool) -> Result<u8, CommandError>
                 continue;
             }
         }
+        config = disk_config(&next, true, &[]);
         project = next;
         fingerprint = next_fingerprint;
         last_failure = None;
         if !quiet {
-            eprintln!("dev: change detected, restarting");
+            eprintln!("dev: manifest or plugin change detected, restarting");
         }
         if let Err(error) = child.kill() {
             report_once(&mut last_failure, &format!("cannot stop the running app: {error}"));
@@ -310,25 +315,24 @@ pub fn dev(root: &Path, no_watch: bool, quiet: bool) -> Result<u8, CommandError>
         if let Err(error) = child.wait() {
             report_once(&mut last_failure, &format!("cannot wait for the running app: {error}"));
         }
-        child = spawn_runner(&runner_path, &snapshot_path)?;
+        child = spawn_runner(&runner_path, &config, app_args)?;
     }
 }
 
-/// The watched inputs: the manifest, the included files, the root Cargo.toml
-/// (plugin discovery) and the host plugin crate's sources.
-fn dev_fingerprint(project: &Project) -> Vec<(String, Vec<u8>)> {
+/// The inputs that require restarting the host process (ADR 016): the
+/// manifest, the root Cargo.toml (plugin discovery) and the host plugin crate's
+/// sources. JS, asset and test changes are handled by the in-runner reload, so
+/// the CLI polls only these files.
+fn restart_fingerprint(root: &Path) -> Vec<(String, Vec<u8>)> {
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     entries.push((
         manifest::MANIFEST_FILE.to_owned(),
-        std::fs::read(project.root.join(manifest::MANIFEST_FILE)).unwrap_or_default(),
+        std::fs::read(root.join(manifest::MANIFEST_FILE)).unwrap_or_default(),
     ));
-    if let Ok(root_cargo) = std::fs::read(project.root.join("Cargo.toml")) {
+    if let Ok(root_cargo) = std::fs::read(root.join("Cargo.toml")) {
         entries.push(("Cargo.toml".to_owned(), root_cargo));
     }
-    for file in &project.files {
-        entries.push((file.path.clone(), file.bytes.clone()));
-    }
-    if let Ok(Some(plugin)) = project.plugin() {
+    if let Ok(Some(plugin)) = crate::plugin::discover(root) {
         collect_host_files(&plugin.dir, "plugin", &mut entries);
     }
     entries.sort_by(|left, right| left.0.cmp(&right.0));
@@ -370,9 +374,12 @@ fn report_once(last: &mut Option<String>, message: &str) {
     }
 }
 
-fn spawn_runner(runner: &Path, snapshot: &Path) -> Result<Child, CommandError> {
+fn spawn_runner(runner: &Path, config: &str, app_args: &[String]) -> Result<Child, CommandError> {
     Command::new(runner)
-        .env("KORVID_PAYLOAD_FILE", snapshot)
+        .env("KORVID_DISK_CONFIG", config)
+        .env_remove("KORVID_TEST")
+        .env_remove("KORVID_PAYLOAD_FILE")
+        .args(app_args)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -490,6 +497,48 @@ mod tests {
             clean(dir.path(), true).map_err(|error| error.to_string())?,
             CleanOutcome::Nothing(cache)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn disk_config_describes_the_project_and_restart_fingerprint_ignores_js() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        std::fs::write(
+            root.join("korvid.toml"),
+            "[package]\nname = \"demo\"\n[build]\ninclude = [\"src/**\"]\n",
+        )
+        .map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(root.join("src")).map_err(|error| error.to_string())?;
+        std::fs::write(root.join("src").join("main.js"), "export default function main() {}")
+            .map_err(|error| error.to_string())?;
+        let project = Project::load(root).map_err(|error| error.to_string())?;
+        let config = disk_config(&project, true, &["tests/**"]);
+        let value: serde_json::Value = serde_json::from_str(&config).map_err(|error| error.to_string())?;
+        assert_eq!(value["entry"], "src/main.js");
+        assert_eq!(value["watch"], true);
+        assert_eq!(value["fs"], true);
+        let includes: Vec<&str> = value["includes"]
+            .as_array()
+            .ok_or_else(|| "includes must be an array".to_owned())?
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(includes, ["src/**", "tests/**"]);
+
+        let before = restart_fingerprint(root);
+        std::fs::write(
+            root.join("src").join("main.js"),
+            "export default function main() { /* edited */ }",
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(restart_fingerprint(root), before, "JS edits are in-runner reloads");
+        std::fs::write(
+            root.join("korvid.toml"),
+            "[package]\nname = \"demo\"\n[build]\ninclude = [\"src/**\", \"src/main.js\"]\n",
+        )
+        .map_err(|error| error.to_string())?;
+        assert_ne!(restart_fingerprint(root), before, "manifest edits restart the process");
         Ok(())
     }
 

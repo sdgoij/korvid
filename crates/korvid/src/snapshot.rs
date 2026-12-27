@@ -141,8 +141,8 @@ pub enum SnapshotFs {
     Full,
     /// Do not install `fs`.
     Disabled,
-    /// Confine `fs` to this directory (relative to the executable, or to the
-    /// current directory for a payload-file dev run).
+    /// Confine `fs` to this directory (relative to the executable; disk dev
+    /// runs resolve it against the project root instead).
     Rooted(String),
 }
 
@@ -401,8 +401,7 @@ impl Snapshot {
     }
 
     /// Turn the snapshot into a `Bundle` for the runner. `base_dir` resolves a
-    /// relative `fs` root: the executable's directory, or the current directory
-    /// for a payload-file dev run.
+    /// relative `fs` root (the executable's directory for an embedded build).
     pub fn into_bundle(self, base_dir: &Path, argv: Vec<String>) -> Bundle {
         let fs = match self.fs {
             SnapshotFs::Full => FsCapability::Full,

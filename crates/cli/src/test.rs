@@ -1,5 +1,5 @@
-//! `korvid test`: build a snapshot containing the project's test files and run
-//! it through the host runner in headless test mode (`KORVID_TEST`).
+//! `korvid test`: run the host runner in headless test mode (`KORVID_TEST`)
+//! with the project read from disk (ADR 016).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -8,10 +8,9 @@ use thiserror::Error;
 
 use crate::build::{self, BuildError};
 use crate::check::{self, CheckError};
-use crate::commands::exit_status_code;
+use crate::commands::{self, exit_status_code};
 use crate::manifest::ManifestError;
-use crate::project::{self, FileEntry, FileKind, Project, ProjectError};
-use crate::runners;
+use crate::project::{self, FileKind, Project, ProjectError};
 
 #[derive(Debug, Error)]
 pub enum TestError {
@@ -45,26 +44,14 @@ pub enum TestOutcome {
     Ran(u8),
 }
 
-/// The project snapshot used for tests: the app files plus the discovered test
-/// files the include globs did not already collect.
-pub fn test_project(project: &Project, tests: &[FileEntry]) -> Project {
-    let mut files = project.files.clone();
-    for test in tests {
-        if !files.iter().any(|file| file.path == test.path) {
-            files.push(test.clone());
-        }
-    }
-    files.sort_by(|left, right| left.path.cmp(&right.path));
-    Project {
-        root: project.root.clone(),
-        manifest: project.manifest.clone(),
-        files,
-    }
-}
+/// The extra include globs the runner scans for `korvid test`: discovered test
+/// modules and the `tests/` helper tree (ADR 016).
+const TEST_INCLUDES: &[&str] = &["**/*.test.js", "**/*.test.mjs", "tests/**"];
 
-/// Validate the project and its tests, build the test snapshot and run it on
-/// the host runner (the extracted stock runner or a Cargo dev build of the
-/// generated plugin host). Test output is streamed through from the runner.
+/// Validate the project and its tests, then run them on the host runner (the
+/// extracted stock runner or a Cargo dev build of the generated plugin host)
+/// with the project read from disk. Test output is streamed through from the
+/// runner.
 pub fn run_tests(root: &Path, quiet: bool) -> Result<TestOutcome, TestError> {
     let project = Project::load(root)?;
     check::verify_project(&project)?;
@@ -77,29 +64,21 @@ pub fn run_tests(root: &Path, quiet: bool) -> Result<TestOutcome, TestError> {
     if test_modules == 0 {
         return Ok(TestOutcome::NoTests);
     }
-    let test_snapshot = test_project(&project, &tests);
-    let target = runners::host_target();
     let cache = project.root.join("target").join("korvid");
     std::fs::create_dir_all(&cache).map_err(|source| BuildError::CreateDir {
         path: cache.clone(),
         source,
     })?;
     let cache = std::fs::canonicalize(&cache).unwrap_or(cache);
-    let snapshot_path = cache.join(format!("{}.test.snapshot", project.manifest.package.name));
-    let snapshot_len = build::write_snapshot(&test_snapshot, target, &snapshot_path)?;
     let runner_path = build::host_runner(&project, &cache, quiet)?;
     if !quiet {
-        eprintln!(
-            "test: {} test file(s), wrote {} ({} bytes), host {}",
-            test_modules,
-            snapshot_path.display(),
-            snapshot_len,
-            runner_path.display()
-        );
+        eprintln!("test: {} test file(s), host {}", test_modules, runner_path.display());
     }
+    let config = commands::disk_config(&project, false, TEST_INCLUDES);
     let status = Command::new(&runner_path)
-        .env("KORVID_PAYLOAD_FILE", &snapshot_path)
+        .env("KORVID_DISK_CONFIG", &config)
         .env("KORVID_TEST", "1")
+        .env_remove("KORVID_PAYLOAD_FILE")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -116,39 +95,27 @@ mod tests {
     use super::*;
     use crate::manifest::Manifest;
 
-    fn project() -> Result<Project, String> {
+    #[test]
+    fn test_disk_config_adds_test_globs_to_the_project_includes() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let manifest = Manifest::parse("[package]\nname = \"demo\"\n[build]\ninclude = [\"src/**\"]\n")
             .map_err(|error| error.to_string())?;
-        Ok(Project {
-            root: PathBuf::from("."),
+        let project = Project {
+            root: dir.path().to_path_buf(),
             manifest,
-            files: vec![FileEntry {
-                path: "src/main.js".to_owned(),
-                kind: FileKind::Js,
-                bytes: b"export default function main() {}".to_vec(),
-            }],
-        })
-    }
-
-    #[test]
-    fn test_project_adds_missing_files_once_and_sorts() -> Result<(), String> {
-        let project = project()?;
-        let tests = vec![
-            FileEntry {
-                path: "tests/counter.test.js".to_owned(),
-                kind: FileKind::Js,
-                bytes: b"export {};".to_vec(),
-            },
-            FileEntry {
-                path: "src/main.js".to_owned(),
-                kind: FileKind::Js,
-                bytes: b"export default function main() {}".to_vec(),
-            },
-        ];
-        let combined = test_project(&project, &tests);
-        let paths: Vec<&str> = combined.files.iter().map(|file| file.path.as_str()).collect();
-        assert_eq!(paths, ["src/main.js", "tests/counter.test.js"]);
-        assert_eq!(project.files.len(), 1, "the original project is unchanged");
+            files: Vec::new(),
+        };
+        let config = commands::disk_config(&project, false, TEST_INCLUDES);
+        let value: serde_json::Value = serde_json::from_str(&config).map_err(|error| error.to_string())?;
+        let includes: Vec<&str> = value["includes"]
+            .as_array()
+            .ok_or_else(|| "includes must be an array".to_owned())?
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(includes, ["src/**", "**/*.test.js", "**/*.test.mjs", "tests/**"]);
+        assert_eq!(value["entry"], "src/main.js");
+        assert_eq!(value["watch"], false);
         Ok(())
     }
 }

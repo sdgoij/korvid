@@ -7,6 +7,7 @@
 mod assets;
 mod base64;
 mod convert;
+pub mod disk;
 mod host;
 mod input;
 mod options;
@@ -23,6 +24,7 @@ pub mod testing;
 /// without a second copy of the engine pin.
 pub use slag;
 
+pub use disk::DiskConfig;
 pub use headless::Headless;
 pub use host_builder::{HostBuilder, HostModule, HostPlugin, HostResult, NullPlugin};
 /// Mark a host plugin type; see [`HostPlugin`] and `#[korvid::plugin]`.

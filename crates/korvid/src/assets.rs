@@ -4,16 +4,19 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use gpui::{AssetSource, Result as GpuiResult, SharedString};
 
 use crate::base64;
 use crate::runner::Bundle;
 
+/// The shared asset store. One handle is installed as GPUI's asset source and
+/// lives across dev realm reloads; [`Assets::replace_from`] swaps its contents
+/// in place so `img`/`svg` reads see the new disk files (ADR 016).
 #[derive(Clone, Default)]
 pub(crate) struct Assets {
-    files: Arc<BTreeMap<String, Arc<[u8]>>>,
+    files: Arc<RwLock<BTreeMap<String, Arc<[u8]>>>>,
 }
 
 impl Assets {
@@ -22,23 +25,46 @@ impl Assets {
         for file in bundle.files() {
             files.insert(file.path.clone(), Arc::from(file.bytes.as_slice()));
         }
-        Self { files: Arc::new(files) }
+        Self {
+            files: Arc::new(RwLock::new(files)),
+        }
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, BTreeMap<String, Arc<[u8]>>> {
+        match self.files.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, BTreeMap<String, Arc<[u8]>>> {
+        match self.files.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Replace the file contents in place, keeping this handle (and GPUI's
+    /// registered asset source) valid across a dev reload.
+    pub(crate) fn replace_from(&self, other: &Assets) {
+        let files = other.read().clone();
+        *self.write() = files;
     }
 
     pub(crate) fn has(&self, path: &str) -> bool {
-        self.files.contains_key(path)
+        self.read().contains_key(path)
     }
 
     pub(crate) fn list(&self) -> Vec<String> {
-        self.files.keys().cloned().collect()
+        self.read().keys().cloned().collect()
     }
 
     pub(crate) fn base64(&self, path: &str) -> Option<String> {
-        self.files.get(path).map(|bytes| base64::encode(bytes))
+        self.read().get(path).map(|bytes| base64::encode(bytes))
     }
 
     pub(crate) fn read_text(&self, path: &str) -> Result<Option<String>, String> {
-        match self.files.get(path) {
+        match self.read().get(path) {
             None => Ok(None),
             Some(bytes) => std::str::from_utf8(bytes)
                 .map(|text| Some(text.to_owned()))
@@ -49,12 +75,12 @@ impl Assets {
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> GpuiResult<Option<Cow<'static, [u8]>>> {
-        Ok(self.files.get(path).map(|bytes| Cow::Owned(bytes.to_vec())))
+        Ok(self.read().get(path).map(|bytes| Cow::Owned(bytes.to_vec())))
     }
 
     fn list(&self, path: &str) -> GpuiResult<Vec<SharedString>> {
         Ok(self
-            .files
+            .read()
             .keys()
             .filter(|candidate| path.is_empty() || candidate.starts_with(path))
             .map(|candidate| SharedString::from(candidate.clone()))

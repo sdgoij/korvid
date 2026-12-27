@@ -83,4 +83,12 @@ changes; only a build embeds anything.
 
 ## Amendment log
 
-None.
+- 2026-12-27: Implemented. `crates/korvid/src/disk.rs` loads the project from
+  `KORVID_DISK_CONFIG` (root, entry, include globs, `fs`, watch) and polls a
+  debounced watcher; `KORVID_PAYLOAD_FILE` is removed. `Shared` is a stable
+  handle over a replaceable realm; `Shared::reload` prepares and runs the new
+  realm before swapping, keeps the old realm on any error, reuses GPUI windows
+  by open order and closes unclaimed ones. The CLI's `run` is `dev --no-watch`,
+  `dev` watches only manifest/root `Cargo.toml`/plugin sources for restarts, and
+  `test` passes test globs in the disk config; `korvid-glob` shares include
+  patterns between the CLI and runtime.

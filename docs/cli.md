@@ -5,10 +5,9 @@
 > [ADR 016](adr/0016-disk-execution-and-live-reload.md) moves `run`/`dev`/`test`
 > onto a disk source with in-process reload, and
 > [ADR 017](adr/0017-compiled-slag-snapshots.md) compiles build JavaScript to a
-> Slag snapshot. The payload and host-plugin material below reflects ADR 015 and
-> ADR 017; the dev/run material still records the initial restart-on-change
-> design until ADR 016 is implemented. The ADRs are the authority where they
-> disagree.
+> Slag snapshot. The payload, host-plugin and disk-dev material below reflects
+> ADRs 015–017. State-preserving hot reload remains out of scope (ADR 016); the
+> ADRs are the authority where they disagree.
 
 Name: **`korvid`** (crate `cli`, binary `korvid`; [ADR 0001](adr/0001-name-korvid.md)).
 The tool packages a Korvid project — JavaScript modules, WebAssembly modules and
@@ -210,16 +209,15 @@ through the same path namespace.
 The runner binary is a thin main over the `korvid` crate
 (`korvid::runner::run(host)`). Its startup sequence:
 
-1. **Locate the snapshot.** Read the footer from the end of `current_exe()`.
-   For dev runs only, if `KORVID_PAYLOAD_FILE` is set, load the snapshot from
-   that file instead; the file is `[payload][footer]` (the same tail layout
-   without a runner prefix), and a relative `fs` root resolves against the
-   current directory for a payload-file run and against the executable's
-   directory otherwise.
+1. **Locate the app source.** Production runs read the footer and snapshot from
+   the end of `current_exe()`, and a relative `fs` root resolves against the
+   executable's directory. When the CLI sets `KORVID_DISK_CONFIG` (`run`, `dev`,
+   `test`; ADR 016), the runtime instead reads the included files from the
+   project root and never touches the executable tail.
 2. **Validate** the footer magic/version/API compatibility and the payload
-   magic/format/checksum. Errors are printed to stderr and exit non-zero; a
-   raw runner run with no payload prints a short usage message.
-3. **Read the file table** into module/asset maps.
+   magic/format/checksum for embedded runs. Errors are printed to stderr and
+   exit non-zero; a raw runner run with no payload prints a short usage message.
+3. **Read the file table** (or the disk bundle) into module/asset maps.
 4. **Create the Slag context** and install:
    - the `"korvid"` prelude module (embedded in the runner, identical for stock
      runners and plugin hosts) and the native host functions;
@@ -239,8 +237,9 @@ The runner binary is a thin main over the `korvid` crate
    the bindings) and resolve host promises (`openWindow`) from GPUI tasks.
 
 When `KORVID_TEST` is set (by `korvid test`), the runner skips GPUI and instead
-evaluates the snapshot's test modules on the same host and prelude, printing a
-report and exiting non-zero on failures ([ADR 011](adr/0011-headless-js-tests.md)).
+evaluates the test modules from the bundled snapshot or disk source on the same
+host and prelude, printing a report and exiting non-zero on failures
+([ADR 011](adr/0011-headless-js-tests.md)).
 
 The runner and the bindings prelude share the JS API version; the footer is the
 only contract between a snapshot and a runner. A payload is target-independent;
@@ -442,8 +441,8 @@ that, not the only way to embed the bindings.
 | `korvid init [dir]` | Scaffold a project: `korvid.toml`, `src/main.js` (counter example), `korvid.d.ts`, `tsconfig.json`. |
 | `korvid check` | Validate manifest, entry, static imports and specifiers, JS/JSON syntax, WebAssembly modules, asset globs, capabilities; report snapshot size. Optional TypeScript check when a `tsconfig.json` is present and `tsc` is available. |
 | `korvid build` | Produce the single executable in `dist/<name>[.exe]`. Flags: `--target <triple>`, `--out <path>`, `--profile dev|release` (host plugins). |
-| `korvid run` | Build and launch once, forwarding app arguments after `--`. |
-| `korvid dev` | Build the snapshot, launch, watch project files, rebuild the payload and restart on changes. `--no-watch` disables watching. |
+| `korvid run` | Run once from disk (alias for `dev --no-watch`), forwarding app arguments after `--`. |
+| `korvid dev` | Run from disk and reload the JS realm in process on JS/asset changes; restart only for manifest or host-plugin (Rust) changes. `--no-watch` disables watching. |
 | `korvid test` | Run `*.test.js` / `*.test.mjs` modules headlessly on the real host and prelude (see Testing). Flags: `--quiet`. |
 | `korvid doctor` | Show CLI version, embedded runner targets, available toolchain (for host plugins), and platform prerequisites. |
 | `korvid clean` | Remove `target/korvid` caches and extracted dev runners. |
@@ -456,8 +455,9 @@ Conventions:
   the app, exposed to JS as `process.argv` (plus the executable path, Node
   style) through Slag's `install_process_argv`. Internal runner options, if
   any, live in environment variables so they never collide with app argv.
-  `korvid test` uses `KORVID_PAYLOAD_FILE=<test snapshot>` and `KORVID_TEST=1`;
-  the runner then runs the snapshot's test modules instead of opening a window.
+  `korvid test` sets `KORVID_TEST=1` and a `KORVID_DISK_CONFIG` whose includes add
+  the test globs; the runner then runs the disk project's test modules instead
+  of opening a window.
 - Output is verbose by default in `build` (file count, sizes, host kind, target) and
   quiet-able with `--quiet`.
 - Exit codes: `0` success, `1` command failure (diagnostic on stderr), `2`
@@ -472,22 +472,26 @@ Conventions:
 
 ### `dev` workflow
 
-1. Build/refresh the snapshot payload into the cache and (for a host plugin)
-   build the host binary if needed.
-2. Write the snapshot to `target/korvid/<name>.snapshot` and launch the host
-   runner with `KORVID_PAYLOAD_FILE=<snapshot path>` so the runner reads it
-   from a file rather than its own tail. For a stock project the embedded host
-   runner is extracted once to
-   `target/korvid/runner/<cli-version>/<target>/runner[.exe]`.
-3. Watch the project (`korvid.toml`, include globs, and the plugin crate's
-   sources), debounce changes, rebuild the payload, and restart the process.
-4. Inherit stdio so `console.log` and JS errors appear in the terminal with
+1. Get the host runner: the embedded stock runner extracted once to
+   `target/korvid/runner/<cli-version>/<target>/runner[.exe]`, or a Cargo dev
+   build of the generated plugin host.
+2. Launch it with `KORVID_DISK_CONFIG` describing the project root, entry,
+   include globs, `fs` policy and whether to watch. Nothing is packaged on an
+   edit.
+3. The runner watches the included files in process (debounced), reloads its
+   Slag realm when they settle, and keeps the GPUI window by reusing window
+   slots in open order; JS state resets. A failed reload keeps the previous
+   realm live.
+4. The CLI watches only the manifest, root `Cargo.toml` and host-plugin sources;
+   when those change it rebuilds/re-checks and restarts the process.
+5. Inherit stdio so `console.log` and JS errors appear in the terminal with
    project-relative source paths.
 
-Restarting loses app state; it is the honest v1 behaviour. In-process JS
-reload (re-evaluating modules while keeping GPUI and window state alive) and
-the development error overlay are future improvements. `--inspect` can later
-expose Slag's inspector/CDP endpoint for Chrome DevTools.
+Reload is a state-reset realm swap: windows survive, app state resets, and a
+failed reload prints its diagnostic while the old realm keeps running.
+State-preserving hot reload and the development error overlay are future
+improvements. `--inspect` can later expose Slag's inspector/CDP endpoint for
+Chrome DevTools.
 
 ## `check` details
 
@@ -535,9 +539,9 @@ linked twice; either way the validation logic lives in one place.
   need no GPUI window and can run anywhere (`korvid::Headless`).
 - **App tests (`korvid test`)**: discover `*.test.js` / `*.test.mjs` modules
   (plus `tests/**` helper files) into a test snapshot, validate them with the
-  `check` rules, and run them on the real host and prelude through the runner
-  for the project kind (extracted embedded stock runner, or Cargo-built dev
-  host so plugin tests see the host crate's globals and modules). The built-in `"korvid/test"` module exports `test(name, fn)`,
+  `check` rules, and run them from disk on the real host and prelude through the
+  runner for the project kind (extracted embedded stock runner, or Cargo-built
+  dev host so plugin tests see the host crate's globals and modules). The built-in `"korvid/test"` module exports `test(name, fn)`,
   `expect(actual)` with a small matcher set and `.not`, `render(Component,
   props?)` and `dispatch(node, event, payload?)`. `render` mounts the component in an
   isolated headless test window, renders and flushes effects until no state

@@ -296,6 +296,22 @@ fn repository() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
 
+fn disk_config(root: &Path, project: &Project) -> korvid::DiskConfig {
+    let mut includes = project.manifest.build.include.clone();
+    for test in ["**/*.test.js", "**/*.test.mjs", "tests/**"] {
+        if !includes.iter().any(|include| include == test) {
+            includes.push(test.to_owned());
+        }
+    }
+    korvid::DiskConfig {
+        root: root.to_path_buf(),
+        entry: project.manifest.package.entry.clone(),
+        includes,
+        fs: None,
+        watch: false,
+    }
+}
+
 #[test]
 fn example_tests_run_through_the_headless_test_runner() -> Result<(), String> {
     for (relative, expected_passed) in [("examples/counter", 3), ("examples/input", 2), ("examples/list", 2)] {
@@ -309,16 +325,13 @@ fn example_tests_run_through_the_headless_test_runner() -> Result<(), String> {
             .find(|file| file.path.ends_with(".test.js"))
             .ok_or_else(|| format!("{relative}: no test module discovered"))?;
         let test_path = test_module.path.clone();
-        let test_snapshot = cli::test::test_project(&project, &tests);
-        let snapshot = snapshot::encode_snapshot(&test_snapshot, "x86_64-pc-windows-msvc", None)
+        let bundle = disk_config(&root, &project)
+            .load_bundle(Vec::new())
             .map_err(|error| error.to_string())?;
-        let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
-        let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
         assert!(
-            parsed.files.iter().any(|file| file.path == test_path),
-            "{relative}: the test snapshot carries the test module"
+            bundle.files().iter().any(|file| file.path == test_path),
+            "{relative}: the disk bundle carries the test module"
         );
-        let bundle = parsed.into_bundle(&root, Vec::new());
         let host = HostBuilder::new();
         let report = korvid::testing::run_tests(&bundle, host).map_err(|error| error.to_string())?;
         assert_eq!(report.files, 1, "{relative}");
@@ -345,12 +358,9 @@ fn example_host_tests_use_the_host_crate_modules() -> Result<(), String> {
     let tests = cli::project::discover_test_files(&root).map_err(|error| error.to_string())?;
     check::verify_project(&project).map_err(|error| error.to_string())?;
     check::verify_test_files(&project, &tests).map_err(|error| error.to_string())?;
-    let test_snapshot = cli::test::test_project(&project, &tests);
-    let snapshot =
-        snapshot::encode_snapshot(&test_snapshot, "x86_64-pc-windows-msvc", None).map_err(|error| error.to_string())?;
-    let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
-    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
-    let bundle = parsed.into_bundle(&root, Vec::new());
+    let bundle = disk_config(&root, &project)
+        .load_bundle(Vec::new())
+        .map_err(|error| error.to_string())?;
     let mut host = HostBuilder::new();
     register_host_demo(&mut host).map_err(|error| format!("register failed: {error}"))?;
     let report = korvid::testing::run_tests(&bundle, host).map_err(|error| error.to_string())?;

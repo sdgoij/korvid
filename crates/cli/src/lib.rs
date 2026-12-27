@@ -63,8 +63,8 @@ Commands:
   check                 Validate the project and report the snapshot size
   build [options]       Build the app into dist/<name>[.exe]
   run [options] [-- app-args...]
-                        Build the app and run it once, forwarding app arguments
-  dev [--no-watch]      Run from the cache and restart on project changes
+                        Run once from source (alias for `dev --no-watch`), forwarding app arguments
+  dev [--no-watch]      Run from source and reload on JS/asset changes
   test [--quiet]        Run headless *.test.js tests on the host runner
   doctor                Show versions, host target, embedded runners and Cargo
   clean [--yes]         Remove the target/korvid cache
@@ -221,20 +221,28 @@ fn command_build(args: &[String]) -> Result<u8, Error> {
 }
 
 fn command_run(args: &[String]) -> Result<u8, Error> {
-    let flags = parse_build_flags(args, "run", true)?;
-    let dir = current_dir()?;
-    let project = Project::load(&dir).map_err(Error::failure)?;
-    check::verify_project(&project).map_err(Error::failure)?;
-    let options = BuildOptions {
-        target: flags.target,
-        out: flags.out,
-        quiet: flags.quiet,
-    };
-    let built = build::build_project(&project, &options, flags.profile).map_err(Error::failure)?;
-    if !flags.quiet {
-        println!("{}", build::summary(&built));
+    let mut quiet = false;
+    let mut app_args = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.as_str() {
+            "--quiet" => quiet = true,
+            "--" => {
+                app_args.extend_from_slice(&args[index + 1..]);
+                break;
+            }
+            other if other.starts_with('-') => {
+                return Err(Error::Usage(format!("unknown option `{other}` for `run`")));
+            }
+            other => {
+                return Err(Error::Usage(format!("unexpected argument `{other}` for `run`")));
+            }
+        }
+        index += 1;
     }
-    commands::run_built(&built, &flags.app_args).map_err(Error::failure)
+    let dir = current_dir()?;
+    commands::dev(&dir, true, quiet, &app_args).map_err(Error::failure)
 }
 
 fn command_dev(args: &[String]) -> Result<u8, Error> {
@@ -250,7 +258,7 @@ fn command_dev(args: &[String]) -> Result<u8, Error> {
         }
     }
     let dir = current_dir()?;
-    commands::dev(&dir, no_watch, quiet).map_err(Error::failure)
+    commands::dev(&dir, no_watch, quiet, &[]).map_err(Error::failure)
 }
 
 fn command_test(args: &[String]) -> Result<u8, Error> {

@@ -18,7 +18,8 @@ use slag::{
 };
 
 use crate::assets::Assets;
-use crate::host_builder::{HostBuilder, HostResult};
+use crate::disk::{self, DiskConfig};
+use crate::host_builder::{HostBuilder, HostFactory, HostResult};
 use crate::input::{InputSpec, TextInputState};
 use crate::options::{AppAction, DEFAULT_HEIGHT, DEFAULT_WIDTH, WindowAction, WindowOptionsSpec};
 use crate::paths;
@@ -42,6 +43,14 @@ const MAX_HEADLESS_SETTLE_ROUNDS: usize = 100;
 
 #[derive(Clone)]
 pub(crate) struct Shared {
+    inner: Rc<RefCell<SharedInner>>,
+}
+
+/// The realm behind a [`Shared`] handle. Dev reload replaces this value in
+/// place so every `JsView` and host callback keeps one stable `Shared` while
+/// the engine, host state and asset contents reset (ADR 016).
+#[derive(Clone)]
+struct SharedInner {
     engine: Rc<RefCell<JsContext>>,
     state: Rc<RefCell<HostState>>,
     assets: Assets,
@@ -70,6 +79,9 @@ struct HostState {
     inputs: HashMap<u64, HashMap<String, Entity<TextInputState>>>,
     inputs_used: HashSet<String>,
     window_closed_subscription: Option<Subscription>,
+    /// Windows from the previous realm waiting to be claimed by the new
+    /// `main`'s `openWindow` calls in open order (ADR 016).
+    reusable: Vec<AnyWindowHandle>,
 }
 
 struct WindowSlot {
@@ -189,9 +201,11 @@ impl Shared {
             ..HostState::default()
         }));
         let shared = Self {
-            engine: engine.clone(),
-            state,
-            assets: Assets::from_bundle(bundle),
+            inner: Rc::new(RefCell::new(SharedInner {
+                engine: engine.clone(),
+                state,
+                assets: Assets::from_bundle(bundle),
+            })),
         };
 
         let mut context = engine.borrow_mut();
@@ -328,7 +342,8 @@ impl Shared {
     /// headless test runner for `*.test.js` modules (the app entry's `main` is
     /// never called in test mode).
     pub(crate) fn evaluate_module_source(&self, path: &str, source: &str) -> Result<(), String> {
-        let mut engine = self.engine.borrow_mut();
+        let engine_rc = self.engine();
+        let mut engine = engine_rc.borrow_mut();
         let compiled = engine.compile_module(path, Some(path), source);
         let module = match compiled {
             Ok(module) => module,
@@ -376,24 +391,134 @@ impl Shared {
     pub(crate) fn launch(&self, cx: &mut App, entry: PreparedEntry) {
         self.install_window_closed_observer(cx);
         self.sync_app_state(cx);
-        let main = match self.entry_main(entry) {
-            Ok(main) => main,
-            Err(message) => {
-                self.fail_startup(cx, message);
-                return;
-            }
-        };
-        if let Err(error) = self.call_global("__korvid_run_main", &[main]) {
-            self.fail_startup(cx, format!("main(app) failed: {error}"));
+        if let Err(message) = self.run_main(entry) {
+            self.fail_startup(cx, message);
             return;
         }
         self.process_effects_app(cx);
+        self.close_unused_reusable(cx);
+    }
+
+    fn run_main(&self, entry: PreparedEntry) -> Result<(), String> {
+        let main = self.entry_main(entry)?;
+        if let Err(error) = self.call_global("__korvid_run_main", &[main]) {
+            return Err(format!("main(app) failed: {error}"));
+        }
+        Ok(())
+    }
+
+    /// Replace the live realm with a fresh disk-backed realm (ADR 016). A
+    /// failed load, compile, evaluation or `main(app)` leaves the previous
+    /// realm untouched; on success windows are reused by open order and any
+    /// window the new `main` did not open is closed.
+    pub(crate) fn reload(&self, cx: &mut App, config: &DiskConfig, factory: &HostFactory) -> Result<(), String> {
+        let argv: Vec<String> = std::env::args_os()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        let bundle = config.load_bundle(argv).map_err(|error| error.to_string())?;
+        bundle.validate().map_err(|error| error.to_string())?;
+        let host = factory().map_err(|message| format!("host plugin registration failed: {message}"))?;
+        let (new_shared, entry) = Shared::prepare(&bundle, host).map_err(|error| error.to_string())?;
+        new_shared.run_main(entry)?;
+        self.commit_reload(cx, &new_shared);
+        Ok(())
+    }
+
+    fn commit_reload(&self, cx: &mut App, new_shared: &Shared) {
+        let new_inner = new_shared.inner.borrow().clone();
+        let (old_state, old_assets) = {
+            let inner = self.inner.borrow();
+            (inner.state.clone(), inner.assets.clone())
+        };
+        let handles: Vec<AnyWindowHandle> = {
+            let state_rc = old_state.clone();
+            let state = state_rc.borrow();
+            let mut slots: Vec<(u64, AnyWindowHandle)> = state
+                .windows
+                .iter()
+                .filter_map(|(id, slot)| slot.handle.map(|handle| (*id, handle)))
+                .collect();
+            slots.sort_by_key(|(id, _)| *id);
+            slots.into_iter().map(|(_, handle)| handle).collect()
+        };
+        let subscription = {
+            let state_rc = old_state.clone();
+            let mut state = state_rc.borrow_mut();
+            state.window_closed_subscription.take()
+        };
+        old_assets.replace_from(&new_inner.assets);
+        {
+            let state_rc = new_inner.state.clone();
+            let mut state = state_rc.borrow_mut();
+            state.window_closed_subscription = subscription;
+            state.reusable = handles;
+        }
+        *self.inner.borrow_mut() = SharedInner {
+            engine: new_inner.engine.clone(),
+            state: new_inner.state.clone(),
+            assets: old_assets,
+        };
+        {
+            let engine_rc = new_inner.engine.clone();
+            let mut engine = engine_rc.borrow_mut();
+            if let Err(error) = install_bridge(&mut engine, self) {
+                eprintln!("korvid: bridge reinstallation failed after reload: {}", error.message);
+            }
+        }
+        self.install_window_closed_observer(cx);
+        self.sync_app_state(cx);
+        self.process_effects_app(cx);
+        self.close_unused_reusable(cx);
+        for handle in cx.windows() {
+            if let Some(view) = handle.downcast::<JsView>() {
+                let _ = view.update(cx, |_view, _window, cx| cx.notify());
+            }
+        }
+    }
+
+    /// Start the in-runner debounced disk watcher; each settled change reloads
+    /// the realm on the UI thread.
+    pub(crate) fn spawn_watcher(&self, cx: &mut App, config: DiskConfig, factory: HostFactory) {
+        let baseline = match config.fingerprint() {
+            Ok(baseline) => baseline,
+            Err(error) => {
+                eprintln!("korvid: cannot watch project files: {error}");
+                return;
+            }
+        };
+        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        let watch_config = config.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::spawn(move || disk::watch(watch_config, baseline, sender, &stop));
+        let shared = self.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let mut changed = false;
+                while receiver.try_recv().is_ok() {
+                    changed = true;
+                }
+                if !changed {
+                    continue;
+                }
+                let outcome = cx.update(|cx| shared.reload(cx, &config, &factory));
+                match outcome {
+                    Ok(()) => eprintln!("korvid: reloaded"),
+                    Err(message) => eprintln!("korvid: reload failed: {message}"),
+                }
+                if shared.state().borrow().quitting {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn fail_startup(&self, cx: &mut App, message: String) {
         eprintln!("korvid: {message}");
         {
-            let mut state = self.state.borrow_mut();
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
             state.quitting = true;
             if state.fatal.is_none() {
                 state.fatal = Some(message);
@@ -410,9 +535,10 @@ impl Shared {
     }
 
     fn evaluate_entry(&self, entry: &JsModule) -> Result<JsValue, String> {
-        let entry_path = self.state.borrow().entry_path.clone();
+        let entry_path = self.state().borrow().entry_path.clone();
         {
-            let mut engine = self.engine.borrow_mut();
+            let engine_rc = self.engine();
+            let mut engine = engine_rc.borrow_mut();
             if let Err(error) = engine.evaluate_module(entry) {
                 return Err(format!(
                     "entry module `{entry_path}` failed to evaluate: {}",
@@ -427,16 +553,18 @@ impl Shared {
     }
 
     fn compiled_entry(&self, entry: &JsModule) -> Result<JsValue, String> {
-        let entry_path = self.state.borrow().entry_path.clone();
+        let entry_path = self.state().borrow().entry_path.clone();
         if entry.status() != ModuleStatus::Evaluated {
-            let mut engine = self.engine.borrow_mut();
+            let engine_rc = self.engine();
+            let mut engine = engine_rc.borrow_mut();
             return Err(entry_failure(&mut engine, &entry_path, entry));
         }
         self.default_export(&entry_path, entry)
     }
 
     fn default_export(&self, entry_path: &str, entry: &JsModule) -> Result<JsValue, String> {
-        let mut engine = self.engine.borrow_mut();
+        let engine_rc = self.engine();
+        let mut engine = engine_rc.borrow_mut();
         let namespace = match engine.module_namespace(entry, ModuleNamespacePhase::Evaluation) {
             Ok(namespace) => namespace,
             Err(error) => {
@@ -468,7 +596,8 @@ impl Shared {
     /// borrowed only for the call, never across a callback into GPUI.
     pub(crate) fn call_global(&self, name: &str, args: &[JsValue]) -> Result<JsValue, String> {
         let function = {
-            let mut engine = self.engine.borrow_mut();
+            let engine_rc = self.engine();
+            let mut engine = engine_rc.borrow_mut();
             let global = match engine.global() {
                 Ok(global) => global,
                 Err(error) => {
@@ -489,7 +618,8 @@ impl Shared {
                 }
             }
         };
-        let mut engine = self.engine.borrow_mut();
+        let engine_rc = self.engine();
+        let mut engine = engine_rc.borrow_mut();
         match engine.call(&function, &JsValue::undefined(), args) {
             Ok(value) => Ok(value),
             Err(error) => Err(describe_js_error(&mut engine, &error)),
@@ -527,8 +657,16 @@ impl Shared {
             .ok_or_else(|| "prelude renderItem returned a non-string".to_owned())
     }
 
-    pub(crate) fn assets(&self) -> &Assets {
-        &self.assets
+    pub(crate) fn assets(&self) -> Assets {
+        self.inner.borrow().assets.clone()
+    }
+
+    fn engine(&self) -> Rc<RefCell<JsContext>> {
+        self.inner.borrow().engine.clone()
+    }
+
+    fn state(&self) -> Rc<RefCell<HostState>> {
+        self.inner.borrow().state.clone()
     }
 
     /// Run a canvas paint callback in JS and return the drawing operations it
@@ -545,11 +683,11 @@ impl Shared {
     }
 
     pub(crate) fn clear_dirty(&self, window_id: u64) {
-        self.state.borrow_mut().dirty.remove(&window_id);
+        self.state().borrow_mut().dirty.remove(&window_id);
     }
 
     pub(crate) fn take_dirty(&self, window_id: u64) -> bool {
-        self.state.borrow_mut().dirty.remove(&window_id)
+        self.state().borrow_mut().dirty.remove(&window_id)
     }
 
     /// Enter JS from a GPUI event handler, then apply whatever the handler
@@ -595,18 +733,20 @@ impl Shared {
     }
 
     pub(crate) fn take_fatal(&self) -> Option<String> {
-        self.state.borrow_mut().fatal.take()
+        self.state().borrow_mut().fatal.take()
     }
 
     fn has_pending_effects(&self) -> bool {
-        let state = self.state.borrow();
+        let state_rc = self.state();
+        let state = state_rc.borrow();
         !state.pending_opens.is_empty() || !state.actions.is_empty() || !state.dirty.is_empty()
     }
 
     fn process_effects_app(&self, cx: &mut App) {
         self.sync_app_state(cx);
         let (actions, opens, dirty) = {
-            let mut state = self.state.borrow_mut();
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
             (
                 std::mem::take(&mut state.actions),
                 std::mem::take(&mut state.pending_opens),
@@ -623,19 +763,19 @@ impl Shared {
                 }
                 Action::App(AppAction::Activate(flag)) => cx.activate(flag),
                 Action::App(AppAction::Quit) => {
-                    self.state.borrow_mut().quitting = true;
+                    self.state().borrow_mut().quitting = true;
                     cx.quit();
                 }
                 Action::App(AppAction::ClipboardWrite(text)) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                    self.state.borrow_mut().clipboard = Some(text);
+                    self.state().borrow_mut().clipboard = Some(text);
                 }
             }
         }
         for window_id in dirty {
             self.notify_window(cx, window_id);
         }
-        let quitting = self.state.borrow().quitting;
+        let quitting = self.state().borrow().quitting;
         if !quitting {
             self.schedule_pump_app(cx);
         }
@@ -643,8 +783,12 @@ impl Shared {
 
     fn begin_open(&self, cx: &mut App, open: PendingOpen) {
         let PendingOpen { window_id, options } = open;
+        if self.try_reuse_window(cx, window_id, &options) {
+            return;
+        }
         {
-            let mut state = self.state.borrow_mut();
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
             state.windows.insert(
                 window_id,
                 WindowSlot {
@@ -672,10 +816,87 @@ impl Shared {
         .detach();
     }
 
+    fn try_reuse_window(&self, cx: &mut App, window_id: u64, options: &WindowOptionsSpec) -> bool {
+        loop {
+            let handle = {
+                let state_rc = self.state();
+                let mut state = state_rc.borrow_mut();
+                let Some(handle) = state.reusable.first().copied() else {
+                    return false;
+                };
+                state.reusable.remove(0);
+                handle
+            };
+            if !cx.windows().contains(&handle) {
+                continue;
+            }
+            let Some(view) = handle.downcast::<JsView>() else {
+                continue;
+            };
+            let title = options.title.clone().unwrap_or_default();
+            let mut captured = None;
+            let updated = view.update(cx, |view, window, cx| {
+                view.set_window_id(window_id);
+                window.set_window_title(&title);
+                captured = Some(WindowInfo::capture(window));
+                cx.notify();
+            });
+            if updated.is_err() {
+                continue;
+            }
+            let info = match captured {
+                Some(captured) => WindowInfo { title, ..captured },
+                None => WindowInfo {
+                    title,
+                    ..WindowInfo::default()
+                },
+            };
+            {
+                let state_rc = self.state();
+                let mut state = state_rc.borrow_mut();
+                state.windows.insert(
+                    window_id,
+                    WindowSlot {
+                        handle: Some(handle),
+                        info,
+                    },
+                );
+            }
+            let shared = self.clone();
+            cx.defer(move |cx| shared.finish_reused_open(cx, window_id));
+            return true;
+        }
+    }
+
+    fn finish_reused_open(&self, cx: &mut App, window_id: u64) {
+        self.sync_app_state(cx);
+        if let Err(error) = self.call_global("__korvid_resolve_open", &[JsValue::number(window_id as f64)]) {
+            eprintln!("korvid: openWindow resolution failed: {error}");
+        }
+        self.process_effects_app(cx);
+    }
+
+    fn close_unused_reusable(&self, cx: &mut App) {
+        let handles = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            std::mem::take(&mut state.reusable)
+        };
+        for handle in handles {
+            if !cx.windows().contains(&handle) {
+                continue;
+            }
+            if let Some(view) = handle.downcast::<JsView>() {
+                let _ = view.update(cx, |_view, window, _cx| window.remove_window());
+            }
+        }
+    }
+
     fn finish_open(&self, cx: &mut App, window_id: u64, handle: WindowHandle<JsView>) {
         let captured = handle.update(cx, |_view, window, _cx| WindowInfo::capture(window)).ok();
         {
-            let mut state = self.state.borrow_mut();
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
             if let Some(slot) = state.windows.get_mut(&window_id) {
                 slot.handle = Some(handle.into());
                 if let Some(captured) = captured {
@@ -705,7 +926,8 @@ impl Shared {
 
     fn fail_open(&self, cx: &mut App, window_id: u64, message: &str) {
         {
-            let mut state = self.state.borrow_mut();
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
             state.windows.remove(&window_id);
             state.focus.remove(&window_id);
             state.inputs.remove(&window_id);
@@ -721,7 +943,12 @@ impl Shared {
     }
 
     fn apply_window_action(&self, cx: &mut App, window_id: u64, action: WindowAction) {
-        let handle = self.state.borrow().windows.get(&window_id).and_then(|slot| slot.handle);
+        let handle = self
+            .state()
+            .borrow()
+            .windows
+            .get(&window_id)
+            .and_then(|slot| slot.handle);
         let Some(any_handle) = handle else {
             return;
         };
@@ -741,7 +968,8 @@ impl Shared {
         match action {
             WindowAction::SetTitle(title) => {
                 {
-                    let mut state = self.state.borrow_mut();
+                    let state_rc = self.state();
+                    let mut state = state_rc.borrow_mut();
                     if let Some(slot) = state.windows.get_mut(&window_id) {
                         slot.info.title = title.clone();
                     }
@@ -775,7 +1003,12 @@ impl Shared {
     }
 
     fn notify_window(&self, cx: &mut App, window_id: u64) {
-        let handle = self.state.borrow().windows.get(&window_id).and_then(|slot| slot.handle);
+        let handle = self
+            .state()
+            .borrow()
+            .windows
+            .get(&window_id)
+            .and_then(|slot| slot.handle);
         let Some(any_handle) = handle else {
             return;
         };
@@ -795,7 +1028,8 @@ impl Shared {
     /// forgotten on the JS side.
     fn forget_window(&self, window_id: u64) {
         {
-            let mut state = self.state.borrow_mut();
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
             state.windows.remove(&window_id);
             state.focus.remove(&window_id);
             state.inputs.remove(&window_id);
@@ -808,19 +1042,20 @@ impl Shared {
     /// Register the GPUI close observer once so externally closed windows are
     /// forgotten on the JS side too.
     fn install_window_closed_observer(&self, cx: &mut App) {
-        if self.state.borrow().window_closed_subscription.is_some() {
+        if self.state().borrow().window_closed_subscription.is_some() {
             return;
         }
         let shared = self.clone();
         let subscription = cx.on_window_closed(move |_cx, window_id| {
             shared.handle_window_closed(window_id);
         });
-        self.state.borrow_mut().window_closed_subscription = Some(subscription);
+        self.state().borrow_mut().window_closed_subscription = Some(subscription);
     }
 
     fn handle_window_closed(&self, window_id: gpui::WindowId) {
         let closed = {
-            let mut state = self.state.borrow_mut();
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
             let found = state.windows.iter().find_map(|(id, slot)| {
                 slot.handle
                     .filter(|handle| handle.window_id() == window_id)
@@ -845,7 +1080,8 @@ impl Shared {
     pub(crate) fn sync_app_state(&self, cx: &mut App) {
         let active = cx.active_window();
         let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
-        let mut state = self.state.borrow_mut();
+        let state_rc = self.state();
+        let mut state = state_rc.borrow_mut();
         state.clipboard = clipboard;
         for slot in state.windows.values_mut() {
             slot.info.is_active = slot.handle.is_some() && slot.handle == active;
@@ -856,7 +1092,8 @@ impl Shared {
     /// tracked separately (GPUI only reports it on macOS).
     pub(crate) fn update_window_info(&self, window_id: u64, window: &Window) {
         let captured = WindowInfo::capture(window);
-        let mut state = self.state.borrow_mut();
+        let state_rc = self.state();
+        let mut state = state_rc.borrow_mut();
         if let Some(slot) = state.windows.get_mut(&window_id) {
             slot.info = WindowInfo {
                 title: std::mem::take(&mut slot.info.title),
@@ -884,7 +1121,8 @@ impl Shared {
     /// Start collecting the focusable elements of one render. Handler ids are
     /// reset so a stale handler from the previous frame is never dispatched.
     pub(crate) fn begin_frame(&self, window_id: u64) {
-        let mut state = self.state.borrow_mut();
+        let state_rc = self.state();
+        let mut state = state_rc.borrow_mut();
         state.focus_used.clear();
         state.inputs_used.clear();
         if let Some(entries) = state.focus.get_mut(&window_id) {
@@ -897,7 +1135,8 @@ impl Shared {
 
     /// Drop focus handles and subscriptions for elements that left the tree.
     pub(crate) fn end_frame(&self, window_id: u64) {
-        let mut state = self.state.borrow_mut();
+        let state_rc = self.state();
+        let mut state = state_rc.borrow_mut();
         let used = std::mem::take(&mut state.focus_used);
         if let Some(entries) = state.focus.get_mut(&window_id) {
             entries.retain(|element_id, _| used.contains(element_id));
@@ -921,7 +1160,8 @@ impl Shared {
         cx: &mut App,
     ) -> Entity<TextInputState> {
         {
-            let mut state = self.state.borrow_mut();
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
             state.inputs_used.insert(element_id.to_owned());
             if let Some(entity) = state
                 .inputs
@@ -937,7 +1177,7 @@ impl Shared {
         let shared = self.clone();
         let entity = cx.new(|_cx| TextInputState::new(shared, window_id, focus_handle, spec.clone()));
         entity.update(cx, |input, _cx| input.sync(spec, window));
-        self.state
+        self.state()
             .borrow_mut()
             .inputs
             .entry(window_id)
@@ -948,7 +1188,8 @@ impl Shared {
 
     /// The reusable focus handle for a focusable element of a window.
     pub(crate) fn focus_handle_for(&self, window_id: u64, element_id: &str, cx: &mut App) -> FocusHandle {
-        let mut state = self.state.borrow_mut();
+        let state_rc = self.state();
+        let mut state = state_rc.borrow_mut();
         state.focus_used.insert(element_id.to_owned());
         let entries = state.focus.entry(window_id).or_default();
         match entries.get(element_id) {
@@ -982,7 +1223,8 @@ impl Shared {
     ) {
         let handle = self.focus_handle_for(window_id, element_id, cx);
         let subscribe = {
-            let mut state = self.state.borrow_mut();
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
             let mut subscribe = false;
             if let Some(entry) = state
                 .focus
@@ -1008,7 +1250,8 @@ impl Shared {
         let blur_subscription = window.on_focus_out(&handle, cx, move |_event, _window, cx| {
             shared.dispatch_focus_event(window_id, &id, false, cx);
         });
-        let mut state = self.state.borrow_mut();
+        let state_rc = self.state();
+        let mut state = state_rc.borrow_mut();
         if let Some(entry) = state
             .focus
             .get_mut(&window_id)
@@ -1021,7 +1264,8 @@ impl Shared {
 
     fn dispatch_focus_event(&self, window_id: u64, element_id: &str, focused: bool, cx: &mut App) {
         let handler = {
-            let state = self.state.borrow();
+            let state_rc = self.state();
+            let state = state_rc.borrow();
             state
                 .focus
                 .get(&window_id)
@@ -1040,7 +1284,8 @@ impl Shared {
     }
 
     fn focus_target(&self, window_id: u64, element_id: &str) -> Option<FocusHandle> {
-        let state = self.state.borrow();
+        let state_rc = self.state();
+        let state = state_rc.borrow();
         state
             .focus
             .get(&window_id)
@@ -1049,7 +1294,8 @@ impl Shared {
     }
 
     fn next_pump_delay(&self) -> Option<Duration> {
-        let engine = self.engine.borrow();
+        let engine_rc = self.engine();
+        let engine = engine_rc.borrow();
         let milliseconds = engine.next_timeout_ms()?;
         let milliseconds = if milliseconds.is_finite() {
             milliseconds.clamp(0.0, 86_400_000.0)
@@ -1060,13 +1306,14 @@ impl Shared {
     }
 
     fn next_ticket(&self) -> u64 {
-        let mut state = self.state.borrow_mut();
+        let state_rc = self.state();
+        let mut state = state_rc.borrow_mut();
         state.next_ticket += 1;
         state.next_ticket
     }
 
     fn ticket_is_current(&self, ticket: u64) -> bool {
-        self.state.borrow().next_ticket == ticket
+        self.state().borrow().next_ticket == ticket
     }
 
     fn timer_tick(&self, cx: &mut App) {
@@ -1077,7 +1324,8 @@ impl Shared {
 
     fn run_jobs_logged(&self) {
         let error = {
-            let mut engine = self.engine.borrow_mut();
+            let engine_rc = self.engine();
+            let mut engine = engine_rc.borrow_mut();
             match engine.run_jobs() {
                 Ok(()) => None,
                 Err(error) => Some(describe_js_error(&mut engine, &error)),
@@ -1115,7 +1363,7 @@ impl Shared {
     }
 
     pub(crate) fn headless_window_ids(&self) -> Vec<u64> {
-        let mut ids: Vec<u64> = self.state.borrow().windows.keys().copied().collect();
+        let mut ids: Vec<u64> = self.state().borrow().windows.keys().copied().collect();
         ids.sort_unstable();
         ids
     }
@@ -1144,7 +1392,8 @@ impl Shared {
     fn process_effects_headless(&self) -> Result<(), String> {
         for _ in 0..MAX_HEADLESS_SETTLE_ROUNDS {
             let (actions, opens) = {
-                let mut state = self.state.borrow_mut();
+                let state_rc = self.state();
+                let mut state = state_rc.borrow_mut();
                 // Nothing renders implicitly in headless mode; dirty marks are
                 // consumed by the next explicit `render`.
                 state.dirty.clear();
@@ -1161,7 +1410,8 @@ impl Shared {
             }
             self.run_jobs_headless()?;
             let pending = {
-                let state = self.state.borrow();
+                let state_rc = self.state();
+                let state = state_rc.borrow();
                 !state.actions.is_empty() || !state.pending_opens.is_empty()
             };
             if !pending {
@@ -1178,7 +1428,8 @@ impl Shared {
         let width = options.width.unwrap_or(DEFAULT_WIDTH) as f32;
         let height = options.height.unwrap_or(DEFAULT_HEIGHT) as f32;
         {
-            let mut state = self.state.borrow_mut();
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
             for slot in state.windows.values_mut() {
                 slot.info.is_active = false;
             }
@@ -1206,12 +1457,12 @@ impl Shared {
     fn apply_action_headless(&self, action: Action) -> Result<(), String> {
         match action {
             Action::Window { window_id, action } => {
-                if !self.state.borrow().windows.contains_key(&window_id) {
+                if !self.state().borrow().windows.contains_key(&window_id) {
                     return Ok(());
                 }
                 match action {
                     WindowAction::SetTitle(title) => {
-                        if let Some(slot) = self.state.borrow_mut().windows.get_mut(&window_id) {
+                        if let Some(slot) = self.state().borrow_mut().windows.get_mut(&window_id) {
                             slot.info.title = title;
                         }
                     }
@@ -1220,7 +1471,8 @@ impl Shared {
                     // to move; the next explicit render sees the latest state.
                     WindowAction::Refresh | WindowAction::Focus(_) => {}
                     WindowAction::Activate => {
-                        let mut state = self.state.borrow_mut();
+                        let state_rc = self.state();
+                        let mut state = state_rc.borrow_mut();
                         for (id, slot) in state.windows.iter_mut() {
                             slot.info.is_active = *id == window_id;
                         }
@@ -1228,11 +1480,11 @@ impl Shared {
                 }
             }
             Action::App(AppAction::Quit) => {
-                self.state.borrow_mut().quitting = true;
+                self.state().borrow_mut().quitting = true;
             }
             Action::App(AppAction::Activate(_)) => {}
             Action::App(AppAction::ClipboardWrite(text)) => {
-                self.state.borrow_mut().clipboard = Some(text);
+                self.state().borrow_mut().clipboard = Some(text);
             }
         }
         Ok(())
@@ -1240,7 +1492,8 @@ impl Shared {
 
     fn forget_window_headless(&self, window_id: u64) -> Result<(), String> {
         {
-            let mut state = self.state.borrow_mut();
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
             let was_active = state.windows.remove(&window_id).is_some_and(|slot| slot.info.is_active);
             state.focus.remove(&window_id);
             state.inputs.remove(&window_id);
@@ -1259,7 +1512,8 @@ impl Shared {
 
     pub(crate) fn run_jobs_headless(&self) -> Result<(), String> {
         let error = {
-            let mut engine = self.engine.borrow_mut();
+            let engine_rc = self.engine();
+            let mut engine = engine_rc.borrow_mut();
             match engine.run_jobs() {
                 Ok(()) => None,
                 Err(error) => Some(describe_js_error(&mut engine, &error)),
@@ -1518,7 +1772,8 @@ fn native_open_window(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValu
     options
         .validate()
         .map_err(|message| type_error(format!("openWindow: {message}")))?;
-    let mut state = shared.state.borrow_mut();
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
     if state.windows.contains_key(&window_id)
         || state.pending_opens.iter().any(|pending| pending.window_id == window_id)
     {
@@ -1530,7 +1785,8 @@ fn native_open_window(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValu
 
 fn native_notify(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let window_id = arg_u64(call, 0, "notify window id")?;
-    let mut state = shared.state.borrow_mut();
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
     if state.windows.contains_key(&window_id) {
         state.dirty.insert(window_id);
     }
@@ -1554,7 +1810,8 @@ fn native_window_action(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVa
             return Err(type_error(format!("windowAction: unknown action `{other}`")));
         }
     };
-    let mut state = shared.state.borrow_mut();
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
     if !state.windows.contains_key(&window_id) {
         return Err(type_error(format!("windowAction: unknown window {window_id}")));
     }
@@ -1575,13 +1832,14 @@ fn native_app_action(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue
             return Err(type_error(format!("appAction: unknown action `{other}`")));
         }
     };
-    shared.state.borrow_mut().actions.push(Action::App(action));
+    shared.state().borrow_mut().actions.push(Action::App(action));
     Ok(JsValue::undefined())
 }
 
 fn native_window_info(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let window_id = arg_u64(call, 0, "windowInfo window id")?;
-    let state = shared.state.borrow();
+    let state_rc = shared.state();
+    let state = state_rc.borrow();
     match state.windows.get(&window_id) {
         Some(slot) => Ok(JsValue::string(slot.info.to_json())),
         None => Ok(JsValue::null()),
@@ -1589,7 +1847,8 @@ fn native_window_info(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValu
 }
 
 fn native_clipboard_read(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
-    let state = shared.state.borrow();
+    let state_rc = shared.state();
+    let state = state_rc.borrow();
     match state.clipboard.as_deref() {
         Some(text) => Ok(JsValue::string(text)),
         None => Ok(JsValue::null()),
@@ -1601,14 +1860,16 @@ fn native_clipboard_write(call: &FunctionCall<'_>, shared: &Shared) -> Result<Js
         .arg(0)
         .and_then(|value| value.as_string())
         .ok_or_else(|| type_error("clipboardWrite: expected a string"))?;
-    let mut state = shared.state.borrow_mut();
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
     state.clipboard = Some(text.clone());
     state.actions.push(Action::App(AppAction::ClipboardWrite(text)));
     Ok(JsValue::undefined())
 }
 
 fn native_active_window(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
-    let state = shared.state.borrow();
+    let state_rc = shared.state();
+    let state = state_rc.borrow();
     let active = state
         .windows
         .iter()
@@ -1627,19 +1888,19 @@ fn asset_path(call: &FunctionCall<'_>, what: &str) -> Result<String, JsError> {
 }
 
 fn native_asset_list(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
-    let paths = shared.assets.list();
+    let paths = shared.assets().list();
     let json = serde_json::to_string(&paths).map_err(|error| type_error(format!("assetList: {error}")))?;
     Ok(JsValue::string(json))
 }
 
 fn native_asset_has(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let path = asset_path(call, "assetHas")?;
-    Ok(JsValue::boolean(shared.assets.has(&path)))
+    Ok(JsValue::boolean(shared.assets().has(&path)))
 }
 
 fn native_asset_read_base64(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let path = asset_path(call, "assetReadBase64")?;
-    match shared.assets.base64(&path) {
+    match shared.assets().base64(&path) {
         Some(encoded) => Ok(JsValue::string(encoded)),
         None => Ok(JsValue::null()),
     }
@@ -1647,7 +1908,7 @@ fn native_asset_read_base64(call: &FunctionCall<'_>, shared: &Shared) -> Result<
 
 fn native_asset_read_text(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let path = asset_path(call, "assetReadText")?;
-    match shared.assets.read_text(&path) {
+    match shared.assets().read_text(&path) {
         Ok(Some(text)) => Ok(JsValue::string(text)),
         Ok(None) => Ok(JsValue::null()),
         Err(message) => Err(JsError::new(ErrorKind::Error, format!("assetReadText: {message}"))),
@@ -1664,7 +1925,8 @@ mod tests {
     }
 
     fn eval_error(shared: &Shared, source: &str) -> String {
-        let mut engine = shared.engine.borrow_mut();
+        let engine_rc = shared.engine();
+        let mut engine = engine_rc.borrow_mut();
         match engine.eval(source) {
             Ok(value) => panic!("expected an error, got {}", value.type_name()),
             Err(error) => describe_js_error(&mut engine, &error),
@@ -1672,7 +1934,8 @@ mod tests {
     }
 
     fn eval_value(shared: &Shared, source: &str) -> Result<JsValue, RunnerError> {
-        let mut engine = shared.engine.borrow_mut();
+        let engine_rc = shared.engine();
+        let mut engine = engine_rc.borrow_mut();
         engine
             .eval(source)
             .map_err(|error| RunnerError::Engine(describe_js_error(&mut engine, &error)))
@@ -1689,7 +1952,8 @@ mod tests {
         assert!(message.contains("invalid options"), "{message}");
 
         {
-            let mut engine = shared.engine.borrow_mut();
+            let engine_rc = shared.engine();
+            let mut engine = engine_rc.borrow_mut();
             engine
                 .eval(r#"__korvid.openWindow(1, '{"title":"One"}')"#)
                 .map_err(|error| RunnerError::Engine(describe_js_error(&mut engine, &error)))?;
@@ -1697,7 +1961,9 @@ mod tests {
         let message = eval_error(&shared, r#"__korvid.openWindow(1, '{}')"#);
         assert!(message.contains("window 1 already exists"), "{message}");
 
-        let state = shared.state.borrow();
+        let state_rc = shared.state();
+
+        let state = state_rc.borrow();
         assert_eq!(state.pending_opens.len(), 1);
         assert_eq!(state.pending_opens[0].window_id, 1);
         assert_eq!(state.pending_opens[0].options.title.as_deref(), Some("One"));
@@ -1719,12 +1985,14 @@ mod tests {
         assert!(message.contains("unknown action `explode`"), "{message}");
 
         {
-            let mut engine = shared.engine.borrow_mut();
+            let engine_rc = shared.engine();
+            let mut engine = engine_rc.borrow_mut();
             engine
                 .eval(r#"__korvid.appAction("activate", true)"#)
                 .map_err(|error| RunnerError::Engine(describe_js_error(&mut engine, &error)))?;
         }
-        let state = shared.state.borrow();
+        let state_rc = shared.state();
+        let state = state_rc.borrow();
         assert_eq!(state.actions.len(), 1);
         assert!(matches!(state.actions[0], Action::App(AppAction::Activate(true))));
         Ok(())
@@ -1734,19 +2002,21 @@ mod tests {
     fn native_notify_ignores_unknown_windows() -> Result<(), RunnerError> {
         let (shared, _entry) = prepared()?;
         {
-            let mut engine = shared.engine.borrow_mut();
+            let engine_rc = shared.engine();
+            let mut engine = engine_rc.borrow_mut();
             engine
                 .eval("__korvid.notify(99)")
                 .map_err(|error| RunnerError::Engine(describe_js_error(&mut engine, &error)))?;
         }
-        assert!(shared.state.borrow().dirty.is_empty());
+        assert!(shared.state().borrow().dirty.is_empty());
         Ok(())
     }
 
     #[test]
     fn prelude_is_a_module_with_the_expected_helpers() -> Result<(), RunnerError> {
         let (shared, _entry) = prepared()?;
-        let mut engine = shared.engine.borrow_mut();
+        let engine_rc = shared.engine();
+        let mut engine = engine_rc.borrow_mut();
         let value = engine
             .eval(
                 "typeof __korvid_render === 'function' && typeof __korvid_render_item === 'function' && typeof __korvid_dispatch === 'function' && typeof __korvid_flush_effects === 'function' && typeof __korvid_window_gone === 'function'",
@@ -1760,7 +2030,8 @@ mod tests {
     fn native_window_info_clipboard_and_active_window() -> Result<(), RunnerError> {
         let (shared, _entry) = prepared()?;
         {
-            let mut state = shared.state.borrow_mut();
+            let state_rc = shared.state();
+            let mut state = state_rc.borrow_mut();
             state.windows.insert(
                 1,
                 WindowSlot {
@@ -1809,7 +2080,8 @@ mod tests {
         let message = eval_error(&shared, "__korvid.clipboardWrite(5)");
         assert!(message.contains("expected a string"), "{message}");
         {
-            let state = shared.state.borrow();
+            let state_rc = shared.state();
+            let state = state_rc.borrow();
             assert_eq!(state.clipboard.as_deref(), Some("copied"));
             assert!(matches!(
                 state.actions.last(),
@@ -1821,7 +2093,8 @@ mod tests {
         eval_value(&shared, "__korvid.windowAction(1, 'focus', 'box')")?;
         let message = eval_error(&shared, "__korvid.windowAction(2, 'activate', '')");
         assert!(message.contains("unknown window 2"), "{message}");
-        let state = shared.state.borrow();
+        let state_rc = shared.state();
+        let state = state_rc.borrow();
         assert!(matches!(
             state.actions.get(state.actions.len() - 2),
             Some(Action::Window {

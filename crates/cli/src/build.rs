@@ -204,24 +204,6 @@ pub fn summary(built: &BuiltApp) -> String {
     )
 }
 
-/// Write `[payload][footer]` for `dev`.
-pub fn write_snapshot(project: &Project, target: &str, path: &Path) -> Result<usize, BuildError> {
-    let snapshot = snapshot::encode_snapshot(project, target, None)?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|source| BuildError::CreateDir {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    std::fs::write(path, &snapshot).map_err(|source| BuildError::Write {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(snapshot.len())
-}
-
 /// The host runner binary for `dev` and `test`: a Cargo dev build of the
 /// generated host crate for a host plugin project, or the embedded stock
 /// runner extracted to the cache.

@@ -92,8 +92,8 @@ pub enum FsSetting {
     Full,
     /// No `fs` global.
     Disabled,
-    /// `fs` rooted at a directory relative to the executable (or current
-    /// directory for a payload-file dev run).
+    /// `fs` rooted at a directory relative to the executable (or the project
+    /// root for disk-driven `run`/`dev`/`test`).
     Rooted(String),
 }
 

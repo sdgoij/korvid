@@ -99,7 +99,7 @@ rule, and do not leave a JS API export without a contract case.
 | Property | `proptest` in the owning crate | footer/payload round-trips and truncation, path escape rejection, checksum corruption detection, manifest parsing, style value decoding |
 | Integration | `crates/<crate>/tests/` | manifest+glob+module graph → payload; runner loads payload from a file; `HostBuilder` registration; the JS prelude runs on a real Slag `Context`; GPUI theme/asset access |
 | Acceptance | `crates/cli/tests/acceptance/` | every CLI command, flag, exit code, error code, manifest violation, missing runner, `--target`/`--out`/`--profile`, destructive `clean` confirmation |
-| End-to-end | `crates/cli/tests/e2e/` | `init` → `check` → `build` → run on the stock runner; plugin host build with a root `Cargo.toml`; JS-only rebuild does not invoke a Rust rebuild; `dev` payload path; `korvid test` on the stock runner and a plugin host |
+| End-to-end | `crates/cli/tests/e2e/` | `init` → `check` → `build` → run on the stock runner; plugin host build with a root `Cargo.toml`; JS-only rebuild does not invoke a Rust rebuild; `dev` disk reload path and failed-reload recovery; `korvid test` on the stock runner and a plugin host |
 | Headless UI | `korvid::Headless`, the `"korvid/test"` module, or GPUI `test-support` | component/hook rendering, keyed state, event dispatch, focus/key mapping, re-render coalescing; no display required |
 | Host-gated | `#![cfg(...)]` or a crate feature | real-window smoke tests, platform runner startup (Windows/Linux/macOS), macOS signing (when it exists); compiled out on other hosts |
 | Fuzz | `fuzz/fuzz_targets/` | snapshot/footer decoder, manifest parser, specifier/path normaliser, any bytes from outside the process |
@@ -268,11 +268,12 @@ tests pass.
 - **`unsafe` is forbidden workspace-wide.** A boundary that needs it is an ADR
   with a module-level allow and a `SAFETY:` note per call.
 - **The crate ring is the architecture** (ADR 009): `korvid` owns the host,
-  prelude, conversion, event dispatch and runner runtime; `korvid-macros` owns
-  the `#[korvid::plugin]` proc macro; `runner` is a thin binary over it; `cli`
-  owns project/manifest/snapshot/host-build tooling; `testkit` is dev-only;
-  `types/korvid.d.ts` is the JS contract. An edge that bypasses this is a
-  design error, not a `Cargo.toml` edit.
+  prelude, conversion, event dispatch, disk source/reload and runner runtime;
+  `korvid-glob` owns include-glob patterns shared by the manifest and disk
+  source; `korvid-macros` owns the `#[korvid::plugin]` proc macro; `runner` is
+  a thin binary over it; `cli` owns project/manifest/snapshot/host-build
+  tooling; `testkit` is dev-only; `types/korvid.d.ts` is the JS contract. An
+  edge that bypasses this is a design error, not a `Cargo.toml` edit.
 - **No new dependency without a reason in the commit.** Prefer what the
   workspace already has; state the licence and the alternative in the body.
 - **No decorative comments.** No banners, box-drawing separators, or
@@ -339,7 +340,8 @@ explains what changed and why.
 | `types/api-usage.ts` | Strict TypeScript usage fixture compiled by `just types` |
 | `CONTRIBUTING.md` | This working agreement |
 | `AGENTS.md` | Pointer to this file for tools that look for the name |
-| `crates/korvid` | Bindings library: host bootstrap, JS prelude, conversion, dispatch, job pump, `HostPlugin`/`HostBuilder`, runner runtime |
+| `crates/korvid` | Bindings library: host bootstrap, JS prelude, conversion, dispatch, job pump, `HostPlugin`/`HostBuilder`, runner runtime, disk source and dev reload |
+| `crates/korvid-glob` | Include-glob patterns shared by the CLI manifest and the runtime disk source |
 | `crates/korvid-macros` | `#[korvid::plugin]` proc macro that exports `korvid_plugin()` |
 | `crates/runner` | Thin binary over `korvid::runner::run_with_plugin(NullPlugin)` for prebuilt stock runners |
 | `crates/cli` | The `korvid` binary: manifest, module collection, plugin discovery, snapshot encode/decode, build-time Slag compile, stock/plugin builds, dev and test workflows |

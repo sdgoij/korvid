@@ -1,8 +1,8 @@
-//! The prebuilt stock runner binary. It reads the snapshot appended to itself
-//! (or the snapshot file named by `KORVID_PAYLOAD_FILE` for dev runs) and
-//! starts the GPUI application on the Korvid host with [`NullPlugin`]. When
-//! `KORVID_TEST` is set by `korvid test` it runs the snapshot's test modules
-//! headlessly instead.
+//! The prebuilt stock runner binary. Production runs read the snapshot
+//! appended to itself; `run`/`dev`/`test` pass `KORVID_DISK_CONFIG` and read
+//! the project from disk instead (ADR 016). It starts the GPUI application on
+//! the Korvid host with [`NullPlugin`], or runs test modules headlessly when
+//! `KORVID_TEST` is set.
 
 use std::process::ExitCode;
 

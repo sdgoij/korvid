@@ -1,6 +1,7 @@
 //! Launching a Korvid app: the source bundle, its validation and the GPUI
 //! application entry point.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -8,8 +9,9 @@ use std::rc::Rc;
 use gpui::Platform;
 use thiserror::Error;
 
+use crate::disk::DiskConfig;
 use crate::host::{PreparedEntry, Shared};
-use crate::host_builder::{HostBuilder, HostPlugin};
+use crate::host_builder::{HostBuilder, HostFactory, HostPlugin};
 use crate::paths;
 use crate::snapshot::{Snapshot, SnapshotError};
 use crate::testing::{self, TestReport};
@@ -223,7 +225,7 @@ pub enum RunnerError {
 }
 
 /// What `run` launches: an in-memory bundle, or a `HostBuilder` that loads the
-/// snapshot from the running executable (or `KORVID_PAYLOAD_FILE`).
+/// snapshot from the running executable.
 pub enum Launch {
     Bundle(Bundle),
     Host(HostBuilder),
@@ -242,8 +244,8 @@ impl From<HostBuilder> for Launch {
 }
 
 /// The runtime entry point for a packaged app: load the snapshot appended to
-/// the running executable (or the snapshot file named by `KORVID_PAYLOAD_FILE`
-/// for dev runs) and run it on a new GPUI application.
+/// the running executable and run it on a new GPUI application. Development
+/// runs use [`DiskConfig`] instead (ADR 016).
 pub fn run_default() -> Result<(), RunnerError> {
     run_default_with(HostBuilder::new())
 }
@@ -259,13 +261,6 @@ pub fn run_default_with(host: HostBuilder) -> Result<(), RunnerError> {
 }
 
 fn load_default_snapshot() -> Result<(Snapshot, PathBuf), RunnerError> {
-    if let Some(override_path) = std::env::var_os("KORVID_PAYLOAD_FILE").filter(|path| !path.is_empty()) {
-        let path = PathBuf::from(override_path);
-        let base_dir = std::env::current_dir()
-            .map_err(|error| RunnerError::Startup(format!("cannot determine the current directory: {error}")))?;
-        let snapshot = Snapshot::load_file(&path)?;
-        return Ok((snapshot, base_dir));
-    }
     let exe = std::env::current_exe()
         .map_err(|error| RunnerError::Startup(format!("cannot locate the running executable: {error}")))?;
     let base_dir = exe.parent().map(PathBuf::from).unwrap_or_default();
@@ -274,9 +269,9 @@ fn load_default_snapshot() -> Result<(Snapshot, PathBuf), RunnerError> {
 }
 
 /// Run a Korvid app in a new GPUI application. A `Bundle` is launched as-is;
-/// a `HostBuilder` loads the snapshot from the running executable (or
-/// `KORVID_PAYLOAD_FILE`) like [`run_default`]. Blocks until the last window
-/// closes or the app quits; startup failures are returned after the loop ends.
+/// a `HostBuilder` loads the snapshot from the running executable like
+/// [`run_default`]. Blocks until the last window closes or the app quits;
+/// startup failures are returned after the loop ends.
 pub fn run(launch: impl Into<Launch>) -> Result<(), RunnerError> {
     match launch.into() {
         Launch::Bundle(bundle) => run_in_application(bundle, HostBuilder::new()),
@@ -300,9 +295,8 @@ pub fn test_mode_requested() -> bool {
     std::env::var_os("KORVID_TEST").is_some_and(|value| !value.is_empty())
 }
 
-/// Load the snapshot appended to the running executable (or
-/// `KORVID_PAYLOAD_FILE`) and run its `*.test.js`/`*.test.mjs` modules with the
-/// default host.
+/// Load the snapshot appended to the running executable and run its
+/// `*.test.js`/`*.test.mjs` modules with the default host.
 pub fn run_tests_default() -> Result<TestReport, RunnerError> {
     run_tests_default_with(HostBuilder::new())
 }
@@ -319,14 +313,14 @@ pub fn run_tests_default_with(host: HostBuilder) -> Result<TestReport, RunnerErr
 
 /// The entry point for a host binary with a project's [`HostPlugin`] applied
 /// (ADR 015): the generated host calls this with `korvid_plugin()`, the stock
-/// runner with [`NullPlugin`](crate::NullPlugin).
-pub fn run_with_plugin<P: HostPlugin>(plugin: P) -> u8 {
-    let mut host = HostBuilder::new();
-    if let Err(message) = plugin.register(&mut host) {
-        eprintln!("korvid host: plugin registration failed: {message}");
-        return 1;
-    }
-    run_host(host)
+/// runner with [`NullPlugin`](crate::NullPlugin). A fresh host is registered
+/// for every dev realm reload.
+pub fn run_with_plugin<P: HostPlugin + 'static>(plugin: P) -> u8 {
+    let factory: HostFactory = Rc::new(move || {
+        let mut host = HostBuilder::new();
+        plugin.register(&mut host).map(|()| host)
+    });
+    run_host_with_factory(factory)
 }
 
 /// The entry point for a host binary (the prebuilt stock runner and generated
@@ -334,8 +328,17 @@ pub fn run_with_plugin<P: HostPlugin>(plugin: P) -> u8 {
 /// test modules and print the report; otherwise run the app. Prints failures to
 /// stderr and returns the process exit code.
 pub fn run_host(host: HostBuilder) -> u8 {
+    let once = Rc::new(RefCell::new(Some(host)));
+    let factory: HostFactory = Rc::new(move || match once.borrow_mut().take() {
+        Some(host) => Ok(host),
+        None => Err("this host cannot be recreated for a dev reload".to_owned()),
+    });
+    run_host_with_factory(factory)
+}
+
+fn run_host_with_factory(factory: HostFactory) -> u8 {
     if test_mode_requested() {
-        return match run_tests_default_with(host) {
+        return match run_tests_with_factory(&factory) {
             Ok(report) => {
                 print!("{}", testing::format_report(&report));
                 let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -347,12 +350,59 @@ pub fn run_host(host: HostBuilder) -> u8 {
             }
         };
     }
-    match run(host) {
+    match run_with_factory(factory) {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("korvid host: {error}");
             1
         }
+    }
+}
+
+fn host_for_factory(factory: &HostFactory) -> Result<HostBuilder, RunnerError> {
+    factory().map_err(|message| RunnerError::Startup(format!("plugin registration failed: {message}")))
+}
+
+fn run_tests_with_factory(factory: &HostFactory) -> Result<TestReport, RunnerError> {
+    if let Some(config) = DiskConfig::from_env().map_err(RunnerError::Startup)? {
+        let argv: Vec<String> = std::env::args_os()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        let bundle = config.load_bundle(argv)?;
+        let host = host_for_factory(factory)?;
+        return testing::run_tests(&bundle, host);
+    }
+    let host = host_for_factory(factory)?;
+    run_tests_default_with(host)
+}
+
+fn run_with_factory(factory: HostFactory) -> Result<(), RunnerError> {
+    if let Some(config) = DiskConfig::from_env().map_err(RunnerError::Startup)? {
+        return run_disk_with_factory(config, factory);
+    }
+    let host = host_for_factory(&factory)?;
+    run_default_with(host)
+}
+
+fn run_disk_with_factory(config: DiskConfig, factory: HostFactory) -> Result<(), RunnerError> {
+    let argv: Vec<String> = std::env::args_os()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    let bundle = config.load_bundle(argv)?;
+    bundle.validate()?;
+    let host = host_for_factory(&factory)?;
+    let (shared, entry_module): (Shared, PreparedEntry) = Shared::prepare(&bundle, host)?;
+    let application = gpui::Application::with_platform(platform(false)?).with_assets(shared.assets());
+    let shared_for_run = shared.clone();
+    application.run(move |cx| {
+        shared_for_run.launch(cx, entry_module);
+        if config.watch {
+            shared_for_run.spawn_watcher(cx, config, factory);
+        }
+    });
+    match shared.take_fatal() {
+        Some(message) => Err(RunnerError::Startup(message)),
+        None => Ok(()),
     }
 }
 

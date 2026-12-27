@@ -16,6 +16,11 @@ impl JsView {
     pub(crate) fn new(shared: Shared, window_id: u64) -> Self {
         Self { shared, window_id }
     }
+
+    /// Rebind a reused window to the window id allocated by a reloaded realm.
+    pub(crate) fn set_window_id(&mut self, window_id: u64) {
+        self.window_id = window_id;
+    }
 }
 
 impl Render for JsView {
@@ -67,8 +72,11 @@ pub(crate) fn error_element(message: &str) -> AnyElement {
 mod tests {
     use gpui::{Modifiers, VisualTestContext, point, px};
 
+    use std::rc::Rc;
+
+    use crate::disk::DiskConfig;
     use crate::host::Shared;
-    use crate::host_builder::HostBuilder;
+    use crate::host_builder::{HostBuilder, HostFactory};
     use crate::runner::{Bundle, FileKind};
 
     const CLICK_APP: &str = r#"
@@ -899,5 +907,114 @@ export default async function main(app) {
         );
         drop(visual);
         cx.run_until_parked();
+    }
+
+    const RELOAD_APP_V1: &str = r#"
+import { div } from "korvid";
+
+function App() {
+  return div().size(400, 300).child("version one");
+}
+
+export default function main(app) {
+  app.openWindow({ title: "Reload", width: 400, height: 300 }, App);
+}
+"#;
+
+    const RELOAD_APP_V2: &str = r#"
+import { div } from "korvid";
+
+function App() {
+  return div().size(400, 300).child("version two");
+}
+
+export default function main(app) {
+  app.openWindow({ title: "Reload", width: 400, height: 300 }, App);
+}
+"#;
+
+    const RELOAD_APP_NO_WINDOW: &str = r#"
+export default function main() {}
+"#;
+
+    #[gpui::test]
+    fn reload_reuses_the_window_and_keeps_the_previous_realm_on_failure(cx: &mut gpui::TestAppContext) {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        };
+        let root = dir.path();
+        let main_path = root.join("src").join("main.js");
+        if let Err(error) = std::fs::create_dir_all(main_path.parent().unwrap_or(root)) {
+            panic!("create src: {error}");
+        }
+        let write = |source: &str| {
+            if let Err(error) = std::fs::write(&main_path, source) {
+                panic!("write main.js: {error}");
+            }
+        };
+        write(RELOAD_APP_V1);
+        let config = DiskConfig {
+            root: root.to_path_buf(),
+            entry: "src/main.js".to_owned(),
+            includes: vec!["src/**".to_owned()],
+            fs: None,
+            watch: false,
+        };
+        let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
+        let bundle = match config.load_bundle(Vec::new()) {
+            Ok(bundle) => bundle,
+            Err(error) => panic!("load bundle: {error}"),
+        };
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("prepare: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let window_id = windows[0].window_id();
+        let first = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render v1: {error}"),
+        };
+        assert!(first.contains("version one"), "{first}");
+
+        // A valid edit swaps the realm into the same GPUI window.
+        write(RELOAD_APP_V2);
+        if let Err(error) = cx.update(|cx| shared.reload(cx, &config, &factory)) {
+            panic!("reload v2 failed: {error}");
+        }
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "the window is reused, not reopened");
+        assert_eq!(windows[0].window_id(), window_id, "same GPUI window survives reload");
+        let second = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render v2: {error}"),
+        };
+        assert!(second.contains("version two"), "{second}");
+
+        // A failed reload keeps the previous realm live.
+        write("export default function main( {");
+        let error = match cx.update(|cx| shared.reload(cx, &config, &factory)) {
+            Ok(()) => panic!("a syntax error must fail the reload"),
+            Err(error) => error,
+        };
+        assert!(error.contains("src/main.js"), "{error}");
+        let kept = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render after failed reload: {error}"),
+        };
+        assert!(kept.contains("version two"), "{kept}");
+
+        // A reload whose main opens no window closes the old window.
+        write(RELOAD_APP_NO_WINDOW);
+        if let Err(error) = cx.update(|cx| shared.reload(cx, &config, &factory)) {
+            panic!("reload without windows failed: {error}");
+        }
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows()).is_empty(), "unclaimed windows are closed");
     }
 }

@@ -17,6 +17,7 @@ workspace = true
 # `check` parses JS modules and validates wasm with the engine's own parser and
 # validator, so the CLI matches what the runner accepts (docs/cli.md).
 slag.workspace = true
+korvid-glob.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
