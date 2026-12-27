@@ -1,0 +1,1838 @@
+//! The `"korvid"` and `"korvid/test"` JS API contract (ADR 018).
+//!
+//! `types/korvid.d.ts` is generated from this schema by `gen-types`.
+
+use crate::{
+    Contract, constant, function, import, interface, method, module, opt_param, opt_prop, param, prop, rest_param,
+    ro_prop, string_union, type_alias,
+};
+
+pub const CONTRACT: Contract = Contract {
+    header: r###"Korvid — GPUI bindings for the Slag JavaScript engine.
+
+API version: 0.1 (major.minor, carried in the snapshot footer; ADR 007).
+
+This file is the contract for the built-in `"korvid"` ES module that the
+host installs into every Slag realm in a Korvid app, plus the `"korvid/test"`
+module used by `korvid test` (declared at the end of this file). It is
+generated from the Rust contract schema in `crates/contract/src/korvid.rs`
+(run `just types-fix`). The bindings' test suite compiles a fixture against
+this file and asserts the runtime module exports the same names.
+
+Entry contract
+--------------
+The runner loads the app's entry module and calls its default export once
+GPUI's application has launched:
+
+```js
+import { div, rgb, useState } from "korvid";
+
+function Counter() {
+  const [count, setCount] = useState(0);
+  return div()
+    .flex().flexCol().gap(8).p(16)
+    .child(`Count: ${count}`)
+    .child(
+      div()
+        .id("increment")
+        .bg(rgb(0x4f46e5))
+        .rounded(6)
+        .px(12).py(6)
+        .cursorPointer()
+        .child("Increment")
+        .onClick(() => setCount((n) => n + 1))
+    );
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Counter", width: 400, height: 300 }, Counter);
+}
+```
+
+To get TypeScript checking for a Korvid project, point `tsconfig.json` at
+this file (or copy it into the project with `korvid init`)."###,
+    modules: &[
+        module(
+            "korvid",
+            &[
+                type_alias(
+                    "Pixels",
+                    "",
+                    "number",
+                    r###"A length in logical pixels. Raw numbers in length positions are pixels, so
+`px(8)` and `8` are interchangeable; the helper exists to document intent
+and to keep the unit explicit in mixed expressions."###,
+                ),
+                function(
+                    "px",
+                    "",
+                    &[param("value", "number")],
+                    "Pixels",
+                    "Identity helper that tags a number as pixels.",
+                ),
+                interface(
+                    "Rems",
+                    "",
+                    &[],
+                    &[ro_prop("unit", "\"rem\"", ""), ro_prop("value", "number", "")],
+                    "A length in `rem` units.",
+                ),
+                function(
+                    "rem",
+                    "",
+                    &[param("value", "number")],
+                    "Rems",
+                    "`1rem` in GPUI's text system is the root font size (16px by default).",
+                ),
+                interface(
+                    "RelativeLength",
+                    "",
+                    &[],
+                    &[ro_prop("unit", "\"relative\"", ""), ro_prop("value", "number", "")],
+                    "A fraction of the parent size in the range 0..1.",
+                ),
+                function("relative", "", &[param("fraction", "number")], "RelativeLength", ""),
+                function(
+                    "percent",
+                    "",
+                    &[param("value", "number")],
+                    "RelativeLength",
+                    "A percentage of the parent size in the range 0..100.",
+                ),
+                interface(
+                    "AutoLength",
+                    "",
+                    &[],
+                    &[ro_prop("unit", "\"auto\"", "")],
+                    "The `auto` keyword for width, height, margin and inset lengths.",
+                ),
+                constant("auto", "AutoLength", ""),
+                type_alias(
+                    "Length",
+                    "",
+                    "Pixels | Rems | RelativeLength | AutoLength",
+                    "Any length accepted by sizing, margins, insets and flex basis.",
+                ),
+                type_alias(
+                    "DefiniteLength",
+                    "",
+                    "Pixels | Rems | RelativeLength",
+                    "A length that cannot be `auto` (padding, gap, line height).",
+                ),
+                interface(
+                    "Point",
+                    "",
+                    &[],
+                    &[prop("x", "number", ""), prop("y", "number", "")],
+                    "",
+                ),
+                interface(
+                    "Size",
+                    "",
+                    &[],
+                    &[prop("width", "number", ""), prop("height", "number", "")],
+                    "",
+                ),
+                interface(
+                    "Bounds",
+                    "",
+                    &[],
+                    &[prop("origin", "Point", ""), prop("size", "Size", "")],
+                    "",
+                ),
+                function(
+                    "point",
+                    "",
+                    &[param("x", "number"), param("y", "number")],
+                    "Point",
+                    "Values are in logical pixels.",
+                ),
+                function(
+                    "size",
+                    "",
+                    &[param("width", "number"), param("height", "number")],
+                    "Size",
+                    "",
+                ),
+                function(
+                    "bounds",
+                    "",
+                    &[
+                        param("x", "number"),
+                        param("y", "number"),
+                        param("width", "number"),
+                        param("height", "number"),
+                    ],
+                    "Bounds",
+                    "",
+                ),
+                interface(
+                    "Rgba",
+                    "",
+                    &[],
+                    &[
+                        ro_prop("r", "number", ""),
+                        ro_prop("g", "number", ""),
+                        ro_prop("b", "number", ""),
+                        ro_prop("a", "number", ""),
+                    ],
+                    "A straight RGBA colour with components in the range 0..1.",
+                ),
+                interface(
+                    "Hsla",
+                    "",
+                    &[],
+                    &[
+                        ro_prop("h", "number", ""),
+                        ro_prop("s", "number", ""),
+                        ro_prop("l", "number", ""),
+                        ro_prop("a", "number", ""),
+                        method(
+                            "withAlpha",
+                            "",
+                            &[param("alpha", "number")],
+                            "Hsla",
+                            "Return a copy with the alpha channel replaced.",
+                        ),
+                        method(
+                            "withOpacity",
+                            "",
+                            &[param("factor", "number")],
+                            "Hsla",
+                            "Return a copy whose alpha is multiplied by `factor`.",
+                        ),
+                    ],
+                    "An HSLA colour with components in the range 0..1.",
+                ),
+                type_alias("Color", "", "Hsla | Rgba", ""),
+                function(
+                    "rgb",
+                    "",
+                    &[param("hex", "number")],
+                    "Rgba",
+                    "Build a colour from a 0xRRGGBB hex literal.",
+                ),
+                function(
+                    "rgba",
+                    "",
+                    &[param("hex", "number")],
+                    "Rgba",
+                    "Build a colour from a 0xRRGGBBAA hex literal (alpha last).",
+                ),
+                function(
+                    "hsla",
+                    "",
+                    &[
+                        param("h", "number"),
+                        param("s", "number"),
+                        param("l", "number"),
+                        param("a", "number"),
+                    ],
+                    "Hsla",
+                    "",
+                ),
+                function("black", "", &[], "Hsla", ""),
+                function("white", "", &[], "Hsla", ""),
+                function("red", "", &[], "Hsla", ""),
+                function("green", "", &[], "Hsla", ""),
+                function("blue", "", &[], "Hsla", ""),
+                function("yellow", "", &[], "Hsla", ""),
+                function("transparentBlack", "", &[], "Hsla", ""),
+                function("transparentWhite", "", &[], "Hsla", ""),
+                interface(
+                    "BoxShadow",
+                    "",
+                    &[],
+                    &[
+                        prop("color", "Color", ""),
+                        opt_prop("offsetX", "Pixels", ""),
+                        opt_prop("offsetY", "Pixels", ""),
+                        opt_prop("blurRadius", "Pixels", ""),
+                        opt_prop("spreadRadius", "Pixels", ""),
+                        opt_prop("inset", "boolean", ""),
+                    ],
+                    "",
+                ),
+                type_alias(
+                    "FontWeight",
+                    "",
+                    "100 | 200 | 300 | 400 | 500 | 600 | 700 | 800 | 900",
+                    "",
+                ),
+                string_union("TextAlign", &["left", "center", "right"], ""),
+                string_union(
+                    "CursorStyle",
+                    &[
+                        "default",
+                        "pointer",
+                        "text",
+                        "move",
+                        "grab",
+                        "grabbing",
+                        "not-allowed",
+                        "crosshair",
+                        "col-resize",
+                        "row-resize",
+                    ],
+                    "",
+                ),
+                interface(
+                    "Style",
+                    "",
+                    &[],
+                    &[
+                        method("flex", "", &[], "this", ""),
+                        method("block", "", &[], "this", ""),
+                        method("hidden", "", &[], "this", ""),
+                        method("flexRow", "", &[], "this", ""),
+                        method("flexCol", "", &[], "this", ""),
+                        method("flexRowReverse", "", &[], "this", ""),
+                        method("flexColReverse", "", &[], "this", ""),
+                        method("flexWrap", "", &[], "this", ""),
+                        method("flexWrapReverse", "", &[], "this", ""),
+                        method("flexNoWrap", "", &[], "this", ""),
+                        method("justifyStart", "", &[], "this", ""),
+                        method("justifyEnd", "", &[], "this", ""),
+                        method("justifyCenter", "", &[], "this", ""),
+                        method("justifyBetween", "", &[], "this", ""),
+                        method("justifyAround", "", &[], "this", ""),
+                        method("justifyEvenly", "", &[], "this", ""),
+                        method("itemsStart", "", &[], "this", ""),
+                        method("itemsEnd", "", &[], "this", ""),
+                        method("itemsCenter", "", &[], "this", ""),
+                        method("itemsStretch", "", &[], "this", ""),
+                        method("itemsBaseline", "", &[], "this", ""),
+                        method("selfStart", "", &[], "this", ""),
+                        method("selfEnd", "", &[], "this", ""),
+                        method("selfCenter", "", &[], "this", ""),
+                        method("selfStretch", "", &[], "this", ""),
+                        method("selfBaseline", "", &[], "this", ""),
+                        method("contentStart", "", &[], "this", ""),
+                        method("contentCenter", "", &[], "this", ""),
+                        method("contentEnd", "", &[], "this", ""),
+                        method("contentBetween", "", &[], "this", ""),
+                        method("contentAround", "", &[], "this", ""),
+                        method("contentEvenly", "", &[], "this", ""),
+                        method("contentStretch", "", &[], "this", ""),
+                        method("contentNormal", "", &[], "this", ""),
+                        method("flex1", "", &[], "this", ""),
+                        method("flexAuto", "", &[], "this", ""),
+                        method("flexInitial", "", &[], "this", ""),
+                        method("flexNone", "", &[], "this", ""),
+                        method("flexGrow", "", &[param("grow", "number")], "this", ""),
+                        method("flexShrink", "", &[param("shrink", "number")], "this", ""),
+                        method("flexBasis", "", &[param("basis", "Length")], "this", ""),
+                        method("gap", "", &[param("gap", "DefiniteLength")], "this", ""),
+                        method("gapX", "", &[param("gap", "DefiniteLength")], "this", ""),
+                        method("gapY", "", &[param("gap", "DefiniteLength")], "this", ""),
+                        method("aspectRatio", "", &[param("ratio", "number")], "this", ""),
+                        method("aspectSquare", "", &[], "this", ""),
+                        method("w", "", &[param("width", "Length")], "this", ""),
+                        method("h", "", &[param("height", "Length")], "this", ""),
+                        method(
+                            "size",
+                            "",
+                            &[param("square", "Length")],
+                            "this",
+                            "One argument sets both dimensions; two set width and height.",
+                        ),
+                        method(
+                            "size",
+                            "",
+                            &[param("width", "Length"), param("height", "Length")],
+                            "this",
+                            "",
+                        ),
+                        method("minW", "", &[param("width", "Length")], "this", ""),
+                        method("maxW", "", &[param("width", "Length")], "this", ""),
+                        method("minH", "", &[param("height", "Length")], "this", ""),
+                        method("maxH", "", &[param("height", "Length")], "this", ""),
+                        method("minSize", "", &[param("square", "Length")], "this", ""),
+                        method(
+                            "minSize",
+                            "",
+                            &[param("width", "Length"), param("height", "Length")],
+                            "this",
+                            "",
+                        ),
+                        method("maxSize", "", &[param("square", "Length")], "this", ""),
+                        method(
+                            "maxSize",
+                            "",
+                            &[param("width", "Length"), param("height", "Length")],
+                            "this",
+                            "",
+                        ),
+                        method("p", "", &[param("padding", "DefiniteLength")], "this", ""),
+                        method("px", "", &[param("x", "DefiniteLength")], "this", ""),
+                        method("py", "", &[param("y", "DefiniteLength")], "this", ""),
+                        method("pt", "", &[param("top", "DefiniteLength")], "this", ""),
+                        method("pr", "", &[param("right", "DefiniteLength")], "this", ""),
+                        method("pb", "", &[param("bottom", "DefiniteLength")], "this", ""),
+                        method("pl", "", &[param("left", "DefiniteLength")], "this", ""),
+                        method("m", "", &[param("margin", "Length")], "this", ""),
+                        method("mx", "", &[param("x", "Length")], "this", ""),
+                        method("my", "", &[param("y", "Length")], "this", ""),
+                        method("mt", "", &[param("top", "Length")], "this", ""),
+                        method("mr", "", &[param("right", "Length")], "this", ""),
+                        method("mb", "", &[param("bottom", "Length")], "this", ""),
+                        method("ml", "", &[param("left", "Length")], "this", ""),
+                        method("relative", "", &[], "this", ""),
+                        method("absolute", "", &[], "this", ""),
+                        method("inset", "", &[param("inset", "Length")], "this", ""),
+                        method("top", "", &[param("top", "Length")], "this", ""),
+                        method("right", "", &[param("right", "Length")], "this", ""),
+                        method("bottom", "", &[param("bottom", "Length")], "this", ""),
+                        method("left", "", &[param("left", "Length")], "this", ""),
+                        method("overflowHidden", "", &[], "this", ""),
+                        method("overflowXHidden", "", &[], "this", ""),
+                        method("overflowYHidden", "", &[], "this", ""),
+                        method(
+                            "overflowYScroll",
+                            "",
+                            &[],
+                            "this",
+                            "Make the element scroll vertically / horizontally.",
+                        ),
+                        method("overflowXScroll", "", &[], "this", ""),
+                        method("visible", "", &[], "this", ""),
+                        method("invisible", "", &[], "this", ""),
+                        method("opacity", "", &[param("opacity", "number")], "this", ""),
+                        method("bg", "", &[param("color", "Color")], "this", ""),
+                        method("border", "", &[param("width", "Pixels")], "this", ""),
+                        method("borderT", "", &[param("width", "Pixels")], "this", ""),
+                        method("borderR", "", &[param("width", "Pixels")], "this", ""),
+                        method("borderB", "", &[param("width", "Pixels")], "this", ""),
+                        method("borderL", "", &[param("width", "Pixels")], "this", ""),
+                        method("borderColor", "", &[param("color", "Color")], "this", ""),
+                        method("borderDashed", "", &[], "this", ""),
+                        method("rounded", "", &[param("radius", "Pixels")], "this", ""),
+                        method("roundedTop", "", &[param("radius", "Pixels")], "this", ""),
+                        method("roundedRight", "", &[param("radius", "Pixels")], "this", ""),
+                        method("roundedBottom", "", &[param("radius", "Pixels")], "this", ""),
+                        method("roundedLeft", "", &[param("radius", "Pixels")], "this", ""),
+                        method("roundedTopLeft", "", &[param("radius", "Pixels")], "this", ""),
+                        method("roundedTopRight", "", &[param("radius", "Pixels")], "this", ""),
+                        method("roundedBottomLeft", "", &[param("radius", "Pixels")], "this", ""),
+                        method("roundedBottomRight", "", &[param("radius", "Pixels")], "this", ""),
+                        method("roundedNone", "", &[], "this", ""),
+                        method("roundedSm", "", &[], "this", ""),
+                        method("roundedMd", "", &[], "this", ""),
+                        method("roundedLg", "", &[], "this", ""),
+                        method("roundedXl", "", &[], "this", ""),
+                        method("roundedFull", "", &[], "this", ""),
+                        method(
+                            "shadow",
+                            "",
+                            &[param("shadow", "BoxShadow | readonly BoxShadow[]")],
+                            "this",
+                            "",
+                        ),
+                        method("shadowNone", "", &[], "this", ""),
+                        method("shadowSm", "", &[], "this", ""),
+                        method("shadowMd", "", &[], "this", ""),
+                        method("shadowLg", "", &[], "this", ""),
+                        method("shadowXl", "", &[], "this", ""),
+                        method("textColor", "", &[param("color", "Color")], "this", ""),
+                        method("textBg", "", &[param("color", "Color")], "this", ""),
+                        method("textSize", "", &[param("size", "Pixels")], "this", ""),
+                        method("textXs", "", &[], "this", ""),
+                        method("textSm", "", &[], "this", ""),
+                        method("textBase", "", &[], "this", ""),
+                        method("textLg", "", &[], "this", ""),
+                        method("textXl", "", &[], "this", ""),
+                        method("text2xl", "", &[], "this", ""),
+                        method("text3xl", "", &[], "this", ""),
+                        method("fontWeight", "", &[param("weight", "FontWeight")], "this", ""),
+                        method("bold", "", &[], "this", ""),
+                        method("semibold", "", &[], "this", ""),
+                        method("medium", "", &[], "this", ""),
+                        method("normal", "", &[], "this", ""),
+                        method("italic", "", &[], "this", ""),
+                        method("notItalic", "", &[], "this", ""),
+                        method("fontFamily", "", &[param("family", "string")], "this", ""),
+                        method("lineHeight", "", &[param("height", "DefiniteLength")], "this", ""),
+                        method("textAlign", "", &[param("align", "TextAlign")], "this", ""),
+                        method("textLeft", "", &[], "this", ""),
+                        method("textCenter", "", &[], "this", ""),
+                        method("textRight", "", &[], "this", ""),
+                        method("truncate", "", &[], "this", ""),
+                        method("truncateStart", "", &[], "this", ""),
+                        method("truncateMiddle", "", &[], "this", ""),
+                        method("lineClamp", "", &[param("lines", "number")], "this", ""),
+                        method("whitespaceNormal", "", &[], "this", ""),
+                        method("whitespaceNowrap", "", &[], "this", ""),
+                        method("underline", "", &[], "this", ""),
+                        method("lineThrough", "", &[], "this", ""),
+                        method("textDecorationNone", "", &[], "this", ""),
+                        method("cursor", "", &[param("style", "CursorStyle")], "this", ""),
+                        method("cursorDefault", "", &[], "this", ""),
+                        method("cursorPointer", "", &[], "this", ""),
+                        method("cursorText", "", &[], "this", ""),
+                        method("cursorMove", "", &[], "this", ""),
+                        method("cursorGrab", "", &[], "this", ""),
+                        method("cursorGrabbing", "", &[], "this", ""),
+                        method("cursorNotAllowed", "", &[], "this", ""),
+                        method("cursorCrosshair", "", &[], "this", ""),
+                        method(
+                            "occlude",
+                            "",
+                            &[],
+                            "this",
+                            "Prevent mouse events from reaching elements painted below this one.",
+                        ),
+                        method("blockMouseExceptScroll", "", &[], "this", ""),
+                    ],
+                    r###"The static styling surface shared by every element. Methods mutate the
+style of the element they are called on and return `this` for chaining,
+following GPUI's tailwind-like naming (snake_case becomes camelCase).
+
+A `StyleRefinement` callback (used by `hover`, `active`, `focus`,
+`focusVisible` and `groupHover`) receives the same surface: mutating the
+object passed to the callback adds a refinement for that state."###,
+                ),
+                type_alias(
+                    "StyleRefinement",
+                    "",
+                    "(style: Style) => void | Style",
+                    r###"A callback that refines an element's style for an interaction state.
+Mutate the `style` argument and/or return it.
+
+```js
+button.hover((s) => s.bg(rgb(0x374151)))
+```"###,
+                ),
+                type_alias("Key", "", "string | number", ""),
+                string_union(
+                    "Role",
+                    &[
+                        "abbr",
+                        "alert",
+                        "alertdialog",
+                        "application",
+                        "article",
+                        "banner",
+                        "blockquote",
+                        "button",
+                        "caption",
+                        "cell",
+                        "checkbox",
+                        "code",
+                        "columnheader",
+                        "combobox",
+                        "complementary",
+                        "contentinfo",
+                        "definition",
+                        "dialog",
+                        "document",
+                        "emphasis",
+                        "feed",
+                        "figure",
+                        "footer",
+                        "form",
+                        "grid",
+                        "gridcell",
+                        "group",
+                        "heading",
+                        "img",
+                        "link",
+                        "list",
+                        "listbox",
+                        "listitem",
+                        "log",
+                        "main",
+                        "mark",
+                        "marquee",
+                        "math",
+                        "menu",
+                        "menubar",
+                        "menuitem",
+                        "menuitemcheckbox",
+                        "menuitemradio",
+                        "meter",
+                        "navigation",
+                        "note",
+                        "option",
+                        "paragraph",
+                        "progressbar",
+                        "radio",
+                        "radiogroup",
+                        "region",
+                        "row",
+                        "rowgroup",
+                        "rowheader",
+                        "scrollbar",
+                        "search",
+                        "searchbox",
+                        "section",
+                        "sectionfooter",
+                        "sectionheader",
+                        "separator",
+                        "slider",
+                        "spinbutton",
+                        "status",
+                        "strong",
+                        "suggestion",
+                        "svg",
+                        "switch",
+                        "tab",
+                        "table",
+                        "tablist",
+                        "tabpanel",
+                        "term",
+                        "textbox",
+                        "time",
+                        "timer",
+                        "titlebar",
+                        "toolbar",
+                        "tooltip",
+                        "tree",
+                        "treegrid",
+                        "treeitem",
+                        "video",
+                        "window",
+                    ],
+                    r###"ARIA role names accepted by `role()` (ADR 013). Each maps to the matching
+AccessKit role. `generic` is not listed: GPUI filters generic containers
+out of the accessibility tree."###,
+                ),
+                string_union("Orientation", &["horizontal", "vertical"], ""),
+                interface(
+                    "AccessibilityProps",
+                    "",
+                    &[],
+                    &[
+                        opt_prop("role", "Role", ""),
+                        opt_prop("accessibilityId", "string", ""),
+                        opt_prop("label", "string", ""),
+                        opt_prop("description", "string", ""),
+                        opt_prop("keyshortcuts", "string", ""),
+                        opt_prop("activeDescendant", "boolean", ""),
+                        opt_prop("selected", "boolean", ""),
+                        opt_prop("expanded", "boolean", ""),
+                        opt_prop("toggled", "boolean | \"mixed\"", ""),
+                        opt_prop("value", "string", ""),
+                        opt_prop("placeholder", "string", ""),
+                        opt_prop("numericValue", "number", ""),
+                        opt_prop("numericValueStep", "number", ""),
+                        opt_prop("minNumericValue", "number", ""),
+                        opt_prop("maxNumericValue", "number", ""),
+                        opt_prop("orientation", "Orientation", ""),
+                        opt_prop("level", "number", ""),
+                        opt_prop("positionInSet", "number", ""),
+                        opt_prop("sizeOfSet", "number", ""),
+                        opt_prop("rowIndex", "number", ""),
+                        opt_prop("columnIndex", "number", ""),
+                        opt_prop("rowCount", "number", ""),
+                        opt_prop("columnCount", "number", ""),
+                    ],
+                    r###"The accessibility properties recorded on a descriptor element. The prelude
+emits this object as `descriptor.accessibility`; the converter applies
+each field to the GPUI element."###,
+                ),
+                type_alias(
+                    "Child",
+                    "",
+                    "Element | string | number | boolean | null | undefined | Child[]",
+                    r###"Content a component or element can contain. Booleans, null and undefined
+are skipped, numbers become text, and arrays are flattened recursively."###,
+                ),
+                interface(
+                    "Element",
+                    "",
+                    &["Style"],
+                    &[
+                        method(
+                            "id",
+                            "",
+                            &[param("id", "string")],
+                            "this",
+                            r###"Explicit element identity. GPUI state (hover, focus, scroll position,
+animation) is keyed by this id within the parent subtree. When omitted
+the binding derives a stable id from the element's tree path and key."###,
+                        ),
+                        method(
+                            "key",
+                            "",
+                            &[param("key", "Key")],
+                            "this",
+                            r###"Identity across sibling reorders. Defaults to the child index; set it
+on list rows so state follows the item rather than the position."###,
+                        ),
+                    ],
+                    "The base of every element: styling, identity and keying.",
+                ),
+                interface(
+                    "InteractiveElement",
+                    "",
+                    &["Element"],
+                    &[
+                        method(
+                            "focusable",
+                            "",
+                            &[opt_param("tabIndex", "number")],
+                            "this",
+                            r###"Make the element focusable (and tab-reachable). Returns a GPUI focus
+handle for the element; `window.focus(id)` focuses it by its element id."###,
+                        ),
+                        method(
+                            "role",
+                            "",
+                            &[param("role", "Role")],
+                            "this",
+                            r###"Expose this element in the accessibility tree with an ARIA role. The
+element also gets an accessibility node id from its element id, so
+`window.focus()` targets the same node assistive technology sees."###,
+                        ),
+                        method(
+                            "accessibilityId",
+                            "",
+                            &[param("id", "string")],
+                            "this",
+                            r###"Stable author-provided identifier exposed to accessibility clients (UIA
+`AutomationId`, macOS `AXIdentifier`, AT-SPI `AccessibleId`)."###,
+                        ),
+                        method(
+                            "ariaLabel",
+                            "",
+                            &[param("label", "string")],
+                            "this",
+                            "Accessible name announced for this element.",
+                        ),
+                        method(
+                            "ariaDescription",
+                            "",
+                            &[param("description", "string")],
+                            "this",
+                            "Supplementary description announced after name, role and value.",
+                        ),
+                        method(
+                            "ariaKeyshortcuts",
+                            "",
+                            &[param("keyshortcuts", "string")],
+                            "this",
+                            r###"Keyboard shortcut(s) that activate this element, e.g. `"Ctrl+S"`.
+Declarative only: it tells assistive technology the shortcut; it does
+not bind a keymap."###,
+                        ),
+                        method(
+                            "ariaActiveDescendant",
+                            "",
+                            &[],
+                            "this",
+                            r###"Report this element as the active descendant of a focused composite
+widget (for example the selected option in a focused listbox). Ignored
+unless an ancestor currently holds focus."###,
+                        ),
+                        method(
+                            "ariaSelected",
+                            "",
+                            &[param("selected", "boolean")],
+                            "this",
+                            "Selection state for options, tabs and rows.",
+                        ),
+                        method(
+                            "ariaExpanded",
+                            "",
+                            &[param("expanded", "boolean")],
+                            "this",
+                            "Expanded state for disclosures, comboboxes and tree items.",
+                        ),
+                        method(
+                            "ariaToggled",
+                            "",
+                            &[param("toggled", "boolean | \"mixed\"")],
+                            "this",
+                            "Toggle state; `\"mixed\"` is the indeterminate tri-state.",
+                        ),
+                        method(
+                            "ariaValue",
+                            "",
+                            &[param("value", "string")],
+                            "this",
+                            "String value, for example the text content of a text field.",
+                        ),
+                        method(
+                            "ariaPlaceholder",
+                            "",
+                            &[param("placeholder", "string")],
+                            "this",
+                            "Placeholder text announced for an empty field.",
+                        ),
+                        method(
+                            "ariaNumericValue",
+                            "",
+                            &[param("value", "number")],
+                            "this",
+                            "Numeric value for sliders, spin buttons, meters and progress bars.",
+                        ),
+                        method(
+                            "ariaNumericValueStep",
+                            "",
+                            &[param("step", "number")],
+                            "this",
+                            "Step by which the numeric value changes.",
+                        ),
+                        method("ariaMinNumericValue", "", &[param("value", "number")], "this", ""),
+                        method("ariaMaxNumericValue", "", &[param("value", "number")], "this", ""),
+                        method(
+                            "ariaOrientation",
+                            "",
+                            &[param("orientation", "Orientation")],
+                            "this",
+                            "",
+                        ),
+                        method("ariaLevel", "", &[param("level", "number")], "this", "Heading level."),
+                        method("ariaPositionInSet", "", &[param("position", "number")], "this", ""),
+                        method("ariaSizeOfSet", "", &[param("size", "number")], "this", ""),
+                        method("ariaRowIndex", "", &[param("index", "number")], "this", ""),
+                        method("ariaColumnIndex", "", &[param("index", "number")], "this", ""),
+                        method("ariaRowCount", "", &[param("count", "number")], "this", ""),
+                        method("ariaColumnCount", "", &[param("count", "number")], "this", ""),
+                        method("hover", "", &[param("style", "StyleRefinement")], "this", ""),
+                        method("active", "", &[param("style", "StyleRefinement")], "this", ""),
+                        method("focus", "", &[param("style", "StyleRefinement")], "this", ""),
+                        method("focusVisible", "", &[param("style", "StyleRefinement")], "this", ""),
+                        method(
+                            "group",
+                            "",
+                            &[param("name", "string")],
+                            "this",
+                            "Name this element as a hover group for descendants' `groupHover`.",
+                        ),
+                        method(
+                            "groupHover",
+                            "",
+                            &[param("name", "string"), param("style", "StyleRefinement")],
+                            "this",
+                            "",
+                        ),
+                        method(
+                            "onClick",
+                            "",
+                            &[param("handler", "(event: ClickEvent, ctx: EventContext) => void")],
+                            "this",
+                            "",
+                        ),
+                        method(
+                            "onAuxClick",
+                            "",
+                            &[param("handler", "(event: ClickEvent, ctx: EventContext) => void")],
+                            "this",
+                            "",
+                        ),
+                        method(
+                            "onMouseDown",
+                            "",
+                            &[param("handler", "(event: MouseButtonEvent, ctx: EventContext) => void")],
+                            "this",
+                            "",
+                        ),
+                        method(
+                            "onMouseUp",
+                            "",
+                            &[param("handler", "(event: MouseButtonEvent, ctx: EventContext) => void")],
+                            "this",
+                            "",
+                        ),
+                        method(
+                            "onMouseMove",
+                            "",
+                            &[param("handler", "(event: MouseMoveEvent, ctx: EventContext) => void")],
+                            "this",
+                            "",
+                        ),
+                        method(
+                            "onMouseExit",
+                            "",
+                            &[param("handler", "(ctx: EventContext) => void")],
+                            "this",
+                            "",
+                        ),
+                        method(
+                            "onHover",
+                            "",
+                            &[param("handler", "(hovered: boolean, ctx: EventContext) => void")],
+                            "this",
+                            "",
+                        ),
+                        method(
+                            "onScroll",
+                            "",
+                            &[param("handler", "(event: ScrollEvent, ctx: EventContext) => void")],
+                            "this",
+                            "",
+                        ),
+                        method(
+                            "onKeyDown",
+                            "",
+                            &[param("handler", "(event: KeyDownEvent, ctx: EventContext) => void")],
+                            "this",
+                            r###"Key events require focus: bind them on a focusable element (an ancestor
+with `focusable()` counts, since key events bubble through the focused
+subtree)."###,
+                        ),
+                        method(
+                            "onKeyUp",
+                            "",
+                            &[param("handler", "(event: KeyUpEvent, ctx: EventContext) => void")],
+                            "this",
+                            "",
+                        ),
+                        method(
+                            "onFocus",
+                            "",
+                            &[param("handler", "(ctx: EventContext) => void")],
+                            "this",
+                            "",
+                        ),
+                        method(
+                            "onBlur",
+                            "",
+                            &[param("handler", "(ctx: EventContext) => void")],
+                            "this",
+                            "",
+                        ),
+                    ],
+                    "An element that can be focused and receive pointer, scroll and key events.",
+                ),
+                interface(
+                    "Div",
+                    "",
+                    &["InteractiveElement"],
+                    &[
+                        method(
+                            "child",
+                            "",
+                            &[rest_param("children", "Child[]")],
+                            "this",
+                            "Append one or more children. Returns `this` for chaining.",
+                        ),
+                        method(
+                            "children",
+                            "",
+                            &[param("children", "readonly Child[]")],
+                            "this",
+                            "Append an array of children (same flattening rules as `child`).",
+                        ),
+                    ],
+                    "A container element: the layout and styling primitive (`div()`, `hFlex()`, `vFlex()`).",
+                ),
+                interface(
+                    "Text",
+                    "",
+                    &["Element"],
+                    &[],
+                    "A styled text element. Text placed as a child of another element inherits that element's text styles.",
+                ),
+                interface(
+                    "InputSelection",
+                    "",
+                    &[],
+                    &[
+                        prop("start", "number", "Start of the selection (always `<= end`)."),
+                        prop(
+                            "end",
+                            "number",
+                            "End of the selection; equal to `start` for a collapsed caret.",
+                        ),
+                    ],
+                    "Selection and caret offsets in UTF-16 code units, matching the platform text protocol.",
+                ),
+                interface(
+                    "InputEvent",
+                    "",
+                    &[],
+                    &[
+                        prop("value", "string", "The field's current value."),
+                        prop("selection", "InputSelection", "The selection right after the change."),
+                    ],
+                    "Payload handed to `onInput` and `onSubmit`.",
+                ),
+                interface(
+                    "Input",
+                    "",
+                    &["InteractiveElement"],
+                    &[
+                        method(
+                            "value",
+                            "",
+                            &[param("value", "string")],
+                            "this",
+                            "Controlled value: every render sets the field's text to this string.",
+                        ),
+                        method(
+                            "defaultValue",
+                            "",
+                            &[param("value", "string")],
+                            "this",
+                            "Initial text for an uncontrolled input (mutually exclusive with `value`).",
+                        ),
+                        method("placeholder", "", &[param("text", "string")], "this", ""),
+                        method("disabled", "", &[opt_param("disabled", "boolean")], "this", ""),
+                        method(
+                            "onInput",
+                            "",
+                            &[param("handler", "(event: InputEvent, ctx: EventContext) => void")],
+                            "this",
+                            "Called after user edits: typing, IME commits, paste, cut and delete.",
+                        ),
+                        method(
+                            "onSubmit",
+                            "",
+                            &[param("handler", "(event: InputEvent, ctx: EventContext) => void")],
+                            "this",
+                            "Called when Enter is pressed; receives the current value.",
+                        ),
+                    ],
+                    r###"A single-line text input. Text editing (typing, IME composition, selection,
+clipboard) is handled natively by GPUI while the value lives in JS:
+
+```js
+function Name() {
+  const [name, setName] = useState("");
+  return input()
+    .id("name")
+    .placeholder("Your name")
+    .value(name)                         // controlled
+    .onInput((event) => setName(event.value));
+}
+```
+
+Without `.value()`, the input is uncontrolled: `.defaultValue()` sets the
+initial text and the native field keeps its own text after that. Inputs are
+focusable by default; `window.focus(id)` and the inherited focus/key/click
+events work as on any interactive element."###,
+                ),
+                function(
+                    "input",
+                    "",
+                    &[],
+                    "Input",
+                    "A single-line native text input (see `Input`).",
+                ),
+                interface(
+                    "UniformList",
+                    "",
+                    &["InteractiveElement"],
+                    &[
+                        method(
+                            "count",
+                            "",
+                            &[param("count", "number")],
+                            "this",
+                            "Number of items in the list.",
+                        ),
+                        method(
+                            "renderItem",
+                            "",
+                            &[param("render", "(index: number, ctx: EventContext) => Child")],
+                            "this",
+                            "Render the item at `index` for the visible range; receives `{ app, window }`.",
+                        ),
+                    ],
+                    r###"A virtualized list of uniform-height items, backed by GPUI's
+`uniform_list`. Only the visible range (plus the item used for measuring)
+is rendered each frame; give the list a bounded height so GPUI can compute
+the visible range.
+
+`renderItem` runs during layout, not during the component render that
+returned the list, so it must not call hooks directly: return elements or
+`h(Component, props)` and let components own their state. A component
+rendered for an item keeps its hook state while the item stays visible.
+
+```js
+uniformList()
+  .id("rows")
+  .h(240)
+  .count(items.length)
+  .renderItem((index, ctx) => h(Row, { item: items[index] }));
+```"###,
+                ),
+                function(
+                    "uniformList",
+                    "",
+                    &[],
+                    "UniformList",
+                    "A virtualized list of uniform-height items (see `UniformList`).",
+                ),
+                string_union("ObjectFit", &["cover", "contain", "fill", "none", "scale-down"], ""),
+                interface(
+                    "Img",
+                    "",
+                    &["InteractiveElement"],
+                    &[method("objectFit", "", &[param("fit", "ObjectFit")], "this", "")],
+                    "",
+                ),
+                interface(
+                    "Svg",
+                    "",
+                    &["Element"],
+                    &[
+                        method("path", "", &[param("path", "string")], "this", ""),
+                        method(
+                            "externalPath",
+                            "",
+                            &[param("path", "string")],
+                            "this",
+                            "Load an SVG from a path on disk instead of the embedded asset store.",
+                        ),
+                        method(
+                            "data",
+                            "",
+                            &[param("data", "Uint8Array")],
+                            "this",
+                            "Render inline SVG bytes (for example `assets.read(\"icon.svg\")`).",
+                        ),
+                    ],
+                    "",
+                ),
+                interface(
+                    "Path",
+                    "",
+                    &[],
+                    &[],
+                    "An opaque GPUI path produced by `path().build()`.",
+                ),
+                interface(
+                    "PathBuilder",
+                    "",
+                    &[],
+                    &[
+                        method("moveTo", "", &[param("x", "Pixels"), param("y", "Pixels")], "this", ""),
+                        method("lineTo", "", &[param("x", "Pixels"), param("y", "Pixels")], "this", ""),
+                        method(
+                            "curveTo",
+                            "",
+                            &[
+                                param("toX", "Pixels"),
+                                param("toY", "Pixels"),
+                                param("ctrlX", "Pixels"),
+                                param("ctrlY", "Pixels"),
+                            ],
+                            "this",
+                            "Quadratic Bézier: end point first, control point second (as in GPUI's `curve_to`).",
+                        ),
+                        method(
+                            "cubicBezierTo",
+                            "",
+                            &[
+                                param("toX", "Pixels"),
+                                param("toY", "Pixels"),
+                                param("ctrl1X", "Pixels"),
+                                param("ctrl1Y", "Pixels"),
+                                param("ctrl2X", "Pixels"),
+                                param("ctrl2Y", "Pixels"),
+                            ],
+                            "this",
+                            "",
+                        ),
+                        method("close", "", &[], "this", ""),
+                        method("build", "", &[], "Path", ""),
+                    ],
+                    "",
+                ),
+                function("path", "", &[], "PathBuilder", ""),
+                interface(
+                    "BorderWidths",
+                    "",
+                    &[],
+                    &[
+                        opt_prop("top", "Pixels", ""),
+                        opt_prop("right", "Pixels", ""),
+                        opt_prop("bottom", "Pixels", ""),
+                        opt_prop("left", "Pixels", ""),
+                    ],
+                    "",
+                ),
+                interface(
+                    "CornerRadii",
+                    "",
+                    &[],
+                    &[
+                        opt_prop("topLeft", "Pixels", ""),
+                        opt_prop("topRight", "Pixels", ""),
+                        opt_prop("bottomRight", "Pixels", ""),
+                        opt_prop("bottomLeft", "Pixels", ""),
+                    ],
+                    "",
+                ),
+                interface(
+                    "RectStyle",
+                    "",
+                    &[],
+                    &[
+                        opt_prop("background", "Color", ""),
+                        opt_prop("borderColor", "Color", ""),
+                        opt_prop("borderWidths", "Pixels | BorderWidths", ""),
+                        opt_prop("cornerRadii", "Pixels | CornerRadii", ""),
+                    ],
+                    "",
+                ),
+                interface(
+                    "Painter",
+                    "",
+                    &[],
+                    &[
+                        method(
+                            "paintRect",
+                            "",
+                            &[param("bounds", "Bounds"), param("style", "RectStyle")],
+                            "void",
+                            "",
+                        ),
+                        method(
+                            "paintPath",
+                            "",
+                            &[
+                                param("bounds", "Bounds"),
+                                param("path", "Path"),
+                                param("color", "Color"),
+                            ],
+                            "void",
+                            "",
+                        ),
+                    ],
+                    r###"The low-level painter handed to a canvas `paint` callback. Canvas bounds
+and path coordinates are in window coordinates, matching GPUI's paint API."###,
+                ),
+                interface(
+                    "CanvasOptions",
+                    "",
+                    &[],
+                    &[method(
+                        "paint",
+                        "",
+                        &[
+                            param("bounds", "Bounds"),
+                            param("painter", "Painter"),
+                            param("ctx", "EventContext"),
+                        ],
+                        "void",
+                        r###"Called whenever the canvas is painted. Avoid allocating heavily here;
+this runs inside GPUI's paint pass."###,
+                    )],
+                    "",
+                ),
+                interface("Canvas", "", &["Element"], &[], ""),
+                interface(
+                    "Modifiers",
+                    "",
+                    &[],
+                    &[
+                        prop("alt", "boolean", ""),
+                        prop("control", "boolean", ""),
+                        prop("shift", "boolean", ""),
+                        prop("platform", "boolean", ""),
+                        prop("function", "boolean", ""),
+                    ],
+                    "",
+                ),
+                string_union("MouseButton", &["left", "right", "middle", "back", "forward"], ""),
+                interface(
+                    "ClickEvent",
+                    "",
+                    &[],
+                    &[
+                        prop("button", "MouseButton", ""),
+                        prop(
+                            "position",
+                            "Point",
+                            "Position in window coordinates, in logical pixels.",
+                        ),
+                        prop("modifiers", "Modifiers", ""),
+                        prop("clickCount", "number", ""),
+                    ],
+                    "",
+                ),
+                interface(
+                    "MouseButtonEvent",
+                    "",
+                    &[],
+                    &[
+                        prop("button", "MouseButton", ""),
+                        prop("position", "Point", ""),
+                        prop("modifiers", "Modifiers", ""),
+                    ],
+                    "",
+                ),
+                interface(
+                    "MouseMoveEvent",
+                    "",
+                    &[],
+                    &[
+                        prop("position", "Point", ""),
+                        prop("pressedButton", "MouseButton | null", ""),
+                        prop("modifiers", "Modifiers", ""),
+                    ],
+                    "",
+                ),
+                interface(
+                    "ScrollEvent",
+                    "",
+                    &[],
+                    &[
+                        prop("position", "Point", ""),
+                        prop("deltaX", "number", ""),
+                        prop("deltaY", "number", ""),
+                        prop("modifiers", "Modifiers", ""),
+                    ],
+                    "",
+                ),
+                interface(
+                    "KeyDownEvent",
+                    "",
+                    &[],
+                    &[
+                        prop(
+                            "key",
+                            "string",
+                            "The key name GPUI reports for the keystroke, e.g. `\"enter\"`, `\"a\"`, `\"escape\"`.",
+                        ),
+                        prop("modifiers", "Modifiers", ""),
+                        prop("isHeld", "boolean", ""),
+                        prop(
+                            "character",
+                            "string | null",
+                            "The text the keystroke produces, when the platform provides one.",
+                        ),
+                    ],
+                    "",
+                ),
+                interface(
+                    "KeyUpEvent",
+                    "",
+                    &[],
+                    &[prop("key", "string", ""), prop("modifiers", "Modifiers", "")],
+                    "",
+                ),
+                interface(
+                    "EventContext",
+                    "",
+                    &[],
+                    &[ro_prop("app", "App", ""), ro_prop("window", "Window", "")],
+                    r###"Handed to every event handler. `app` and `window` are handles for the
+current GPUI app and the window that delivered the event. Handlers run
+synchronously on the UI thread; state setters and `Entity` updates
+schedule a re-render automatically."###,
+                ),
+                string_union("WindowBackground", &["opaque", "transparent", "blurred"], ""),
+                interface(
+                    "WindowTitlebarOptions",
+                    "",
+                    &[],
+                    &[
+                        opt_prop(
+                            "transparent",
+                            "boolean",
+                            "Hide the native titlebar so the app can draw its own (macOS and Windows).",
+                        ),
+                        opt_prop(
+                            "trafficLightPosition",
+                            "Point",
+                            "Where the macOS traffic light buttons sit, in pixels.",
+                        ),
+                    ],
+                    "",
+                ),
+                interface(
+                    "WindowOptions",
+                    "",
+                    &[],
+                    &[
+                        opt_prop("title", "string", ""),
+                        opt_prop("width", "Pixels", "Window size in logical pixels. Defaults to 800×600."),
+                        opt_prop("height", "Pixels", ""),
+                        opt_prop(
+                            "x",
+                            "Pixels",
+                            "Top-left position in logical pixels. Omit to center the window.",
+                        ),
+                        opt_prop("y", "Pixels", ""),
+                        opt_prop(
+                            "centered",
+                            "boolean",
+                            "Open at the center of the active display (the default when no position is given).",
+                        ),
+                        opt_prop("maximized", "boolean", ""),
+                        opt_prop("fullscreen", "boolean", ""),
+                        opt_prop("resizable", "boolean", ""),
+                        opt_prop("movable", "boolean", ""),
+                        opt_prop("minimizable", "boolean", ""),
+                        opt_prop(
+                            "focus",
+                            "boolean",
+                            "Whether the window takes focus when created (default `true`).",
+                        ),
+                        opt_prop(
+                            "show",
+                            "boolean",
+                            "Whether the window is shown when created (default `true`).",
+                        ),
+                        opt_prop("kind", "\"normal\" | \"popup\"", ""),
+                        opt_prop("background", "WindowBackground", ""),
+                        opt_prop("titlebar", "WindowTitlebarOptions", ""),
+                        opt_prop("minSize", "Size", ""),
+                        opt_prop(
+                            "appId",
+                            "string",
+                            "Linux/desktop application identifier used to group windows.",
+                        ),
+                    ],
+                    "",
+                ),
+                interface(
+                    "Clipboard",
+                    "",
+                    &[],
+                    &[
+                        method(
+                            "readText",
+                            "",
+                            &[],
+                            "string | null",
+                            r###"The clipboard text as of the start of the current JS turn. The host
+snapshots the platform clipboard before each render and event/timer
+dispatch; returns `null` when the clipboard holds no text."###,
+                        ),
+                        method(
+                            "writeText",
+                            "",
+                            &[param("text", "string")],
+                            "void",
+                            r###"Write text to the clipboard once the current JS turn finishes. A later
+`readText()` in the same turn already sees the new text."###,
+                        ),
+                    ],
+                    "",
+                ),
+                interface(
+                    "Window",
+                    "",
+                    &[],
+                    &[
+                        ro_prop("id", "number", "Stable application-level id for this window."),
+                        ro_prop("title", "string", ""),
+                        ro_prop("bounds", "Bounds", ""),
+                        ro_prop("viewportSize", "Size", ""),
+                        ro_prop("isActive", "boolean", ""),
+                        method("setTitle", "", &[param("title", "string")], "void", ""),
+                        method("close", "", &[], "void", ""),
+                        method(
+                            "refresh",
+                            "",
+                            &[],
+                            "void",
+                            "Request a redraw of the window's current element tree.",
+                        ),
+                        method("activate", "", &[], "void", "Bring the window to the front."),
+                        method(
+                            "focus",
+                            "",
+                            &[param("elementId", "string")],
+                            "void",
+                            r###"Focus an element by its explicit `id`. The element must have been marked
+focusable with `.focusable()`."###,
+                        ),
+                    ],
+                    r###"A handle to a window, returned by `App.openWindow`. Methods talk to the
+GPUI window through its handle; they remain valid until the window closes.
+Read-only state (title, bounds, viewportSize, isActive) reflects the most
+recent render or window action."###,
+                ),
+                interface(
+                    "App",
+                    "",
+                    &[],
+                    &[
+                        method(
+                            "openWindow",
+                            "",
+                            &[param("options", "WindowOptions"), param("component", "Component")],
+                            "Promise<Window>",
+                            r###"Open a window whose root view is `component`. The returned promise
+resolves once GPUI has created the window (GPUI's `open_window` is
+asynchronous); the component's first render runs after that."###,
+                        ),
+                        method("quit", "", &[], "void", "Quit the application and its event loop."),
+                        method("activate", "", &[opt_param("ignoringOtherApps", "boolean")], "void", ""),
+                        method("activeWindow", "", &[], "Window | null", ""),
+                        method("windows", "", &[], "Window[]", ""),
+                        ro_prop("clipboard", "Clipboard", ""),
+                    ],
+                    "The application context passed to the entry module's `main(app)` export.",
+                ),
+                type_alias(
+                    "AppMain",
+                    "",
+                    "(app: App) => void | Promise<void>",
+                    r###"The shape of a Korvid app's entry module: `export default function main(app)`.
+The runner calls it once inside GPUI's launch callback. If it returns a
+promise, rejections are logged."###,
+                ),
+                interface(
+                    "Props",
+                    "",
+                    &[],
+                    &[opt_prop("children", "Child", ""), opt_prop("key", "Key", "")],
+                    "Props every component receives in addition to its own fields.",
+                ),
+                type_alias(
+                    "Component",
+                    "<P",
+                    "{}> = (props: P & { children?: Child }) => Child",
+                    "A component: a plain function rendered by the runtime.",
+                ),
+                function(
+                    "h",
+                    "<P extends object = {}>",
+                    &[
+                        param("component", "Component<P>"),
+                        opt_param("props", "(P & { key?: Key }) | null"),
+                        rest_param("children", "Child[]"),
+                    ],
+                    "Element",
+                    r###"Create a component element. This is the composition primitive (and the
+shape a future JSX transform would target); it gives the component its own
+hook and state identity rather than calling it inline.
+
+```js
+div().child(h(Label, { text: "hello" }))
+```
+
+Extra arguments become `props.children`; a `key` prop is consumed by the
+renderer for sibling reconciliation and is not passed to the component."###,
+                ),
+                type_alias("SetState", "<T>", "(next: T | ((previous: T) => T)) => void", ""),
+                type_alias("Dispatch", "<A>", "(action: A) => void", ""),
+                interface("RefObject", "<T>", &[], &[prop("current", "T", "")], ""),
+                type_alias(
+                    "Effect",
+                    "",
+                    "() => void | (() => void)",
+                    "An effect callback; may return a cleanup function.",
+                ),
+                function(
+                    "useState",
+                    "<T>",
+                    &[param("initial", "T | (() => T)")],
+                    "[T, SetState<T>]",
+                    "Local component state. The setter schedules a re-render of the window.",
+                ),
+                function(
+                    "useReducer",
+                    "<S, A>",
+                    &[
+                        param("reducer", "(state: S, action: A) => S"),
+                        param("initialState", "S"),
+                    ],
+                    "[S, Dispatch<A>]",
+                    "Reducer form of `useState` for state machines and action-based updates.",
+                ),
+                function(
+                    "useRef",
+                    "<T>",
+                    &[param("initial", "T")],
+                    "RefObject<T>",
+                    "A mutable box that survives renders without causing one.",
+                ),
+                function(
+                    "useMemo",
+                    "<T>",
+                    &[param("factory", "() => T"), param("deps", "readonly unknown[]")],
+                    "T",
+                    "Recompute `factory` only when `deps` change (shallow comparison).",
+                ),
+                function(
+                    "useCallback",
+                    "<T extends (...args: any[]) => any>",
+                    &[param("callback", "T"), param("deps", "readonly unknown[]")],
+                    "T",
+                    "A stable function identity that updates when `deps` change.",
+                ),
+                function(
+                    "useEffect",
+                    "",
+                    &[param("effect", "Effect"), opt_param("deps", "readonly unknown[]")],
+                    "void",
+                    r###"Run `effect` after the render commits. With `deps`, re-run only when they
+change; without `deps`, run after every render. A returned cleanup runs
+before the next run and when the component unmounts."###,
+                ),
+                interface(
+                    "ContextProviderProps",
+                    "<T>",
+                    &[],
+                    &[prop("value", "T", ""), opt_prop("children", "Child", "")],
+                    "",
+                ),
+                interface(
+                    "Context",
+                    "<T>",
+                    &[],
+                    &[
+                        ro_prop("Provider", "Component<ContextProviderProps<T>>", ""),
+                        ro_prop("defaultValue", "T", ""),
+                    ],
+                    "Created by `createContext`. Render its `Provider` through `h()`.",
+                ),
+                function("createContext", "<T>", &[param("defaultValue", "T")], "Context<T>", ""),
+                function("useContext", "<T>", &[param("context", "Context<T>")], "T", ""),
+                function(
+                    "useApp",
+                    "",
+                    &[],
+                    "App",
+                    "The app and window handles for the component currently rendering.",
+                ),
+                function("useWindow", "", &[], "Window", ""),
+                interface(
+                    "Entity",
+                    "<T>",
+                    &[],
+                    &[
+                        method("get", "", &[], "T", ""),
+                        method(
+                            "set",
+                            "",
+                            &[param("next", "T | ((previous: T) => T)")],
+                            "void",
+                            "Replace the value (or compute the next from the previous).",
+                        ),
+                        method(
+                            "update",
+                            "",
+                            &[param("updater", "(current: T) => T | void")],
+                            "void",
+                            "Mutate in place; a returned value replaces the stored value.",
+                        ),
+                        method(
+                            "subscribe",
+                            "",
+                            &[param("listener", "(value: T) => void")],
+                            "() => void",
+                            "Low-level change notification. Returns an unsubscribe function.",
+                        ),
+                    ],
+                    r###"A shared, observable value cell, modelled on GPUI's `Entity<T>`: it lives
+outside any one component and can be passed through props or closure.
+
+Reading `entity.get()` while a component renders subscribes that component
+to the entity; `set`/`update` then schedules a re-render of every window
+that read it. Reading outside a render is an untracked snapshot."###,
+                ),
+                function("createEntity", "<T>", &[param("initial", "T")], "Entity<T>", ""),
+                interface(
+                    "Assets",
+                    "",
+                    &[],
+                    &[
+                        method(
+                            "read",
+                            "",
+                            &[param("path", "string")],
+                            "Uint8Array",
+                            "Raw bytes; throws if the path is not in the snapshot.",
+                        ),
+                        method(
+                            "readText",
+                            "",
+                            &[param("path", "string")],
+                            "string",
+                            "UTF-8 text; throws if missing or not valid UTF-8.",
+                        ),
+                        method("has", "", &[param("path", "string")], "boolean", ""),
+                        method("list", "", &[], "string[]", "All bundled logical paths, sorted."),
+                    ],
+                    r###"Read-only access to the files bundled into the snapshot (sources, JSON,
+WebAssembly modules, images, fonts and any other declared assets), keyed
+by project-relative logical path with forward slashes."###,
+                ),
+                constant("assets", "Assets", ""),
+                function(
+                    "div",
+                    "",
+                    &[],
+                    "Div",
+                    "A flex container with default `display: flex`; the base layout element.",
+                ),
+                function("hFlex", "", &[], "Div", "`div()` with `.flex().flexRow()` applied."),
+                function("vFlex", "", &[], "Div", "`div()` with `.flex().flexCol()` applied."),
+                function(
+                    "text",
+                    "",
+                    &[param("content", "string | number")],
+                    "Text",
+                    "A styled text element. Equivalent to a `div` containing only `content`.",
+                ),
+                function(
+                    "img",
+                    "",
+                    &[param("path", "string")],
+                    "Img",
+                    r###"An image from the snapshot asset store (e.g. `img("assets/logo.png")`).
+Remote URLs are not part of this contract yet."###,
+                ),
+                function(
+                    "svg",
+                    "",
+                    &[opt_param("path", "string")],
+                    "Svg",
+                    r###"An SVG from the snapshot asset store (e.g. `svg("icons/check.svg")`).
+The path argument is the same logical asset path `assets.read` accepts.
+Omit it to build the source with `externalPath()` or `data()` instead."###,
+                ),
+                function(
+                    "canvas",
+                    "",
+                    &[param("options", "CanvasOptions")],
+                    "Canvas",
+                    r###"A custom-painted element. Wrap it in a `div()` if it needs pointer or key
+events; GPUI's canvas is a paint-only primitive."###,
+                ),
+            ],
+        ),
+        module(
+            "korvid/test",
+            &[
+                import(&["AccessibilityProps", "Component"], "korvid"),
+                interface(
+                    "RenderNode",
+                    "",
+                    &[],
+                    &[
+                        prop("type", "string", ""),
+                        prop("path", "string", ""),
+                        prop(
+                            "id",
+                            "string",
+                            "Explicit element id, or the tree path when no id was set.",
+                        ),
+                        prop("style", "Record<string, unknown>", ""),
+                        prop("events", "Record<string, number>", "Event name to handler id."),
+                        prop("children", "(RenderNode | string)[]", ""),
+                        opt_prop("props", "Record<string, unknown>", ""),
+                        opt_prop("focusable", "number", ""),
+                        opt_prop("group", "string", ""),
+                        opt_prop("states", "Record<string, unknown>", ""),
+                        opt_prop("accessibility", "AccessibilityProps", ""),
+                    ],
+                    r###"The headless test renderer used by `*.test.js` / `*.test.mjs` modules run
+with `korvid test`. It runs the real Slag host and the `"korvid"` prelude
+without a GPUI window: `render(Component)` mounts a component in an
+isolated test window and returns its element tree; `dispatch(node, "click")`
+invokes a handler and re-renders.
+
+Plain JSON description of a rendered element (the converter's input)."###,
+                ),
+                interface(
+                    "TestNode",
+                    "",
+                    &["RenderNode"],
+                    &[
+                        prop("children", "(TestNode | string)[]", ""),
+                        ro_prop("text", "string", "Concatenated text of this element's subtree."),
+                        method(
+                            "find",
+                            "",
+                            &[param("id", "string")],
+                            "TestNode | null",
+                            "Find the first element with this id (or path) in this subtree.",
+                        ),
+                    ],
+                    "A rendered element node with tree queries and text access.",
+                ),
+                interface(
+                    "TestView",
+                    "",
+                    &[],
+                    &[
+                        method("root", "", &[], "TestNode", "Re-render and return the root node."),
+                        method(
+                            "find",
+                            "",
+                            &[param("id", "string")],
+                            "TestNode | null",
+                            "Re-render and find the first element with this id (or path).",
+                        ),
+                        method(
+                            "text",
+                            "",
+                            &[],
+                            "string",
+                            "Re-render and return the root's concatenated text.",
+                        ),
+                        method(
+                            "json",
+                            "",
+                            &[],
+                            "RenderNode",
+                            "Re-render and return a fresh JSON descriptor of the tree.",
+                        ),
+                    ],
+                    r###"A component mounted in a headless test window. Queries re-render first so
+state changes made outside event handlers are visible too."###,
+                ),
+                interface(
+                    "Matchers",
+                    "<T>",
+                    &[],
+                    &[
+                        method("toBe", "", &[param("expected", "T")], "void", ""),
+                        method("toEqual", "", &[param("expected", "T")], "void", ""),
+                        method("toContain", "", &[param("expected", "unknown")], "void", ""),
+                        method("toMatch", "", &[param("pattern", "string | RegExp")], "void", ""),
+                        method("toBeTruthy", "", &[], "void", ""),
+                        method("toBeFalsy", "", &[], "void", ""),
+                        method("toBeNull", "", &[], "void", ""),
+                        method("toBeUndefined", "", &[], "void", ""),
+                        method("toBeDefined", "", &[], "void", ""),
+                    ],
+                    "Comparators returned by `expect`; every matcher throws on failure.",
+                ),
+                interface(
+                    "Expectation",
+                    "<T>",
+                    &["Matchers<T>"],
+                    &[ro_prop("not", "Matchers<T>", "")],
+                    "",
+                ),
+                function(
+                    "expect",
+                    "<T>",
+                    &[param("actual", "T")],
+                    "Expectation<T>",
+                    "Assert on a value; failure messages include both values.",
+                ),
+                function(
+                    "test",
+                    "",
+                    &[param("name", "string"), param("fn", "() => void | Promise<void>")],
+                    "void",
+                    "Register a test in the current `*.test.js` / `*.test.mjs` module.",
+                ),
+                function(
+                    "render",
+                    "<P extends object = {}>",
+                    &[param("component", "Component<P>"), opt_param("props", "P")],
+                    "TestView",
+                    "Mount `component` in an isolated test window and settle its effects.",
+                ),
+                function(
+                    "dispatch",
+                    "",
+                    &[
+                        param("node", "TestNode"),
+                        param("event", "string"),
+                        opt_param("payload", "unknown"),
+                    ],
+                    "TestView",
+                    r###"Invoke the `event` handler recorded on `node` (an element from `render()`
+or `find()`), run the effects it queues and re-render. Without `payload`,
+the contract-shaped default payload for the event is used (a primary click
+for `"click"`). Throws when the element has no handler for the event."###,
+                ),
+            ],
+        ),
+    ],
+};

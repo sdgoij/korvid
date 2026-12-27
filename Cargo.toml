@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/korvid", "crates/glob", "crates/macros", "crates/runner", "crates/cli"]
+members = ["crates/korvid", "crates/glob", "crates/contract", "crates/macros", "crates/runner", "crates/cli"]
 exclude = ["examples/host"]
 # A plain `cargo build` or `cargo run` at the root targets the bindings crate.
 # Commands that must cover everything pass `--workspace`, as the Justfile does.
@@ -21,6 +21,7 @@ slag = { git = "https://github.com/sdgoij/slag", rev = "baa9810b9b38506038986a0e
 # Workspace crates, consumed by the runner and the CLI tests.
 korvid = { path = "crates/korvid" }
 glob = { path = "crates/glob" }
+contract = { path = "crates/contract" }
 macros = { path = "crates/macros" }
 
 # Proc-macro dependencies for `macros` (`#[korvid::plugin]`).

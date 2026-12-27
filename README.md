@@ -15,7 +15,8 @@ The name is intentionally decoupled from Slag ([ADR 001](docs/adr/0001-name-korv
   `openWindow`, native single-line text input with IME and clipboard support,
   images, SVG and canvas painting, ARIA accessibility properties and a
   virtualized `uniformList`. The contract is
-  [`types/korvid.d.ts`](types/korvid.d.ts).
+  [`types/korvid.d.ts`](types/korvid.d.ts), generated from the Rust schema in
+  [`crates/contract`](crates/contract).
 - **CLI** (`korvid`): `init`, `check`, `build`, `run`, `dev`, `test`, `doctor`
   and `clean` over a strict `korvid.toml` manifest. `korvid build` compiles
   the JavaScript module graph and prelude into a Slag realm snapshot and
@@ -84,10 +85,11 @@ arguments to the app as `process.argv`.
 |---|---|
 | `crates/korvid` | Bindings library: host bootstrap, JS prelude, conversion, dispatch, `HostBuilder`, runner runtime, disk source and dev reload |
 | `crates/glob` | Shared include-glob patterns for the manifest and disk source |
+| `crates/contract` | Rust-owned JS API schema and generator for `types/korvid.d.ts` |
 | `crates/runner` | Thin binary over `korvid::runner::run_with_plugin(NullPlugin)` used as the prebuilt runner |
 | `crates/cli` | The `korvid` binary: manifest, snapshot encode/decode, stock/plugin builds, dev and test workflows |
 | `crates/macros` | `#[korvid::plugin]` proc macro exporting the plugin symbol the generated host links |
-| `types/korvid.d.ts` | The JS API contract (source of truth for the bindings) |
+| `types/korvid.d.ts` | Generated JS API contract (source of truth: `crates/contract/src/korvid.rs`) |
 | `docs/` | Plan, design docs and the accepted [ADRs](docs/adr/README.md) |
 | `examples/` | Fixture apps: `counter`, `assets`, `input`, `list`, `host` |
 

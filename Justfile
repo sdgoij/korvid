@@ -34,8 +34,13 @@ clippy:
 deny:
     {{cargo}} deny check
 
-# Type-check the JS API contract and its usage fixture (needs `tsc` on PATH).
+# Regenerate types/korvid.d.ts from the Rust contract schema.
+types-fix:
+    {{cargo}} run --quiet -p contract
+
+# Check the generated contract and type-check it with its usage fixture (needs `tsc` on PATH).
 types:
+    {{cargo}} run --quiet -p contract -- --check
     {{tsc}} --noEmit --strict --target ES2022 --module ESNext --moduleResolution bundler --lib ES2022,DOM types/korvid.d.ts types/api-usage.ts
 
 # The workspace suite.

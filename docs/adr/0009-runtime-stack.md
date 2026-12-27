@@ -36,6 +36,7 @@ first implementation milestone.
 |---|---|
 | `korvid` | Bindings library: Slag host bootstrap, JS prelude (`"korvid"` module), element conversion, event dispatch, job pump, `HostPlugin`/`HostBuilder`, runner runtime (`korvid::runner::run_with_plugin`), disk source and dev reload |
 | `glob` | Include-glob patterns shared by the CLI manifest and the runtime disk source |
+| `contract` | Rust-owned JS API schema and `gen-types` generator for `types/korvid.d.ts` (ADR 018) |
 | `macros` | `#[korvid::plugin]` proc macro exporting the `korvid_plugin()` symbol |
 | `runner` | Thin binary over `korvid::runner::run_with_plugin(NullPlugin)` used for prebuilt/stock runners |
 | `cli` | The `korvid` CLI: manifest, plugin discovery, module collection, snapshot payload/footer encoding, runner selection, dev/build/plugin-host workflows; may use Slag's parser/wasm validation for `check` |
@@ -90,3 +91,5 @@ first implementation milestone.
   extension point for host plugins (ADR 015); dependency pins are unchanged.
 - 2026-12-27: The workspace gained `glob` (originally `korvid-glob`) so the CLI manifest and the
   runtime's disk source share one include-glob implementation (ADR 016).
+- 2026-12-28: The workspace gained `contract`, the Rust-owned JS API schema
+  that generates `types/korvid.d.ts` (ADR 018); dependency pins are unchanged.

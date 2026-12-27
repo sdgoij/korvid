@@ -23,6 +23,7 @@ and what was rejected.
 | [015](0015-host-plugins-replace-build-modes.md) | Host plugins replace the basic/full build modes |
 | [016](0016-disk-execution-and-live-reload.md) | Run and dev execute from disk; dev reloads the realm in process |
 | [017](0017-compiled-slag-snapshots.md) | Build compiles JavaScript to a Slag snapshot before embedding |
+| [018](0018-rust-owned-js-contract-schema.md) | The Rust contract schema generates `types/korvid.d.ts` |
 
 A superseded ADR stays in the tree with its status changed; the replacement
 names it. Do not silently edit an accepted decision: write the new one and link

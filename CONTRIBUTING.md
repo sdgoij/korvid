@@ -56,7 +56,8 @@ just gate       # fmt, clippy, deny, types, test, doc — the whole contract
 just fast       # fmt, clippy, types, test — the inner loop, not the gate
 just test-crate korvid
 just test-long  # release mode, the ignored cases included
-just types      # strict tsc over types/korvid.d.ts + types/api-usage.ts
+just types      # regenerate-check types/korvid.d.ts, then strict tsc over it + types/api-usage.ts
+just types-fix  # regenerate types/korvid.d.ts from crates/contract/src/korvid.rs
 ```
 
 - `just fmt` — `cargo fmt --all --check` and `git --no-pager diff --check`. This
@@ -65,10 +66,12 @@ just types      # strict tsc over types/korvid.d.ts + types/api-usage.ts
 - `just deny` — licences, advisories, yanked crates and sources. Needs
   `cargo install cargo-deny --locked`; Cargo does not ship it. If the tool is
   missing the pre-commit hook skips it with a warning and CI still runs it.
-- `just types` — `tsc --noEmit --strict` over `types/korvid.d.ts` and the usage
-  fixture `types/api-usage.ts`. Needs TypeScript (`npm install -g typescript`);
-  a missing `tsc` fails by name, never passes silently. The gate catches both a
-  broken contract and an implementation that drifted from it.
+- `just types` — checks that `types/korvid.d.ts` matches the Rust contract
+  schema (`cargo run -p contract -- --check`), then runs `tsc --noEmit --strict`
+  over `types/korvid.d.ts` and the usage fixture `types/api-usage.ts`. Needs
+  TypeScript (`npm install -g typescript`); a missing `tsc` fails by name, never
+  passes silently. The gate catches both a stale generated contract and an
+  implementation that drifted from it.
 - `just test` — the workspace suite.
 - `just doc` — doc tests. There are none yet; the recipe exists so the first
   example that stops compiling fails the gate.
@@ -124,9 +127,10 @@ docs for the host bridge, and `types/korvid.d.ts` for the JS API.
   compatibility boundaries and moving one is a deliberate version bump, not a
   fix-up; before `v0.1.0` formats are not frozen and pins move in the same
   commit (ADR 007 amendment).
-- **Every JS API change updates `types/korvid.d.ts`, the API surface test, and
-  `types/api-usage.ts` in the same commit.** An export not in the d.ts is a bug
-  even if it runs.
+- **Every JS API change updates `crates/contract/src/korvid.rs`, regenerates
+  `types/korvid.d.ts` with `just types-fix`, and updates the API surface test
+  and `types/api-usage.ts` in the same commit.** An export not in the schema is
+  a bug even if it runs; the generated file is never edited by hand.
 - **Every mapping is tested at the layer that owns it**: style → `StyleRefinement`,
   JS event → GPUI callback, path/key → element id, asset path → `AssetSource`.
 - **No sleeps, no network, no shared state.** Use explicit job pumping or a fake
@@ -166,8 +170,10 @@ tests pass.
   [`docs/adr/README.md`](docs/adr/README.md). Changing a boundary, format or
   dependency named by an ADR is a new ADR that supersedes it; do not silently
   edit an accepted decision.
-- **`types/korvid.d.ts` is the JS API contract.** The prelude exports exactly
-  the names it declares. Method names are camelCase mirrors of GPUI's API;
+- **`crates/contract/src/korvid.rs` is the Rust-owned JS API contract schema**
+  (ADR 018); `types/korvid.d.ts` is generated from it and must not be edited by
+  hand. The prelude exports exactly the names it declares. Method names are
+  camelCase mirrors of GPUI's API;
   `px()`, `rem()`, `relative()`/`percent()` and `auto` carry units unless a
   style slot documents pixels. Additive changes bump the API minor; breaking
   changes bump major (the values travel in the snapshot footer, ADR 007).
@@ -270,6 +276,7 @@ tests pass.
 - **The crate ring is the architecture** (ADR 009): `korvid` owns the host,
   prelude, conversion, event dispatch, disk source/reload and runner runtime;
   `glob` owns include-glob patterns shared by the manifest and disk source;
+  `contract` owns the JS API schema and `types/korvid.d.ts` generator;
   `macros` owns the `#[korvid::plugin]` proc macro; `runner` is
   a thin binary over it; `cli` owns project/manifest/snapshot/host-build
   tooling; `testkit` is dev-only; `types/korvid.d.ts` is the JS contract. An
@@ -336,12 +343,13 @@ explains what changed and why.
 | `docs/bindings.md` | Bindings design: layers, rendering pipeline, state, event loop, assets, milestones |
 | `docs/cli.md` | CLI design: manifest, snapshot artifact, stock runner and host plugins, commands, releases |
 | `docs/naming.md` | Naming research and the record behind ADR 001 |
-| `types/korvid.d.ts` | The JS API contract (source of truth for the bindings) |
+| `types/korvid.d.ts` | The generated JS API contract (source of truth: `crates/contract/src/korvid.rs`) |
 | `types/api-usage.ts` | Strict TypeScript usage fixture compiled by `just types` |
 | `CONTRIBUTING.md` | This working agreement |
 | `AGENTS.md` | Pointer to this file for tools that look for the name |
 | `crates/korvid` | Bindings library: host bootstrap, JS prelude, conversion, dispatch, job pump, `HostPlugin`/`HostBuilder`, runner runtime, disk source and dev reload |
 | `crates/glob` | Include-glob patterns shared by the CLI manifest and the runtime disk source |
+| `crates/contract` | Rust-owned JS API schema and the `gen-types` generator for `types/korvid.d.ts` |
 | `crates/macros` | `#[korvid::plugin]` proc macro that exports `korvid_plugin()` |
 | `crates/runner` | Thin binary over `korvid::runner::run_with_plugin(NullPlugin)` for prebuilt stock runners |
 | `crates/cli` | The `korvid` binary: manifest, module collection, plugin discovery, snapshot encode/decode, build-time Slag compile, stock/plugin builds, dev and test workflows |
@@ -376,7 +384,8 @@ A change is done when:
 
 - the behaviour or format is implemented in the owning crate and matches the
   accepted ADR(s);
-- the contract in `types/korvid.d.ts` is updated (if the JS API changed) and
+- the contract schema in `crates/contract/src/korvid.rs` is updated (if the JS
+  API changed), `just types-fix` regenerated `types/korvid.d.ts`, and
   `types/api-usage.ts` still compiles;
 - unit, conformance, property and integration coverage is present where the
   matrix above requires it, and CLI commands have acceptance cases;
@@ -396,8 +405,9 @@ A change is done when:
 - Is each rule tested at the lowest layer that can prove it, with an end-to-end
   case for the user-visible flow?
 - Are malformed inputs diagnostics rather than panics?
-- Is the JS contract (`types/korvid.d.ts` + prelude exports + usage fixture)
-  consistent in this commit?
+- Is the JS contract (`crates/contract/src/korvid.rs`, generated
+  `types/korvid.d.ts`, prelude exports + usage fixture) consistent in this
+  commit?
 - Is the snapshot footer/payload or API version touched, and if so is it
   reflected in an ADR and refusal tests?
 - Are the ADR, plan, design docs and README status updated in this commit?

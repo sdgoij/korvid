@@ -593,6 +593,7 @@ Proposed workspace:
 crates/
   korvid/         # bindings library, JS prelude, runner runtime, HostPlugin/HostBuilder
   glob/           # include-glob patterns shared by the CLI and runtime disk source
+  contract/       # Rust-owned JS API schema generating types/korvid.d.ts
   macros/         # `#[korvid::plugin]` proc macro exporting `korvid_plugin()`
   runner/         # thin binary `korvid::runner::run_with_plugin(NullPlugin)` for stock runners
   cli/            # `korvid` binary; build.rs embeds runner table

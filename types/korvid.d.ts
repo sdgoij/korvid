@@ -6,9 +6,9 @@
  * This file is the contract for the built-in `"korvid"` ES module that the
  * host installs into every Slag realm in a Korvid app, plus the `"korvid/test"`
  * module used by `korvid test` (declared at the end of this file). It is
- * hand-written and kept in lockstep with the JS prelude and the native host
- * surface: the bindings' test suite compiles a fixture against this file and
- * asserts the runtime module exports the same names.
+ * generated from the Rust contract schema in `crates/contract/src/korvid.rs`
+ * (run `just types-fix`). The bindings' test suite compiles a fixture against
+ * this file and asserts the runtime module exports the same names.
  *
  * Entry contract
  * --------------
@@ -43,11 +43,8 @@
  * To get TypeScript checking for a Korvid project, point `tsconfig.json` at
  * this file (or copy it into the project with `korvid init`).
  */
-declare module "korvid" {
-  // =========================================================================
-  // Units, geometry and color
-  // =========================================================================
 
+declare module "korvid" {
   /**
    * A length in logical pixels. Raw numbers in length positions are pixels, so
    * `px(8)` and `8` are interchangeable; the helper exists to document intent
@@ -55,19 +52,27 @@ declare module "korvid" {
    */
   export type Pixels = number;
 
-  /** Identity helper that tags a number as pixels. */
+  /**
+   * Identity helper that tags a number as pixels.
+   */
   export function px(value: number): Pixels;
 
-  /** A length in `rem` units. */
+  /**
+   * A length in `rem` units.
+   */
   export interface Rems {
     readonly unit: "rem";
     readonly value: number;
   }
 
-  /** `1rem` in GPUI's text system is the root font size (16px by default). */
+  /**
+   * `1rem` in GPUI's text system is the root font size (16px by default).
+   */
   export function rem(value: number): Rems;
 
-  /** A fraction of the parent size in the range 0..1. */
+  /**
+   * A fraction of the parent size in the range 0..1.
+   */
   export interface RelativeLength {
     readonly unit: "relative";
     readonly value: number;
@@ -75,20 +80,28 @@ declare module "korvid" {
 
   export function relative(fraction: number): RelativeLength;
 
-  /** A percentage of the parent size in the range 0..100. */
+  /**
+   * A percentage of the parent size in the range 0..100.
+   */
   export function percent(value: number): RelativeLength;
 
-  /** The `auto` keyword for width, height, margin and inset lengths. */
+  /**
+   * The `auto` keyword for width, height, margin and inset lengths.
+   */
   export interface AutoLength {
     readonly unit: "auto";
   }
 
   export const auto: AutoLength;
 
-  /** Any length accepted by sizing, margins, insets and flex basis. */
+  /**
+   * Any length accepted by sizing, margins, insets and flex basis.
+   */
   export type Length = Pixels | Rems | RelativeLength | AutoLength;
 
-  /** A length that cannot be `auto` (padding, gap, line height). */
+  /**
+   * A length that cannot be `auto` (padding, gap, line height).
+   */
   export type DefiniteLength = Pixels | Rems | RelativeLength;
 
   export interface Point {
@@ -106,12 +119,23 @@ declare module "korvid" {
     size: Size;
   }
 
-  /** Values are in logical pixels. */
+  /**
+   * Values are in logical pixels.
+   */
   export function point(x: number, y: number): Point;
-  export function size(width: number, height: number): Size;
-  export function bounds(x: number, y: number, width: number, height: number): Bounds;
 
-  /** A straight RGBA colour with components in the range 0..1. */
+  export function size(width: number, height: number): Size;
+
+  export function bounds(
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+  ): Bounds;
+
+  /**
+   * A straight RGBA colour with components in the range 0..1.
+   */
   export interface Rgba {
     readonly r: number;
     readonly g: number;
@@ -119,35 +143,59 @@ declare module "korvid" {
     readonly a: number;
   }
 
-  /** An HSLA colour with components in the range 0..1. */
+  /**
+   * An HSLA colour with components in the range 0..1.
+   */
   export interface Hsla {
     readonly h: number;
     readonly s: number;
     readonly l: number;
     readonly a: number;
-    /** Return a copy with the alpha channel replaced. */
+
+    /**
+     * Return a copy with the alpha channel replaced.
+     */
     withAlpha(alpha: number): Hsla;
-    /** Return a copy whose alpha is multiplied by `factor`. */
+
+    /**
+     * Return a copy whose alpha is multiplied by `factor`.
+     */
     withOpacity(factor: number): Hsla;
   }
 
   export type Color = Hsla | Rgba;
 
-  /** Build a colour from a 0xRRGGBB hex literal. */
+  /**
+   * Build a colour from a 0xRRGGBB hex literal.
+   */
   export function rgb(hex: number): Rgba;
 
-  /** Build a colour from a 0xRRGGBBAA hex literal (alpha last). */
+  /**
+   * Build a colour from a 0xRRGGBBAA hex literal (alpha last).
+   */
   export function rgba(hex: number): Rgba;
 
-  export function hsla(h: number, s: number, l: number, a: number): Hsla;
+  export function hsla(
+    h: number,
+    s: number,
+    l: number,
+    a: number,
+  ): Hsla;
 
   export function black(): Hsla;
+
   export function white(): Hsla;
+
   export function red(): Hsla;
+
   export function green(): Hsla;
+
   export function blue(): Hsla;
+
   export function yellow(): Hsla;
+
   export function transparentBlack(): Hsla;
+
   export function transparentWhite(): Hsla;
 
   export interface BoxShadow {
@@ -160,7 +208,9 @@ declare module "korvid" {
   }
 
   export type FontWeight = 100 | 200 | 300 | 400 | 500 | 600 | 700 | 800 | 900;
+
   export type TextAlign = "left" | "center" | "right";
+
   export type CursorStyle =
     | "default"
     | "pointer"
@@ -173,10 +223,6 @@ declare module "korvid" {
     | "col-resize"
     | "row-resize";
 
-  // =========================================================================
-  // Styling
-  // =========================================================================
-
   /**
    * The static styling surface shared by every element. Methods mutate the
    * style of the element they are called on and return `this` for chaining,
@@ -187,7 +233,6 @@ declare module "korvid" {
    * object passed to the callback adds a refinement for that state.
    */
   export interface Style {
-    // -- display and flex layout ---------------------------------------------
     flex(): this;
     block(): this;
     hidden(): this;
@@ -234,11 +279,12 @@ declare module "korvid" {
     gapY(gap: DefiniteLength): this;
     aspectRatio(ratio: number): this;
     aspectSquare(): this;
-
-    // -- dimensions ----------------------------------------------------------
     w(width: Length): this;
     h(height: Length): this;
-    /** One argument sets both dimensions; two set width and height. */
+
+    /**
+     * One argument sets both dimensions; two set width and height.
+     */
     size(square: Length): this;
     size(width: Length, height: Length): this;
     minW(width: Length): this;
@@ -249,8 +295,6 @@ declare module "korvid" {
     minSize(width: Length, height: Length): this;
     maxSize(square: Length): this;
     maxSize(width: Length, height: Length): this;
-
-    // -- spacing -------------------------------------------------------------
     p(padding: DefiniteLength): this;
     px(x: DefiniteLength): this;
     py(y: DefiniteLength): this;
@@ -265,8 +309,6 @@ declare module "korvid" {
     mr(right: Length): this;
     mb(bottom: Length): this;
     ml(left: Length): this;
-
-    // -- positioning ---------------------------------------------------------
     relative(): this;
     absolute(): this;
     inset(inset: Length): this;
@@ -274,19 +316,18 @@ declare module "korvid" {
     right(right: Length): this;
     bottom(bottom: Length): this;
     left(left: Length): this;
-
-    // -- overflow, visibility and opacity ------------------------------------
     overflowHidden(): this;
     overflowXHidden(): this;
     overflowYHidden(): this;
-    /** Make the element scroll vertically / horizontally. */
+
+    /**
+     * Make the element scroll vertically / horizontally.
+     */
     overflowYScroll(): this;
     overflowXScroll(): this;
     visible(): this;
     invisible(): this;
     opacity(opacity: number): this;
-
-    // -- background, border and shadow ---------------------------------------
     bg(color: Color): this;
     border(width: Pixels): this;
     borderT(width: Pixels): this;
@@ -316,8 +357,6 @@ declare module "korvid" {
     shadowMd(): this;
     shadowLg(): this;
     shadowXl(): this;
-
-    // -- text ----------------------------------------------------------------
     textColor(color: Color): this;
     textBg(color: Color): this;
     textSize(size: Pixels): this;
@@ -350,8 +389,6 @@ declare module "korvid" {
     underline(): this;
     lineThrough(): this;
     textDecorationNone(): this;
-
-    // -- pointer and misc ----------------------------------------------------
     cursor(style: CursorStyle): this;
     cursorDefault(): this;
     cursorPointer(): this;
@@ -361,7 +398,10 @@ declare module "korvid" {
     cursorGrabbing(): this;
     cursorNotAllowed(): this;
     cursorCrosshair(): this;
-    /** Prevent mouse events from reaching elements painted below this one. */
+
+    /**
+     * Prevent mouse events from reaching elements painted below this one.
+     */
     occlude(): this;
     blockMouseExceptScroll(): this;
   }
@@ -375,10 +415,6 @@ declare module "korvid" {
    * ```
    */
   export type StyleRefinement = (style: Style) => void | Style;
-
-  // =========================================================================
-  // Elements
-  // =========================================================================
 
   export type Key = string | number;
 
@@ -513,7 +549,9 @@ declare module "korvid" {
    */
   export type Child = Element | string | number | boolean | null | undefined | Child[];
 
-  /** The base of every element: styling, identity and keying. */
+  /**
+   * The base of every element: styling, identity and keying.
+   */
   export interface Element extends Style {
     /**
      * Explicit element identity. GPUI state (hover, focus, scroll position,
@@ -521,6 +559,7 @@ declare module "korvid" {
      * the binding derives a stable id from the element's tree path and key.
      */
     id(id: string): this;
+
     /**
      * Identity across sibling reorders. Defaults to the child index; set it
      * on list rows so state follows the item rather than the position.
@@ -528,7 +567,9 @@ declare module "korvid" {
     key(key: Key): this;
   }
 
-  /** An element that can be focused and receive pointer, scroll and key events. */
+  /**
+   * An element that can be focused and receive pointer, scroll and key events.
+   */
   export interface InteractiveElement extends Element {
     /**
      * Make the element focusable (and tab-reachable). Returns a GPUI focus
@@ -542,45 +583,78 @@ declare module "korvid" {
      * `window.focus()` targets the same node assistive technology sees.
      */
     role(role: Role): this;
+
     /**
      * Stable author-provided identifier exposed to accessibility clients (UIA
      * `AutomationId`, macOS `AXIdentifier`, AT-SPI `AccessibleId`).
      */
     accessibilityId(id: string): this;
-    /** Accessible name announced for this element. */
+
+    /**
+     * Accessible name announced for this element.
+     */
     ariaLabel(label: string): this;
-    /** Supplementary description announced after name, role and value. */
+
+    /**
+     * Supplementary description announced after name, role and value.
+     */
     ariaDescription(description: string): this;
+
     /**
      * Keyboard shortcut(s) that activate this element, e.g. `"Ctrl+S"`.
      * Declarative only: it tells assistive technology the shortcut; it does
      * not bind a keymap.
      */
     ariaKeyshortcuts(keyshortcuts: string): this;
+
     /**
      * Report this element as the active descendant of a focused composite
      * widget (for example the selected option in a focused listbox). Ignored
      * unless an ancestor currently holds focus.
      */
     ariaActiveDescendant(): this;
-    /** Selection state for options, tabs and rows. */
+
+    /**
+     * Selection state for options, tabs and rows.
+     */
     ariaSelected(selected: boolean): this;
-    /** Expanded state for disclosures, comboboxes and tree items. */
+
+    /**
+     * Expanded state for disclosures, comboboxes and tree items.
+     */
     ariaExpanded(expanded: boolean): this;
-    /** Toggle state; `"mixed"` is the indeterminate tri-state. */
+
+    /**
+     * Toggle state; `"mixed"` is the indeterminate tri-state.
+     */
     ariaToggled(toggled: boolean | "mixed"): this;
-    /** String value, for example the text content of a text field. */
+
+    /**
+     * String value, for example the text content of a text field.
+     */
     ariaValue(value: string): this;
-    /** Placeholder text announced for an empty field. */
+
+    /**
+     * Placeholder text announced for an empty field.
+     */
     ariaPlaceholder(placeholder: string): this;
-    /** Numeric value for sliders, spin buttons, meters and progress bars. */
+
+    /**
+     * Numeric value for sliders, spin buttons, meters and progress bars.
+     */
     ariaNumericValue(value: number): this;
-    /** Step by which the numeric value changes. */
+
+    /**
+     * Step by which the numeric value changes.
+     */
     ariaNumericValueStep(step: number): this;
     ariaMinNumericValue(value: number): this;
     ariaMaxNumericValue(value: number): this;
     ariaOrientation(orientation: Orientation): this;
-    /** Heading level. */
+
+    /**
+     * Heading level.
+     */
     ariaLevel(level: number): this;
     ariaPositionInSet(position: number): this;
     ariaSizeOfSet(size: number): this;
@@ -588,16 +662,16 @@ declare module "korvid" {
     ariaColumnIndex(index: number): this;
     ariaRowCount(count: number): this;
     ariaColumnCount(count: number): this;
-
     hover(style: StyleRefinement): this;
     active(style: StyleRefinement): this;
     focus(style: StyleRefinement): this;
     focusVisible(style: StyleRefinement): this;
 
-    /** Name this element as a hover group for descendants' `groupHover`. */
+    /**
+     * Name this element as a hover group for descendants' `groupHover`.
+     */
     group(name: string): this;
     groupHover(name: string, style: StyleRefinement): this;
-
     onClick(handler: (event: ClickEvent, ctx: EventContext) => void): this;
     onAuxClick(handler: (event: ClickEvent, ctx: EventContext) => void): this;
     onMouseDown(handler: (event: MouseButtonEvent, ctx: EventContext) => void): this;
@@ -606,6 +680,7 @@ declare module "korvid" {
     onMouseExit(handler: (ctx: EventContext) => void): this;
     onHover(handler: (hovered: boolean, ctx: EventContext) => void): this;
     onScroll(handler: (event: ScrollEvent, ctx: EventContext) => void): this;
+
     /**
      * Key events require focus: bind them on a focusable element (an ancestor
      * with `focusable()` counts, since key events bubble through the focused
@@ -617,30 +692,53 @@ declare module "korvid" {
     onBlur(handler: (ctx: EventContext) => void): this;
   }
 
-  /** A container element: the layout and styling primitive (`div()`, `hFlex()`, `vFlex()`). */
+  /**
+   * A container element: the layout and styling primitive (`div()`, `hFlex()`, `vFlex()`).
+   */
   export interface Div extends InteractiveElement {
-    /** Append one or more children. Returns `this` for chaining. */
+    /**
+     * Append one or more children. Returns `this` for chaining.
+     */
     child(...children: Child[]): this;
-    /** Append an array of children (same flattening rules as `child`). */
+
+    /**
+     * Append an array of children (same flattening rules as `child`).
+     */
     children(children: readonly Child[]): this;
   }
 
-  /** A styled text element. Text placed as a child of another element inherits that element's text styles. */
+  /**
+   * A styled text element. Text placed as a child of another element inherits that element's text styles.
+   */
   export interface Text extends Element {}
 
-  /** Selection and caret offsets in UTF-16 code units, matching the platform text protocol. */
+  /**
+   * Selection and caret offsets in UTF-16 code units, matching the platform text protocol.
+   */
   export interface InputSelection {
-    /** Start of the selection (always `<= end`). */
+    /**
+     * Start of the selection (always `<= end`).
+     */
     start: number;
-    /** End of the selection; equal to `start` for a collapsed caret. */
+
+    /**
+     * End of the selection; equal to `start` for a collapsed caret.
+     */
     end: number;
   }
 
-  /** Payload handed to `onInput` and `onSubmit`. */
+  /**
+   * Payload handed to `onInput` and `onSubmit`.
+   */
   export interface InputEvent {
-    /** The field's current value. */
+    /**
+     * The field's current value.
+     */
     value: string;
-    /** The selection right after the change. */
+
+    /**
+     * The selection right after the change.
+     */
     selection: InputSelection;
   }
 
@@ -665,19 +763,32 @@ declare module "korvid" {
    * events work as on any interactive element.
    */
   export interface Input extends InteractiveElement {
-    /** Controlled value: every render sets the field's text to this string. */
+    /**
+     * Controlled value: every render sets the field's text to this string.
+     */
     value(value: string): this;
-    /** Initial text for an uncontrolled input (mutually exclusive with `value`). */
+
+    /**
+     * Initial text for an uncontrolled input (mutually exclusive with `value`).
+     */
     defaultValue(value: string): this;
     placeholder(text: string): this;
     disabled(disabled?: boolean): this;
-    /** Called after user edits: typing, IME commits, paste, cut and delete. */
+
+    /**
+     * Called after user edits: typing, IME commits, paste, cut and delete.
+     */
     onInput(handler: (event: InputEvent, ctx: EventContext) => void): this;
-    /** Called when Enter is pressed; receives the current value. */
+
+    /**
+     * Called when Enter is pressed; receives the current value.
+     */
     onSubmit(handler: (event: InputEvent, ctx: EventContext) => void): this;
   }
 
-  /** A single-line native text input (see `Input`). */
+  /**
+   * A single-line native text input (see `Input`).
+   */
   export function input(): Input;
 
   /**
@@ -700,13 +811,20 @@ declare module "korvid" {
    * ```
    */
   export interface UniformList extends InteractiveElement {
-    /** Number of items in the list. */
+    /**
+     * Number of items in the list.
+     */
     count(count: number): this;
-    /** Render the item at `index` for the visible range; receives `{ app, window }`. */
+
+    /**
+     * Render the item at `index` for the visible range; receives `{ app, window }`.
+     */
     renderItem(render: (index: number, ctx: EventContext) => Child): this;
   }
 
-  /** A virtualized list of uniform-height items (see `UniformList`). */
+  /**
+   * A virtualized list of uniform-height items (see `UniformList`).
+   */
   export function uniformList(): UniformList;
 
   export type ObjectFit = "cover" | "contain" | "fill" | "none" | "scale-down";
@@ -717,22 +835,36 @@ declare module "korvid" {
 
   export interface Svg extends Element {
     path(path: string): this;
-    /** Load an SVG from a path on disk instead of the embedded asset store. */
+
+    /**
+     * Load an SVG from a path on disk instead of the embedded asset store.
+     */
     externalPath(path: string): this;
-    /** Render inline SVG bytes (for example `assets.read("icon.svg")`). */
+
+    /**
+     * Render inline SVG bytes (for example `assets.read("icon.svg")`).
+     */
     data(data: Uint8Array): this;
   }
 
-  // -- custom painting (canvas) ----------------------------------------------
-
-  /** An opaque GPUI path produced by `path().build()`. */
+  /**
+   * An opaque GPUI path produced by `path().build()`.
+   */
   export interface Path {}
 
   export interface PathBuilder {
     moveTo(x: Pixels, y: Pixels): this;
     lineTo(x: Pixels, y: Pixels): this;
-    /** Quadratic Bézier: end point first, control point second (as in GPUI's `curve_to`). */
-    curveTo(toX: Pixels, toY: Pixels, ctrlX: Pixels, ctrlY: Pixels): this;
+
+    /**
+     * Quadratic Bézier: end point first, control point second (as in GPUI's `curve_to`).
+     */
+    curveTo(
+      toX: Pixels,
+      toY: Pixels,
+      ctrlX: Pixels,
+      ctrlY: Pixels,
+    ): this;
     cubicBezierTo(
       toX: Pixels,
       toY: Pixels,
@@ -774,7 +906,11 @@ declare module "korvid" {
    */
   export interface Painter {
     paintRect(bounds: Bounds, style: RectStyle): void;
-    paintPath(bounds: Bounds, path: Path, color: Color): void;
+    paintPath(
+      bounds: Bounds,
+      path: Path,
+      color: Color,
+    ): void;
   }
 
   export interface CanvasOptions {
@@ -782,14 +918,14 @@ declare module "korvid" {
      * Called whenever the canvas is painted. Avoid allocating heavily here;
      * this runs inside GPUI's paint pass.
      */
-    paint(bounds: Bounds, painter: Painter, ctx: EventContext): void;
+    paint(
+      bounds: Bounds,
+      painter: Painter,
+      ctx: EventContext,
+    ): void;
   }
 
   export interface Canvas extends Element {}
-
-  // =========================================================================
-  // Events
-  // =========================================================================
 
   export interface Modifiers {
     alt: boolean;
@@ -803,7 +939,10 @@ declare module "korvid" {
 
   export interface ClickEvent {
     button: MouseButton;
-    /** Position in window coordinates, in logical pixels. */
+
+    /**
+     * Position in window coordinates, in logical pixels.
+     */
     position: Point;
     modifiers: Modifiers;
     clickCount: number;
@@ -829,11 +968,16 @@ declare module "korvid" {
   }
 
   export interface KeyDownEvent {
-    /** The key name GPUI reports for the keystroke, e.g. `"enter"`, `"a"`, `"escape"`. */
+    /**
+     * The key name GPUI reports for the keystroke, e.g. `"enter"`, `"a"`, `"escape"`.
+     */
     key: string;
     modifiers: Modifiers;
     isHeld: boolean;
-    /** The text the keystroke produces, when the platform provides one. */
+
+    /**
+     * The text the keystroke produces, when the platform provides one.
+     */
     character: string | null;
   }
 
@@ -853,43 +997,62 @@ declare module "korvid" {
     readonly window: Window;
   }
 
-  // =========================================================================
-  // Windows and the application
-  // =========================================================================
-
   export type WindowBackground = "opaque" | "transparent" | "blurred";
 
   export interface WindowTitlebarOptions {
-    /** Hide the native titlebar so the app can draw its own (macOS and Windows). */
+    /**
+     * Hide the native titlebar so the app can draw its own (macOS and Windows).
+     */
     transparent?: boolean;
-    /** Where the macOS traffic light buttons sit, in pixels. */
+
+    /**
+     * Where the macOS traffic light buttons sit, in pixels.
+     */
     trafficLightPosition?: Point;
   }
 
   export interface WindowOptions {
     title?: string;
-    /** Window size in logical pixels. Defaults to 800×600. */
+
+    /**
+     * Window size in logical pixels. Defaults to 800×600.
+     */
     width?: Pixels;
     height?: Pixels;
-    /** Top-left position in logical pixels. Omit to center the window. */
+
+    /**
+     * Top-left position in logical pixels. Omit to center the window.
+     */
     x?: Pixels;
     y?: Pixels;
-    /** Open at the center of the active display (the default when no position is given). */
+
+    /**
+     * Open at the center of the active display (the default when no position is given).
+     */
     centered?: boolean;
     maximized?: boolean;
     fullscreen?: boolean;
     resizable?: boolean;
     movable?: boolean;
     minimizable?: boolean;
-    /** Whether the window takes focus when created (default `true`). */
+
+    /**
+     * Whether the window takes focus when created (default `true`).
+     */
     focus?: boolean;
-    /** Whether the window is shown when created (default `true`). */
+
+    /**
+     * Whether the window is shown when created (default `true`).
+     */
     show?: boolean;
     kind?: "normal" | "popup";
     background?: WindowBackground;
     titlebar?: WindowTitlebarOptions;
     minSize?: Size;
-    /** Linux/desktop application identifier used to group windows. */
+
+    /**
+     * Linux/desktop application identifier used to group windows.
+     */
     appId?: string;
   }
 
@@ -900,6 +1063,7 @@ declare module "korvid" {
      * dispatch; returns `null` when the clipboard holds no text.
      */
     readText(): string | null;
+
     /**
      * Write text to the clipboard once the current JS turn finishes. A later
      * `readText()` in the same turn already sees the new text.
@@ -914,7 +1078,9 @@ declare module "korvid" {
    * recent render or window action.
    */
   export interface Window {
-    /** Stable application-level id for this window. */
+    /**
+     * Stable application-level id for this window.
+     */
     readonly id: number;
     readonly title: string;
     readonly bounds: Bounds;
@@ -922,10 +1088,17 @@ declare module "korvid" {
     readonly isActive: boolean;
     setTitle(title: string): void;
     close(): void;
-    /** Request a redraw of the window's current element tree. */
+
+    /**
+     * Request a redraw of the window's current element tree.
+     */
     refresh(): void;
-    /** Bring the window to the front. */
+
+    /**
+     * Bring the window to the front.
+     */
     activate(): void;
+
     /**
      * Focus an element by its explicit `id`. The element must have been marked
      * focusable with `.focusable()`.
@@ -933,7 +1106,9 @@ declare module "korvid" {
     focus(elementId: string): void;
   }
 
-  /** The application context passed to the entry module's `main(app)` export. */
+  /**
+   * The application context passed to the entry module's `main(app)` export.
+   */
   export interface App {
     /**
      * Open a window whose root view is `component`. The returned promise
@@ -941,7 +1116,10 @@ declare module "korvid" {
      * asynchronous); the component's first render runs after that.
      */
     openWindow(options: WindowOptions, component: Component): Promise<Window>;
-    /** Quit the application and its event loop. */
+
+    /**
+     * Quit the application and its event loop.
+     */
     quit(): void;
     activate(ignoringOtherApps?: boolean): void;
     activeWindow(): Window | null;
@@ -956,17 +1134,17 @@ declare module "korvid" {
    */
   export type AppMain = (app: App) => void | Promise<void>;
 
-  // =========================================================================
-  // Components and hooks
-  // =========================================================================
-
-  /** Props every component receives in addition to its own fields. */
+  /**
+   * Props every component receives in addition to its own fields.
+   */
   export interface Props {
     children?: Child;
     key?: Key;
   }
 
-  /** A component: a plain function rendered by the runtime. */
+  /**
+   * A component: a plain function rendered by the runtime.
+   */
   export type Component<P = {}> = (props: P & { children?: Child }) => Child;
 
   /**
@@ -984,35 +1162,48 @@ declare module "korvid" {
   export function h<P extends object = {}>(
     component: Component<P>,
     props?: (P & { key?: Key }) | null,
-    ...children: Child[]
+    ...children: Child[],
   ): Element;
 
   export type SetState<T> = (next: T | ((previous: T) => T)) => void;
+
   export type Dispatch<A> = (action: A) => void;
 
   export interface RefObject<T> {
     current: T;
   }
 
-  /** An effect callback; may return a cleanup function. */
+  /**
+   * An effect callback; may return a cleanup function.
+   */
   export type Effect = () => void | (() => void);
 
-  /** Local component state. The setter schedules a re-render of the window. */
+  /**
+   * Local component state. The setter schedules a re-render of the window.
+   */
   export function useState<T>(initial: T | (() => T)): [T, SetState<T>];
 
-  /** Reducer form of `useState` for state machines and action-based updates. */
+  /**
+   * Reducer form of `useState` for state machines and action-based updates.
+   */
   export function useReducer<S, A>(
     reducer: (state: S, action: A) => S,
     initialState: S,
   ): [S, Dispatch<A>];
 
-  /** A mutable box that survives renders without causing one. */
+  /**
+   * A mutable box that survives renders without causing one.
+   */
   export function useRef<T>(initial: T): RefObject<T>;
 
-  /** Recompute `factory` only when `deps` change (shallow comparison). */
+  /**
+   * Recompute `factory` only when `deps` change (shallow comparison).
+   */
   export function useMemo<T>(factory: () => T, deps: readonly unknown[]): T;
 
-  /** A stable function identity that updates when `deps` change. */
+  /**
+   * A stable function identity that updates when `deps` change.
+   */
   export function useCallback<T extends (...args: any[]) => any>(
     callback: T,
     deps: readonly unknown[],
@@ -1030,22 +1221,24 @@ declare module "korvid" {
     children?: Child;
   }
 
-  /** Created by `createContext`. Render its `Provider` through `h()`. */
+  /**
+   * Created by `createContext`. Render its `Provider` through `h()`.
+   */
   export interface Context<T> {
     readonly Provider: Component<ContextProviderProps<T>>;
     readonly defaultValue: T;
   }
 
   export function createContext<T>(defaultValue: T): Context<T>;
+
   export function useContext<T>(context: Context<T>): T;
 
-  /** The app and window handles for the component currently rendering. */
+  /**
+   * The app and window handles for the component currently rendering.
+   */
   export function useApp(): App;
-  export function useWindow(): Window;
 
-  // =========================================================================
-  // Shared state
-  // =========================================================================
+  export function useWindow(): Window;
 
   /**
    * A shared, observable value cell, modelled on GPUI's `Entity<T>`: it lives
@@ -1057,19 +1250,24 @@ declare module "korvid" {
    */
   export interface Entity<T> {
     get(): T;
-    /** Replace the value (or compute the next from the previous). */
+
+    /**
+     * Replace the value (or compute the next from the previous).
+     */
     set(next: T | ((previous: T) => T)): void;
-    /** Mutate in place; a returned value replaces the stored value. */
+
+    /**
+     * Mutate in place; a returned value replaces the stored value.
+     */
     update(updater: (current: T) => T | void): void;
-    /** Low-level change notification. Returns an unsubscribe function. */
+
+    /**
+     * Low-level change notification. Returns an unsubscribe function.
+     */
     subscribe(listener: (value: T) => void): () => void;
   }
 
   export function createEntity<T>(initial: T): Entity<T>;
-
-  // =========================================================================
-  // Embedded assets
-  // =========================================================================
 
   /**
    * Read-only access to the files bundled into the snapshot (sources, JSON,
@@ -1077,31 +1275,43 @@ declare module "korvid" {
    * by project-relative logical path with forward slashes.
    */
   export interface Assets {
-    /** Raw bytes; throws if the path is not in the snapshot. */
+    /**
+     * Raw bytes; throws if the path is not in the snapshot.
+     */
     read(path: string): Uint8Array;
-    /** UTF-8 text; throws if missing or not valid UTF-8. */
+
+    /**
+     * UTF-8 text; throws if missing or not valid UTF-8.
+     */
     readText(path: string): string;
     has(path: string): boolean;
-    /** All bundled logical paths, sorted. */
+
+    /**
+     * All bundled logical paths, sorted.
+     */
     list(): string[];
   }
 
   export const assets: Assets;
 
-  // =========================================================================
-  // Top-level element constructors
-  // =========================================================================
-
-  /** A flex container with default `display: flex`; the base layout element. */
+  /**
+   * A flex container with default `display: flex`; the base layout element.
+   */
   export function div(): Div;
 
-  /** `div()` with `.flex().flexRow()` applied. */
+  /**
+   * `div()` with `.flex().flexRow()` applied.
+   */
   export function hFlex(): Div;
 
-  /** `div()` with `.flex().flexCol()` applied. */
+  /**
+   * `div()` with `.flex().flexCol()` applied.
+   */
   export function vFlex(): Div;
 
-  /** A styled text element. Equivalent to a `div` containing only `content`. */
+  /**
+   * A styled text element. Equivalent to a `div` containing only `content`.
+   */
   export function text(content: string | number): Text;
 
   /**
@@ -1133,16 +1343,22 @@ declare module "korvid/test" {
    * without a GPUI window: `render(Component)` mounts a component in an
    * isolated test window and returns its element tree; `dispatch(node, "click")`
    * invokes a handler and re-renders.
+   *
+   * Plain JSON description of a rendered element (the converter's input).
    */
-
-  /** Plain JSON description of a rendered element (the converter's input). */
   export interface RenderNode {
     type: string;
     path: string;
-    /** Explicit element id, or the tree path when no id was set. */
+
+    /**
+     * Explicit element id, or the tree path when no id was set.
+     */
     id: string;
     style: Record<string, unknown>;
-    /** Event name to handler id. */
+
+    /**
+     * Event name to handler id.
+     */
     events: Record<string, number>;
     children: (RenderNode | string)[];
     props?: Record<string, unknown>;
@@ -1152,12 +1368,20 @@ declare module "korvid/test" {
     accessibility?: AccessibilityProps;
   }
 
-  /** A rendered element node with tree queries and text access. */
+  /**
+   * A rendered element node with tree queries and text access.
+   */
   export interface TestNode extends RenderNode {
     children: (TestNode | string)[];
-    /** Concatenated text of this element's subtree. */
+
+    /**
+     * Concatenated text of this element's subtree.
+     */
     readonly text: string;
-    /** Find the first element with this id (or path) in this subtree. */
+
+    /**
+     * Find the first element with this id (or path) in this subtree.
+     */
     find(id: string): TestNode | null;
   }
 
@@ -1166,17 +1390,30 @@ declare module "korvid/test" {
    * state changes made outside event handlers are visible too.
    */
   export interface TestView {
-    /** Re-render and return the root node. */
+    /**
+     * Re-render and return the root node.
+     */
     root(): TestNode;
-    /** Re-render and find the first element with this id (or path). */
+
+    /**
+     * Re-render and find the first element with this id (or path).
+     */
     find(id: string): TestNode | null;
-    /** Re-render and return the root's concatenated text. */
+
+    /**
+     * Re-render and return the root's concatenated text.
+     */
     text(): string;
-    /** Re-render and return a fresh JSON descriptor of the tree. */
+
+    /**
+     * Re-render and return a fresh JSON descriptor of the tree.
+     */
     json(): RenderNode;
   }
 
-  /** Comparators returned by `expect`; every matcher throws on failure. */
+  /**
+   * Comparators returned by `expect`; every matcher throws on failure.
+   */
   export interface Matchers<T> {
     toBe(expected: T): void;
     toEqual(expected: T): void;
@@ -1193,13 +1430,19 @@ declare module "korvid/test" {
     readonly not: Matchers<T>;
   }
 
-  /** Assert on a value; failure messages include both values. */
+  /**
+   * Assert on a value; failure messages include both values.
+   */
   export function expect<T>(actual: T): Expectation<T>;
 
-  /** Register a test in the current `*.test.js` / `*.test.mjs` module. */
+  /**
+   * Register a test in the current `*.test.js` / `*.test.mjs` module.
+   */
   export function test(name: string, fn: () => void | Promise<void>): void;
 
-  /** Mount `component` in an isolated test window and settle its effects. */
+  /**
+   * Mount `component` in an isolated test window and settle its effects.
+   */
   export function render<P extends object = {}>(component: Component<P>, props?: P): TestView;
 
   /**
@@ -1208,5 +1451,9 @@ declare module "korvid/test" {
    * the contract-shaped default payload for the event is used (a primary click
    * for `"click"`). Throws when the element has no handler for the event.
    */
-  export function dispatch(node: TestNode, event: string, payload?: unknown): TestView;
+  export function dispatch(
+    node: TestNode,
+    event: string,
+    payload?: unknown,
+  ): TestView;
 }

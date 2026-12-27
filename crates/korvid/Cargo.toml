@@ -28,6 +28,8 @@ gpui_platform_macos.workspace = true
 gpui_platform_linux.workspace = true
 
 [dev-dependencies]
+# The JS contract schema is compared with the prelude and converter inventories.
+contract.workspace = true
 # TestAppContext and the headless test platform drive windows and clicks
 # without a display.
 gpui = { workspace = true, features = ["test-support"] }

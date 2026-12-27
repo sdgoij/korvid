@@ -422,8 +422,9 @@ fn build_canvas(
     Ok(element.into_any_element())
 }
 
-/// ARIA role names mapped to AccessKit roles. The same table is the list in
-/// `types/korvid.d.ts` (`Role`); `generic` is omitted because GPUI filters
+/// ARIA role names mapped to AccessKit roles. The same list is the `Role`
+/// string union in `crates/contract/src/korvid.rs` (and generated into
+/// `types/korvid.d.ts`); `generic` is omitted because GPUI filters
 /// `GenericContainer` out of the accessibility tree.
 const ROLE_TABLE: &[(&str, Role)] = &[
     ("abbr", Role::Abbr),

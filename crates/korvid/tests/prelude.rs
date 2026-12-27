@@ -9,6 +9,7 @@ use serde_json::Value;
 use slag::{Context, JsError, JsValue, ModuleNamespacePhase, ModuleSourceKind};
 
 const PRELUDE: &str = include_str!("../src/prelude.js");
+const CONVERT: &str = include_str!("../src/convert.rs");
 const DTS: &str = include_str!("../../../types/korvid.d.ts");
 
 const FAKE_BRIDGE: &str = r#"
@@ -974,6 +975,168 @@ globalThis.__korvid_probe = Object.keys(ns).sort();
         );
     }
     Ok(())
+}
+
+fn schema_style_methods() -> BTreeSet<String> {
+    let module = match contract::korvid::CONTRACT
+        .modules
+        .iter()
+        .find(|module| module.name == "korvid")
+    {
+        Some(module) => module,
+        None => panic!("the contract has no korvid module"),
+    };
+    let mut names = BTreeSet::new();
+    for decl in module.decls {
+        if let contract::Decl::Interface {
+            name: "Style", members, ..
+        } = decl
+        {
+            for member in *members {
+                if let contract::Member::Method { name, .. } = member {
+                    names.insert((*name).to_owned());
+                }
+            }
+        }
+    }
+    names
+}
+
+fn prelude_style_methods() -> BTreeSet<String> {
+    let marker = "const styleMethods = {";
+    let start = match PRELUDE.find(marker) {
+        Some(index) => index + marker.len(),
+        None => panic!("prelude has no styleMethods table"),
+    };
+    let rest = &PRELUDE[start..];
+    let end = match rest.find("\n};") {
+        Some(index) => index,
+        None => panic!("styleMethods table is unterminated"),
+    };
+    let mut names = BTreeSet::new();
+    for line in rest[..end].lines() {
+        if !line.starts_with("  ") {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let Some(open) = trimmed.find('(') else {
+            continue;
+        };
+        let name = &trimmed[..open];
+        if !name.is_empty()
+            && name
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    names
+}
+
+fn schema_role_names() -> BTreeSet<String> {
+    let module = match contract::korvid::CONTRACT
+        .modules
+        .iter()
+        .find(|module| module.name == "korvid")
+    {
+        Some(module) => module,
+        None => panic!("the contract has no korvid module"),
+    };
+    let mut names = BTreeSet::new();
+    for decl in module.decls {
+        if let contract::Decl::StringUnion {
+            name: "Role", variants, ..
+        } = decl
+        {
+            for variant in *variants {
+                names.insert((*variant).to_owned());
+            }
+        }
+    }
+    names
+}
+
+fn convert_role_names() -> BTreeSet<String> {
+    let marker = "const ROLE_TABLE: &[(&str, Role)] = &[";
+    let start = match CONVERT.find(marker) {
+        Some(index) => index + marker.len(),
+        None => panic!("convert.rs has no ROLE_TABLE"),
+    };
+    let rest = &CONVERT[start..];
+    let end = match rest.find("\n];") {
+        Some(index) => index,
+        None => panic!("ROLE_TABLE is unterminated"),
+    };
+    let mut names = BTreeSet::new();
+    for line in rest[..end].lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("(\"") else {
+            continue;
+        };
+        let Some((name, _)) = rest.split_once("\"") else {
+            continue;
+        };
+        names.insert(name.to_owned());
+    }
+    names
+}
+
+fn convert_style_methods() -> BTreeSet<String> {
+    let marker = "fn decode_style(";
+    let start = match CONVERT.find(marker) {
+        Some(index) => index,
+        None => panic!("convert.rs has no decode_style"),
+    };
+    let rest = &CONVERT[start..];
+    let end = match rest[1..].find("\nfn ") {
+        Some(index) => index + 1,
+        None => rest.len(),
+    };
+    let mut names = BTreeSet::new();
+    for line in rest[..end].lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix('"') else {
+            continue;
+        };
+        let Some((key, after)) = rest.split_once('"') else {
+            continue;
+        };
+        if after.trim_start().starts_with("=>") {
+            names.insert(key.to_owned());
+        }
+    }
+    names
+}
+
+#[test]
+fn style_methods_match_the_contract_schema_and_converter() {
+    let schema = schema_style_methods();
+    assert!(!schema.is_empty(), "the Style schema has no methods");
+    let prelude = prelude_style_methods();
+    assert_eq!(
+        schema, prelude,
+        "prelude.js styleMethods drifted from crates/contract/src/korvid.rs"
+    );
+    let converter = convert_style_methods();
+    assert_eq!(
+        schema, converter,
+        "convert.rs style keys drifted from crates/contract/src/korvid.rs"
+    );
+}
+
+#[test]
+fn roles_match_the_contract_schema_and_converter() {
+    let schema = schema_role_names();
+    assert!(!schema.is_empty(), "the Role schema has no variants");
+    assert_eq!(
+        schema,
+        convert_role_names(),
+        "convert.rs ROLE_TABLE drifted from crates/contract/src/korvid.rs"
+    );
 }
 
 #[test]
