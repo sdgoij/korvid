@@ -2423,6 +2423,92 @@ globalThis.__raf_after_second = order.slice();
 }
 
 #[test]
+fn resize_observer_reports_initial_and_changed_sizes() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let probe = r#"
+import "korvid";
+
+const box = { width: 10, height: 20 };
+const target = {
+  getBoundingClientRect() {
+    return { x: 1, y: 2, width: box.width, height: box.height };
+  },
+};
+const calls = [];
+const observer = new ResizeObserver((entries, self) => {
+  calls.push({
+    self: self === observer,
+    sizes: entries.map((entry) => [entry.contentRect.width, entry.contentRect.height, entry.contentRect.right, entry.contentRect.bottom]),
+  });
+});
+observer.observe(target);
+globalThis.__korvid_animation_frame(16);
+globalThis.__korvid_animation_frame(32);
+box.width = 30;
+globalThis.__korvid_animation_frame(48);
+observer.unobserve(target);
+box.height = 40;
+globalThis.__korvid_animation_frame(64);
+
+let badCallback = "";
+try {
+  new ResizeObserver(null);
+} catch (error) {
+  badCallback = error instanceof TypeError ? error.message : "other";
+}
+let badTarget = "";
+try {
+  new ResizeObserver(() => {}).observe(null);
+} catch (error) {
+  badTarget = error instanceof TypeError ? error.message : "other";
+}
+
+const elementObserver = new ResizeObserver((entries) => {
+  globalThis.__resize_from_bounds = entries.map((entry) => [entry.contentRect.width, entry.contentRect.height]);
+});
+elementObserver.observe({ windowId: 1, elementId: "box" });
+globalThis.__korvid_animation_frame(80);
+elementObserver.disconnect();
+
+globalThis.__resize_probe = {
+  type: typeof ResizeObserver,
+  calls: calls,
+  badCallback: badCallback,
+  badTarget: badTarget,
+  fromBounds: globalThis.__resize_from_bounds,
+};
+"#;
+    evaluate(&mut context, "probe.js", probe)?;
+    let probe = global_json(&mut context, "globalThis.__resize_probe")?;
+    assert_eq!(probe["type"], "function");
+    assert_eq!(
+        probe["calls"],
+        serde_json::json!([
+            { "self": true, "sizes": [[10, 20, 11, 22]] },
+            { "self": true, "sizes": [[30, 20, 31, 22]] },
+        ])
+    );
+    assert!(
+        probe["badCallback"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ResizeObserver expects a callback function"),
+        "unexpected callback error: {}",
+        probe["badCallback"]
+    );
+    assert!(
+        probe["badTarget"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ResizeObserver.observe expects"),
+        "unexpected target error: {}",
+        probe["badTarget"]
+    );
+    assert_eq!(probe["fromBounds"], serde_json::json!([[56, 78]]));
+    Ok(())
+}
+
+#[test]
 fn navigator_clipboard_bridges_the_host_clipboard() -> Result<(), Box<dyn Error>> {
     let mut context = context()?;
     let probe = r#"

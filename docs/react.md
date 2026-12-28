@@ -504,8 +504,10 @@ safer first cut.
 - **Measurement, not DOM layout APIs.** Korvid records element bounds from
   GPUI prepaint and exposes them through `window.elementBounds`,
   `window.measure` and the React ref helpers (`getBoundingClientRect`,
-  `measure`, `measureInWindow`). There is no DOM rect/observer/ResizeObserver
-  surface; newly mounted elements only have bounds after the next layout pass,
+  `measure`, `measureInWindow`). `ResizeObserver` accepts Korvid host nodes/
+  refs or `{ windowId, elementId }` targets and reports content/border box sizes
+  as the frame loop observes changes; there is no DOM `Element`/observer
+  surface, newly mounted elements only have bounds after the next layout pass,
   and headless tests have no layout (bounds are `null`/zero).
 - **`canvas` + React.** The adapter currently rejects `canvas` with an
   explicit unsupported error; it needs a paint callback-to-handler bridge.
@@ -832,10 +834,11 @@ compile, and its test module.
 - Milestone 4 adds `requestAnimationFrame`/`cancelAnimationFrame` (a prelude
   queue driven by the `requestFrame` bridge: the next GPUI frame runs callbacks
   before drawing, with a 16 ms timer fallback, and each headless render advances
-  one frame) and `navigator.clipboard` (`readText`/`writeText` promises over the
-  existing clipboard bridge).
-- Still missing for app and library code: storage and layout-measurement host
-  capabilities, and network access.
+  one frame), `navigator.clipboard` (`readText`/`writeText` promises over the
+  existing clipboard bridge) and `ResizeObserver` over host nodes/refs using the
+  existing element-bounds host op and frame loop.
+- Still missing for app and library code: capacity-backed storage and network
+  access.
 
 ### Milestones
 
@@ -864,15 +867,17 @@ compile, and its test module.
    `cancelAnimationFrame` map to the host frame loop (GPUI window
    `on_next_frame` plus a 16 ms timer fallback; headless renders advance one
    frame each). `navigator.clipboard` maps to the existing clipboard bridge as
-   promises. Deferred: `localStorage`/`sessionStorage` (need a capability-backed
-   store rather than enabling side effects silently), layout measurement
-   (`getBoundingClientRect`/observers need a GPUI layout host op) and `fetch`
-   (needs a network capability).
+   promises. `ResizeObserver` observes host nodes/refs (or
+   `{ windowId, elementId }`) with `getBoundingClientRect`/element-bounds
+   measurements on the frame loop. Deferred: `localStorage`/`sessionStorage`
+   (need a capability-backed store rather than enabling side effects silently)
+   and `fetch` (needs a network capability).
 5. **Deferred/non-goals.** DOM/document/window emulation, CSSOM, HTML entity
    parsing, forms, XHR, WebSocket/EventSource in v1, IndexedDB, WebGL/WebAudio,
-   iframes/shadow DOM, browser history. `getBoundingClientRect`/observers wait
-   for a layout-measurement host API; canvases remain the Korvid `canvas`
-   element and paint callback, not `HTMLCanvasElement`/2D contexts.
+   iframes/shadow DOM, browser history. `getBoundingClientRect` is exposed on
+   React refs and `ResizeObserver` observes host nodes/refs; canvases remain the
+   Korvid `canvas` element and paint callback, not `HTMLCanvasElement`/2D
+   contexts.
 
 ### Browser API mapping
 
@@ -886,7 +891,7 @@ compile, and its test module.
 | `window`/`document`/elements | not mapped; use Korvid `app`/`Window` and the React host tree | non-goal |
 | `fetch`/`Headers`/`Request`/`Response` | async Rust HTTP host op, `[capabilities] net` | out of v1 |
 | `localStorage`/`sessionStorage` | capability-backed app store (no origin model) | later |
-| `getBoundingClientRect`/`ResizeObserver` | layout-measurement host op after GPUI exposes it | later |
+| `getBoundingClientRect`/`ResizeObserver` | React refs expose rects; `ResizeObserver` observes host nodes/refs on the frame loop | milestone 4 |
 | `canvas`/WebGL/WebAudio | Korvid `canvas` paint callback only | non-goal |
 | `history`/`location` | app-level navigation/title; no browser history | non-goal |
 

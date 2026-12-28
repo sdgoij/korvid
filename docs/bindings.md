@@ -249,9 +249,12 @@ The last completed frame's bounds are exposed to JS as:
 
 Bounds are pruned when elements leave the tree or their window closes. The
 `"korvid/react"` adapter exposes `getBoundingClientRect()`, `measure(cb)`
-(`x, y, width, height, pageX, pageY`) and `measureInWindow(cb)`
+(`x, y, width, height, pageX, pageY)` and `measureInWindow(cb)`
 (`x, y, width, height`) on React host nodes so refs can measure without IDs;
 unmeasurable/headless hosts report zeros, matching DOM rect semantics.
+`ResizeObserver` accepts those host nodes/refs or `{ windowId, elementId }`
+targets and reports initial and changed content/border box sizes on the frame
+loop (`observe`, `unobserve`, `disconnect`).
 
 ### Text input
 

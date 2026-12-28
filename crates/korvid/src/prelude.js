@@ -2022,6 +2022,137 @@ function runAnimationFrame(timestamp) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// ResizeObserver (layout sizes of Korvid host nodes/refs)
+// ---------------------------------------------------------------------------
+
+const resizeObservers = new Set();
+let resizeFrame = null;
+
+function isResizeTarget(target) {
+  return (
+    target !== null &&
+    typeof target === "object" &&
+    (typeof target.getBoundingClientRect === "function" ||
+      (typeof target.windowId === "number" && typeof target.elementId === "string"))
+  );
+}
+
+function resizeRect(target) {
+  let x = 0;
+  let y = 0;
+  let width = 0;
+  let height = 0;
+  if (typeof target.getBoundingClientRect === "function") {
+    const rect = target.getBoundingClientRect();
+    if (rect !== null && typeof rect === "object") {
+      x = typeof rect.x === "number" ? rect.x : typeof rect.left === "number" ? rect.left : 0;
+      y = typeof rect.y === "number" ? rect.y : typeof rect.top === "number" ? rect.top : 0;
+      width = typeof rect.width === "number" ? rect.width : 0;
+      height = typeof rect.height === "number" ? rect.height : 0;
+    }
+  } else {
+    const bounds = elementBoundsFor(target.windowId, target.elementId);
+    if (bounds !== null && bounds !== undefined && typeof bounds === "object") {
+      x = bounds.origin.x;
+      y = bounds.origin.y;
+      width = bounds.size.width;
+      height = bounds.size.height;
+    }
+  }
+  return { x: x, y: y, width: width, height: height };
+}
+
+function resizeObserverEntry(target, rect) {
+  const right = rect.x + rect.width;
+  const bottom = rect.y + rect.height;
+  const size = { inlineSize: rect.width, blockSize: rect.height };
+  return {
+    target: target,
+    contentRect: {
+      x: rect.x,
+      y: rect.y,
+      width: rect.width,
+      height: rect.height,
+      top: rect.y,
+      right: right,
+      bottom: bottom,
+      left: rect.x,
+    },
+    borderBoxSize: [{ inlineSize: rect.width, blockSize: rect.height }],
+    contentBoxSize: [{ inlineSize: rect.width, blockSize: rect.height }],
+    devicePixelContentBoxSize: [{ inlineSize: size.inlineSize, blockSize: size.blockSize }],
+  };
+}
+
+function scheduleResizeFrame() {
+  if (resizeFrame !== null || resizeObservers.size === 0) {
+    return;
+  }
+  resizeFrame = requestAnimationFrame(() => {
+    resizeFrame = null;
+    for (const observer of Array.from(resizeObservers)) {
+      observer.__deliver();
+    }
+    if (resizeObservers.size > 0) {
+      scheduleResizeFrame();
+    }
+  });
+}
+
+class ResizeObserver {
+  constructor(callback) {
+    if (typeof callback !== "function") {
+      throw new TypeError("korvid: ResizeObserver expects a callback function");
+    }
+    this.__callback = callback;
+    this.__targets = new Map();
+  }
+
+  observe(target) {
+    if (!isResizeTarget(target)) {
+      throw new TypeError("korvid: ResizeObserver.observe expects a Korvid host node or ref");
+    }
+    this.__targets.set(target, null);
+    resizeObservers.add(this);
+    scheduleResizeFrame();
+  }
+
+  unobserve(target) {
+    this.__targets.delete(target);
+    if (this.__targets.size === 0) {
+      resizeObservers.delete(this);
+    }
+  }
+
+  disconnect() {
+    this.__targets.clear();
+    resizeObservers.delete(this);
+  }
+
+  __deliver() {
+    const entries = [];
+    for (const [target, previous] of Array.from(this.__targets)) {
+      if (!this.__targets.has(target)) {
+        continue;
+      }
+      const rect = resizeRect(target);
+      if (previous === null || previous.width !== rect.width || previous.height !== rect.height) {
+        this.__targets.set(target, { width: rect.width, height: rect.height });
+        entries.push(resizeObserverEntry(target, rect));
+      }
+    }
+    if (entries.length === 0) {
+      return;
+    }
+    try {
+      this.__callback(entries, this);
+    } catch (error) {
+      console.error("korvid: ResizeObserver callback failed: " + errorText(error));
+    }
+  }
+}
+
 const navigatorObject = {
   clipboard: {
     readText() {
@@ -2106,6 +2237,9 @@ function installWebBasics() {
   }
   if (typeof globalThis.navigator === "undefined") {
     defineGlobal("navigator", navigatorObject);
+  }
+  if (typeof globalThis.ResizeObserver === "undefined") {
+    defineGlobal("ResizeObserver", ResizeObserver);
   }
 }
 
