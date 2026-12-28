@@ -1,6 +1,6 @@
 # State-preserving development reload
 
-- Status: Design proposal; milestones 1-2 (prelude snapshot core and Rust reload integration) implemented
+- Status: Design proposal; milestones 1-3 (prelude snapshot core, Rust reload integration and list/window edge cases) implemented
 - Date: 2026-12-28
 - Related: [ADR 004](adr/0004-state-model.md), [ADR 016](adr/0016-disk-execution-and-live-reload.md),
   [ADR 017](adr/0017-compiled-slag-snapshots.md),
@@ -122,7 +122,10 @@ declared:
   realm numbers `openWindow` calls from 1. Persisted state is grouped by window
   id, so `main` must open windows in the same order for state to attach to the
   same windows. Opening windows in a different order may drop or misplace
-  state; this is the existing window-reuse rule, now visible in state.
+  state; this is the existing window-reuse rule, now visible in state. After
+  the new `main` runs, the host calls `__korvid_hot_prune_windows` with the
+  window ids it opened, so pending state for slots it did not reopen is
+  dropped instead of resurrecting in a later window.
 - **Component frame**: the prelude's render path (`w<windowId>...`, `key`
   segments via `.key()`/`props.key`, and `.i<index>` item paths) is already the
   identity for hook slots and pruning (ADR 004). Reordering unkeyed siblings or
@@ -138,8 +141,9 @@ declared:
   scope so they exist during entry evaluation.
 - **UniformList item**: the item path already includes the list path and the
   row index, and item components may add keys below it. Pending item frames
-  are restored when the first layout round renders the item and dropped after
-  that round if unclaimed.
+  are restored when the first layout round renders the item; unclaimed items
+  are dropped on the next root render after that round (or on the first root
+  render when the new tree has no list).
 
 ### 2. Snapshot codec and envelope
 
@@ -200,11 +204,14 @@ New hidden globals (host-only, like the existing `__korvid_*` entry points):
   `nextHook` path then validates kinds: a mismatch clears restored slots from
   that index onward and continues with fresh init; matching trailing slots
   initialize normally.
-- After a window's first new render commits, unclaimed `pendingFrames` for that
-  window are dropped (after the first item round for `uniformList` item
-  frames). Unclaimed `pendingEntities` stay available for late keyed creation
-  in that realm and are dropped when the next export only includes live
-  entities.
+- After a window's first new render commits, unclaimed non-item `pendingFrames`
+  for that window are dropped. Item frames are kept through any `uniformList`
+  layout calls in that frame and dropped on the next root render if still
+  unclaimed (or immediately when the new tree has no list). `pendingEntities`
+  stay available for late keyed creation in that realm and are dropped when
+  the next export only includes live entities. The host's
+  `__korvid_hot_prune_windows(idsJson)` drops pending frames for window ids the
+  new `main` did not open.
 - Old-realm teardown (`__korvid_hot_teardown()`) runs effect cleanups and
   window/React-root disposal in the old realm after the new realm has
   successfully run `main`. Errors are logged and do not block the swap.
@@ -352,10 +359,12 @@ data state can live in keyed entities.
   values. Large stores or expensive getters could make reloads slow; the codec
   should cap/flag oversized values and document that keyed entities should
   hold data, not caches.
-- **Multi-window order.** State attaches by window slot/open order; changing
-  the order or count of `openWindow` calls can attach state to the wrong
-  window or drop it. Decide whether to tag snapshots by window kind/title or
-  require a stable open order (as ADR 016 already requires for window reuse).
+- **Multi-window order (decided).** State attaches by window slot/open order:
+  `main` must open windows in the same order (as ADR 016 already requires for
+  window reuse). `openWindow` calls the new `main` did not make have their
+  pending state pruned by the host, so a later window cannot resurrect old
+  state; reordering windows still attaches state by slot rather than by kind
+  or title.
 - **Getters and proxies.** Encoding plain objects rejects accessor properties
   instead of invoking getters, and skips the slot with a warning; proxy traps
   can still run when reading. Document the data-only rule for keyed state.
@@ -382,8 +391,10 @@ data state can live in keyed entities.
    `Shared::reload`, input and focus carry-over in `commit_reload`, GPUI disk
    reload tests (state kept, failed reload intact, input text/caret/focus),
    contract/type/docs updates, new ADR 019 amending ADR 016.
-3. **UniformList and multi-window edge cases**: pending item frame restore and
-   pruning, window-order rules; tests.
+3. **UniformList and multi-window edge cases (done)**: pending item frame
+   restore and deferred pruning, unopened-window pending pruning via
+   `__korvid_hot_prune_windows`, stable open-order rule; prelude and GPUI
+   reload tests.
 4. **React layer**: document and test the keyed-entity + `useSyncExternalStore`
    pattern in `examples/react`; keep arbitrary React hook state behind the
    future Fast Refresh/module hot replacement track.

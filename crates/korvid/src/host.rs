@@ -492,6 +492,17 @@ impl Shared {
                 .map_err(|error| format!("hot state restore failed: {error}"))?;
         }
         new_shared.run_main(entry)?;
+        let opened_windows: Vec<u64> = {
+            let state = new_shared.state();
+            let state = state.borrow();
+            state.pending_opens.iter().map(|open| open.window_id).collect()
+        };
+        if let Err(error) = new_shared.call_global(
+            "__korvid_hot_prune_windows",
+            &[JsValue::string(serde_json::json!(opened_windows).to_string())],
+        ) {
+            eprintln!("korvid: hot window pruning failed: {error}");
+        }
         if let Err(error) = self.call_global("__korvid_hot_teardown", &[]) {
             eprintln!("korvid: hot teardown failed: {error}");
         }

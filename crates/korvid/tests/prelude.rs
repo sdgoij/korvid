@@ -3673,6 +3673,185 @@ export default async function main(app) {
 }
 "#;
 
+const HOT_LIST_APP_V1: &str = r#"
+import { div, h, uniformList, useState } from "korvid";
+
+function Row(props) {
+  const [clicks, setClicks] = useState(0);
+  return div()
+    .id("row-" + props.index)
+    .child("row " + props.index + " clicks " + clicks)
+    .onClick(() => setClicks((n) => n + 1));
+}
+
+function App() {
+  return div().child(
+    uniformList()
+      .id("rows")
+      .h(100)
+      .count(5)
+      .renderItem((index) => h(Row, { index })),
+  );
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+const HOT_LIST_APP_V2: &str = r#"
+import { div, h, uniformList, useState } from "korvid";
+
+function Row(props) {
+  const [clicks, setClicks] = useState(100);
+  return div()
+    .id("row-" + props.index)
+    .child("row " + props.index + " clicks " + clicks)
+    .onClick(() => setClicks((n) => n + 1));
+}
+
+function App() {
+  return div().child(
+    uniformList()
+      .id("rows")
+      .h(100)
+      .count(5)
+      .renderItem((index) => h(Row, { index })),
+  );
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+fn list_render_handler(tree: &Value) -> Result<u64, Box<dyn Error>> {
+    tree["children"][0]["props"]["renderItem"]
+        .as_u64()
+        .ok_or_else(|| "uniformList has no renderItem handler".into())
+}
+
+#[test]
+fn hot_snapshot_restores_uniform_list_item_state_and_prunes_unclaimed_items() -> Result<(), Box<dyn Error>> {
+    let mut old = context()?;
+    start_app(&mut old, HOT_LIST_APP_V1)?;
+    let tree = render(&mut old, 1)?;
+    let handler = list_render_handler(&tree)?;
+    let items = render_items(&mut old, 1, handler, 0, 4)?;
+    let items = items.as_array().ok_or("items are not an array")?;
+    assert_eq!(items[0]["children"][0], "row 0 clicks 0");
+    assert_eq!(items[3]["children"][0], "row 3 clicks 0");
+
+    let click0 = event_id(&items[0], "click")?;
+    dispatch(&mut old, 1, click0)?;
+    let click3 = event_id(&items[3], "click")?;
+    dispatch(&mut old, 1, click3)?;
+    dispatch(&mut old, 1, click3)?;
+    let tree = render(&mut old, 1)?;
+    let handler = list_render_handler(&tree)?;
+    let items = render_items(&mut old, 1, handler, 0, 4)?;
+    assert_eq!(items[0]["children"][0], "row 0 clicks 1");
+    assert_eq!(items[3]["children"][0], "row 3 clicks 2");
+    let snapshot = hot_export(&mut old)?;
+    assert!(snapshot.contains("\"item\":true"), "{snapshot}");
+
+    let mut new = context()?;
+    evaluate_prelude(&mut new)?;
+    hot_import(&mut new, &snapshot)?;
+    start_app(&mut new, HOT_LIST_APP_V2)?;
+    let tree = render(&mut new, 1)?;
+    let handler = list_render_handler(&tree)?;
+    let items = render_items(&mut new, 1, handler, 0, 2)?;
+    assert_eq!(items[0]["children"][0], "row 0 clicks 1");
+    assert_eq!(items[1]["children"][0], "row 1 clicks 0");
+
+    // The second root render follows the first item round, so unclaimed item
+    // frames from the snapshot (rows 2 and 3) are dropped and mount fresh.
+    let tree = render(&mut new, 1)?;
+    let handler = list_render_handler(&tree)?;
+    let items = render_items(&mut new, 1, handler, 2, 4)?;
+    assert_eq!(items[0]["children"][0], "row 2 clicks 100");
+    assert_eq!(items[1]["children"][0], "row 3 clicks 100");
+    Ok(())
+}
+
+const HOT_WINDOWS_APP_V1: &str = r#"
+import { div, h, useState } from "korvid";
+
+function Counter(props) {
+  const [count, setCount] = useState(0);
+  return div()
+    .size(300, 200)
+    .child("window=" + props.name + " count=" + count)
+    .child(div().id("inc-" + props.name).onClick(() => setCount((n) => n + 1)));
+}
+
+export default function main(app) {
+  app.openWindow({ title: "One" }, () => h(Counter, { name: "one" }));
+  app.openWindow({ title: "Two" }, () => h(Counter, { name: "two" }));
+}
+"#;
+
+const HOT_WINDOWS_APP_V2: &str = r#"
+import { div, h, useState } from "korvid";
+
+function Counter(props) {
+  const [count, setCount] = useState(100);
+  return div()
+    .size(300, 200)
+    .child("window=" + props.name + " count=" + count)
+    .child(div().id("inc-" + props.name).onClick(() => setCount((n) => n + 1)));
+}
+
+export default function main(app) {
+  app.openWindow({ title: "One" }, () => h(Counter, { name: "one" }));
+  app.openWindow({ title: "Two" }, () => h(Counter, { name: "two" }));
+}
+"#;
+
+#[test]
+fn hot_snapshot_restores_multiple_windows_by_open_order_and_prunes_unopened_ones() -> Result<(), Box<dyn Error>> {
+    let mut old = context()?;
+    start_app(&mut old, HOT_WINDOWS_APP_V1)?;
+    let first = render(&mut old, 1)?;
+    assert_eq!(first["children"][0], "window=one count=0");
+    let inc = event_id(&first["children"][1], "click")?;
+    dispatch(&mut old, 1, inc)?;
+    let second = render(&mut old, 2)?;
+    assert_eq!(second["children"][0], "window=two count=0");
+    let inc = event_id(&second["children"][1], "click")?;
+    dispatch(&mut old, 2, inc)?;
+    dispatch(&mut old, 2, inc)?;
+    let first = render(&mut old, 1)?;
+    assert_eq!(first["children"][0], "window=one count=1");
+    let second = render(&mut old, 2)?;
+    assert_eq!(second["children"][0], "window=two count=2");
+    let snapshot = hot_export(&mut old)?;
+
+    let mut new = context()?;
+    evaluate_prelude(&mut new)?;
+    hot_import(&mut new, &snapshot)?;
+    start_app(&mut new, HOT_WINDOWS_APP_V2)?;
+    let first = render(&mut new, 1)?;
+    assert_eq!(first["children"][0], "window=one count=1");
+    let second = render(&mut new, 2)?;
+    assert_eq!(second["children"][0], "window=two count=2");
+
+    let mut pruned = context()?;
+    evaluate_prelude(&mut pruned)?;
+    hot_import(&mut pruned, &snapshot)?;
+    call_global(&mut pruned, "__korvid_hot_prune_windows", &[JsValue::string("[1]")])?;
+    start_app(&mut pruned, HOT_WINDOWS_APP_V2)?;
+    let first = render(&mut pruned, 1)?;
+    assert_eq!(first["children"][0], "window=one count=1");
+    let second = render(&mut pruned, 2)?;
+    assert_eq!(
+        second["children"][0], "window=two count=100",
+        "state for windows the new main did not open must be dropped"
+    );
+    Ok(())
+}
+
 #[test]
 fn hot_teardown_runs_effect_cleanups_and_clears_windows() -> Result<(), Box<dyn Error>> {
     let mut context = context()?;

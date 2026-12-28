@@ -1336,8 +1336,8 @@ export default function main(app) {
 }
 "#;
 
-    fn click_id(shared: &Shared, cx: &mut gpui::TestAppContext, id: &str) {
-        let json = match shared.render_json(1) {
+    fn click_id(shared: &Shared, cx: &mut gpui::TestAppContext, window_id: u64, id: &str) {
+        let json = match shared.render_json(window_id) {
             Ok(json) => json,
             Err(error) => panic!("render before click: {error}"),
         };
@@ -1349,7 +1349,7 @@ export default function main(app) {
             Some(handler) => handler,
             None => panic!("no click handler on #{id}: {json}"),
         };
-        cx.update(|cx| shared.dispatch(1, handler, "{}", cx));
+        cx.update(|cx| shared.dispatch(window_id, handler, "{}", cx));
         cx.run_until_parked();
     }
 
@@ -1392,8 +1392,8 @@ export default function main(app) {
         assert_eq!(windows.len(), 1, "main opened one window");
         let window_handle = windows[0];
 
-        click_id(&shared, cx, "inc");
-        click_id(&shared, cx, "inc");
+        click_id(&shared, cx, 1, "inc");
+        click_id(&shared, cx, 1, "inc");
         let before = match shared.render_json(1) {
             Ok(json) => json,
             Err(error) => panic!("render before reload: {error}"),
@@ -1420,7 +1420,7 @@ export default function main(app) {
         assert!(after.contains("store=2"), "keyed entity must survive: {after}");
         assert!(after.contains("scratch=50"), "unkeyed entity must reset: {after}");
 
-        click_id(&shared, cx, "inc");
+        click_id(&shared, cx, 1, "inc");
         let clicked = match shared.render_json(1) {
             Ok(json) => json,
             Err(error) => panic!("render after click: {error}"),
@@ -1442,6 +1442,127 @@ export default function main(app) {
         assert!(kept.contains("version=two"), "{kept}");
         assert!(kept.contains("count=3"), "failed reload must keep state: {kept}");
         assert!(kept.contains("store=3"), "failed reload must keep entities: {kept}");
+    }
+
+    const RELOAD_WINDOWS_V1: &str = r#"
+import { div, useApp, useState } from "korvid";
+
+function App() {
+  const app = useApp();
+  const [count, setCount] = useState(0);
+  return div()
+    .size(300, 200)
+    .child("count=" + count)
+    .child(div().id("inc").onClick(() => setCount((n) => n + 1)))
+    .child(div().id("late").onClick(() => {
+      app.openWindow({ title: "Late" }, App);
+    }));
+}
+
+export default function main(app) {
+  app.openWindow({ title: "One" }, App);
+  app.openWindow({ title: "Two" }, App);
+}
+"#;
+
+    const RELOAD_WINDOWS_V2: &str = r#"
+import { div, useApp, useState } from "korvid";
+
+function App() {
+  const app = useApp();
+  const [count, setCount] = useState(100);
+  return div()
+    .size(300, 200)
+    .child("count=" + count)
+    .child(div().id("inc").onClick(() => setCount((n) => n + 1)))
+    .child(div().id("late").onClick(() => {
+      app.openWindow({ title: "Late" }, App);
+    }));
+}
+
+export default function main(app) {
+  app.openWindow({ title: "One" }, App);
+}
+"#;
+
+    #[gpui::test]
+    fn reload_prunes_state_for_windows_the_new_main_does_not_open(cx: &mut gpui::TestAppContext) {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        };
+        let root = dir.path();
+        let main_path = root.join("src").join("main.js");
+        if let Err(error) = std::fs::create_dir_all(main_path.parent().unwrap_or(root)) {
+            panic!("create src: {error}");
+        }
+        let write = |source: &str| {
+            if let Err(error) = std::fs::write(&main_path, source) {
+                panic!("write main.js: {error}");
+            }
+        };
+        write(RELOAD_WINDOWS_V1);
+        let config = DiskConfig {
+            root: root.to_path_buf(),
+            entry: "src/main.js".to_owned(),
+            includes: vec!["src/**".to_owned()],
+            fs: None,
+            watch: false,
+        };
+        let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
+        let bundle = match config.load_bundle(Vec::new()) {
+            Ok(bundle) => bundle,
+            Err(error) => panic!("load bundle: {error}"),
+        };
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("prepare: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows()).len(), 2, "v1 opened two windows");
+
+        click_id(&shared, cx, 1, "inc");
+        click_id(&shared, cx, 2, "inc");
+        click_id(&shared, cx, 2, "inc");
+        let first = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render window 1: {error}"),
+        };
+        let second = match shared.render_json(2) {
+            Ok(json) => json,
+            Err(error) => panic!("render window 2: {error}"),
+        };
+        assert!(first.contains("count=1"), "{first}");
+        assert!(second.contains("count=2"), "{second}");
+
+        write(RELOAD_WINDOWS_V2);
+        if let Err(error) = cx.update(|cx| shared.reload(cx, &config, &factory)) {
+            panic!("reload failed: {error}");
+        }
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| cx.windows()).len(),
+            1,
+            "the window the new main did not reopen is closed"
+        );
+        let first = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render reloaded window 1: {error}"),
+        };
+        assert!(first.contains("count=1"), "window 1 state must survive: {first}");
+
+        click_id(&shared, cx, 1, "late");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows()).len(), 2, "the late window opened");
+        let late = match shared.render_json(2) {
+            Ok(json) => json,
+            Err(error) => panic!("render late window 2: {error}"),
+        };
+        assert!(
+            late.contains("count=100"),
+            "state for a window the new main did not open must not resurrect: {late}"
+        );
     }
 
     const RELOAD_INPUT_V1: &str = r#"

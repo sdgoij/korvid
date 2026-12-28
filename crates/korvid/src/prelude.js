@@ -3923,6 +3923,7 @@ function renderChildList(children, parentPath, out) {
 // frames the previous layout did not render, so scrolled-out items unmount.
 const itemSeenByWindow = new Map();
 const itemRoundPending = new Set();
+const itemRoundSeen = new Set();
 
 function pruneStaleItemFrames(windowId) {
   const seen = itemSeenByWindow.get(windowId);
@@ -4013,7 +4014,11 @@ function renderWindow(windowId) {
     }
   }
   pendingEffectsByWindow.set(windowId, state.pendingEffects);
-  prunePendingWindowFrames(windowId, state.uniformLists.size === 0);
+  // Item frames render during layout after this root render. Once an item round
+  // has been seen, the next root render drops any restored item frames it did
+  // not claim; without a list in the new tree they cannot be claimed at all.
+  const hadItemRound = itemRoundSeen.delete(windowId);
+  prunePendingWindowFrames(windowId, state.uniformLists.size === 0 || hadItemRound);
   return JSON.stringify(root);
 }
 
@@ -4066,6 +4071,7 @@ function renderItemDescriptors(windowId, handlerId, start, end) {
   if (entry === undefined || entry.itemPath === null || record === undefined) {
     return [];
   }
+  itemRoundSeen.add(windowId);
   const state = {
     windowId: windowId,
     windowHandle: record.window,
@@ -4155,6 +4161,7 @@ function forgetWindow(windowId) {
   pendingEffectsByWindow.delete(windowId);
   itemSeenByWindow.delete(windowId);
   itemRoundPending.delete(windowId);
+  itemRoundSeen.delete(windowId);
   dirtyWindows.delete(windowId);
   prunePendingWindowFrames(windowId, true);
   for (const [frameKey, frame] of Array.from(frames)) {
@@ -4883,6 +4890,33 @@ function prunePendingWindowFrames(windowId, includeItems) {
   }
 }
 
+function hotPruneWindows(idsJson) {
+  let ids;
+  try {
+    ids = JSON.parse(idsJson);
+  } catch (error) {
+    hotWarn("ignoring malformed window list for hot pruning: " + hotErrorMessage(error));
+    return;
+  }
+  if (!Array.isArray(ids)) {
+    hotWarn("ignoring malformed window list for hot pruning");
+    return;
+  }
+  const keep = new Set();
+  for (const id of ids) {
+    if (typeof id === "number" && Number.isInteger(id)) {
+      keep.add(id);
+    }
+  }
+  for (const [frameKey] of Array.from(pendingFrames)) {
+    const windowId = pendingFrameWindowId(frameKey);
+    if (windowId === null || keep.has(windowId)) {
+      continue;
+    }
+    pendingFrames.delete(frameKey);
+  }
+}
+
 function hotTeardown() {
   for (const windowId of Array.from(windows.keys())) {
     try {
@@ -5031,6 +5065,10 @@ globalThis.__korvid_hot_import = function (json) {
 
 globalThis.__korvid_hot_teardown = function () {
   hotTeardown();
+};
+
+globalThis.__korvid_hot_prune_windows = function (idsJson) {
+  hotPruneWindows(idsJson);
 };
 
 globalThis.__korvid_window_gone = function (windowId) {

@@ -91,8 +91,10 @@ only for Rust/manifest changes) stands.
   ids are the documented control.
 - Non-serializable or cyclic values reset individually with a warning instead
   of corrupting the snapshot; large stores add serialization cost to each
-  reload. Pending `uniformList` item frames are carried until claimed or
-  replaced by the next reload (stale item pruning is a later edge-case step).
+  reload. Unclaimed pending `uniformList` item frames are dropped on the next
+  root render after the first item round (or immediately when the new tree has
+  no list), and pending state for window ids the new `main` did not open is
+  pruned by the host.
 - Input and focus carry-over rely on stable element ids across the edit;
   changed ids reset naturally.
 - The prelude grows by a small codec and three hidden entry points, which
@@ -113,4 +115,9 @@ only for Rust/manifest changes) stands.
 
 ## Amendment log
 
-None.
+- 2026-12-28: Milestone 3 implemented. Unclaimed restored `uniformList` item
+  frames are pruned on the next root render after the first item round (or
+  immediately when the new tree has no list), and `Shared::reload` calls
+  `__korvid_hot_prune_windows` with the window ids the new `main` opened so
+  slots it did not reopen cannot resurrect stale state later. Stable open
+  order remains the window identity rule.
