@@ -513,7 +513,7 @@ headroom fix) and regenerate any compiled snapshots because Slag's snapshot
 
 ## Browser and Node API plan
 
-- Status: Proposal; milestone 1 implemented, later milestones pending
+- Status: Proposal; milestones 1-2 implemented, later milestones pending
 - Scope: the basics needed by React-era app and library code, not a DOM
   emulator and not full Node compatibility
 
@@ -558,9 +558,14 @@ headroom fix) and regenerate any compiled snapshots because Slag's snapshot
   native bridge and `[capabilities] fs`.
 - Milestone 1 adds pure-JS `TextEncoder`, UTF-8 `TextDecoder`, `atob`/`btoa`
   and `performance.now`/`timeOrigin` (via the host bridge's `monotonicNow()`).
-- Still missing for app and library code: the rest of the neutral web globals,
-  Node core built-ins, and host capabilities for network/storage/layout
-  measurement.
+- Milestone 2 adds `URL`/`URLSearchParams` (hierarchical URLs, relative
+  resolution, live `searchParams`), `structuredClone` (structured data, cycles,
+  maps/sets, typed arrays; transfer lists and IDN hosts are deferred), plus
+  `EventTarget`/`Event`/`CustomEvent` and
+  `AbortController`/`AbortSignal`/`AbortSignal.timeout`.
+- Still missing for app and library code: Node core built-ins, host
+  capabilities for network/storage/layout measurement, and host-backed web
+  API mappings.
 
 ### Milestones
 
@@ -571,10 +576,10 @@ headroom fix) and regenerate any compiled snapshots because Slag's snapshot
    bridge. Legacy encodings (windows-1252, UTF-16, Shift_JIS, ...) are deferred;
    errors that browsers report as `DOMException` carry the spec error name on
    `Error.name` until a `DOMException` type lands.
-2. **Core neutral objects.** `URL`/`URLSearchParams`, `structuredClone`
+2. **Core neutral objects (done).** `URL`/`URLSearchParams`, `structuredClone`
    (cycles, `Map`/`Set`/`Date`/`RegExp`/`ArrayBuffer`/typed arrays; transfer
-   list later), `EventTarget`/`Event`/`CustomEvent`, `AbortController`/
-   `AbortSignal`.
+   lists and IDN host mapping remain deferred), `EventTarget`/`Event`/
+   `CustomEvent`, `AbortController`/`AbortSignal`.
 3. **Node core subset.** `node:path`, `node:url`, `node:events`, `node:util`
    subset (`format`/`inspect` basics), `node:buffer`, `node:process` subset
    (`argv`, `env`, `cwd`, `platform`, `versions`, `nextTick`), `node:fs` and

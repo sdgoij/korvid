@@ -2161,3 +2161,314 @@ globalThis.__web_probe = {
     assert_eq!(probe["performance"], serde_json::json!([12.5, 13.25, true]));
     Ok(())
 }
+
+#[test]
+fn web_core_objects_support_urls_events_and_structured_clone() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let probe = r##"
+import "korvid";
+
+const parsed = new URL("https://user:pass@Example.COM:8443/a/../b?x=1#frag");
+const base = new URL("https://example.com/a/b/d?old=1#old");
+const invalidURL = (() => {
+  try {
+    new URL("not a url");
+    return "none";
+  } catch (error) {
+    return error.name;
+  }
+})();
+
+const liveURL = new URL("https://x.test/?a=1&b=2");
+const liveParams = liveURL.searchParams;
+liveParams.set("a", "3");
+liveParams.append("c", "4 5");
+liveParams.delete("b");
+const afterMutation = liveURL.href;
+liveURL.search = "?z=9&z=8";
+const afterSearch = [liveParams.get("z"), liveParams.getAll("z").join(","), liveURL.href].join("|");
+
+const params = new URLSearchParams("?a=1&a=2&b=hello+world&c=%E2%82%AC");
+const paramProbe = [
+  params.size,
+  params.get("a"),
+  params.getAll("a").join(","),
+  params.get("b"),
+  params.get("c"),
+  params.has("a", "2"),
+  params.has("a", "3"),
+];
+params.delete("a", "1");
+params.append("d", "x");
+const sorted = new URLSearchParams([["b", "2"], ["a", "1"], ["c", "3"]]);
+sorted.sort();
+const fromObject = new URLSearchParams({ x: "1", y: "2 3" }).toString();
+const iterator = sorted.entries();
+const firstEntry = iterator.next();
+const secondEntry = iterator.next();
+const forEachValues = [];
+new URLSearchParams("k=1&k=2").forEach((value, name) => forEachValues.push(name + "=" + value));
+
+const original = { a: 1, b: [true, null, "x"], c: undefined, d: new Date(1234), e: /ab+/gi };
+original.self = original;
+const copy = structuredClone(original);
+const map = new Map([["k", { v: 1 }]]);
+const set = new Set([1, "two"]);
+const mapCopy = structuredClone(map);
+const setCopy = structuredClone(set);
+const bytes = new Uint8Array([1, 2, 3]);
+const bytesCopy = structuredClone(bytes);
+const cloneErrors = [];
+for (const value of [() => {}, Symbol("x")]) {
+  try {
+    structuredClone(value);
+    cloneErrors.push("none");
+  } catch (error) {
+    cloneErrors.push(error.name);
+  }
+}
+
+const target = new EventTarget();
+const order = [];
+function first(event) {
+  order.push("first:" + event.type + ":" + (event.target === target) + ":" + (event.currentTarget === target));
+  event.preventDefault();
+}
+const handlerObject = {
+  handleEvent(event) {
+    order.push("handle:" + event.detail);
+  },
+};
+target.addEventListener("ping", first, { once: true });
+target.addEventListener("ping", first);
+target.addEventListener("ping", handlerObject);
+const custom = new CustomEvent("ping", { detail: 42, cancelable: true, bubbles: true });
+const firstDispatch = target.dispatchEvent(custom);
+const secondDispatch = target.dispatchEvent(new CustomEvent("ping", { detail: 7 }));
+target.removeEventListener("ping", handlerObject);
+target.dispatchEvent(new CustomEvent("ping", { detail: 9 }));
+const stopTarget = new EventTarget();
+const stopOrder = [];
+stopTarget.addEventListener("stop", () => {
+  stopOrder.push("one");
+});
+stopTarget.addEventListener("stop", (event) => {
+  stopOrder.push("two");
+  event.stopImmediatePropagation();
+  stopOrder.push("three");
+});
+stopTarget.addEventListener("stop", () => stopOrder.push("four"));
+stopTarget.dispatchEvent(new Event("stop"));
+let nonEventError = "";
+try {
+  target.dispatchEvent({});
+} catch (error) {
+  nonEventError = error.name;
+}
+
+const controller = new AbortController();
+const signal = controller.signal;
+const abortLog = [];
+signal.addEventListener("abort", (event) => {
+  abortLog.push("listener:" + (event.target === signal));
+});
+signal.onabort = (event) => {
+  abortLog.push("onabort:" + event.type);
+};
+const beforeAbort = [signal.aborted, signal.reason === undefined];
+controller.abort("cancel");
+controller.abort("second");
+const afterAbort = [signal.aborted, signal.reason, abortLog.join("|")];
+let thrown = "";
+try {
+  signal.throwIfAborted();
+} catch (error) {
+  thrown = String(error);
+}
+const staticSignal = AbortSignal.abort("static");
+let illegal = "";
+try {
+  new AbortSignal();
+} catch (error) {
+  illegal = error.name;
+}
+const reasonless = new AbortController();
+reasonless.abort();
+const removeController = new AbortController();
+const removeTarget = new EventTarget();
+let stoppedCalls = 0;
+removeTarget.addEventListener("x", () => stoppedCalls++, { signal: removeController.signal });
+removeTarget.dispatchEvent(new Event("x"));
+removeController.abort();
+removeTarget.dispatchEvent(new Event("x"));
+
+globalThis.__core_probe = {
+  parsed: [
+    parsed.href,
+    parsed.protocol,
+    parsed.username,
+    parsed.password,
+    parsed.hostname,
+    parsed.port,
+    parsed.host,
+    parsed.pathname,
+    parsed.search,
+    parsed.hash,
+    parsed.origin,
+    parsed.toString(),
+  ],
+  defaultPort: new URL("http://example.com:80/x").href,
+  explicitPort: new URL("http://example.com:81/x").port,
+  relative: [
+    new URL("../c?q=1", base).href,
+    new URL("/root", base).href,
+    new URL("?y=2", base).href,
+    new URL("#z", base).href,
+    new URL("", base).href,
+    new URL("//other.test/p", base).href,
+  ],
+  invalidURL: invalidURL,
+  canParse: [URL.canParse("https://x.test/p"), URL.canParse("nope")],
+  urlParse: URL.parse("nope") === null && URL.parse("https://x.test/p").hostname === "x.test",
+  live: [afterMutation, afterSearch],
+  params: paramProbe,
+  paramsAfter: params.toString(),
+  sorted: sorted.toString(),
+  fromObject: fromObject,
+  iterator: [firstEntry.value, secondEntry.value, iterator.next().done],
+  forEach: forEachValues.join(","),
+  clone: [
+    copy !== original,
+    copy.self === copy,
+    copy.b[0] === true && copy.b[1] === null && copy.b[2] === "x",
+    "c" in copy && copy.c === undefined,
+    copy.d instanceof Date && copy.d.getTime() === 1234,
+    copy.e instanceof RegExp && copy.e.source === "ab+" && copy.e.flags === "gi",
+    mapCopy.get("k").v === 1 && mapCopy.get("k") !== map.get("k"),
+    setCopy.has(1) && setCopy.has("two") && setCopy.size === 2,
+    bytesCopy !== bytes && bytesCopy[0] === 1 && bytesCopy[2] === 3,
+    structuredClone(10n) === 10n,
+  ],
+  cloneErrors: cloneErrors,
+  event: [
+    order.join("|"),
+    firstDispatch,
+    secondDispatch,
+    custom.type,
+    custom.bubbles,
+    custom.cancelable,
+    custom.defaultPrevented,
+    custom.target === target,
+    custom.currentTarget === null,
+    custom.eventPhase,
+    new Event("x").type,
+  ],
+  stopOrder: stopOrder.join(","),
+  nonEventError: nonEventError,
+  abort: [
+    beforeAbort[0],
+    beforeAbort[1],
+    afterAbort[0],
+    afterAbort[1],
+    afterAbort[2],
+    thrown,
+    staticSignal.aborted,
+    staticSignal.reason,
+    illegal,
+    reasonless.signal.reason.name,
+    stoppedCalls,
+  ],
+};
+"##;
+    evaluate(&mut context, "probe.js", probe)?;
+    let probe = global_json(&mut context, "globalThis.__core_probe")?;
+    assert_eq!(
+        probe["parsed"],
+        serde_json::json!([
+            "https://user:pass@example.com:8443/b?x=1#frag",
+            "https:",
+            "user",
+            "pass",
+            "example.com",
+            "8443",
+            "example.com:8443",
+            "/b",
+            "?x=1",
+            "#frag",
+            "https://example.com:8443",
+            "https://user:pass@example.com:8443/b?x=1#frag"
+        ])
+    );
+    assert_eq!(probe["defaultPort"], "http://example.com/x");
+    assert_eq!(probe["explicitPort"], "81");
+    assert_eq!(
+        probe["relative"],
+        serde_json::json!([
+            "https://example.com/a/c?q=1",
+            "https://example.com/root",
+            "https://example.com/a/b/d?y=2",
+            "https://example.com/a/b/d?old=1#z",
+            "https://example.com/a/b/d?old=1",
+            "https://other.test/p"
+        ])
+    );
+    assert_eq!(probe["invalidURL"], "TypeError");
+    assert_eq!(probe["canParse"], serde_json::json!([true, false]));
+    assert_eq!(probe["urlParse"], true);
+    assert_eq!(
+        probe["live"],
+        serde_json::json!(["https://x.test/?a=3&c=4+5", "9|9,8|https://x.test/?z=9&z=8"])
+    );
+    assert_eq!(
+        probe["params"],
+        serde_json::json!([4, "1", "1,2", "hello world", "€", true, false])
+    );
+    assert_eq!(probe["paramsAfter"], "a=2&b=hello+world&c=%E2%82%AC&d=x");
+    assert_eq!(probe["sorted"], "a=1&b=2&c=3");
+    assert_eq!(probe["fromObject"], "x=1&y=2+3");
+    assert_eq!(probe["iterator"], serde_json::json!([["a", "1"], ["b", "2"], false]));
+    assert_eq!(probe["forEach"], "k=1,k=2");
+    assert_eq!(
+        probe["clone"],
+        serde_json::json!([true, true, true, true, true, true, true, true, true, true])
+    );
+    assert_eq!(
+        probe["cloneErrors"],
+        serde_json::json!(["DataCloneError", "DataCloneError"])
+    );
+    assert_eq!(
+        probe["event"],
+        serde_json::json!([
+            "first:ping:true:true|handle:42|handle:7",
+            false,
+            true,
+            "ping",
+            true,
+            true,
+            true,
+            true,
+            true,
+            0,
+            "x"
+        ])
+    );
+    assert_eq!(probe["stopOrder"], "one,two,three");
+    assert_eq!(probe["nonEventError"], "TypeError");
+    assert_eq!(
+        probe["abort"],
+        serde_json::json!([
+            false,
+            true,
+            true,
+            "cancel",
+            "listener:true|onabort:abort",
+            "cancel",
+            true,
+            "static",
+            "TypeError",
+            "AbortError",
+            1
+        ])
+    );
+    Ok(())
+}
