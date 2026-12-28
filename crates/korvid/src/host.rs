@@ -587,17 +587,12 @@ impl Shared {
     /// Start the in-runner debounced disk watcher; each settled change reloads
     /// the realm on the UI thread.
     pub(crate) fn spawn_watcher(&self, cx: &mut App, config: DiskConfig, factory: HostFactory) {
-        let baseline = match config.fingerprint() {
-            Ok(baseline) => baseline,
-            Err(error) => {
-                eprintln!("korvid: cannot watch project files: {error}");
-                return;
-            }
-        };
         let (sender, receiver) = std::sync::mpsc::channel::<()>();
-        let watch_config = config.clone();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        std::thread::spawn(move || disk::watch(watch_config, baseline, sender, &stop));
+        if let Err(error) = disk::spawn_watch(config.clone(), sender, stop.clone()) {
+            eprintln!("korvid: cannot watch project files: {error}");
+            return;
+        }
         let shared = self.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
             loop {
@@ -615,6 +610,7 @@ impl Shared {
                     Err(message) => eprintln!("korvid: reload failed: {message}"),
                 }
                 if shared.state().borrow().quitting {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
             }

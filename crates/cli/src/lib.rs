@@ -14,6 +14,7 @@ pub mod project;
 pub mod runners;
 pub mod snapshot;
 pub mod test;
+pub mod watch;
 
 use std::fmt;
 use std::path::PathBuf;

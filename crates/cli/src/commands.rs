@@ -309,7 +309,7 @@ pub fn dev(root: &Path, no_watch: bool, quiet: bool, app_args: &[String]) -> Res
     }
     let mut config = disk_config(&project, !no_watch, &[]);
     let mut project = project;
-    let mut fingerprint = restart_fingerprint(&project.root);
+    let mut watcher = start_restart_watcher(&project);
     let mut child = spawn_runner(&runner_path, &config, app_args)?;
     if no_watch {
         return wait_child(&runner_path, &mut child);
@@ -320,12 +320,28 @@ pub fn dev(root: &Path, no_watch: bool, quiet: bool, app_args: &[String]) -> Res
         if let Some(code) = try_wait_child(&runner_path, &mut child)? {
             return Ok(code);
         }
-        std::thread::sleep(Duration::from_millis(250));
+        let mut disconnected = false;
+        let changed = match &watcher {
+            Some(watcher) => match watcher.recv_timeout(Duration::from_millis(250)) {
+                Ok(()) => true,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    disconnected = true;
+                    false
+                }
+            },
+            None => {
+                std::thread::sleep(Duration::from_millis(250));
+                false
+            }
+        };
+        if disconnected {
+            watcher = None;
+        }
         if let Some(code) = try_wait_child(&runner_path, &mut child)? {
             return Ok(code);
         }
-        let next_fingerprint = restart_fingerprint(&project.root);
-        if next_fingerprint == fingerprint {
+        if !changed {
             continue;
         }
         let next = match Project::load(&project.root) {
@@ -348,7 +364,7 @@ pub fn dev(root: &Path, no_watch: bool, quiet: bool, app_args: &[String]) -> Res
         }
         config = disk_config(&next, true, &[]);
         project = next;
-        fingerprint = next_fingerprint;
+        watcher = start_restart_watcher(&project);
         last_failure = None;
         if !quiet {
             eprintln!("dev: manifest or plugin change detected, restarting");
@@ -363,50 +379,16 @@ pub fn dev(root: &Path, no_watch: bool, quiet: bool, app_args: &[String]) -> Res
     }
 }
 
-/// The inputs that require restarting the host process (ADR 016): the
-/// manifest, the root Cargo.toml (plugin discovery) and the host plugin crate's
-/// sources. JS, asset and test changes are handled by the in-runner reload, so
-/// the CLI polls only these files.
-fn restart_fingerprint(root: &Path) -> Vec<(String, Vec<u8>)> {
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    entries.push((
-        manifest::MANIFEST_FILE.to_owned(),
-        std::fs::read(root.join(manifest::MANIFEST_FILE)).unwrap_or_default(),
-    ));
-    if let Ok(root_cargo) = std::fs::read(root.join("Cargo.toml")) {
-        entries.push(("Cargo.toml".to_owned(), root_cargo));
-    }
-    if let Ok(Some(plugin)) = crate::plugin::discover(root) {
-        collect_host_files(&plugin.dir, "plugin", &mut entries);
-    }
-    entries.sort_by(|left, right| left.0.cmp(&right.0));
-    entries
-}
-
-fn collect_host_files(directory: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) {
-    let Ok(reader) = std::fs::read_dir(directory) else {
-        return;
+fn start_restart_watcher(project: &Project) -> Option<crate::watch::RestartWatcher> {
+    let plugin_dir = match crate::plugin::discover(&project.root) {
+        Ok(plugin) => plugin.map(|plugin| plugin.dir),
+        Err(_) => None,
     };
-    let mut paths: Vec<PathBuf> = reader
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .collect();
-    paths.sort();
-    for path in paths {
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if name == "target" || name == ".git" {
-            continue;
-        }
-        let key = format!("{prefix}/{name}");
-        match std::fs::metadata(&path) {
-            Ok(metadata) if metadata.is_dir() => collect_host_files(&path, &key, out),
-            Ok(metadata) if metadata.is_file() => {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    out.push((key, bytes));
-                }
-            }
-            _ => {}
+    match crate::watch::restart_watcher(&project.root, plugin_dir.as_deref()) {
+        Ok(watcher) => Some(watcher),
+        Err(message) => {
+            eprintln!("korvid: cannot watch manifest/plugin changes: {message}");
+            None
         }
     }
 }
@@ -587,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn disk_config_describes_the_project_and_restart_fingerprint_ignores_js() -> Result<(), String> {
+    fn disk_config_describes_the_project_and_includes_test_globs() -> Result<(), String> {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let root = dir.path();
         std::fs::write(
@@ -611,20 +593,6 @@ mod tests {
             .filter_map(serde_json::Value::as_str)
             .collect();
         assert_eq!(includes, ["src/**", "tests/**"]);
-
-        let before = restart_fingerprint(root);
-        std::fs::write(
-            root.join("src").join("main.js"),
-            "export default function main() { /* edited */ }",
-        )
-        .map_err(|error| error.to_string())?;
-        assert_eq!(restart_fingerprint(root), before, "JS edits are in-runner reloads");
-        std::fs::write(
-            root.join("korvid.toml"),
-            "[package]\nname = \"demo\"\n[build]\ninclude = [\"src/**\", \"src/main.js\"]\n",
-        )
-        .map_err(|error| error.to_string())?;
-        assert_ne!(restart_fingerprint(root), before, "manifest edits restart the process");
         Ok(())
     }
 

@@ -29,6 +29,9 @@ proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full"] }
 
+# Cross-platform filesystem notifications for the dev watchers (CC0-1.0).
+notify = "8"
+
 # Temp directories for tests that write snapshots or build projects.
 tempfile = "3"
 

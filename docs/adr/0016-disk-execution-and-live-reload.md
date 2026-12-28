@@ -83,6 +83,11 @@ changes; only a build embeds anything.
 
 ## Amendment log
 
+- 2026-12-28: The runtime disk watcher and the CLI restart watcher use
+  filesystem notifications through the `notify` crate instead of polling file
+  fingerprints. Events are filtered to include globs (runtime) or the
+  manifest/root `Cargo.toml`/plugin sources (CLI) and debounced before a single
+  notification.
 - 2026-12-28: The "state-preserving hot reload is explicitly out of scope"
   clause is superseded by [ADR 019](0019-state-preserving-dev-reload.md):
   successful dev reloads now carry data-only hook, keyed-entity, input and

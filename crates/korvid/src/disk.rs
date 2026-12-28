@@ -3,11 +3,12 @@
 //! The CLI passes the project description in `KORVID_DISK_CONFIG` as JSON.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use glob::Pattern;
+use notify::Watcher;
 use serde::{Deserialize, Serialize};
 
 use crate::runner::{Bundle, FileKind, FsCapability, RunnerError};
@@ -32,21 +33,6 @@ pub struct DiskConfig {
     pub fs: Option<DiskFs>,
     #[serde(default)]
     pub watch: bool,
-}
-
-/// A snapshot of the included files used by the dev watcher: relative path,
-/// byte length, modification time and content checksum. The checksum keeps
-/// same-size edits visible even when the filesystem timestamp has coarse
-/// granularity (for example two writes within one tick on Windows).
-pub type Fingerprint = Vec<(String, u64, Option<SystemTime>, u64)>;
-
-fn content_checksum(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 impl DiskConfig {
@@ -99,26 +85,6 @@ impl DiskConfig {
             bundle = bundle.add_file(relative.clone(), file_kind(&relative), bytes);
         }
         Ok(bundle)
-    }
-
-    /// Metadata and content checksum for every included file, for change
-    /// detection.
-    pub fn fingerprint(&self) -> Result<Fingerprint, String> {
-        let paths = self.matching_paths()?;
-        let mut out = Vec::with_capacity(paths.len());
-        for relative in paths {
-            let full = self.root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
-            let metadata =
-                std::fs::metadata(&full).map_err(|error| format!("cannot stat `{}`: {error}", full.display()))?;
-            let bytes = std::fs::read(&full).map_err(|error| format!("cannot read `{}`: {error}", full.display()))?;
-            out.push((
-                relative,
-                metadata.len(),
-                metadata.modified().ok(),
-                content_checksum(&bytes),
-            ));
-        }
-        Ok(out)
     }
 
     fn matching_paths(&self) -> Result<Vec<String>, String> {
@@ -198,43 +164,180 @@ fn file_kind(path: &str) -> FileKind {
     }
 }
 
-/// Poll the included files in a background thread and send one notification
-/// per settled change (ADR 016). The thread exits when the receiver is gone or
+/// Start the filesystem watcher for a disk project (ADR 016). Events are
+/// filtered to the include globs, debounced, and delivered as one `()` per
+/// settled change. The background thread exits when the receiver is gone or
 /// `stop` is set.
-pub(crate) fn watch(config: DiskConfig, baseline: Fingerprint, sender: std::sync::mpsc::Sender<()>, stop: &AtomicBool) {
-    const POLL: Duration = Duration::from_millis(100);
+pub(crate) fn spawn_watch(
+    config: DiskConfig,
+    sender: std::sync::mpsc::Sender<()>,
+    stop: std::sync::Arc<AtomicBool>,
+) -> Result<(), String> {
+    let patterns = config.patterns()?;
+    let root = std::fs::canonicalize(&config.root).unwrap_or(config.root);
+    let roots = watch_roots(&root, &patterns);
+    let (ready_sender, ready_receiver) = std::sync::mpsc::channel::<Result<(), String>>();
+    std::thread::spawn(move || {
+        let (event_sender, event_receiver) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
+        let mut watcher = match notify::recommended_watcher(move |event| {
+            let _ = event_sender.send(event);
+        }) {
+            Ok(watcher) => watcher,
+            Err(error) => {
+                let _ = ready_sender.send(Err(format!("cannot create file watcher: {error}")));
+                return;
+            }
+        };
+        for path in &roots {
+            if let Err(error) = watcher.watch(path, notify::RecursiveMode::Recursive) {
+                let _ = ready_sender.send(Err(format!("cannot watch `{}`: {error}", path.display())));
+                return;
+            }
+        }
+        if ready_sender.send(Ok(())).is_err() {
+            return;
+        }
+        debounce_events(&root, &patterns, &event_receiver, &sender, &stop);
+        drop(watcher);
+    });
+    match ready_receiver.recv() {
+        Ok(result) => result,
+        Err(_) => Err("file watcher thread ended before starting".to_owned()),
+    }
+}
+
+/// Directories to register with the OS watcher. Literal include prefixes are
+/// watched recursively; exact file patterns watch their parent directory.
+/// Missing directories fall back to the project root so later creation is
+/// noticed, and ignored directories (`.git`, `target`, `dist`) are skipped.
+fn watch_roots(root: &Path, patterns: &[Pattern]) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for pattern in patterns {
+        let mut literal = Vec::new();
+        let mut wildcard = false;
+        let mut ignored = false;
+        for segment in pattern.source().split('/') {
+            if segment == "**" || segment.contains('*') || segment.contains('?') {
+                wildcard = true;
+                break;
+            }
+            if matches!(segment, ".git" | "target" | "dist") {
+                ignored = true;
+                break;
+            }
+            literal.push(segment);
+        }
+        if ignored {
+            continue;
+        }
+        if !wildcard && !literal.is_empty() {
+            literal.pop();
+        }
+        let mut candidate = root.to_path_buf();
+        for segment in &literal {
+            candidate.push(segment);
+        }
+        if !candidate.exists() {
+            candidate = root.to_path_buf();
+        }
+        candidates.push(candidate);
+    }
+    candidates.sort();
+    candidates.dedup();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        if roots.iter().any(|parent| candidate.starts_with(parent)) {
+            continue;
+        }
+        roots.retain(|existing| !existing.starts_with(&candidate));
+        roots.push(candidate);
+    }
+    roots
+}
+
+fn debounce_events(
+    root: &Path,
+    patterns: &[Pattern],
+    receiver: &std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
+    sender: &std::sync::mpsc::Sender<()>,
+    stop: &AtomicBool,
+) {
     const DEBOUNCE: Duration = Duration::from_millis(200);
-    let mut last = baseline;
-    let mut pending: Option<(Fingerprint, Instant)> = None;
+    const IDLE: Duration = Duration::from_millis(200);
+    let mut changed_at: Option<Instant> = None;
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        std::thread::sleep(POLL);
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
-        let observed = match config.fingerprint() {
-            Ok(observed) => observed,
-            Err(_) => continue,
+        let wait = match changed_at {
+            Some(at) => DEBOUNCE.saturating_sub(at.elapsed()).max(Duration::from_millis(1)),
+            None => IDLE,
         };
-        if observed == last {
-            pending = None;
-            continue;
-        }
-        match &pending {
-            Some((previous, since)) if *previous == observed => {
-                if since.elapsed() >= DEBOUNCE {
-                    last = observed.clone();
-                    pending = None;
-                    if sender.send(()).is_err() {
-                        return;
-                    }
+        match receiver.recv_timeout(wait) {
+            Ok(Ok(event)) => {
+                if event_relevant(root, patterns, &event) {
+                    changed_at = Some(Instant::now());
                 }
             }
-            _ => pending = Some((observed, Instant::now())),
+            Ok(Err(error)) => eprintln!("korvid: file watcher error: {error}"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        if let Some(at) = changed_at
+            && at.elapsed() >= DEBOUNCE
+        {
+            changed_at = None;
+            if sender.send(()).is_err() {
+                return;
+            }
         }
     }
+}
+
+fn event_relevant(root: &Path, patterns: &[Pattern], event: &notify::Event) -> bool {
+    if event.kind.is_access() {
+        return false;
+    }
+    if event.need_rescan() {
+        return true;
+    }
+    event
+        .paths
+        .iter()
+        .filter_map(|path| relative_event_path(root, path))
+        .any(|relative| path_relevant(&relative, patterns))
+}
+
+fn relative_event_path(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    let mut segments = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => segments.push(part.to_str()?),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if segments.is_empty() {
+        return Some(String::new());
+    }
+    Some(segments.join("/"))
+}
+
+fn path_relevant(relative: &str, patterns: &[Pattern]) -> bool {
+    if relative.is_empty() {
+        return true;
+    }
+    let segments: Vec<&str> = relative.split('/').collect();
+    if segments
+        .iter()
+        .any(|segment| matches!(*segment, ".git" | "target" | "dist"))
+    {
+        return false;
+    }
+    patterns
+        .iter()
+        .any(|pattern| pattern.matches(relative) || pattern.may_match_under(&segments))
 }
 
 #[cfg(test)]
@@ -300,49 +403,46 @@ mod tests {
         Ok(())
     }
 
+    fn parse_patterns(sources: &[&str]) -> Result<Vec<Pattern>, String> {
+        sources
+            .iter()
+            .map(|source| Pattern::parse(source).map_err(|error| error.to_string()))
+            .collect()
+    }
+
     #[test]
-    fn fingerprint_changes_when_an_included_file_changes() -> Result<(), String> {
+    fn watch_roots_follow_include_prefixes() -> Result<(), String> {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = dir.path();
-        write(root, "src/main.js", b"one");
-        write(root, "assets/a.txt", b"a");
-        let config = config(root);
-        let before = config.fingerprint()?;
-        write(root, "src/main.js", b"two!");
-        let after = config.fingerprint()?;
-        assert_ne!(before, after);
-        write(root, "src/new.js", b"export {};");
-        let added = config.fingerprint()?;
-        assert_ne!(after, added);
+        let root = std::fs::canonicalize(dir.path()).map_err(|error| error.to_string())?;
+        write(&root, "src/main.js", b"export {};");
+        write(&root, "assets/a.txt", b"a");
+        write(&root, "extra/data.json", b"{}");
+        let patterns = parse_patterns(&["src/**", "assets/**", "extra/*.json"])?;
+        assert_eq!(
+            watch_roots(&root, &patterns),
+            vec![root.join("assets"), root.join("extra"), root.join("src")]
+        );
+        let exact = parse_patterns(&["src/main.js"])?;
+        assert_eq!(watch_roots(&root, &exact), vec![root.join("src")]);
+        let missing = parse_patterns(&["assets/**", "missing/**"])?;
+        assert_eq!(watch_roots(&root, &missing), vec![root.clone()]);
+        let ignored = parse_patterns(&["target/**", "src/**"])?;
+        assert_eq!(watch_roots(&root, &ignored), vec![root.join("src")]);
         Ok(())
     }
 
     #[test]
-    fn fingerprint_detects_same_size_same_mtime_content_changes() -> Result<(), String> {
-        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = dir.path();
-        write(root, "src/main.js", b"one");
-        let path = root.join("src").join("main.js");
-        let modified = std::fs::metadata(&path)
-            .map_err(|error| error.to_string())?
-            .modified()
-            .map_err(|error| error.to_string())?;
-        let config = config(root);
-        let before = config.fingerprint()?;
-        write(root, "src/main.js", b"two");
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .map_err(|error| error.to_string())?;
-        file.set_modified(modified).map_err(|error| error.to_string())?;
-        drop(file);
-        let after = config.fingerprint()?;
-        assert_eq!(before.len(), after.len());
-        assert_eq!(before[0].0, after[0].0);
-        assert_eq!(before[0].1, after[0].1, "the edits must have the same size");
-        assert_eq!(before[0].2, after[0].2, "the edits must have the same mtime");
-        assert_ne!(before[0].3, after[0].3, "checksums must differ");
-        assert_ne!(before, after);
+    fn watcher_filters_events_to_included_paths() -> Result<(), String> {
+        let patterns = parse_patterns(&["src/**", "assets/**", "extra/*.json"])?;
+        assert!(path_relevant("src/main.js", &patterns));
+        assert!(path_relevant("src/lib/util.js", &patterns));
+        assert!(path_relevant("assets/logo.png", &patterns));
+        assert!(path_relevant("extra/data.json", &patterns));
+        assert!(!path_relevant("extra/data.js", &patterns));
+        assert!(!path_relevant("notes.txt", &patterns));
+        assert!(!path_relevant("src/target/cache.js", &patterns));
+        assert!(!path_relevant("target/korvid/cache.js", &patterns));
+        assert!(path_relevant("", &patterns));
         Ok(())
     }
 
@@ -358,11 +458,9 @@ mod tests {
             fs: None,
             watch: true,
         };
-        let baseline = config.fingerprint()?;
         let (sender, receiver) = std::sync::mpsc::channel::<()>();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let watch_stop = stop.clone();
-        std::thread::spawn(move || watch(config, baseline, sender, &watch_stop));
+        spawn_watch(config, sender, stop.clone())?;
         write(root, "src/main.js", b"two");
         receiver
             .recv_timeout(Duration::from_secs(5))
@@ -372,6 +470,41 @@ mod tests {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("watcher stopped".to_owned()),
             Ok(()) => return Err("a settled change must be reported once".to_owned()),
         }
+        write(root, "src/new.js", b"export {};");
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|error| format!("no create notification: {error}"))?;
+        stop.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    #[test]
+    fn watcher_ignores_unlisted_and_ignored_paths() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write(root, "src/main.js", b"one");
+        let config = DiskConfig {
+            root: root.to_path_buf(),
+            entry: "src/main.js".to_owned(),
+            includes: vec!["src/**".to_owned()],
+            fs: None,
+            watch: true,
+        };
+        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        spawn_watch(config, sender, stop.clone())?;
+        write(root, "notes.txt", b"ignored");
+        write(root, "src/target/cache.js", b"ignored");
+        write(root, "target/korvid/cache.js", b"ignored");
+        match receiver.recv_timeout(Duration::from_millis(600)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("watcher stopped".to_owned()),
+            Ok(()) => return Err("an ignored change must not be reported".to_owned()),
+        }
+        write(root, "src/main.js", b"two");
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|error| format!("no change notification: {error}"))?;
         stop.store(true, Ordering::Relaxed);
         Ok(())
     }

@@ -513,14 +513,15 @@ Conventions:
 2. Launch it with `KORVID_DISK_CONFIG` describing the project root, entry,
    include globs, `fs` policy and whether to watch. Nothing is packaged on an
    edit.
-3. The runner watches the included files in process (debounced), reloads its
-   Slag realm when they settle, and keeps the GPUI window by reusing window
-   slots in open order. Data-only hook slots (`useState`, `useReducer`, `useRef`),
+3. The runner watches the included files in process with debounced filesystem
+   notifications, reloads its Slag realm when they settle, and keeps the GPUI
+   window by reusing window slots in open order. Data-only hook slots (`useState`, `useReducer`, `useRef`),
    keyed `Entity` values, input text/selection and focus survive the swap where
    paths, keys and element ids match. A failed reload keeps the previous realm
    live with its state.
-4. The CLI watches only the manifest, root `Cargo.toml` and host-plugin sources;
-   when those change it rebuilds/re-checks and restarts the process.
+4. The CLI watches only the manifest, root `Cargo.toml` and host-plugin sources
+   with filesystem notifications; when those change it rebuilds/re-checks and
+   restarts the process.
 5. Inherit stdio so `console.log` and JS errors appear in the terminal with
    project-relative source paths.
 

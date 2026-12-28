@@ -13,6 +13,7 @@ workspace = true
 gpui.workspace = true
 glob.workspace = true
 macros.workspace = true
+notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 slag.workspace = true
