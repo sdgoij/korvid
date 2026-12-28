@@ -83,6 +83,11 @@ changes; only a build embeds anything.
 
 ## Amendment log
 
+- 2026-12-28: The "state-preserving hot reload is explicitly out of scope"
+  clause is superseded by [ADR 019](0019-state-preserving-dev-reload.md):
+  successful dev reloads now carry data-only hook, keyed-entity, input and
+  focus state across the realm swap. The disk source, in-process watcher,
+  window reuse, failure semantics and CLI restart boundary here stand.
 - 2026-12-27: Implemented. `crates/korvid/src/disk.rs` loads the project from
   `KORVID_DISK_CONFIG` (root, entry, include globs, `fs`, watch) and polls a
   debounced watcher; `KORVID_PAYLOAD_FILE` is removed. `Shared` is a stable

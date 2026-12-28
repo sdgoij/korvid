@@ -439,8 +439,10 @@ React-facing event model:
 - One React root per Korvid window (`openWindow` promise still resolves after
   the first render). Closing a window or `__korvid_window_gone` should unmount
   the React root, clear its container, and prune its handlers. `korvid dev`
-  realm reloads recreate React roots and reset React state, as existing prelude
-  state resets today.
+  realm reloads recreate React roots and reset React component state; Korvid
+  hook slots, keyed entities, input and focus are preserved by the general
+  reload snapshot (ADR 019), and React app state can live in keyed entities
+  with `useSyncExternalStore`.
 - `commitContainer`/portal targets: portals render into an existing Korvid
   host element obtained from a ref (`renderer.createPortal(children, container,
   key)`). The target element's normal style decides presentation (for example
@@ -727,9 +729,12 @@ compile, and its test module.
    `crates/korvid/tests/performance.rs` (run with `cargo test --release -p
    korvid --test performance -- --ignored --nocapture`): launch ~1.7x, mount
    ~1.3x, updates ~3.1x and idle renders ~1.3x of an equivalent prelude
-   component (see the risks section for the numbers). Remaining:
-   state-preserving dev reload (a general runtime capability, not React only),
-   planned in [`docs/hot-reload.md`](hot-reload.md).
+   component (see the risks section for the numbers). State-preserving dev
+   reload is implemented in the general runtime (ADR 019): hook slots, keyed
+   entities (`createEntity(initial, { key })`), input and focus cross the realm
+   swap. React application state builds on keyed entities with
+   `useSyncExternalStore`; arbitrary React hook state remains the future Fast
+   Refresh/module hot-replacement track (`docs/hot-reload.md`).
 
 ## Browser and Node API plan
 

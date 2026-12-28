@@ -472,8 +472,29 @@ impl Shared {
         let bundle = config.load_bundle(argv).map_err(|error| error.to_string())?;
         bundle.validate().map_err(|error| error.to_string())?;
         let host = factory().map_err(|message| format!("host plugin registration failed: {message}"))?;
+        let snapshot = match self.call_global("__korvid_hot_export", &[]) {
+            Ok(value) => match value.as_string() {
+                Some(text) => Some(text),
+                None => {
+                    eprintln!("korvid: hot state export returned a non-string");
+                    None
+                }
+            },
+            Err(error) => {
+                eprintln!("korvid: hot state export failed: {error}");
+                None
+            }
+        };
         let (new_shared, entry) = Shared::prepare(&bundle, host).map_err(|error| error.to_string())?;
+        if let Some(snapshot) = snapshot {
+            new_shared
+                .call_global("__korvid_hot_import", &[JsValue::string(snapshot)])
+                .map_err(|error| format!("hot state restore failed: {error}"))?;
+        }
         new_shared.run_main(entry)?;
+        if let Err(error) = self.call_global("__korvid_hot_teardown", &[]) {
+            eprintln!("korvid: hot teardown failed: {error}");
+        }
         self.commit_reload(cx, &new_shared);
         Ok(())
     }
@@ -500,6 +521,24 @@ impl Shared {
             let mut state = state_rc.borrow_mut();
             state.window_closed_subscription.take()
         };
+        let new_window_ids: HashSet<u64> = {
+            let state = new_inner.state.borrow();
+            state.pending_opens.iter().map(|open| open.window_id).collect()
+        };
+        let (carried_focus, carried_inputs) = {
+            let mut state = old_state.borrow_mut();
+            let mut focus = HashMap::new();
+            let mut inputs = HashMap::new();
+            for window_id in &new_window_ids {
+                if let Some(entries) = state.focus.remove(window_id) {
+                    focus.insert(*window_id, entries);
+                }
+                if let Some(entries) = state.inputs.remove(window_id) {
+                    inputs.insert(*window_id, entries);
+                }
+            }
+            (focus, inputs)
+        };
         old_assets.replace_from(&new_inner.assets);
         {
             let old_epoch = old_state.borrow().frame_epoch;
@@ -508,6 +547,8 @@ impl Shared {
             state.window_closed_subscription = subscription;
             state.reusable = handles;
             state.frame_epoch = old_epoch;
+            state.focus = carried_focus;
+            state.inputs = carried_inputs;
         }
         *self.inner.borrow_mut() = SharedInner {
             engine: new_inner.engine.clone(),

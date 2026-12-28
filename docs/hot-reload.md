@@ -1,6 +1,6 @@
 # State-preserving development reload
 
-- Status: Design proposal; milestone 1 (prelude snapshot core) implemented
+- Status: Design proposal; milestones 1-2 (prelude snapshot core and Rust reload integration) implemented
 - Date: 2026-12-28
 - Related: [ADR 004](adr/0004-state-model.md), [ADR 016](adr/0016-disk-execution-and-live-reload.md),
   [ADR 017](adr/0017-compiled-slag-snapshots.md),
@@ -46,10 +46,11 @@ previous realm fully intact.
   `run_main`. The new realm's window ids restart at 1; `commit_reload` moves
   the old GPUI window handles into `HostState.reusable` so the new realm's
   `openWindow` calls claim them in open order.
-- `commit_reload` replaces `SharedInner.state` with the new `HostState`, copying
-  only the window-closed subscription, `reusable` handles and `frame_epoch`.
-  `HostState.inputs` (`Entity<TextInputState>` per window/element id), `focus`,
-  bounds and pending actions are therefore reset today.
+- Before this change, `commit_reload` replaced `SharedInner.state` with the new
+  `HostState`, copying only the window-closed subscription, `reusable` handles
+  and `frame_epoch`. `HostState.inputs` (`Entity<TextInputState>` per
+  window/element id), `focus`, bounds and pending actions reset; inputs and
+  focus entries now carry over for reused window ids (see Host-owned state).
 - In `prelude.js`, component frames live in `frames` keyed by the render path
   (`w<windowId>...` plus `key` segments and a `$` suffix for component frames).
   Hook slots are plain objects with `kind` and kind-specific fields (`value`,
@@ -107,7 +108,7 @@ previous realm fully intact.
 | Input text/selection (`HostState.inputs`) | Yes | Reused window slot + element id |
 | Window geometry/title, GPU surface | Yes | Existing ADR 016 window reuse |
 | GPUI retained hover/focus/scroll | Where ids match | Existing element id rules (ADR 004) |
-| Focus handle / focused element | Later | Optional restore by element id after first render |
+| Focus handle / focused element | Yes | Focus entries and subscriptions carried for reused window slot + element id |
 | Timers, jobs, promises, measure callbacks | No | Old realm teardown drops them |
 
 ## Design
@@ -239,9 +240,11 @@ import uses only hidden globals and does not call the bridge.
   per-frame `inputs_used` pruning drops entries whose elements disappeared;
   entries for elements that still exist keep text, selection and composition
   policy in the same GPUI `Entity<TextInputState>`.
-- **Focus**: a first cut resets focus. A later step can store the focused
-  element id per window and call the normal focus action after the first new
-  frame if that element is still focusable.
+- **Focus**: `commit_reload` also carries `HostState.focus` entries for
+  reused window ids. Their GPUI focus handles and subscriptions stay alive on
+  the reused window, so a focused element keeps focus when its element id is
+  still present; per-frame `focus_used` pruning drops entries that left the
+  tree.
 - **Bounds and measurements**: reset; they are rebuilt from GPUI prepaint.
   Pending `measure` callbacks belong to the old realm and are dropped.
 - **Actions and pending opens**: reset; new `main` produces them.
@@ -290,7 +293,7 @@ data state can live in keyed entities.
   and `docs/cli.md`.
 - Record the decision in a new ADR (state-preserving development reload)
   amending/superseding the "state-preserving hot reload is out of scope" clause
-  of ADR 016.
+  of ADR 016. Done: [ADR 019](adr/0019-state-preserving-dev-reload.md).
 
 ### 8. Diagnostics
 
@@ -375,12 +378,12 @@ data state can live in keyed entities.
    `__korvid_hot_import` / `__korvid_hot_teardown`, pending frame/entity
    tables, keyed `createEntity` option, hook restore/mismatch rules, warnings;
    prelude/headless integration tests.
-2. **Rust reload integration**: export/import/teardown ordering in
-   `Shared::reload`, input-state carry-over in `commit_reload`, GPUI disk
-   reload tests (state kept, failed reload intact, hook mismatch, entities),
-   contract/type/docs updates, new ADR amending ADR 016.
+2. **Rust reload integration (done)**: export/import/teardown ordering in
+   `Shared::reload`, input and focus carry-over in `commit_reload`, GPUI disk
+   reload tests (state kept, failed reload intact, input text/caret/focus),
+   contract/type/docs updates, new ADR 019 amending ADR 016.
 3. **UniformList and multi-window edge cases**: pending item frame restore and
-   pruning, window-order rules, focus restoration decision; tests.
+   pruning, window-order rules; tests.
 4. **React layer**: document and test the keyed-entity + `useSyncExternalStore`
    pattern in `examples/react`; keep arbitrary React hook state behind the
    future Fast Refresh/module hot replacement track.

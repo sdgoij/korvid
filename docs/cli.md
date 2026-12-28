@@ -6,8 +6,9 @@
 > onto a disk source with in-process reload, and
 > [ADR 017](adr/0017-compiled-slag-snapshots.md) compiles build JavaScript to a
 > Slag snapshot. The payload, host-plugin and disk-dev material below reflects
-> ADRs 015–017. State-preserving hot reload remains out of scope (ADR 016); the
-> ADRs are the authority where they disagree.
+> ADRs 015–017, and state-preserving reload is specified by
+> [ADR 019](adr/0019-state-preserving-dev-reload.md). The ADRs are the authority
+> where they disagree.
 
 Name: **`korvid`** (crate `cli`, binary `korvid`; [ADR 0001](adr/0001-name-korvid.md)).
 The tool packages a Korvid project — JavaScript modules, WebAssembly modules and
@@ -514,17 +515,22 @@ Conventions:
    edit.
 3. The runner watches the included files in process (debounced), reloads its
    Slag realm when they settle, and keeps the GPUI window by reusing window
-   slots in open order; JS state resets. A failed reload keeps the previous
-   realm live.
+   slots in open order. Data-only hook slots (`useState`, `useReducer`, `useRef`),
+   keyed `Entity` values, input text/selection and focus survive the swap where
+   paths, keys and element ids match. A failed reload keeps the previous realm
+   live with its state.
 4. The CLI watches only the manifest, root `Cargo.toml` and host-plugin sources;
    when those change it rebuilds/re-checks and restarts the process.
 5. Inherit stdio so `console.log` and JS errors appear in the terminal with
    project-relative source paths.
 
-Reload is a state-reset realm swap: windows survive, app state resets, and a
-failed reload prints its diagnostic while the old realm keeps running.
-State-preserving hot reload and the development error overlay are future
-improvements. `--inspect` can later expose Slag's inspector/CDP endpoint for
+Reload is a state-preserving realm swap (ADR 019): windows, data-only hook and
+keyed-entity state, input text/selection and focus survive; derived values,
+effects, unkeyed entities, closures and React reconciler state reset. A failed
+reload prints its diagnostic while the old realm keeps running with its state.
+Arbitrary React hook state needs the separate Fast Refresh/module
+hot-replacement track; the development error overlay remains a future
+improvement. `--inspect` can later expose Slag's inspector/CDP endpoint for
 Chrome DevTools.
 
 ## `check` details

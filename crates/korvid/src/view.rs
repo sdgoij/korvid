@@ -1060,6 +1060,14 @@ export default async function main(app) {
         String::new()
     }
 
+    fn find_handler(value: &serde_json::Value, id: &str, event: &str) -> Option<u64> {
+        if value["id"].as_str() == Some(id) {
+            return value["events"][event].as_u64();
+        }
+        let children = value["children"].as_array()?;
+        children.iter().find_map(|child| find_handler(child, id, event))
+    }
+
     #[gpui::test]
     fn react_uniform_list_virtualizes_and_keeps_item_state(cx: &mut gpui::TestAppContext) {
         let vendor = match std::fs::read_to_string(
@@ -1268,5 +1276,333 @@ export default function main() {}
         }
         cx.run_until_parked();
         assert!(cx.update(|cx| cx.windows()).is_empty(), "unclaimed windows are closed");
+    }
+
+    const RELOAD_STATE_V1: &str = r#"
+import { div, createEntity, useState } from "korvid";
+
+const store = createEntity({ count: 0 }, { key: "store" });
+const scratch = createEntity(0);
+
+function App() {
+  const [count, setCount] = useState(0);
+  const tick = () => {
+    setCount((value) => value + 1);
+    store.set({ count: store.get().count + 1 });
+    scratch.set(scratch.get() + 1);
+  };
+  return div()
+    .size(400, 300)
+    .flex()
+    .flexCol()
+    .child("version=one")
+    .child("count=" + count)
+    .child("store=" + store.get().count)
+    .child("scratch=" + scratch.get())
+    .child(div().id("inc").size(100, 30).onClick(tick));
+}
+
+export default function main(app) {
+  app.openWindow({ title: "Reload", width: 400, height: 300 }, App);
+}
+"#;
+
+    const RELOAD_STATE_V2: &str = r#"
+import { div, createEntity, useState } from "korvid";
+
+const store = createEntity({ count: 100 }, { key: "store" });
+const scratch = createEntity(50);
+
+function App() {
+  const [count, setCount] = useState(100);
+  const tick = () => {
+    setCount((value) => value + 1);
+    store.set({ count: store.get().count + 1 });
+    scratch.set(scratch.get() + 1);
+  };
+  return div()
+    .size(400, 300)
+    .flex()
+    .flexCol()
+    .child("version=two")
+    .child("count=" + count)
+    .child("store=" + store.get().count)
+    .child("scratch=" + scratch.get())
+    .child(div().id("inc").size(100, 30).onClick(tick));
+}
+
+export default function main(app) {
+  app.openWindow({ title: "Reload", width: 400, height: 300 }, App);
+}
+"#;
+
+    fn click_id(shared: &Shared, cx: &mut gpui::TestAppContext, id: &str) {
+        let json = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render before click: {error}"),
+        };
+        let tree: serde_json::Value = match serde_json::from_str(&json) {
+            Ok(tree) => tree,
+            Err(error) => panic!("tree json is not valid: {error}: {json}"),
+        };
+        let handler = match find_handler(&tree, id, "click") {
+            Some(handler) => handler,
+            None => panic!("no click handler on #{id}: {json}"),
+        };
+        cx.update(|cx| shared.dispatch(1, handler, "{}", cx));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn reload_preserves_hook_and_entity_state(cx: &mut gpui::TestAppContext) {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        };
+        let root = dir.path();
+        let main_path = root.join("src").join("main.js");
+        if let Err(error) = std::fs::create_dir_all(main_path.parent().unwrap_or(root)) {
+            panic!("create src: {error}");
+        }
+        let write = |source: &str| {
+            if let Err(error) = std::fs::write(&main_path, source) {
+                panic!("write main.js: {error}");
+            }
+        };
+        write(RELOAD_STATE_V1);
+        let config = DiskConfig {
+            root: root.to_path_buf(),
+            entry: "src/main.js".to_owned(),
+            includes: vec!["src/**".to_owned()],
+            fs: None,
+            watch: false,
+        };
+        let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
+        let bundle = match config.load_bundle(Vec::new()) {
+            Ok(bundle) => bundle,
+            Err(error) => panic!("load bundle: {error}"),
+        };
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("prepare: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let window_handle = windows[0];
+
+        click_id(&shared, cx, "inc");
+        click_id(&shared, cx, "inc");
+        let before = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render before reload: {error}"),
+        };
+        assert!(before.contains("version=one"), "{before}");
+        assert!(before.contains("count=2"), "{before}");
+        assert!(before.contains("store=2"), "{before}");
+        assert!(before.contains("scratch=2"), "{before}");
+
+        write(RELOAD_STATE_V2);
+        if let Err(error) = cx.update(|cx| shared.reload(cx, &config, &factory)) {
+            panic!("reload failed: {error}");
+        }
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "the window is reused, not reopened");
+        assert_eq!(windows[0], window_handle, "same GPUI window survives reload");
+        let after = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render after reload: {error}"),
+        };
+        assert!(after.contains("version=two"), "{after}");
+        assert!(after.contains("count=2"), "hook state must survive: {after}");
+        assert!(after.contains("store=2"), "keyed entity must survive: {after}");
+        assert!(after.contains("scratch=50"), "unkeyed entity must reset: {after}");
+
+        click_id(&shared, cx, "inc");
+        let clicked = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render after click: {error}"),
+        };
+        assert!(clicked.contains("count=3"), "{clicked}");
+        assert!(clicked.contains("store=3"), "{clicked}");
+        assert!(clicked.contains("scratch=51"), "{clicked}");
+
+        write("export default function main( {");
+        let error = match cx.update(|cx| shared.reload(cx, &config, &factory)) {
+            Ok(()) => panic!("a syntax error must fail the reload"),
+            Err(error) => error,
+        };
+        assert!(error.contains("src/main.js"), "{error}");
+        let kept = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render after failed reload: {error}"),
+        };
+        assert!(kept.contains("version=two"), "{kept}");
+        assert!(kept.contains("count=3"), "failed reload must keep state: {kept}");
+        assert!(kept.contains("store=3"), "failed reload must keep entities: {kept}");
+    }
+
+    const RELOAD_INPUT_V1: &str = r#"
+import { div, input, useState } from "korvid";
+
+function App() {
+  const [typed, setTyped] = useState("none");
+  const [selection, setSelection] = useState("none");
+  return div()
+    .flex()
+    .flexCol()
+    .size(400, 300)
+    .child(
+      input()
+        .id("field")
+        .w(300)
+        .h(30)
+        .defaultValue("")
+        .onInput((event) => {
+          setTyped(event.value);
+          setSelection(event.selection.start + "-" + event.selection.end);
+        }),
+    )
+    .child("version=one")
+    .child("typed=" + typed)
+    .child("selection=" + selection);
+}
+
+export default function main(app) {
+  app.openWindow({ title: "Reload input", width: 400, height: 300 }, App);
+}
+"#;
+
+    const RELOAD_INPUT_V2: &str = r#"
+import { div, input, useState } from "korvid";
+
+function App() {
+  const [typed, setTyped] = useState("none");
+  const [selection, setSelection] = useState("none");
+  return div()
+    .flex()
+    .flexCol()
+    .size(400, 300)
+    .child(
+      input()
+        .id("field")
+        .w(300)
+        .h(30)
+        .defaultValue("other")
+        .onInput((event) => {
+          setTyped(event.value);
+          setSelection(event.selection.start + "-" + event.selection.end);
+        }),
+    )
+    .child("version=two")
+    .child("typed=" + typed)
+    .child("selection=" + selection);
+}
+
+export default function main(app) {
+  app.openWindow({ title: "Reload input", width: 400, height: 300 }, App);
+}
+"#;
+
+    #[gpui::test]
+    fn reload_preserves_input_text_caret_and_focus(cx: &mut gpui::TestAppContext) {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        };
+        let root = dir.path();
+        let main_path = root.join("src").join("main.js");
+        if let Err(error) = std::fs::create_dir_all(main_path.parent().unwrap_or(root)) {
+            panic!("create src: {error}");
+        }
+        let write = |source: &str| {
+            if let Err(error) = std::fs::write(&main_path, source) {
+                panic!("write main.js: {error}");
+            }
+        };
+        write(RELOAD_INPUT_V1);
+        let config = DiskConfig {
+            root: root.to_path_buf(),
+            entry: "src/main.js".to_owned(),
+            includes: vec!["src/**".to_owned()],
+            fs: None,
+            watch: false,
+        };
+        let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
+        let bundle = match config.load_bundle(Vec::new()) {
+            Ok(bundle) => bundle,
+            Err(error) => panic!("load bundle: {error}"),
+        };
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("prepare: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let window_handle = windows[0];
+        let mut visual = VisualTestContext::from_window(window_handle, cx);
+        visual.run_until_parked();
+
+        visual.simulate_click(point(px(20.0), px(10.0)), Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+        visual.simulate_input("hi");
+        cx.run_until_parked();
+        let typed = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render after typing: {error}"),
+        };
+        assert!(typed.contains("typed=hi"), "{typed}");
+        assert!(typed.contains("selection=2-2"), "{typed}");
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("left");
+        cx.run_until_parked();
+
+        write(RELOAD_INPUT_V2);
+        if let Err(error) = cx.update(|cx| shared.reload(cx, &config, &factory)) {
+            panic!("reload failed: {error}");
+        }
+        cx.run_until_parked();
+        visual.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "the window is reused, not reopened");
+        assert_eq!(windows[0], window_handle, "same GPUI window survives reload");
+        let reloaded = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render after reload: {error}"),
+        };
+        assert!(reloaded.contains("version=two"), "{reloaded}");
+        assert!(reloaded.contains("typed=hi"), "hook state must survive: {reloaded}");
+        assert!(reloaded.contains("\"type\":\"input\""), "{reloaded}");
+
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+        cx.run_until_parked();
+        visual.simulate_input("!");
+        cx.run_until_parked();
+        let edited = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render after reload edit: {error}"),
+        };
+        assert!(
+            edited.contains("typed=h!i"),
+            "input text and caret must survive reload: {edited}"
+        );
+        assert!(edited.contains("selection=2-2"), "{edited}");
+        drop(visual);
+        cx.run_until_parked();
     }
 }

@@ -82,8 +82,9 @@ suite and a `tsconfig.json` with `jsx: react-jsx`. Rebuild the bundle after
 editing JSX with `npm install` (once) and `npm run build:vendor`; see
 [`docs/react.md`](docs/react.md).
 
-`korvid dev` reloads JS and assets on save without restarting the window (app
-state resets); manifest or host-plugin Rust changes restart the process.
+`korvid dev` reloads JS and assets on save without restarting the window;
+data-only hook slots, keyed entities, input text/selection and focus survive
+the reload; manifest or host-plugin Rust changes restart the process.
 `korvid build` writes the executable to `dist/<name>`: a project without Rust
 uses the embedded stock runner; a project with a host plugin builds its host
 crate with Cargo. `korvid build --profile dev` selects the debug profile for
