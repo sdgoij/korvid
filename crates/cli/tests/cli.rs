@@ -38,6 +38,35 @@ fn init_project(dir: &Path, name: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn init_react_template_scaffolds_a_checkable_project() {
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => panic!("temp dir: {error}"),
+    };
+    let output = korvid(dir.path(), &["init", "--template", "react", "react-app"]);
+    assert_eq!(code(&output), 0, "init failed: {}", stderr(&output));
+    let text = stdout(&output);
+    for created in [
+        "created korvid.toml",
+        "created src/main.js",
+        "created src/vendor/app.js",
+        "created vendor-src/app.jsx",
+        "created tests/app.test.js",
+        "created package.json",
+        "created tsconfig.json",
+    ] {
+        assert!(text.contains(created), "{text}");
+    }
+    assert!(text.contains("npm run build:vendor"), "{text}");
+    let project = dir.path().join("react-app");
+    let check = korvid(&project, &["check"]);
+    assert_eq!(code(&check), 0, "check failed: {}", stderr(&check));
+    let result = stdout(&check);
+    assert!(result.contains("ok: react-app (3 files"), "{result}");
+    assert!(result.contains("1 test file"), "{result}");
+}
+
+#[test]
 fn init_check_doctor_and_failed_stock_build() {
     let dir = match tempfile::tempdir() {
         Ok(dir) => dir,
@@ -337,6 +366,8 @@ fn usage_errors_exit_two() {
         vec!["build", "--profile", "fast"],
         vec!["check", "extra"],
         vec!["init", "one", "two"],
+        vec!["init", "--template"],
+        vec!["init", "--template", "ember"],
         vec!["clean", "--nope"],
         vec!["dev", "--nope"],
         vec!["test", "--nope"],

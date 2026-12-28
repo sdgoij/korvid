@@ -63,6 +63,32 @@ the runtime executes JavaScript modules (TypeScript may be pre-compiled into
 `src/` by any tool the user prefers). `init` refuses to overwrite any scaffold
 file that already exists.
 
+### React template
+
+`korvid init --template react <dir>` scaffolds a React app using the built-in
+`"korvid/react"` adapter rather than the counter fixture. It writes:
+
+```text
+korvid.toml
+src/main.js            # opens a window with the React app
+src/vendor/app.js      # prebuilt React + reconciler + app bundle
+vendor-src/app.jsx     # editable JSX source for the bundle
+tests/app.test.js      # one headless test via korvid test
+package.json           # pinned React/reconciler/esbuild + build:vendor script
+assets/.gitkeep
+.gitignore             # node_modules/, target/, dist/
+korvid.d.ts
+tsconfig.json          # jsx: react-jsx and vendor-src/src/tests includes
+```
+
+The template keeps the thin-adapter workflow: React and `react-reconciler` are
+bundled by the app's toolchain (esbuild, `--jsx=automatic`, `korvid`/`korvid/*`
+external) into `src/vendor/app.js`; `korvid` itself ships no React copy and
+never runs npm. The committed bundle lets `korvid check`, `korvid test` and
+`korvid dev` run immediately; after editing `vendor-src/app.jsx`, run
+`npm install` once and `npm run build:vendor` to regenerate it. See
+[`docs/react.md`](react.md) for the esbuild invocation and TypeScript setup.
+
 ### Manifest (`korvid.toml`)
 
 ```toml
@@ -445,7 +471,7 @@ that, not the only way to embed the bindings.
 
 | Command | Purpose |
 |---|---|
-| `korvid init [dir]` | Scaffold a project: `korvid.toml`, `src/main.js` (counter example), `korvid.d.ts`, `tsconfig.json`. |
+| `korvid init [--template counter\|react] [dir]` | Scaffold a project: default counter fixture, or the React template (bundled React app, JSX source, test, package.json and tsconfig), plus `korvid.toml`, `korvid.d.ts`, `tsconfig.json`. |
 | `korvid check` | Validate manifest, entry, static imports and specifiers, JS/JSON syntax, WebAssembly modules, asset globs, capabilities; report snapshot size. Optional TypeScript check when a `tsconfig.json` is present and `tsc` is available. |
 | `korvid build` | Produce the single executable in `dist/<name>[.exe]`. Flags: `--target <triple>`, `--out <path>`, `--profile dev|release` (host plugins). |
 | `korvid run` | Run once from disk (alias for `dev --no-watch`), forwarding app arguments after `--`. |
@@ -644,9 +670,10 @@ questions were resolved by ADRs 015–017; remaining:
 1. **`fs` defaults and capability surface**: full fs access by default (as
    proposed) versus opt-in per project; what is the first additional capability
    (dialogs/clipboard/network)?
-2. **TypeScript template**: `korvid init` currently scaffolds the `.js` counter
-   fixture plus a `tsconfig.json` for checking; decide whether it should also
-   offer a `.ts` template with a documented compile step.
+2. **TypeScript template**: `korvid init` still scaffolds the `.js` counter
+   fixture (the React template ships `.jsx` with `jsx: react-jsx` setup);
+   decide whether the counter template should also offer a `.ts` variant with a
+   documented compile step.
 3. **Runner variants**: beyond the default embedded runner, are lighter
    variants (JIT off) or per-app feature selection worth prebuilding?
 4. **Signing/notarization** (deferred): define the macOS and Windows signing

@@ -437,6 +437,36 @@ fn example_tests_run_through_the_headless_test_runner() -> Result<(), String> {
 }
 
 #[test]
+fn react_template_scaffolds_and_runs_its_test() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let root = dir.path().join("react-template");
+    let created = cli::commands::init_with_template(&root, cli::commands::InitTemplate::React)
+        .map_err(|error| error.to_string())?;
+    assert!(created.contains(&PathBuf::from("vendor-src/app.jsx")));
+    let project = Project::load(&root).map_err(|error| error.to_string())?;
+    let report = check::check(&root).map_err(|error| error.to_string())?;
+    assert_eq!(report.files, 3);
+    assert_eq!(report.tests, 1);
+    let bundle = disk_config(&root, &project)
+        .load_bundle(Vec::new())
+        .map_err(|error| error.to_string())?;
+    let ran = korvid::testing::run_tests(&bundle, HostBuilder::new()).map_err(|error| error.to_string())?;
+    assert_eq!(
+        ran.failed(),
+        0,
+        "react template: {}",
+        korvid::testing::format_report(&ran)
+    );
+    assert_eq!(
+        ran.passed(),
+        1,
+        "react template: {}",
+        korvid::testing::format_report(&ran)
+    );
+    Ok(())
+}
+
+#[test]
 fn example_host_tests_use_the_host_crate_modules() -> Result<(), String> {
     let root = repository().join("examples").join("host");
     let project = Project::load(&root).map_err(|error| error.to_string())?;

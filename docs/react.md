@@ -1,6 +1,6 @@
 # React on Korvid: custom renderer research
 
-- Status: Design proposal; steps 0–3 implemented
+- Status: Design proposal; steps 0–4 implemented
 - Date: 2026-12-28
 - Related: [ADR 004](adr/0004-state-model.md), [ADR 006](adr/0006-js-module-resolution.md),
   [ADR 009](adr/0009-runtime-stack.md), [ADR 011](adr/0011-headless-js-tests.md),
@@ -33,7 +33,10 @@ using classic `React.createElement` JSX. Step 2 adds the built-in
 reorder and effects). Step 3 adds the synthetic React event layer (capture and
 bubble, `stopPropagation`/`preventDefault`, update priorities), `input`
 change/submit events with controlled values, `onMouseEnter`/`onMouseLeave` via
-hover, focus/blur bubbling, and ARIA-to-descriptor accessibility mapping.
+hover, focus/blur bubbling, and ARIA-to-descriptor accessibility mapping. Step
+4 settles the tooling workflow: thin adapter with app-bundled React, an
+external esbuild JSX transform into `src/`, and a `korvid init --template react`
+scaffold with TypeScript `jsx: react-jsx` configuration.
 
 Two things this document is careful about:
 
@@ -502,6 +505,84 @@ upstream is the automatic runtime (synthetic `react/jsx-runtime` imports,
 `d977d16a`; compiled snapshots from the previous pin carry Slag snapshot format
 version 2 and are refused, so regenerate any cached compiled snapshots.
 
+### Project setup and tooling decisions (step 4)
+
+**Decision: option 1, thin adapter + app-bundled React.** Korvid ships only the
+`"korvid/react"` adapter; React, `react-reconciler`, `scheduler` and the app's
+JSX stay in the app's own toolchain. Korvid does not vendor React, does not run
+`npm` during `check`/`build`/`dev`/`test`, and keeps ADR 006's rule that `src/`
+contains plain ESM JavaScript modules.
+
+**Decision: keep an external JSX transform while Slag's automatic runtime is
+pending.** The project template uses esbuild with `--jsx=automatic` and
+commits the result under `src/`; Slag's classic JSX lowering is not used for
+the template. React and `react-reconciler` are CommonJS and still need an
+ESM bundle step regardless, and the automatic runtime (`react/jsx-runtime`) is
+what React 19 tooling emits by default. Slag's classic lowering remains an
+option for a no-bundler setup only once a pre-bundled ESM React is available
+with `React` in scope, so it is deliberately not the template path.
+
+`korvid init --template react <dir>` scaffolds:
+
+```text
+korvid.toml            # entry src/main.js
+src/main.js            # opens a Korvid window with the React app
+src/vendor/app.js      # prebuilt React + reconciler + app bundle
+vendor-src/app.jsx     # editable JSX source (used by the bundle)
+tests/app.test.js      # one headless test via korvid test
+package.json           # pinned React/reconciler/esbuild and build:vendor
+assets/.gitkeep
+.gitignore             # node_modules/, target/, dist/
+korvid.d.ts
+tsconfig.json          # jsx: react-jsx and the JS/JSX includes
+```
+
+The generated `package.json` pins `react` 19.3.1, `react-reconciler` 0.34.0,
+`scheduler` 0.28.0 and `esbuild` 0.28.2, plus `@types/react` and
+`@types/react-reconciler` for editor/`tsc` checking, and defines the bundle
+command:
+
+```sh
+npm install
+npm run build:vendor
+# esbuild vendor-src/app.jsx --bundle --format=esm --platform=neutral \
+#   --jsx=automatic --define:process.env.NODE_ENV='"production"' --minify \
+#   --external:korvid --external:korvid/* --outfile=src/vendor/app.js
+```
+
+The bundle is committed in the scaffold so `korvid check`, `korvid test` and
+`korvid dev` work immediately; after editing `vendor-src/app.jsx`, rerun
+`npm run build:vendor` and then `korvid dev` reloads the updated `src/` files.
+A development bundle can drop `--minify` and set `NODE_ENV` to `"development"`;
+Slag's parser headroom retry handles the unminified bundle. Keep
+`korvid`/`korvid/*` external so the app imports the host-provided adapter
+rather than bundling a copy. Upgrade React, `react-reconciler` and `scheduler`
+together and re-run the adapter tests when the reconciler host-config
+signature changes.
+
+The scaffold's `tsconfig.json` sets:
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022"],
+    "jsx": "react-jsx",
+    "jsxImportSource": "react",
+    "allowJs": true,
+    "noEmit": true,
+    "strict": true
+  },
+  "include": ["vendor-src/**/*.jsx", "src/**/*.js", "tests/**/*.js", "korvid.d.ts"]
+}
+```
+
+The template's headless test runs through `korvid test`; CLI unit,
+conformance and acceptance tests check the scaffold, its `korvid check`
+compile, and its test module.
+
 ## Risks and open questions
 
 - **Reconciler version churn**: host config signatures and required stubs
@@ -527,10 +608,10 @@ version 2 and are refused, so regenerate any cached compiled snapshots.
   microtask flush after `__korvid_dispatch` happens before the next GPUI frame.
   Headless tests do not advance timers, so either add a test-mode timer advance
   or require `flushSync` in tests.
-- **Handler table ownership**: the prelude's handler table is private and its
-  pruning depends on the prelude's render state. React's adapter must either
-  share a renderer-aware registry or the prelude must expose narrow internal
-  hooks; leaking handler closures across renders is a realistic failure mode.
+- **Handler table ownership (resolved)**: the prelude exposes
+  `__korvid_register_handler`, and the adapter registers its closures during
+  the window render so the prelude's per-frame `usedHandlers` pruning drops
+  stale handlers with the old tree.
 - **Stable ids**: synthetic ids must be unique across the tree and stable across
   updates; user-supplied ids can collide with synthetic ones. This also affects
   `window.focus(id)` and accessibility node ids.
@@ -572,11 +653,14 @@ version 2 and are refused, so regenerate any cached compiled snapshots.
    focusable mapping, and ARIA-to-descriptor accessibility mapping. Covered by
    the `examples/react` headless tests; GPUI-level dispatch behavior is
    covered by the existing host event/bubbling tests.
-4. **Tooling/template**: decide adapter distribution and JSX workflow (see
-   options above), document the esbuild invocation and TypeScript
-   `jsx: react-jsx` setup, and decide whether the template uses Slag's classic
-   JSX lowering or keeps an external transform while Slag's automatic runtime
-   is pending.
+4. **Tooling/template (done)**: chose option 1 (thin adapter + app-bundled
+   React) and kept an external esbuild `--jsx=automatic` transform into `src/`
+   while Slag's automatic runtime is pending. `korvid init --template react`
+   scaffolds `korvid.toml`, `src/main.js`, the prebuilt
+   `src/vendor/app.js`, editable `vendor-src/app.jsx`, a headless test,
+   `package.json` with the pinned `build:vendor` esbuild command, a
+   `tsconfig.json` with `jsx: react-jsx`, `.gitignore`, `korvid.d.ts` and
+   assets; the esbuild invocation and TypeScript setup are documented above.
 5. **Advanced**: Suspense hide/unhide, portals/overlays, `uniformList`
    integration, measurement API for refs, DevTools hook, performance
    validation, state-preserving dev reload.

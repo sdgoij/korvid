@@ -30,6 +30,10 @@ The name is intentionally decoupled from Slag ([ADR 001](docs/adr/0001-name-korv
 - **Headless tests**: `korvid test` runs `*.test.js` modules on the real host
   and prelude through the built-in `"korvid/test"` module, with no display
   required.
+- **React support**: the built-in `"korvid/react"` adapter runs React 19
+  apps through `react-reconciler` against Korvid's descriptor tree, with
+  synthetic events, controlled inputs, focus and ARIA mapping and no React
+  dependency in Korvid itself. See [`docs/react.md`](docs/react.md).
 
 ## Quick start
 
@@ -71,6 +75,13 @@ export default async function main(app) {
 }
 ```
 
+For React, `korvid init --template react my-react-app` scaffolds a project with
+the built-in `"korvid/react"` adapter, an editable `vendor-src/app.jsx`, a
+prebuilt `src/vendor/app.js` bundle (React + `react-reconciler`), a `korvid test`
+suite and a `tsconfig.json` with `jsx: react-jsx`. Rebuild the bundle after
+editing JSX with `npm install` (once) and `npm run build:vendor`; see
+[`docs/react.md`](docs/react.md).
+
 `korvid dev` reloads JS and assets on save without restarting the window (app
 state resets); manifest or host-plugin Rust changes restart the process.
 `korvid build` writes the executable to `dist/<name>`: a project without Rust
@@ -91,10 +102,11 @@ arguments to the app as `process.argv`.
 | `crates/macros` | `#[korvid::plugin]` proc macro exporting the plugin symbol the generated host links |
 | `types/korvid.d.ts` | Generated JS API contract (source of truth: `crates/contract/src/korvid.rs`) |
 | `docs/` | Plan, design docs and the accepted [ADRs](docs/adr/README.md) |
-| `examples/` | Fixture apps: `counter`, `assets`, `input`, `list`, `host` |
+| `examples/` | Fixture apps: `counter`, `assets`, `input`, `list`, `host`, `react` |
 
 Design details live in [`docs/bindings.md`](docs/bindings.md) (bindings),
-[`docs/cli.md`](docs/cli.md) (manifest, snapshot format, CLI) and
+[`docs/cli.md`](docs/cli.md) (manifest, snapshot format, CLI),
+[`docs/react.md`](docs/react.md) (React custom renderer and tooling) and
 [`docs/plan.md`](docs/plan.md) (milestones, remaining questions).
 
 ## Building and testing

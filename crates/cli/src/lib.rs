@@ -59,7 +59,8 @@ Usage:
   korvid <command> [options]
 
 Commands:
-  init [dir]            Scaffold korvid.toml, src/main.js, korvid.d.ts and tsconfig.json
+  init [--template name] [dir]
+                        Scaffold a project (templates: counter, react)
   check                 Validate the project and report the snapshot size
   build [options]       Build the app into dist/<name>[.exe]
   run [options] [-- app-args...]
@@ -69,6 +70,9 @@ Commands:
   doctor                Show versions, host target, embedded runners and Cargo
   clean [--yes]         Remove the target/korvid cache
   help, version
+
+Init options:
+  --template counter|react  Project template (default: counter; react needs npm for the JSX build)
 
 Build options:
   --target <triple>       Target for the runner (default: host target; passed to Cargo for host plugins)
@@ -121,23 +125,36 @@ fn take_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, 
 }
 
 fn command_init(args: &[String]) -> Result<u8, Error> {
-    let mut directory: Option<&String> = None;
-    for arg in args {
-        if arg.starts_with('-') {
+    let mut template = commands::InitTemplate::Counter;
+    let mut directory: Option<&str> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--template" {
+            let value = take_value(args, &mut index, "--template")?;
+            template = commands::InitTemplate::parse(&value)
+                .ok_or_else(|| Error::Usage(format!("unknown template `{value}`; expected counter or react")))?;
+        } else if arg.starts_with('-') {
             return Err(Error::Usage(format!("unknown option `{arg}` for `init`")));
-        }
-        if directory.is_some() {
+        } else if directory.is_some() {
             return Err(Error::Usage("`init` takes at most one directory".to_owned()));
+        } else {
+            directory = Some(arg.as_str());
         }
-        directory = Some(arg);
+        index += 1;
     }
     let target = match directory {
         Some(directory) => PathBuf::from(directory),
         None => PathBuf::from("."),
     };
-    let created = commands::init(&target).map_err(Error::failure)?;
+    let created = commands::init_with_template(&target, template).map_err(Error::failure)?;
     for path in created {
         println!("created {}", path.display());
+    }
+    if template == commands::InitTemplate::React {
+        println!(
+            "note: src/vendor/app.js is a prebuilt React bundle; after editing vendor-src/app.jsx run `npm install` (once) and `npm run build:vendor`"
+        );
     }
     Ok(0)
 }
@@ -333,6 +350,8 @@ mod tests {
             vec!["build", "--profile", "fast"],
             vec!["check", "extra"],
             vec!["init", "--yes"],
+            vec!["init", "--template"],
+            vec!["init", "--template", "ember"],
             vec!["init", "one", "two"],
             vec!["dev", "extra"],
             vec!["test", "--bogus"],

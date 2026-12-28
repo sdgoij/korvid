@@ -30,6 +30,30 @@ const TSCONFIG: &str = r#"{
   "include": ["src/**/*.js", "korvid.d.ts"]
 }
 "#;
+const REACT_MAIN: &str = include_str!("../templates/react/src/main.js");
+const REACT_VENDOR_APP: &str = include_str!("../templates/react/src/vendor/app.js");
+const REACT_APP_JSX: &str = include_str!("../templates/react/vendor-src/app.jsx");
+const REACT_TESTS: &str = include_str!("../templates/react/tests/app.test.js");
+const REACT_PACKAGE_JSON: &str = include_str!("../templates/react/package.json");
+const REACT_TSCONFIG: &str = include_str!("../templates/react/tsconfig.json");
+const REACT_GITIGNORE: &str = include_str!("../templates/react/.gitignore");
+
+/// The project templates `korvid init` can scaffold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitTemplate {
+    Counter,
+    React,
+}
+
+impl InitTemplate {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "counter" => Some(Self::Counter),
+            "react" => Some(Self::React),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum CommandError {
@@ -89,19 +113,39 @@ pub enum InitError {
 
 /// Scaffold a project in `target` and return the created paths relative to it.
 pub fn init(target: &Path) -> Result<Vec<PathBuf>, InitError> {
+    init_with_template(target, InitTemplate::Counter)
+}
+
+/// Scaffold a project from the requested template in `target` and return the
+/// created paths relative to it.
+pub fn init_with_template(target: &Path, template: InitTemplate) -> Result<Vec<PathBuf>, InitError> {
     let name = derive_name(target)?;
     let manifest = format!(
         "[package]\nname = \"{name}\"\nversion = \"{}\"\nentry = \"{}\"\n\n[build]\ninclude = [\"src/**\", \"assets/**\"]\n\n[capabilities]\nfs = true\n",
         manifest::DEFAULT_VERSION,
         manifest::DEFAULT_ENTRY
     );
-    let entries: [(&str, &str); 5] = [
-        ("korvid.toml", manifest.as_str()),
-        ("src/main.js", COUNTER_TEMPLATE),
-        ("assets/.gitkeep", ""),
-        ("korvid.d.ts", DTS),
-        ("tsconfig.json", TSCONFIG),
-    ];
+    let entries: Vec<(&str, &str)> = match template {
+        InitTemplate::Counter => vec![
+            ("korvid.toml", manifest.as_str()),
+            ("src/main.js", COUNTER_TEMPLATE),
+            ("assets/.gitkeep", ""),
+            ("korvid.d.ts", DTS),
+            ("tsconfig.json", TSCONFIG),
+        ],
+        InitTemplate::React => vec![
+            ("korvid.toml", manifest.as_str()),
+            ("src/main.js", REACT_MAIN),
+            ("src/vendor/app.js", REACT_VENDOR_APP),
+            ("vendor-src/app.jsx", REACT_APP_JSX),
+            ("tests/app.test.js", REACT_TESTS),
+            ("package.json", REACT_PACKAGE_JSON),
+            ("assets/.gitkeep", ""),
+            (".gitignore", REACT_GITIGNORE),
+            ("korvid.d.ts", DTS),
+            ("tsconfig.json", REACT_TSCONFIG),
+        ],
+    };
     for (relative, _) in &entries {
         let path = target.join(relative);
         if path.exists() {
@@ -109,7 +153,7 @@ pub fn init(target: &Path) -> Result<Vec<PathBuf>, InitError> {
         }
     }
     let mut created = Vec::new();
-    for (relative, content) in &entries {
+    for (relative, content) in entries {
         let path = target.join(relative);
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -449,6 +493,48 @@ mod tests {
             Err(InitError::Exists { .. }) => {}
             Err(error) => return Err(format!("unexpected error: {error}")),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn init_with_react_template_scaffolds_a_compiling_project() -> Result<(), String> {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => return Err(format!("temp dir: {error}")),
+        };
+        let target = dir.path().join("react-app");
+        let created = init_with_template(&target, InitTemplate::React).map_err(|error| error.to_string())?;
+        assert_eq!(
+            created,
+            vec![
+                PathBuf::from("korvid.toml"),
+                PathBuf::from("src/main.js"),
+                PathBuf::from("src/vendor/app.js"),
+                PathBuf::from("vendor-src/app.jsx"),
+                PathBuf::from("tests/app.test.js"),
+                PathBuf::from("package.json"),
+                PathBuf::from("assets/.gitkeep"),
+                PathBuf::from(".gitignore"),
+                PathBuf::from("korvid.d.ts"),
+                PathBuf::from("tsconfig.json")
+            ]
+        );
+        let manifest = Manifest::load(&target).map_err(|error| error.to_string())?;
+        assert_eq!(manifest.package.name, "react-app");
+        assert_eq!(manifest.package.entry, "src/main.js");
+        let tsconfig = std::fs::read_to_string(target.join("tsconfig.json")).map_err(|error| error.to_string())?;
+        assert_eq!(tsconfig, REACT_TSCONFIG);
+        assert!(tsconfig.contains("\"jsx\": \"react-jsx\""));
+        let package = std::fs::read_to_string(target.join("package.json")).map_err(|error| error.to_string())?;
+        assert_eq!(package, REACT_PACKAGE_JSON);
+        assert!(package.contains("--jsx=automatic"));
+        let source = std::fs::read_to_string(target.join("src/main.js")).map_err(|error| error.to_string())?;
+        assert_eq!(source, REACT_MAIN);
+        let dts = std::fs::read_to_string(target.join("korvid.d.ts")).map_err(|error| error.to_string())?;
+        assert_eq!(dts, DTS);
+        let report = check::check(&target).map_err(|error| error.to_string())?;
+        assert_eq!(report.files, 3);
+        assert_eq!(report.tests, 1);
         Ok(())
     }
 

@@ -354,7 +354,7 @@ explains what changed and why.
 | `crates/runner` | Thin binary over `korvid::runner::run_with_plugin(NullPlugin)` for prebuilt stock runners |
 | `crates/cli` | The `korvid` binary: manifest, module collection, plugin discovery, snapshot encode/decode, build-time Slag compile, stock/plugin builds, dev and test workflows |
 | `crates/testkit` | Dev-only fakes and golden helpers (created when the first shared fixture needs one) |
-| `examples/` | Fixture apps (counter, assets, input, list, host with its own plugin workspace; `tests/` suites for `korvid test`) used by tests and docs |
+| `examples/` | Fixture apps (counter, assets, input, list, host with its own plugin workspace, react with a bundled React app; `tests/` suites for `korvid test`) used by tests and docs |
 | `Justfile` | The one place for gate commands |
 | `.githooks/pre-commit` | Formatting/lint/dependency floor; installed with `just hooks` |
 | `.agents/skills/` | Proven procedures, one area per skill |
