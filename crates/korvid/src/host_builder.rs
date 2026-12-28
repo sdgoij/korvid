@@ -160,7 +160,11 @@ pub(crate) fn is_valid_identifier(name: &str) -> bool {
 }
 
 fn is_valid_module_specifier(specifier: &str) -> bool {
-    if specifier.is_empty() || specifier == "korvid" || specifier.starts_with("korvid/") {
+    if specifier.is_empty()
+        || specifier == "korvid"
+        || specifier.starts_with("korvid/")
+        || specifier.starts_with("node:")
+    {
         return false;
     }
     specifier.split('/').all(|segment| {
@@ -217,6 +221,7 @@ mod tests {
             "",
             "korvid",
             "korvid/test",
+            "node:path",
             "./native",
             "../native",
             "a//b",

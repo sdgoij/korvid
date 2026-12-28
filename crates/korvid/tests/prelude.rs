@@ -66,6 +66,24 @@ globalThis.__korvid = {
   monotonicNow() {
     return globalThis.__now_ms === undefined ? 0 : globalThis.__now_ms;
   },
+  processArgv() {
+    return JSON.stringify(globalThis.__process_argv === undefined ? ["korvid", "test"] : globalThis.__process_argv);
+  },
+  processCwd() {
+    return "/work";
+  },
+  processPlatform() {
+    return "linux";
+  },
+  processArch() {
+    return "x64";
+  },
+  processVersion() {
+    return "0.1.0";
+  },
+  processPid() {
+    return 1234;
+  },
   assetList() {
     return JSON.stringify(Object.keys(globalThis.__assets).sort());
   },
@@ -83,10 +101,27 @@ globalThis.__korvid = {
 };
 "#;
 
+fn add_node_modules(context: &mut Context) {
+    for (specifier, source) in [
+        ("node:assert", include_str!("../src/node/assert.js")),
+        ("node:buffer", include_str!("../src/node/buffer.js")),
+        ("node:events", include_str!("../src/node/events.js")),
+        ("node:fs", include_str!("../src/node/fs.js")),
+        ("node:fs/promises", include_str!("../src/node/fs_promises.js")),
+        ("node:path", include_str!("../src/node/path.js")),
+        ("node:process", include_str!("../src/node/process.js")),
+        ("node:url", include_str!("../src/node/url.js")),
+        ("node:util", include_str!("../src/node/util.js")),
+    ] {
+        context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
+    }
+}
+
 fn context() -> Result<Context, Box<dyn Error>> {
     let mut context = Context::new()?;
     context.eval(FAKE_BRIDGE)?;
     context.add_module_source("korvid", PRELUDE.as_bytes(), ModuleSourceKind::Js);
+    add_node_modules(&mut context);
     Ok(context)
 }
 
@@ -2470,5 +2505,337 @@ globalThis.__core_probe = {
             1
         ])
     );
+    Ok(())
+}
+
+#[test]
+fn node_builtins_provide_path_events_util_buffer_assert_and_process() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let probe = r##"
+import "korvid";
+import path, { posix, win32 } from "node:path";
+import DefaultEventEmitter, { EventEmitter, once } from "node:events";
+import util, { inspect, format, isDeepStrictEqual } from "node:util";
+import { Buffer } from "node:buffer";
+import assert, { AssertionError } from "node:assert";
+import processDefault, { cwd as processCwd } from "node:process";
+import nodeUrl from "node:url";
+
+const pathProbe = [
+  posix.join("a", "b", "..", "c"),
+  posix.normalize("/foo/bar//baz/asdf/quux/.."),
+  posix.resolve("/foo/bar", "../baz"),
+  posix.relative("/data/orandea/test/aaa", "/data/orandea/impl/bbb"),
+  posix.dirname("/foo/bar/"),
+  posix.basename("/foo/bar/baz.txt", ".txt"),
+  posix.extname("/foo/bar/index.js"),
+  JSON.stringify(posix.parse("/home/user/file.txt")),
+  posix.format({ dir: "/home/user", base: "file.txt" }),
+  posix.isAbsolute("/x"),
+  posix.isAbsolute("x"),
+  win32.join("C:\\foo", "bar", "..\\baz"),
+  win32.normalize("C:/foo//bar/../baz"),
+  win32.resolve("C:\\foo\\bar", "..\\baz"),
+  win32.dirname("C:\\foo\\bar\\baz.txt"),
+  win32.basename("C:\\foo\\bar\\baz.txt", ".txt"),
+  win32.extname("C:\\foo\\bar\\baz.txt"),
+  win32.isAbsolute("C:\\foo"),
+  win32.isAbsolute("foo"),
+  path.sep,
+];
+
+globalThis.__process_argv = ["app.js", "--x"];
+processDefault.env.TEST = "1";
+const processProbe = [
+  processDefault === process,
+  processDefault.argv.join(","),
+  processDefault.platform,
+  processDefault.arch,
+  processDefault.cwd(),
+  processCwd(),
+  processDefault.version,
+  processDefault.versions.korvid,
+  processDefault.pid,
+  processDefault.env.TEST,
+  typeof processDefault.nextTick,
+];
+
+const utf8 = Buffer.from("héllo");
+const before = utf8.toString("utf8");
+const hex = utf8.toString("hex");
+const sliced = utf8.slice(0, 2);
+sliced[0] = 0x48;
+const mutated = utf8[0] === 0x48;
+const nums = Buffer.alloc(8);
+nums.writeUInt32LE(0x12345678, 0);
+nums.writeUInt16BE(0xabcd, 4);
+const bufferProbe = [
+  before,
+  hex,
+  Buffer.from("6869", "hex").toString("utf8"),
+  Buffer.from("aGk=", "base64").toString("utf8"),
+  Buffer.from("hi").toString("base64"),
+  Buffer.alloc(4, 1).toString("hex"),
+  Buffer.concat([Buffer.from("a"), Buffer.from("b")]).toString("utf8"),
+  Buffer.isBuffer(utf8) && Buffer.isEncoding("utf8") && !Buffer.isEncoding("bogus"),
+  Buffer.byteLength("hé", "utf8"),
+  [nums.readUInt32LE(0), nums.readUInt16BE(4)].join(","),
+  mutated,
+  Buffer.compare(Buffer.from("a"), Buffer.from("b")),
+  Buffer.from("foo").includes("oo"),
+];
+
+const emitter = new EventEmitter();
+const log = [];
+emitter.on("x", (a, b) => log.push("on:" + a + b));
+emitter.once("x", (a) => log.push("once:" + a));
+const firstEmit = emitter.emit("x", 1, 2);
+const secondEmit = emitter.emit("x", 3, 4);
+emitter.removeAllListeners("x");
+const thirdEmit = emitter.emit("x", 5, 6);
+let errorThrown = "";
+try {
+  emitter.emit("error", new Error("boom"));
+} catch (error) {
+  errorThrown = error.message;
+}
+const pending = once(emitter, "done");
+const eventsProbe = [
+  log.join("|"),
+  firstEmit,
+  secondEmit,
+  thirdEmit,
+  errorThrown,
+  typeof pending.then,
+  DefaultEventEmitter === EventEmitter,
+];
+emitter.emit("done", 1, 2);
+
+let assertOk = true;
+try {
+  assert.ok(true);
+  assert.strictEqual(1, 1);
+  assert.deepStrictEqual({ a: [1] }, { a: [1] });
+  assert.throws(() => {
+    throw new TypeError("boom");
+  }, TypeError);
+  assert.doesNotThrow(() => {});
+} catch (error) {
+  assertOk = false;
+}
+const assertionFailure = (() => {
+  try {
+    assert.strictEqual(1, 2);
+    return "none";
+  } catch (error) {
+    return [error instanceof AssertionError, error.name, error.code, error.operator].join("|");
+  }
+})();
+
+const utilProbe = [
+  format("%s:%d:%j", "x", 3, { a: 1 }),
+  format("a", "b", 2),
+  inspect({ a: 1, b: [1, 2] }),
+  util.types.isDate(new Date()) && util.types.isRegExp(/x/) && !util.types.isDate(1),
+  util.types.isTypedArray(new Uint8Array(1)),
+  isDeepStrictEqual({ a: [1, { b: 2 }] }, { a: [1, { b: 2 }] }),
+  isDeepStrictEqual({ a: 1 }, { a: 2 }),
+  typeof util.promisify(function (callback) {
+    callback(null, 1);
+  }),
+];
+
+const urlProbe = [
+  nodeUrl.URL === URL,
+  nodeUrl.parse("https://example.com/a?b=1").hostname,
+  nodeUrl.parse("https://example.com/a?b=1&b=2", true).query.b.join(","),
+  nodeUrl.format({ protocol: "https:", slashes: true, host: "example.com", pathname: "/a", search: "?b=1" }),
+  nodeUrl.resolve("https://example.com/a/b", "../c"),
+  nodeUrl.fileURLToPath(new URL("file:///tmp/a%20b")),
+  nodeUrl.pathToFileURL("/tmp/a b").href,
+];
+
+globalThis.__node_probe = {
+  path: pathProbe,
+  process: processProbe,
+  buffer: bufferProbe,
+  events: eventsProbe,
+  assert: [assertOk, assertionFailure],
+  util: utilProbe,
+  url: urlProbe,
+};
+"##;
+    evaluate(&mut context, "probe.js", probe)?;
+    let probe = global_json(&mut context, "globalThis.__node_probe")?;
+    assert_eq!(
+        probe["path"],
+        serde_json::json!([
+            "a/c",
+            "/foo/bar/baz/asdf",
+            "/foo/baz",
+            "../../impl/bbb",
+            "/foo",
+            "baz",
+            ".js",
+            "{\"root\":\"/\",\"dir\":\"/home/user\",\"base\":\"file.txt\",\"ext\":\".txt\",\"name\":\"file\"}",
+            "/home/user/file.txt",
+            true,
+            false,
+            "C:\\foo\\baz",
+            "C:\\foo\\baz",
+            "C:\\foo\\baz",
+            "C:\\foo\\bar",
+            "baz",
+            ".txt",
+            true,
+            false,
+            "/"
+        ])
+    );
+    assert_eq!(
+        probe["process"],
+        serde_json::json!([
+            true,
+            "app.js,--x",
+            "linux",
+            "x64",
+            "/work",
+            "/work",
+            "v0.1.0",
+            "0.1.0",
+            1234,
+            "1",
+            "function"
+        ])
+    );
+    assert_eq!(
+        probe["buffer"],
+        serde_json::json!([
+            "héllo",
+            "68c3a96c6c6f",
+            "hi",
+            "hi",
+            "aGk=",
+            "01010101",
+            "ab",
+            true,
+            3,
+            "305419896,43981",
+            true,
+            -1,
+            true
+        ])
+    );
+    assert_eq!(
+        probe["events"],
+        serde_json::json!(["on:12|once:1|on:34", true, true, false, "boom", "function", true])
+    );
+    assert_eq!(
+        probe["assert"],
+        serde_json::json!([true, "true|AssertionError|ERR_ASSERTION|strictEqual"])
+    );
+    assert_eq!(
+        probe["util"],
+        serde_json::json!([
+            "x:3:{\"a\":1}",
+            "a \"b\" 2",
+            "{ a: 1, b: [ 1, 2 ] }",
+            true,
+            true,
+            true,
+            false,
+            "function"
+        ])
+    );
+    assert_eq!(
+        probe["url"],
+        serde_json::json!([
+            true,
+            "example.com",
+            "1,2",
+            "https://example.com/a?b=1",
+            "https://example.com/c",
+            "/tmp/a b",
+            "file:///tmp/a%20b"
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn node_fs_wraps_the_manifest_gated_fs_global() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let mut context = Context::new()?;
+    context.eval(FAKE_BRIDGE)?;
+    context.install_fs_in(Some(dir.path()))?;
+    context.add_module_source("korvid", PRELUDE.as_bytes(), ModuleSourceKind::Js);
+    add_node_modules(&mut context);
+    let probe = r##"
+import "korvid";
+import fs, { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { readFile as readFileAsync, writeFile as writeFileAsync } from "node:fs/promises";
+
+writeFileSync("note.txt", "hello");
+const bytes = readFileSync("note.txt");
+const text = readFileSync("note.txt", "utf8");
+writeFileAsync("async.txt", "later")
+  .then(() => readFileAsync("async.txt", "utf8"))
+  .then((value) => {
+    globalThis.__fs_async_text = value;
+  });
+
+globalThis.__fs_probe = {
+  exists: existsSync("note.txt") && existsSync("missing.txt") === false,
+  isBuffer: bytes instanceof Uint8Array && bytes.constructor.name === "Buffer",
+  text: text,
+  bytesText: bytes.toString("utf8"),
+  names: fs.readdirSync(".").includes("note.txt"),
+  stat: (() => {
+    const stats = fs.statSync("note.txt");
+    return stats.isFile() && stats.size === 5;
+  })(),
+};
+"##;
+    evaluate(&mut context, "probe.js", probe)?;
+    let probe = global_json(&mut context, "globalThis.__fs_probe")?;
+    assert_eq!(
+        probe,
+        serde_json::json!({
+            "exists": true,
+            "isBuffer": true,
+            "text": "hello",
+            "bytesText": "hello",
+            "names": true,
+            "stat": true
+        })
+    );
+    context.run_jobs()?;
+    assert_eq!(
+        context.eval("globalThis.__fs_async_text")?.as_string().as_deref(),
+        Some("later")
+    );
+    Ok(())
+}
+
+#[test]
+fn node_fs_reports_the_disabled_capability() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let probe = r##"
+import "korvid";
+import { readFileSync } from "node:fs";
+let message = "";
+try {
+  readFileSync("note.txt", "utf8");
+} catch (error) {
+  message = error.message;
+}
+globalThis.__fs_disabled = message;
+"##;
+    evaluate(&mut context, "probe.js", probe)?;
+    let message = context
+        .eval("globalThis.__fs_disabled")?
+        .as_string()
+        .unwrap_or_default();
+    assert!(message.contains("capabilities.fs is disabled"), "{message}");
     Ok(())
 }

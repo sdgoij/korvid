@@ -513,7 +513,7 @@ headroom fix) and regenerate any compiled snapshots because Slag's snapshot
 
 ## Browser and Node API plan
 
-- Status: Proposal; milestones 1-2 implemented, later milestones pending
+- Status: Proposal; milestones 1-3 implemented, later milestones pending
 - Scope: the basics needed by React-era app and library code, not a DOM
   emulator and not full Node compatibility
 
@@ -563,9 +563,14 @@ headroom fix) and regenerate any compiled snapshots because Slag's snapshot
   maps/sets, typed arrays; transfer lists and IDN hosts are deferred), plus
   `EventTarget`/`Event`/`CustomEvent` and
   `AbortController`/`AbortSignal`/`AbortSignal.timeout`.
-- Still missing for app and library code: Node core built-ins, host
-  capabilities for network/storage/layout measurement, and host-backed web
-  API mappings.
+- Milestone 3 adds the built-in `node:` modules `node:assert`,
+  `node:buffer`, `node:events`, `node:fs`, `node:fs/promises`, `node:path`,
+  `node:process`, `node:url` and `node:util`, resolved only as explicit `node:`
+  specifiers, plus a prelude-installed `process` object (`argv`, `env`, `cwd`,
+  `platform`, `arch`, `version`, `versions`, `pid`, `nextTick`) backed by host
+  bridge functions.
+- Still missing for app and library code: host capabilities for network/storage/
+  layout measurement, and host-backed web API mappings.
 
 ### Milestones
 
@@ -580,10 +585,13 @@ headroom fix) and regenerate any compiled snapshots because Slag's snapshot
    (cycles, `Map`/`Set`/`Date`/`RegExp`/`ArrayBuffer`/typed arrays; transfer
    lists and IDN host mapping remain deferred), `EventTarget`/`Event`/
    `CustomEvent`, `AbortController`/`AbortSignal`.
-3. **Node core subset.** `node:path`, `node:url`, `node:events`, `node:util`
-   subset (`format`/`inspect` basics), `node:buffer`, `node:process` subset
-   (`argv`, `env`, `cwd`, `platform`, `versions`, `nextTick`), `node:fs` and
-   `node:fs/promises` wrapping the existing Slag `fs` operations, `node:assert`.
+3. **Node core subset (done).** `node:path` (posix + win32, selected from
+   `process.platform` at call time), `node:url`, `node:events`, `node:util`
+   subset (`format`/`inspect` basics, `promisify`/`callbackify`, `inherits`,
+   `isDeepStrictEqual`), `node:buffer`, `node:process` subset (`argv`, `env`,
+   `cwd`, `platform`, `arch`, `version`, `versions`, `pid`, `nextTick`),
+   `node:fs` and `node:fs/promises` wrapping the existing Slag `fs` operations
+   (capability-gated; binary writes are unsupported), `node:assert`.
    Deferred: streams, `async_hooks`, `worker_threads`, `vm`, `http`, `crypto`,
    `child_process`. Each accepted module gets Deno/Node-derived conformance
    cases and named unsupported-surface diagnostics.

@@ -10,6 +10,7 @@ mod convert;
 pub mod disk;
 mod host;
 mod input;
+mod node_modules;
 mod options;
 mod paths;
 mod view;

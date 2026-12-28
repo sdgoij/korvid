@@ -94,7 +94,8 @@ Rules:
   workspace whose `default-members`/`members` names the plugin crate). The
   plugin crate declares its `korvid` dependency (including its features) and
   implements `HostPlugin`. Bare module specifiers are accepted by `check` when
-  a host plugin is present; the plugin decides which modules exist. `[full]`
+  a host plugin is present (other than the built-in `korvid`/`korvid/test` and
+  `node:` modules); the plugin decides which modules exist. `[full]`
   and `[build].mode` are rejected with plugin-discovery guidance.
 - The manifest is strict: unknown keys and capabilities are errors.
 
@@ -191,13 +192,16 @@ through the same path namespace.
   `**` as a whole segment matches zero or more segments. The collection walk
   skips `.git/`, `target/` and `dist/` and follows no symlinks.
 - Static imports are validated at build time (see `check`): each relative
-  specifier must resolve to a bundled file, and bare specifiers other than
-  `"korvid"` are errors. Because the whole `src/**` tree is bundled by default,
-  dynamic `import("./lazy.js")` also works for files under `src/`, resolved
-  at runtime against the same table.
+  specifier must resolve to a bundled file, and bare specifiers other than the
+  built-ins (`korvid`, `korvid/test` and the supported `node:` modules:
+  `node:assert`, `node:buffer`, `node:events`, `node:fs`, `node:fs/promises`,
+  `node:path`, `node:process`, `node:url`, `node:util`) are errors. Because the
+  whole `src/**` tree is bundled by default, dynamic `import("./lazy.js")` also
+  works for files under `src/`, resolved at runtime against the same table.
 - Specifiers are resolved relative to the importing module's snapshot path;
-  `..` is normalised and may not escape the snapshot root. `"korvid"` and
-  `"korvid/test"` are built-in modules supplied by the runner.
+  `..` is normalised and may not escape the snapshot root. `"korvid"`,
+  `"korvid/test"` and the accepted `node:` modules are built-in modules supplied
+  by the runner; the `node:` modules require the explicit `node:` prefix.
 - Import attributes (`with { type: "json" }`, `"text"`, `"bytes"`) follow
   Slag's module source-kind rules; the extension table is the default kind.
 - Third-party packages are out of scope for v1: bundle dependencies with your
@@ -227,7 +231,8 @@ The runner binary is a thin main over the `korvid` crate
      virtual modules;
    - the asset source for GPUI `img`/`svg` backed by the snapshot bytes;
    - the capability policy from the manifest (`fs` global on/off/rooted through
-     `Context::install_fs_in`, argv through `install_process_argv`);
+     `Context::install_fs_in`; `process.argv` reaches JS through the prelude's
+     `process` bridge getters);
    - `console` callbacks routed to stdout/stderr.
 5. **Launch GPUI** (`gpui::Application::with_platform(...).run(|cx| { ... })`
    over the target's `gpui_platform_*` backend crate, [ADR 010](adr/0010-direct-gpui-platform-backends.md)), connect
@@ -453,8 +458,9 @@ Conventions:
   embedded stock runner. There is no mode flag or manifest mode key.
 - App arguments: `korvid run -- --flag value` passes everything after `--` to
   the app, exposed to JS as `process.argv` (plus the executable path, Node
-  style) through Slag's `install_process_argv`. Internal runner options, if
-  any, live in environment variables so they never collide with app argv.
+  style) through the prelude's `process` bridge getters. Internal runner
+  options, if any, live in environment variables so they never collide with
+  app argv.
   `korvid test` sets `KORVID_TEST=1` and a `KORVID_DISK_CONFIG` whose includes add
   the test globs; the runner then runs the disk project's test modules instead
   of opening a window.
@@ -501,9 +507,9 @@ Chrome DevTools.
 - every `include` glob resolves, entry is present and is a JS module;
 - parse every JS module as an ES module with Slag's parser and walk its static
   import requests; reject unresolved relative imports and bare specifiers
-  other than `korvid` (unless the project carries a host plugin, which is the
-  authority for its built-in modules); report `path:line:col` for syntax
-  errors;
+  other than `korvid`/`korvid/test` and the supported `node:` built-ins
+  (unless the project carries a host plugin, which is the authority for its
+  built-in modules); report `path:line:col` for syntax errors;
 - parse JSON entries (Slag's `Json` kind validation) and validate `.wasm`
   binaries (Slag's wasm decoder/validator, so a bad wasm file is a build error
   rather than a runtime error);
@@ -511,7 +517,8 @@ Chrome DevTools.
   included by broad globs;
 - parse and validate discovered test modules and `tests/**` JS helpers with the
   same rules (relative imports may target project files or other test files;
-  `"korvid/test"` is a built-in specifier like `"korvid"`);
+  `"korvid/test"` is a built-in specifier like `"korvid"`, and the supported
+  `node:` built-ins are accepted there too);
 - compare the project's `korvid.d.ts` with the CLI's API version and warn if
   stale.
 

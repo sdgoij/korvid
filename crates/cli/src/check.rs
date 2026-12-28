@@ -140,7 +140,7 @@ fn verify_js(
             continue;
         };
         let specifier = request.to_string_lossy();
-        if specifier == "korvid" || specifier == "korvid/test" {
+        if specifier == "korvid" || specifier == "korvid/test" || crate::paths::is_node_builtin(&specifier) {
             continue;
         }
         let position = match module.request_offset(index) {
@@ -262,6 +262,41 @@ mod tests {
         assert_eq!(report.name, "demo");
         assert_eq!(report.files, 4);
         assert!(report.payload_len > 0);
+    }
+
+    #[test]
+    fn accepts_builtin_node_modules() {
+        let dir = match project(
+            &[(
+                "src/main.js",
+                b"import path from \"node:path\";\nimport { Buffer } from \"node:buffer\";\nexport default function main() {}\n",
+            )],
+            MANIFEST,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let report = match check(dir.path()) {
+            Ok(report) => report,
+            Err(error) => panic!("check failed: {error}"),
+        };
+        assert_eq!(report.files, 1);
+
+        let dir = match project(
+            &[(
+                "src/main.js",
+                b"import x from \"node:bogus\";\nexport default function main() {}\n",
+            )],
+            MANIFEST,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let error = match check(dir.path()) {
+            Ok(_) => panic!("an unknown node: specifier must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("bare import `node:bogus`"), "{error}");
     }
 
     #[test]

@@ -1,5 +1,21 @@
 //! Snapshot paths and relative import specifiers (ADR 006).
 
+/// Whether `specifier` is one of Korvid's built-in `node:` modules.
+pub(crate) fn is_node_builtin(specifier: &str) -> bool {
+    matches!(
+        specifier,
+        "node:assert"
+            | "node:buffer"
+            | "node:events"
+            | "node:fs"
+            | "node:fs/promises"
+            | "node:path"
+            | "node:process"
+            | "node:url"
+            | "node:util"
+    )
+}
+
 /// Check a snapshot file path: relative, `/`-separated, no `.` or `..`
 /// segments, no empty segments, no leading `/` and no backslashes.
 pub fn is_canonical_bundle_path(path: &str) -> bool {
@@ -65,6 +81,9 @@ mod tests {
             Some("src/util.js")
         );
         assert_eq!(resolve_relative("./a.js", "main.js").as_deref(), Some("a.js"));
+        assert!(is_node_builtin("node:path"));
+        assert!(is_node_builtin("node:fs/promises"));
+        assert!(!is_node_builtin("node:unknown"));
     }
 
     #[test]

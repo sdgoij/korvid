@@ -4123,10 +4123,120 @@ const app = {
   },
 };
 
+let processArgvCacheKey = null;
+let processArgvCacheValue = null;
+
+function processArgvFromBridge() {
+  const raw = bridge().processArgv();
+  if (raw !== processArgvCacheKey) {
+    processArgvCacheKey = raw;
+    processArgvCacheValue = JSON.parse(raw);
+  }
+  return processArgvCacheValue;
+}
+
+function installProcessBasics() {
+  let processObject = globalThis.process;
+  if (
+    processObject === undefined ||
+    processObject === null ||
+    (typeof processObject !== "object" && typeof processObject !== "function")
+  ) {
+    processObject = {};
+    defineGlobal("process", processObject);
+  }
+  function defineIfAbsent(name, descriptor) {
+    if (Object.getOwnPropertyDescriptor(processObject, name) === undefined) {
+      Object.defineProperty(processObject, name, descriptor);
+    }
+  }
+  defineIfAbsent("argv", {
+    get() {
+      return processArgvFromBridge();
+    },
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("env", {
+    value: {},
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("cwd", {
+    value: function cwd() {
+      return bridge().processCwd();
+    },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("platform", {
+    get() {
+      return bridge().processPlatform();
+    },
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("arch", {
+    get() {
+      return bridge().processArch();
+    },
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("version", {
+    get() {
+      return "v" + bridge().processVersion();
+    },
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("versions", {
+    get() {
+      return { korvid: bridge().processVersion() };
+    },
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("pid", {
+    get() {
+      return bridge().processPid();
+    },
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("nextTick", {
+    value: function nextTick(callback, ...args) {
+      if (typeof callback !== "function") {
+        throw new TypeError("process.nextTick: callback is not a function");
+      }
+      const run = function () {
+        callback.apply(undefined, args);
+      };
+      if (typeof globalThis.queueMicrotask === "function") {
+        globalThis.queueMicrotask(run);
+      } else {
+        Promise.resolve().then(run);
+      }
+    },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("title", {
+    value: "",
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 // Install the browser-neutral basics at module evaluation. Host-backed methods
 // look up the bridge at call time, so a compiled snapshot restores beside the
 // fresh runtime bridge.
 installWebBasics();
+installProcessBasics();
 
 // ---------------------------------------------------------------------------
 // Host entry points (not part of the public module exports)

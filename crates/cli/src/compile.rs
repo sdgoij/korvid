@@ -13,6 +13,17 @@ use crate::project::{FileKind, Project, ProjectError};
 
 const PRELUDE_SOURCE: &str = include_str!("../../korvid/src/prelude.js");
 const TEST_MODULE_SOURCE: &str = include_str!("../../korvid/src/test_module.js");
+const NODE_MODULE_SOURCES: &[(&str, &str)] = &[
+    ("node:assert", include_str!("../../korvid/src/node/assert.js")),
+    ("node:buffer", include_str!("../../korvid/src/node/buffer.js")),
+    ("node:events", include_str!("../../korvid/src/node/events.js")),
+    ("node:fs", include_str!("../../korvid/src/node/fs.js")),
+    ("node:fs/promises", include_str!("../../korvid/src/node/fs_promises.js")),
+    ("node:path", include_str!("../../korvid/src/node/path.js")),
+    ("node:process", include_str!("../../korvid/src/node/process.js")),
+    ("node:url", include_str!("../../korvid/src/node/url.js")),
+    ("node:util", include_str!("../../korvid/src/node/util.js")),
+];
 /// First line of every host-module placeholder module; the runtime reads it to
 /// check that each bare specifier a compiled app imported is registered by the
 /// host plugin (ADR 015).
@@ -31,6 +42,12 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     clipboardWrite: "clipboard.writeText",
     activeWindow: "app.activeWindow",
     monotonicNow: "performance.now",
+    processArgv: "process.argv",
+    processCwd: "process.cwd",
+    processPlatform: "process.platform",
+    processArch: "process.arch",
+    processVersion: "process.versions",
+    processPid: "process.pid",
     assetList: "assets.list",
     assetHas: "assets.has",
     assetReadBase64: "assets.read",
@@ -74,7 +91,7 @@ struct CompileResolver;
 impl HostHooks for CompileResolver {
     fn resolve_imported_specifier(&self, specifier: &JsString, referrer: Option<&JsString>) -> Option<JsString> {
         let specifier = specifier.to_string_lossy();
-        if specifier == "korvid" || specifier == "korvid/test" {
+        if specifier == "korvid" || specifier == "korvid/test" || paths::is_node_builtin(&specifier) {
             return Some(JsString::from_utf8(&specifier));
         }
         let referrer = referrer.map(JsString::to_string_lossy);
@@ -118,6 +135,9 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
         })?;
     evaluate_module(&mut context, &prelude, "korvid")?;
     context.add_module_source("korvid/test", TEST_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
+    for (specifier, source) in NODE_MODULE_SOURCES {
+        context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
+    }
 
     let mut modules: Vec<JsModule> = Vec::new();
     let mut requested_host: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -147,6 +167,7 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
                     let specifier = specifier.to_string_lossy();
                     if specifier == "korvid"
                         || specifier == "korvid/test"
+                        || paths::is_node_builtin(&specifier)
                         || specifier.starts_with("./")
                         || specifier.starts_with("../")
                     {

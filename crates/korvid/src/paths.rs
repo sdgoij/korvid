@@ -2,7 +2,8 @@
 //!
 //! Snapshot paths are project-relative, `/`-separated and cannot escape the
 //! snapshot root. Relative import specifiers normalise against the importing
-//! module's path; `"korvid"` and `"korvid/test"` are the built-in specifiers.
+//! module's path; `"korvid"`, `"korvid/test"` and the supported `node:`
+//! built-ins are the built-in specifiers.
 
 /// Check a snapshot file path: relative, `/`-separated, no `.` or `..`
 /// segments, no empty segments, no leading `/` and no backslashes.
@@ -18,8 +19,12 @@ pub(crate) fn is_canonical_bundle_path(path: &str) -> bool {
 /// module registry holds. Returns `None` for bare specifiers other than the
 /// built-ins, for paths that escape the root, and for anything that is not a
 /// relative specifier.
+pub(crate) fn is_builtin_specifier(specifier: &str) -> bool {
+    specifier == "korvid" || specifier == "korvid/test" || crate::node_modules::is_node_module(specifier)
+}
+
 pub(crate) fn resolve_specifier(specifier: &str, referrer: Option<&str>) -> Option<String> {
-    if specifier == "korvid" || specifier == "korvid/test" {
+    if is_builtin_specifier(specifier) {
         return Some(specifier.to_owned());
     }
     if !(specifier.starts_with("./") || specifier.starts_with("../")) {
@@ -119,6 +124,15 @@ mod tests {
             resolve_specifier("korvid/test", Some("tests/a.test.js")).as_deref(),
             Some("korvid/test")
         );
+        assert_eq!(
+            resolve_specifier("node:path", Some("src/main.js")).as_deref(),
+            Some("node:path")
+        );
+        assert_eq!(
+            resolve_specifier("node:fs/promises", None).as_deref(),
+            Some("node:fs/promises")
+        );
+        assert_eq!(resolve_specifier("node:unknown", Some("src/main.js")), None);
     }
 
     #[test]

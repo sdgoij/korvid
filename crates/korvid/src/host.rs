@@ -22,6 +22,7 @@ use crate::assets::Assets;
 use crate::disk::{self, DiskConfig};
 use crate::host_builder::{HostBuilder, HostFactory, HostResult};
 use crate::input::{InputSpec, TextInputState};
+use crate::node_modules::NODE_MODULE_SOURCES;
 use crate::options::{AppAction, DEFAULT_HEIGHT, DEFAULT_WIDTH, WindowAction, WindowOptionsSpec};
 use crate::paths;
 use crate::runner::{Bundle, FileKind, FsCapability, RunnerError};
@@ -82,6 +83,7 @@ struct HostState {
     fatal: Option<String>,
     quitting: bool,
     entry_path: String,
+    argv: Vec<String>,
     clipboard: Option<String>,
     focus: HashMap<u64, HashMap<String, FocusEntry>>,
     focus_used: HashSet<String>,
@@ -198,15 +200,10 @@ impl Shared {
                 RunnerError::Capability(format!("fs rooted at `{}`: {}", root.display(), error.message))
             })?,
         }
-        if !bundle.argv().is_empty() {
-            context
-                .install_process_argv(bundle.argv())
-                .map_err(|error| RunnerError::Capability(format!("process.argv: {}", error.message)))?;
-        }
-
         let engine = Rc::new(RefCell::new(context));
         let state = Rc::new(RefCell::new(HostState {
             entry_path: bundle.entry().to_owned(),
+            argv: bundle.argv().to_vec(),
             ..HostState::default()
         }));
         let shared = Self {
@@ -226,6 +223,9 @@ impl Shared {
         }
         for file in bundle.files() {
             context.add_module_source(&file.path, &file.bytes, module_kind(file.kind));
+        }
+        for (specifier, source) in NODE_MODULE_SOURCES {
+            context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
         }
         let registered_host_modules = host.module_specifiers();
         let launch_hooks = install_host(&mut context, host)?;
@@ -1658,6 +1658,50 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("monotonicNow", monotonic_now)?;
 
+    let argv_shared = shared.clone();
+    let process_argv = context.create_function(
+        "processArgv",
+        0,
+        Box::new(move |call| native_process_argv(call, &argv_shared)),
+    )?;
+    bridge.set("processArgv", process_argv)?;
+
+    let process_cwd = context.create_function(
+        "processCwd",
+        0,
+        Box::new(|_call| {
+            let cwd = std::env::current_dir()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Ok(JsValue::string(cwd))
+        }),
+    )?;
+    bridge.set("processCwd", process_cwd)?;
+
+    let process_platform = context.create_function(
+        "processPlatform",
+        0,
+        Box::new(|_call| Ok(JsValue::string(node_platform()))),
+    )?;
+    bridge.set("processPlatform", process_platform)?;
+
+    let process_arch = context.create_function("processArch", 0, Box::new(|_call| Ok(JsValue::string(node_arch()))))?;
+    bridge.set("processArch", process_arch)?;
+
+    let process_version = context.create_function(
+        "processVersion",
+        0,
+        Box::new(|_call| Ok(JsValue::string(env!("CARGO_PKG_VERSION")))),
+    )?;
+    bridge.set("processVersion", process_version)?;
+
+    let process_pid = context.create_function(
+        "processPid",
+        0,
+        Box::new(|_call| Ok(JsValue::number(f64::from(std::process::id())))),
+    )?;
+    bridge.set("processPid", process_pid)?;
+
     let list_shared = shared.clone();
     let asset_list = context.create_function(
         "assetList",
@@ -1928,6 +1972,30 @@ fn native_asset_read_text(call: &FunctionCall<'_>, shared: &Shared) -> Result<Js
         Ok(Some(text)) => Ok(JsValue::string(text)),
         Ok(None) => Ok(JsValue::null()),
         Err(message) => Err(JsError::new(ErrorKind::Error, format!("assetReadText: {message}"))),
+    }
+}
+
+fn native_process_argv(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let argv = shared.state().borrow().argv.clone();
+    let json = serde_json::to_string(&argv)
+        .map_err(|error| JsError::new(ErrorKind::Error, format!("processArgv: {error}")))?;
+    Ok(JsValue::string(json))
+}
+
+fn node_platform() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "win32",
+        "macos" => "darwin",
+        other => other,
+    }
+}
+
+fn node_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "ia32",
+        other => other,
     }
 }
 

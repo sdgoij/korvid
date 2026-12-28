@@ -231,6 +231,34 @@ export default async function main(app) {
     Ok(())
 }
 
+const NODE_APP: &str = r#"
+import { div } from "korvid";
+import { posix } from "node:path";
+import { Buffer } from "node:buffer";
+
+export default async function main(app) {
+  await app.openWindow({}, () =>
+    div().child(
+      posix.join("x", "y") +
+        "|" +
+        Buffer.from("hi").toString("hex") +
+        "|" +
+        typeof process.platform +
+        "|" +
+        typeof process.cwd,
+    ),
+  );
+}
+"#;
+
+#[test]
+fn node_builtins_load_through_the_host_module_resolver() -> Result<(), String> {
+    let app = launch(NODE_APP).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(texts(&tree), vec!["x/y|6869|string|function"]);
+    Ok(())
+}
+
 const CAPABILITIES_APP: &str = r#"
 import { div } from "korvid";
 

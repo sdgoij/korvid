@@ -44,7 +44,11 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
 
 - installs native functions on a hidden `globalThis.__korvid` object;
 - registers the JS prelude as the built-in `"korvid"` ES module
-  (`Context::add_module_source("korvid", include_str!(...), ModuleSourceKind::Js)`);
+  (`Context::add_module_source("korvid", include_str!(...), ModuleSourceKind::Js)`)
+  and the built-in `node:` modules (`node:assert`, `node:buffer`, `node:events`,
+  `node:fs`, `node:fs/promises`, `node:path`, `node:process`, `node:url`,
+  `node:util`) as ordinary JS modules resolvable only by explicit `node:`
+  specifier;
 - implements `HostHooks` for the snapshot's module resolution (relative paths,
   dynamic imports, `"korvid"` built-in) and routes console output through
   `HostCallbacks`;
@@ -68,6 +72,13 @@ easy to unit-test without a window.
 `"korvid"` is available to every module in the app. The host may also expose
 `globalThis.korvid` as an alias for classic scripts, but imports are the
 documented form.
+
+The prelude also installs web-standard basics on `globalThis` when absent
+(`TextEncoder`/`TextDecoder`, `atob`/`btoa`, `performance`, `URL`/
+`URLSearchParams`, `structuredClone`, `EventTarget`/`Event`/`CustomEvent`,
+`AbortController`/`AbortSignal`) and a `process` object backed by the bridge
+(`argv`, `env`, `cwd`, `platform`, `arch`, `version`, `versions`, `pid`,
+`nextTick`). Installation is pure JS and never calls a host operation.
 
 ### 3. Entry contract
 
@@ -328,6 +339,12 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `clipboardRead()` / `clipboardWrite(text)` | Snapshot read / queued write. |
 | `activeWindow()` | The id of the cached active window, or `null`. |
 | `monotonicNow()` | Milliseconds from the host's monotonic clock (`performance.now`). |
+| `processArgv()` | JSON array of the app's argument vector (`process.argv`). |
+| `processCwd()` | The host's current working directory (`process.cwd()`). |
+| `processPlatform()` | Node platform name (`win32`, `darwin`, `linux`, ...). |
+| `processArch()` | Node architecture name (`x64`, `arm64`, ...). |
+| `processVersion()` | The runner's package version (`process.version`/`versions`). |
+| `processPid()` | The runner process id (`process.pid`). |
 | `assetList()` | JSON array of every snapshot path, sorted. |
 | `assetHas(path)` | Whether the path exists in the snapshot. |
 | `assetReadBase64(path)` | Base64 bytes, or `null` when the path is missing. |
