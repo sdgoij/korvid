@@ -1,7 +1,7 @@
 //! The headless test renderer: the real Slag host and JS prelude running
 //! without a GPUI window, driven through the public `korvid::Headless` API.
 
-use korvid::{Bundle, FileKind, FsCapability, Headless, RunnerError};
+use korvid::{Bundle, FileKind, FsCapability, Headless, RunnerError, StorageCapability};
 use serde_json::Value;
 
 fn parse(json: &str) -> Value {
@@ -320,6 +320,88 @@ export default async function main(app) {
   );
 }
 "#;
+
+const STORAGE_APP: &str = r#"
+import { div } from "korvid";
+
+export default async function main(app) {
+  await app.openWindow({}, () => {
+    let local = null;
+    let session = null;
+    let error = "";
+    try {
+      local = localStorage.getItem("count");
+      session = sessionStorage.getItem("tab");
+      if (local === null) {
+        localStorage.setItem("count", "1");
+      }
+      sessionStorage.setItem("tab", "kept");
+      const stored = localStorage.getItem("count");
+      const tab = sessionStorage.getItem("tab");
+      return div()
+        .child("types=" + typeof Storage + "," + typeof localStorage + "," + typeof sessionStorage)
+        .child("initialLocal=" + local)
+        .child("initialSession=" + session)
+        .child("local=" + stored)
+        .child("session=" + tab);
+    } catch (caught) {
+      error = caught.message;
+      return div()
+        .child("types=" + typeof Storage + "," + typeof localStorage + "," + typeof sessionStorage)
+        .child("error=" + error);
+    }
+  });
+}
+"#;
+
+#[test]
+fn storage_capability_gates_and_persists_web_storage() -> Result<(), String> {
+    let disabled = Bundle::new("src/main.js").add_source("src/main.js", STORAGE_APP);
+    let app = Headless::launch(&disabled).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    let disabled_texts = texts(&tree);
+    assert_eq!(disabled_texts[0], "types=function,object,object");
+    assert!(
+        disabled_texts
+            .iter()
+            .any(|text| text.contains("localStorage is disabled")),
+        "unexpected disabled tree: {tree}"
+    );
+
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let capability = StorageCapability::Persistent(dir.path().to_path_buf());
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", STORAGE_APP)
+        .with_storage(capability);
+    let first = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let first = texts(&parse(&first.render(1)?));
+    assert_eq!(
+        first,
+        vec![
+            "types=function,object,object",
+            "initialLocal=null",
+            "initialSession=null",
+            "local=1",
+            "session=kept",
+        ]
+    );
+    let second = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let second = texts(&parse(&second.render(1)?));
+    assert_eq!(
+        second,
+        vec![
+            "types=function,object,object",
+            "initialLocal=1",
+            "initialSession=null",
+            "local=1",
+            "session=kept",
+        ]
+    );
+    let stored = std::fs::read_to_string(dir.path().join("storage.json"))
+        .map_err(|error| format!("read storage file: {error}"))?;
+    assert!(stored.contains("\"count\""), "unexpected storage file: {stored}");
+    Ok(())
+}
 
 #[test]
 fn bundles_apply_capabilities_and_argv() -> Result<(), String> {

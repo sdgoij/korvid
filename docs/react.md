@@ -509,6 +509,12 @@ safer first cut.
   as the frame loop observes changes; there is no DOM `Element`/observer
   surface, newly mounted elements only have bounds after the next layout pass,
   and headless tests have no layout (bounds are `null`/zero).
+- **Web Storage is app-scoped and opt-in.** `[capabilities] storage` gates
+  `localStorage`/`sessionStorage` (disabled by default, ADR 020). There is no
+  origin partition and no cross-window `storage` event; named property access
+  and `Storage` brand checks beyond methods are limited, and top-level storage
+  reads during module evaluation are rejected by snapshot purity (read inside
+  `main`, components, effects or event handlers).
 - **`canvas` + React.** The adapter currently rejects `canvas` with an
   explicit unsupported error; it needs a paint callback-to-handler bridge.
 - **`uniformList` item lifetime.** `uniformList` renders each visible index
@@ -774,8 +780,8 @@ compile, and its test module.
 
 ## Browser and Node API plan
 
-- Status: Proposal; milestones 1-3 implemented; milestone 4 partially implemented
-  (`requestAnimationFrame`, `navigator.clipboard`), later milestones pending
+- Status: Proposal; milestones 1-4 implemented (network `fetch` deferred), later
+  milestones pending
 - Scope: the basics needed by React-era app and library code, not a DOM
   emulator and not full Node compatibility
 
@@ -835,10 +841,11 @@ compile, and its test module.
   queue driven by the `requestFrame` bridge: the next GPUI frame runs callbacks
   before drawing, with a 16 ms timer fallback, and each headless render advances
   one frame), `navigator.clipboard` (`readText`/`writeText` promises over the
-  existing clipboard bridge) and `ResizeObserver` over host nodes/refs using the
-  existing element-bounds host op and frame loop.
-- Still missing for app and library code: capacity-backed storage and network
-  access.
+  existing clipboard bridge), `ResizeObserver` over host nodes/refs using the
+  existing element-bounds host op and frame loop, and capability-backed
+  `localStorage`/`sessionStorage` (ADR 020: app-scoped store, disabled by
+  default, persistent `localStorage` JSON, in-memory `sessionStorage`).
+- Still missing for app and library code: network access (`fetch`).
 
 ### Milestones
 
@@ -863,15 +870,17 @@ compile, and its test module.
    Deferred: streams, `async_hooks`, `worker_threads`, `vm`, `http`, `crypto`,
    `child_process`. Each accepted module gets Deno/Node-derived conformance
    cases and named unsupported-surface diagnostics.
-4. **Host-backed web APIs (partial).** `requestAnimationFrame`/
-   `cancelAnimationFrame` map to the host frame loop (GPUI window
-   `on_next_frame` plus a 16 ms timer fallback; headless renders advance one
-   frame each). `navigator.clipboard` maps to the existing clipboard bridge as
-   promises. `ResizeObserver` observes host nodes/refs (or
+4. **Host-backed web APIs (done, network deferred).**
+   `requestAnimationFrame`/`cancelAnimationFrame` map to the host frame loop
+   (GPUI window `on_next_frame` plus a 16 ms timer fallback; headless renders
+   advance one frame each). `navigator.clipboard` maps to the existing clipboard
+   bridge as promises. `ResizeObserver` observes host nodes/refs (or
    `{ windowId, elementId }`) with `getBoundingClientRect`/element-bounds
-   measurements on the frame loop. Deferred: `localStorage`/`sessionStorage`
-   (need a capability-backed store rather than enabling side effects silently)
-   and `fetch` (needs a network capability).
+   measurements on the frame loop. `localStorage`/`sessionStorage` are
+   app-scoped stores gated by `[capabilities] storage` (ADR 020): disabled by
+   default, persistent `localStorage` under the configured directory or
+   platform app-data directory, memory-only `sessionStorage`, both preserved
+   across development reloads. Deferred: `fetch` (needs a network capability).
 5. **Deferred/non-goals.** DOM/document/window emulation, CSSOM, HTML entity
    parsing, forms, XHR, WebSocket/EventSource in v1, IndexedDB, WebGL/WebAudio,
    iframes/shadow DOM, browser history. `getBoundingClientRect` is exposed on
@@ -890,7 +899,7 @@ compile, and its test module.
 | `navigator.clipboard` | existing clipboard bridge as Promise-based `readText`/`writeText` | milestone 4 |
 | `window`/`document`/elements | not mapped; use Korvid `app`/`Window` and the React host tree | non-goal |
 | `fetch`/`Headers`/`Request`/`Response` | async Rust HTTP host op, `[capabilities] net` | out of v1 |
-| `localStorage`/`sessionStorage` | capability-backed app store (no origin model) | later |
+| `localStorage`/`sessionStorage` | app-scoped store gated by `[capabilities] storage` (persistent `localStorage`, session-only `sessionStorage`) | milestone 4 |
 | `getBoundingClientRect`/`ResizeObserver` | React refs expose rects; `ResizeObserver` observes host nodes/refs on the frame loop | milestone 4 |
 | `canvas`/WebGL/WebAudio | Korvid `canvas` paint callback only | non-goal |
 | `history`/`location` | app-level navigation/title; no browser history | non-goal |
@@ -904,10 +913,12 @@ compile, and its test module.
 - **Sync/async mismatch**: web APIs such as storage and layout measurement are
   synchronous while GPUI operations and IO may be async. Prefer explicit Korvid
   async APIs or defer an API rather than block the UI thread or fake a sync
-  layout result.
+  layout result. Storage serves calls from an in-memory map and persists a
+  small JSON file synchronously, matching Slag's synchronous `fs`.
 - **Capability and privacy defaults**: `process.env` and network access can leak
   host secrets; decide allow-lists/defaults in an ADR before enabling. The
-  existing `[capabilities] fs` row is the pattern to follow.
+  existing `[capabilities] fs` row is the pattern; storage follows it in
+  ADR 020 with side effects disabled by default (`[capabilities] storage`).
 - **Conformance oracle**: Deno's tests are the reference for accepted Node/web
   behavior, but version differences and unsupported families need an explicit
   skip list so a "basic" module is not claimed compatible before its tests

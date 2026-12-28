@@ -10,7 +10,7 @@ use thiserror::Error;
 use crate::build::{self, BuildError};
 use crate::check::{self, CheckError};
 
-use crate::manifest::{self, FsSetting, ManifestError};
+use crate::manifest::{self, FsSetting, ManifestError, StorageSetting};
 use crate::project::{Project, ProjectError};
 use crate::runners;
 use crate::snapshot;
@@ -279,11 +279,18 @@ pub(crate) fn disk_config(project: &Project, watch: bool, extra_includes: &[&str
         FsSetting::Disabled => serde_json::Value::Bool(false),
         FsSetting::Rooted(path) => serde_json::Value::String(path.clone()),
     };
+    let storage = match &project.manifest.capabilities.storage {
+        StorageSetting::Disabled => serde_json::Value::Bool(false),
+        StorageSetting::Enabled => serde_json::Value::Bool(true),
+        StorageSetting::Rooted(path) => serde_json::Value::String(path.clone()),
+    };
     serde_json::json!({
         "root": root.to_string_lossy(),
+        "name": project.manifest.package.name,
         "entry": project.manifest.package.entry,
         "includes": includes,
         "fs": fs,
+        "storage": storage,
         "watch": watch,
     })
     .to_string()

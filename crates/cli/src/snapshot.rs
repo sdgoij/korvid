@@ -8,7 +8,7 @@
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::manifest::FsSetting;
+use crate::manifest::{FsSetting, StorageSetting};
 use crate::project::{FileEntry, FileKind, Project};
 
 pub const FOOTER_LEN: usize = 64;
@@ -52,6 +52,7 @@ struct ManifestJson<'a> {
 #[derive(Serialize)]
 struct CapabilitiesJson<'a> {
     fs: FsJson<'a>,
+    storage: FsJson<'a>,
 }
 
 #[derive(Serialize)]
@@ -104,6 +105,11 @@ pub fn encode_payload(project: &Project, target: &str, program: Option<&[u8]>) -
                 FsSetting::Full => FsJson::Bool(true),
                 FsSetting::Disabled => FsJson::Bool(false),
                 FsSetting::Rooted(root) => FsJson::Root(root),
+            },
+            storage: match &project.manifest.capabilities.storage {
+                StorageSetting::Disabled => FsJson::Bool(false),
+                StorageSetting::Enabled => FsJson::Bool(true),
+                StorageSetting::Rooted(root) => FsJson::Root(root),
             },
         },
         build: BuildJson {
@@ -244,7 +250,7 @@ mod tests {
 
     fn project() -> Project {
         let manifest = match Manifest::parse(
-            "[package]\nname = \"demo\"\nversion = \"0.2.0\"\nentry = \"src/main.js\"\n[capabilities]\nfs = \"data\"\n",
+            "[package]\nname = \"demo\"\nversion = \"0.2.0\"\nentry = \"src/main.js\"\n[capabilities]\nfs = \"data\"\nstorage = \"cache\"\n",
         ) {
             Ok(manifest) => manifest,
             Err(error) => panic!("fixture manifest: {error}"),
@@ -318,6 +324,7 @@ mod tests {
         assert_eq!(manifest["version"], "0.2.0");
         assert_eq!(manifest["entry"], "src/main.js");
         assert_eq!(manifest["capabilities"]["fs"], "data");
+        assert_eq!(manifest["capabilities"]["storage"], "cache");
         assert_eq!(manifest["build"]["cli"], CLI_VERSION);
         assert_eq!(manifest["build"]["slag_rev"], SLAG_REV);
         assert_eq!(manifest["build"]["target"], "x86_64-unknown-linux-gnu");
@@ -458,5 +465,26 @@ mod tests {
         };
         let manifest_len = u32_at(&payload, 24) as usize;
         assert!(String::from_utf8_lossy(&payload[32..32 + manifest_len]).contains("\"fs\":true"));
+    }
+
+    #[test]
+    fn encodes_storage_capabilities() {
+        for (setting, expected) in [
+            (StorageSetting::Disabled, "\"storage\":false"),
+            (StorageSetting::Enabled, "\"storage\":true"),
+            (StorageSetting::Rooted("cache".to_owned()), "\"storage\":\"cache\""),
+        ] {
+            let mut project = project();
+            project.manifest.capabilities.storage = setting;
+            let payload = match encode_payload(&project, "t", None) {
+                Ok(payload) => payload,
+                Err(error) => panic!("encode failed: {error}"),
+            };
+            let manifest_len = u32_at(&payload, 24) as usize;
+            assert!(
+                String::from_utf8_lossy(&payload[32..32 + manifest_len]).contains(expected),
+                "storage capability is serialized as {expected}"
+            );
+        }
     }
 }

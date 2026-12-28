@@ -82,6 +82,8 @@ fn default_include() -> Vec<String> {
 pub struct CapabilitiesSection {
     #[serde(default)]
     pub fs: FsSetting,
+    #[serde(default)]
+    pub storage: StorageSetting,
 }
 
 /// `fs = true`, `fs = false` or `fs = "dir"`.
@@ -118,6 +120,48 @@ impl<'de> Deserialize<'de> for FsSetting {
         }
 
         deserializer.deserialize_any(FsVisitor)
+    }
+}
+
+/// `storage = false` (default), `storage = true` or `storage = "dir"`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum StorageSetting {
+    /// No Web Storage access; `localStorage`/`sessionStorage` throw.
+    #[default]
+    Disabled,
+    /// Persistent `localStorage` under the platform app-data directory and an
+    /// in-memory `sessionStorage`.
+    Enabled,
+    /// Persistent `localStorage` under this directory (relative to the
+    /// executable, or the project root for disk-driven `run`/`dev`/`test`).
+    Rooted(String),
+}
+
+impl<'de> Deserialize<'de> for StorageSetting {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StorageVisitor;
+
+        impl Visitor<'_> for StorageVisitor {
+            type Value = StorageSetting;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("true, false or a directory string")
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    StorageSetting::Enabled
+                } else {
+                    StorageSetting::Disabled
+                })
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(StorageSetting::Rooted(value.to_owned()))
+            }
+        }
+
+        deserializer.deserialize_any(StorageVisitor)
     }
 }
 
@@ -198,6 +242,13 @@ impl Manifest {
                 "capabilities.fs directory must not be empty".to_owned(),
             ));
         }
+        if let StorageSetting::Rooted(root) = &self.capabilities.storage
+            && root.trim().is_empty()
+        {
+            return Err(ManifestError::Invalid(
+                "capabilities.storage directory must not be empty".to_owned(),
+            ));
+        }
         Ok(())
     }
 }
@@ -242,6 +293,7 @@ include = ["src/**", "assets/**", "extra/*.json"]
 
 [capabilities]
 fs = "data"
+storage = "cache"
 "#;
 
     #[test]
@@ -255,6 +307,10 @@ fs = "data"
         assert_eq!(manifest.package.entry, "src/app.js");
         assert_eq!(manifest.build.include, ["src/**", "assets/**", "extra/*.json"]);
         assert_eq!(manifest.capabilities.fs, FsSetting::Rooted("data".to_owned()));
+        assert_eq!(
+            manifest.capabilities.storage,
+            StorageSetting::Rooted("cache".to_owned())
+        );
         assert!(manifest.validate().is_ok());
     }
 
@@ -268,6 +324,7 @@ fs = "data"
         assert_eq!(manifest.package.entry, DEFAULT_ENTRY);
         assert_eq!(manifest.build.include, ["src/**", "assets/**"]);
         assert_eq!(manifest.capabilities.fs, FsSetting::Full);
+        assert_eq!(manifest.capabilities.storage, StorageSetting::Disabled);
         assert!(manifest.validate().is_ok());
     }
 
@@ -287,6 +344,45 @@ fs = "data"
         };
         assert!(error.contains("true, false or a directory string"), "{error}");
         let empty = Manifest::parse("[package]\nname = \"demo\"\n[capabilities]\nfs = \"\"\n");
+        let invalid = match empty {
+            Ok(manifest) => manifest.validate(),
+            Err(error) => panic!("parse failed: {error}"),
+        };
+        assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn storage_capability_accepts_booleans_and_paths_and_rejects_other_types() {
+        let disabled = Manifest::parse("[package]\nname = \"demo\"\n[capabilities]\nstorage = false\n");
+        assert_eq!(
+            match disabled {
+                Ok(manifest) => manifest.capabilities.storage,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            StorageSetting::Disabled
+        );
+        let enabled = Manifest::parse("[package]\nname = \"demo\"\n[capabilities]\nstorage = true\n");
+        assert_eq!(
+            match enabled {
+                Ok(manifest) => manifest.capabilities.storage,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            StorageSetting::Enabled
+        );
+        let rooted = Manifest::parse("[package]\nname = \"demo\"\n[capabilities]\nstorage = \"data\"\n");
+        assert_eq!(
+            match rooted {
+                Ok(manifest) => manifest.capabilities.storage,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            StorageSetting::Rooted("data".to_owned())
+        );
+        let error = match Manifest::parse("[package]\nname = \"demo\"\n[capabilities]\nstorage = 3\n") {
+            Ok(_) => panic!("a numeric storage capability must fail"),
+            Err(error) => error,
+        };
+        assert!(error.contains("true, false or a directory string"), "{error}");
+        let empty = Manifest::parse("[package]\nname = \"demo\"\n[capabilities]\nstorage = \"\"\n");
         let invalid = match empty {
             Ok(manifest) => manifest.validate(),
             Err(error) => panic!("parse failed: {error}"),

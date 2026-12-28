@@ -48,6 +48,17 @@ pub enum FsCapability {
     Rooted(PathBuf),
 }
 
+/// The capability policy for Web Storage (`localStorage`/`sessionStorage`,
+/// ADR 020). Disabled by default so a bundle never writes user data silently.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum StorageCapability {
+    /// Do not allow storage access; Web Storage methods throw.
+    #[default]
+    Disabled,
+    /// Persist `localStorage` as `storage.json` under this directory.
+    Persistent(PathBuf),
+}
+
 /// The in-memory files an app is made of plus the capability policy and argv
 /// the host installs. The snapshot loader and the tests both build one of
 /// these and hand it to [`run`].
@@ -56,6 +67,7 @@ pub struct Bundle {
     entry: String,
     files: Vec<SourceFile>,
     fs: FsCapability,
+    storage: StorageCapability,
     argv: Vec<String>,
     program: Option<Vec<u8>>,
 }
@@ -66,6 +78,7 @@ impl Bundle {
             entry: entry.into(),
             files: Vec::new(),
             fs: FsCapability::Full,
+            storage: StorageCapability::Disabled,
             argv: Vec::new(),
             program: None,
         }
@@ -90,6 +103,12 @@ impl Bundle {
         self
     }
 
+    /// Set the Web Storage capability policy.
+    pub fn with_storage(mut self, storage: StorageCapability) -> Self {
+        self.storage = storage;
+        self
+    }
+
     /// Set the `process.argv` array installed in the JS realm (empty omits the
     /// `process` global).
     pub fn with_argv(mut self, argv: Vec<String>) -> Self {
@@ -105,6 +124,10 @@ impl Bundle {
 
     pub(crate) fn fs(&self) -> &FsCapability {
         &self.fs
+    }
+
+    pub(crate) fn storage(&self) -> &StorageCapability {
+        &self.storage
     }
 
     pub(crate) fn argv(&self) -> &[String] {

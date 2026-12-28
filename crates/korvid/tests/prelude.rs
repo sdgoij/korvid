@@ -39,6 +39,7 @@ globalThis.__window_info = {
   },
 };
 globalThis.__clipboard = null;
+globalThis.__storage = { local: {}, session: {} };
 globalThis.__active_window = 1;
 globalThis.__assets = {
   "assets/logo.png": { base64: "AQID", text: null },
@@ -82,6 +83,22 @@ globalThis.__korvid = {
   clipboardWrite(text) {
     globalThis.__calls.clipboardWrites.push(text);
     globalThis.__clipboard = text;
+  },
+  storageGet(area, key) {
+    const values = globalThis.__storage[area];
+    return Object.prototype.hasOwnProperty.call(values, key) ? values[key] : null;
+  },
+  storageSet(area, key, value) {
+    globalThis.__storage[area][key] = value;
+  },
+  storageRemove(area, key) {
+    delete globalThis.__storage[area][key];
+  },
+  storageClear(area) {
+    globalThis.__storage[area] = {};
+  },
+  storageKeys(area) {
+    return JSON.stringify(Object.keys(globalThis.__storage[area]).sort());
   },
   activeWindow() {
     return globalThis.__active_window;
@@ -2505,6 +2522,89 @@ globalThis.__resize_probe = {
         probe["badTarget"]
     );
     assert_eq!(probe["fromBounds"], serde_json::json!([[56, 78]]));
+    Ok(())
+}
+
+#[test]
+fn web_storage_converts_values_and_reports_keys() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let probe = r#"
+import "korvid";
+
+localStorage.setItem("b", 2);
+localStorage.setItem("a", 1);
+localStorage.setItem("n", null);
+sessionStorage.setItem("a", "session");
+const before = {
+  types: [typeof Storage, typeof localStorage, typeof sessionStorage],
+  a: localStorage.getItem("a"),
+  b: localStorage.getItem("b"),
+  n: localStorage.getItem("n"),
+  missing: localStorage.getItem("missing"),
+  session: localStorage.getItem("a") === "1" ? null : "wrong",
+  sessionValue: sessionStorage.getItem("a"),
+  length: localStorage.length,
+  keys: [localStorage.key(0), localStorage.key(1), localStorage.key(2), localStorage.key(3), localStorage.key(-1)],
+};
+localStorage.removeItem("b");
+sessionStorage.removeItem("a");
+const afterRemove = {
+  b: localStorage.getItem("b"),
+  length: localStorage.length,
+  session: sessionStorage.getItem("a"),
+};
+localStorage.clear();
+sessionStorage.clear();
+let notConstructable = "";
+try {
+  new Storage();
+} catch (error) {
+  notConstructable = error instanceof TypeError ? error.message : "other";
+}
+let symbolRejected = "";
+try {
+  localStorage.setItem(Symbol("key"), "value");
+} catch (error) {
+  symbolRejected = error instanceof TypeError ? error.message : "other";
+}
+globalThis.__storage_probe = {
+  before: before,
+  afterRemove: afterRemove,
+  cleared: localStorage.length,
+  notConstructable: notConstructable,
+  symbolRejected: symbolRejected,
+};
+"#;
+    evaluate(&mut context, "probe.js", probe)?;
+    let probe = global_json(&mut context, "globalThis.__storage_probe")?;
+    assert_eq!(
+        probe["before"]["types"],
+        serde_json::json!(["function", "object", "object"])
+    );
+    assert_eq!(probe["before"]["a"], "1");
+    assert_eq!(probe["before"]["b"], "2");
+    assert_eq!(probe["before"]["n"], "null");
+    assert_eq!(probe["before"]["missing"], serde_json::Value::Null);
+    assert_eq!(probe["before"]["session"], serde_json::Value::Null);
+    assert_eq!(probe["before"]["sessionValue"], "session");
+    assert_eq!(probe["before"]["length"], 3);
+    assert_eq!(probe["before"]["keys"], serde_json::json!(["a", "b", "n", null, null]));
+    assert_eq!(probe["afterRemove"]["b"], serde_json::Value::Null);
+    assert_eq!(probe["afterRemove"]["length"], 2);
+    assert_eq!(probe["afterRemove"]["session"], serde_json::Value::Null);
+    assert_eq!(probe["cleared"], 0);
+    assert!(
+        probe["notConstructable"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not constructable")
+    );
+    assert!(
+        probe["symbolRejected"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("expects a string")
+    );
     Ok(())
 }
 

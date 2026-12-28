@@ -14,6 +14,7 @@ mod measure;
 mod node_modules;
 mod options;
 mod paths;
+mod storage;
 mod view;
 
 pub mod headless;
@@ -32,7 +33,7 @@ pub use host_builder::{HostBuilder, HostModule, HostPlugin, HostResult, NullPlug
 /// Mark a host plugin type; see [`HostPlugin`] and `#[korvid::plugin]`.
 pub use macros::plugin;
 pub use runner::{
-    Bundle, FileKind, FsCapability, Launch, RunnerError, SourceFile, run, run_bundle, run_default, run_default_with,
-    run_host, run_tests_default, run_tests_default_with, test_mode_requested,
+    Bundle, FileKind, FsCapability, Launch, RunnerError, SourceFile, StorageCapability, run, run_bundle, run_default,
+    run_default_with, run_host, run_tests_default, run_tests_default_with, test_mode_requested,
 };
 pub use testing::{TestReport, TestResult};

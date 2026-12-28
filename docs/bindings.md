@@ -390,6 +390,8 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `assetHas(path)` | Whether the path exists in the snapshot. |
 | `assetReadBase64(path)` | Base64 bytes, or `null` when the path is missing. |
 | `assetReadText(path)` | UTF-8 text, or `null` when missing; throws for non-UTF-8 bytes. |
+| `storageGet(area, key)` / `storageSet(area, key, value)` / `storageRemove(area, key)` / `storageClear(area)` | Web Storage operations for `"local"` or `"session"`; throws when `[capabilities] storage` is disabled. |
+| `storageKeys(area)` | JSON array of keys in sorted order (`Storage.length`/`key(index)`). |
 
 Binary asset data crosses the JSON bridge as base64 text because the pinned
 Slag callback surface has no ergonomic way to hand a Rust-owned buffer to a
@@ -411,6 +413,16 @@ each entry into JS (initial launch, event/focus dispatch, timer wake, window
 open resolution and each render). `writeText` queues the write for when JS
 returns and updates the snapshot immediately so a later `readText()` in the same
 turn sees the new text.
+
+Web Storage is app-scoped (ADR 020) and capability-gated by
+`[capabilities] storage`. `localStorage` keeps an in-memory string map and
+writes it synchronously to `storage.json` under the configured directory
+(versioned JSON); `sessionStorage` is memory-only and lasts the run. Both
+areas are carried across a development reload. With storage disabled the
+prelude globals still exist, but every method throws an `Error` naming the
+capability. `Storage` methods coerce keys/values with `String(...)` (symbols
+throw a `TypeError`), expose `getItem`/`setItem`/`removeItem`/`clear`/`key` and
+a `length` getter; named property access is not implemented.
 
 Animation frames are queued in the prelude; the first pending callback calls
 `requestFrame()`. The host then runs `__korvid_animation_frame(timestamp)`

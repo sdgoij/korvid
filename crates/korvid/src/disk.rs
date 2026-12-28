@@ -11,7 +11,8 @@ use glob::Pattern;
 use notify::Watcher;
 use serde::{Deserialize, Serialize};
 
-use crate::runner::{Bundle, FileKind, FsCapability, RunnerError};
+use crate::runner::{Bundle, FileKind, FsCapability, RunnerError, StorageCapability};
+use crate::storage::default_storage_dir;
 
 pub const DISK_CONFIG_ENV: &str = "KORVID_DISK_CONFIG";
 
@@ -23,14 +24,26 @@ pub enum DiskFs {
     Rooted(String),
 }
 
+/// The manifest's `storage` capability in the disk config JSON (ADR 020).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DiskStorage {
+    Toggle(bool),
+    Rooted(String),
+}
+
 /// Where a development run reads the project from, supplied by the CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskConfig {
     pub root: PathBuf,
+    #[serde(default)]
+    pub name: String,
     pub entry: String,
     pub includes: Vec<String>,
     #[serde(default)]
     pub fs: Option<DiskFs>,
+    #[serde(default)]
+    pub storage: Option<DiskStorage>,
     #[serde(default)]
     pub watch: bool,
 }
@@ -70,6 +83,16 @@ impl DiskConfig {
         }
     }
 
+    fn storage_capability(&self) -> StorageCapability {
+        match &self.storage {
+            None | Some(DiskStorage::Toggle(false)) => StorageCapability::Disabled,
+            Some(DiskStorage::Toggle(true)) => {
+                StorageCapability::Persistent(default_storage_dir(&self.name, &self.root))
+            }
+            Some(DiskStorage::Rooted(root)) => StorageCapability::Persistent(self.root.join(root)),
+        }
+    }
+
     /// Read the project's included files from disk into a source bundle.
     pub fn load_bundle(&self, argv: Vec<String>) -> Result<Bundle, RunnerError> {
         let paths = self
@@ -77,6 +100,7 @@ impl DiskConfig {
             .map_err(|message| RunnerError::Startup(format!("cannot read project from disk: {message}")))?;
         let mut bundle = Bundle::new(self.entry.clone())
             .with_fs(self.capability())
+            .with_storage(self.storage_capability())
             .with_argv(argv);
         for relative in paths {
             let full = self.root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -359,9 +383,11 @@ mod tests {
     fn config(root: &Path) -> DiskConfig {
         DiskConfig {
             root: root.to_path_buf(),
+            name: "demo".to_owned(),
             entry: "src/main.js".to_owned(),
             includes: vec!["src/**".to_owned(), "assets/**".to_owned()],
             fs: None,
+            storage: None,
             watch: false,
         }
     }
@@ -397,6 +423,18 @@ mod tests {
         disabled.fs = Some(DiskFs::Toggle(false));
         assert_eq!(disabled.capability(), FsCapability::Disabled);
         assert_eq!(config(dir.path()).capability(), FsCapability::Full);
+
+        let mut storage = config(dir.path());
+        assert_eq!(storage.storage_capability(), StorageCapability::Disabled);
+        storage.storage = Some(DiskStorage::Toggle(false));
+        assert_eq!(storage.storage_capability(), StorageCapability::Disabled);
+        storage.storage = Some(DiskStorage::Rooted("cache".to_owned()));
+        assert_eq!(
+            storage.storage_capability(),
+            StorageCapability::Persistent(dir.path().join("cache"))
+        );
+        storage.storage = Some(DiskStorage::Toggle(true));
+        assert!(matches!(storage.storage_capability(), StorageCapability::Persistent(_)));
         let json = serde_json::to_string(&rooted).map_err(|error| error.to_string())?;
         let parsed: DiskConfig = serde_json::from_str(&json).map_err(|error| error.to_string())?;
         assert_eq!(parsed, rooted);
@@ -453,9 +491,11 @@ mod tests {
         write(root, "src/main.js", b"one");
         let config = DiskConfig {
             root: root.to_path_buf(),
+            name: "demo".to_owned(),
             entry: "src/main.js".to_owned(),
             includes: vec!["src/**".to_owned()],
             fs: None,
+            storage: None,
             watch: true,
         };
         let (sender, receiver) = std::sync::mpsc::channel::<()>();
@@ -485,9 +525,11 @@ mod tests {
         write(root, "src/main.js", b"one");
         let config = DiskConfig {
             root: root.to_path_buf(),
+            name: "demo".to_owned(),
             entry: "src/main.js".to_owned(),
             includes: vec!["src/**".to_owned()],
             fs: None,
+            storage: None,
             watch: true,
         };
         let (sender, receiver) = std::sync::mpsc::channel::<()>();

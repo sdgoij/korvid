@@ -11,7 +11,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::paths;
-use crate::runner::{Bundle, FileKind, FsCapability, SourceFile};
+use crate::runner::{Bundle, FileKind, FsCapability, SourceFile, StorageCapability};
 
 /// The snapshot footer is the last 64 bytes of the artifact.
 pub const FOOTER_LEN: usize = 64;
@@ -146,6 +146,18 @@ pub enum SnapshotFs {
     Rooted(String),
 }
 
+/// The manifest's `storage` capability (ADR 020).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotStorage {
+    /// Web Storage methods throw; no user data is read or written.
+    Disabled,
+    /// Persist `localStorage` under the platform app-data directory.
+    Default,
+    /// Persist `localStorage` under this directory (relative to the executable;
+    /// disk dev runs resolve it against the project root instead).
+    Rooted(String),
+}
+
 /// A validated snapshot payload: the manifest fields the runtime needs, the
 /// file table in sorted path order, and the compiled Slag program snapshot a
 /// compiled build carries (ADR 017).
@@ -155,6 +167,7 @@ pub struct Snapshot {
     pub version: String,
     pub entry: String,
     pub fs: SnapshotFs,
+    pub storage: SnapshotStorage,
     pub files: Vec<SourceFile>,
     pub program: Option<Vec<u8>>,
 }
@@ -185,6 +198,16 @@ impl Snapshot {
             other => {
                 return Err(SnapshotError::InvalidManifest(format!(
                     "capabilities.fs must be true, false or a non-empty directory string, got {other}"
+                )));
+            }
+        };
+        let storage = match manifest.capabilities.storage {
+            Value::Bool(false) => SnapshotStorage::Disabled,
+            Value::Bool(true) => SnapshotStorage::Default,
+            Value::String(root) if !root.is_empty() => SnapshotStorage::Rooted(root),
+            other => {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "capabilities.storage must be true, false or a non-empty directory string, got {other}"
                 )));
             }
         };
@@ -338,6 +361,7 @@ impl Snapshot {
             version: manifest.version,
             entry: manifest.entry,
             fs,
+            storage,
             files,
             program,
         })
@@ -408,7 +432,17 @@ impl Snapshot {
             SnapshotFs::Disabled => FsCapability::Disabled,
             SnapshotFs::Rooted(root) => FsCapability::Rooted(base_dir.join(root)),
         };
-        let mut bundle = Bundle::new(self.entry).with_fs(fs).with_argv(argv);
+        let storage = match self.storage {
+            SnapshotStorage::Disabled => StorageCapability::Disabled,
+            SnapshotStorage::Default => {
+                StorageCapability::Persistent(crate::storage::default_storage_dir(&self.name, base_dir))
+            }
+            SnapshotStorage::Rooted(root) => StorageCapability::Persistent(base_dir.join(root)),
+        };
+        let mut bundle = Bundle::new(self.entry)
+            .with_fs(fs)
+            .with_storage(storage)
+            .with_argv(argv);
         for file in self.files {
             bundle = bundle.add_source_file(file);
         }
@@ -434,6 +468,12 @@ struct ManifestJson {
 #[serde(deny_unknown_fields)]
 struct CapabilitiesJson {
     fs: Value,
+    #[serde(default = "default_storage_capability")]
+    storage: Value,
+}
+
+fn default_storage_capability() -> Value {
+    Value::Bool(false)
 }
 
 #[derive(Deserialize)]
@@ -510,8 +550,12 @@ mod tests {
     const MANIFEST: &str = r#"{"name":"demo","version":"0.1.0","entry":"src/main.js","capabilities":{"fs":true},"build":{"cli":"0.1.0","slag_rev":"baa9810b9b38506038986a0ee5d946dfeb8ad0df","target":"x86_64-unknown-linux-gnu"}}"#;
 
     fn manifest_with(fs: &str) -> String {
+        manifest_with_storage(fs, "false")
+    }
+
+    fn manifest_with_storage(fs: &str, storage: &str) -> String {
         format!(
-            r#"{{"name":"demo","version":"0.1.0","entry":"src/main.js","capabilities":{{"fs":{fs}}},"build":{{"cli":"0.1.0","slag_rev":"rev","target":"triple"}}}}"#
+            r#"{{"name":"demo","version":"0.1.0","entry":"src/main.js","capabilities":{{"fs":{fs},"storage":{storage}}},"build":{{"cli":"0.1.0","slag_rev":"rev","target":"triple"}}}}"#
         )
     }
 
@@ -624,6 +668,7 @@ mod tests {
         assert_eq!(snapshot.version, "0.1.0");
         assert_eq!(snapshot.entry, "src/main.js");
         assert_eq!(snapshot.fs, SnapshotFs::Full);
+        assert_eq!(snapshot.storage, SnapshotStorage::Disabled);
         assert_eq!(snapshot.files.len(), 2);
         assert!(
             snapshot.program.is_none(),
@@ -661,6 +706,53 @@ mod tests {
         };
         assert!(error.to_string().contains("capabilities.fs"), "{error}");
         let empty = payload(&manifest_with(r#""""#), &[("src/main.js", 1, b"x")]);
+        assert!(matches!(
+            Snapshot::parse(&empty),
+            Err(SnapshotError::InvalidManifest(_))
+        ));
+    }
+
+    #[test]
+    fn decodes_the_storage_capability_forms() {
+        let disabled = payload(&manifest_with_storage("true", "false"), &[("src/main.js", 1, b"x")]);
+        assert_eq!(
+            match Snapshot::parse(&disabled) {
+                Ok(snapshot) => snapshot.storage,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            SnapshotStorage::Disabled
+        );
+        let default = payload(&manifest_with_storage("true", "true"), &[("src/main.js", 1, b"x")]);
+        assert_eq!(
+            match Snapshot::parse(&default) {
+                Ok(snapshot) => snapshot.storage,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            SnapshotStorage::Default
+        );
+        let rooted = payload(&manifest_with_storage("true", r#""data""#), &[("src/main.js", 1, b"x")]);
+        assert_eq!(
+            match Snapshot::parse(&rooted) {
+                Ok(snapshot) => snapshot.storage,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            SnapshotStorage::Rooted("data".to_owned())
+        );
+        let missing = payload(MANIFEST, &[("src/main.js", 1, b"x")]);
+        assert_eq!(
+            match Snapshot::parse(&missing) {
+                Ok(snapshot) => snapshot.storage,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            SnapshotStorage::Disabled
+        );
+        let bad = payload(&manifest_with_storage("true", "3"), &[("src/main.js", 1, b"x")]);
+        let error = match Snapshot::parse(&bad) {
+            Ok(_) => panic!("a numeric storage capability must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("capabilities.storage"), "{error}");
+        let empty = payload(&manifest_with_storage("true", r#""""#), &[("src/main.js", 1, b"x")]);
         assert!(matches!(
             Snapshot::parse(&empty),
             Err(SnapshotError::InvalidManifest(_))
@@ -932,8 +1024,8 @@ mod tests {
 
     #[test]
     fn into_bundle_resolves_the_fs_root_and_keeps_argv() {
-        let payload = payload(&manifest_with(r#""data""#), &[("src/main.js", 1, b"x")]);
-        let snapshot = match Snapshot::parse(&payload) {
+        let fs_payload = payload(&manifest_with(r#""data""#), &[("src/main.js", 1, b"x")]);
+        let snapshot = match Snapshot::parse(&fs_payload) {
             Ok(snapshot) => snapshot,
             Err(error) => panic!("parse failed: {error}"),
         };
@@ -945,5 +1037,19 @@ mod tests {
         assert_eq!(bundle.argv(), ["demo", "--flag"]);
         assert_eq!(bundle.entry(), "src/main.js");
         assert_eq!(bundle.files().len(), 1);
+
+        let storage_payload = payload(
+            &manifest_with_storage("false", r#""cache""#),
+            &[("src/main.js", 1, b"x")],
+        );
+        let snapshot = match Snapshot::parse(&storage_payload) {
+            Ok(snapshot) => snapshot,
+            Err(error) => panic!("parse failed: {error}"),
+        };
+        let bundle = snapshot.into_bundle(Path::new("/apps/demo"), Vec::new());
+        assert_eq!(
+            bundle.storage(),
+            &StorageCapability::Persistent(PathBuf::from("/apps/demo").join("cache"))
+        );
     }
 }

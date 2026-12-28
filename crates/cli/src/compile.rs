@@ -57,6 +57,11 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     assetHas: "assets.has",
     assetReadBase64: "assets.read",
     assetReadText: "assets.readText",
+    storageGet: "Web Storage",
+    storageSet: "Web Storage",
+    storageRemove: "Web Storage",
+    storageClear: "Web Storage",
+    storageKeys: "Web Storage",
   };
   const stub = {};
   for (const name of Object.keys(labels)) {

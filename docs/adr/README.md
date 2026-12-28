@@ -25,6 +25,7 @@ and what was rejected.
 | [017](0017-compiled-slag-snapshots.md) | Build compiles JavaScript to a Slag snapshot before embedding |
 | [018](0018-rust-owned-js-contract-schema.md) | The Rust contract schema generates `types/korvid.d.ts` |
 | [019](0019-state-preserving-dev-reload.md) | Development reload preserves data-only hook, keyed-entity, input and focus state across the realm swap |
+| [020](0020-capability-backed-storage.md) | Web Storage is an app-scoped, manifest-capability-backed store (`localStorage` persisted, `sessionStorage` in memory) |
 
 A superseded ADR stays in the tree with its status changed; the replacement
 names it. Do not silently edit an accepted decision: write the new one and link

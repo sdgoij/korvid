@@ -2153,6 +2153,64 @@ class ResizeObserver {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Web Storage (capability-gated host store, ADR 020)
+// ---------------------------------------------------------------------------
+
+const storageToken = {};
+
+function storageString(value, label) {
+  if (typeof value === "symbol") {
+    throw new TypeError("korvid: " + label + " expects a string, got a symbol");
+  }
+  return String(value);
+}
+
+class Storage {
+  constructor(token, area) {
+    if (token !== storageToken) {
+      throw new TypeError("korvid: Storage is not constructable");
+    }
+    Object.defineProperty(this, "__area", { value: area, enumerable: false });
+  }
+
+  get length() {
+    return JSON.parse(bridge().storageKeys(this.__area)).length;
+  }
+
+  key(index) {
+    const keys = JSON.parse(bridge().storageKeys(this.__area));
+    const position = Math.trunc(Number(index));
+    if (!Number.isFinite(position) || position < 0 || position >= keys.length) {
+      return null;
+    }
+    return keys[position];
+  }
+
+  getItem(key) {
+    return bridge().storageGet(this.__area, storageString(key, "Storage.getItem"));
+  }
+
+  setItem(key, value) {
+    bridge().storageSet(
+      this.__area,
+      storageString(key, "Storage.setItem key"),
+      storageString(value, "Storage.setItem value"),
+    );
+  }
+
+  removeItem(key) {
+    bridge().storageRemove(this.__area, storageString(key, "Storage.removeItem"));
+  }
+
+  clear() {
+    bridge().storageClear(this.__area);
+  }
+}
+
+const localStorageObject = new Storage(storageToken, "local");
+const sessionStorageObject = new Storage(storageToken, "session");
+
 const navigatorObject = {
   clipboard: {
     readText() {
@@ -2240,6 +2298,15 @@ function installWebBasics() {
   }
   if (typeof globalThis.ResizeObserver === "undefined") {
     defineGlobal("ResizeObserver", ResizeObserver);
+  }
+  if (typeof globalThis.Storage === "undefined") {
+    defineGlobal("Storage", Storage);
+  }
+  if (typeof globalThis.localStorage === "undefined") {
+    defineGlobal("localStorage", localStorageObject);
+  }
+  if (typeof globalThis.sessionStorage === "undefined") {
+    defineGlobal("sessionStorage", sessionStorageObject);
   }
 }
 

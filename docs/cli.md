@@ -107,6 +107,10 @@ include = ["src/**", "assets/**"]
 # `false` omits it. A string confines access to that directory relative to
 # the executable (or current directory for dev runs).
 fs = true
+# `false` (default) disables Web Storage; `true` persists `localStorage`
+# under the platform app-data directory; a string selects that directory
+# relative to the executable (or project root for dev runs).
+storage = false
 ```
 
 Rules:
@@ -260,8 +264,9 @@ The runner binary is a thin main over the `korvid` crate
      virtual modules;
    - the asset source for GPUI `img`/`svg` backed by the snapshot bytes;
    - the capability policy from the manifest (`fs` global on/off/rooted through
-     `Context::install_fs_in`; `process.argv` reaches JS through the prelude's
-     `process` bridge getters);
+     `Context::install_fs_in`; `storage` on/off/rooted into the app-scoped Web
+     Storage store; `process.argv` reaches JS through the prelude's `process`
+     bridge getters);
    - `console` callbacks routed to stdout/stderr.
 5. **Launch GPUI** (`gpui::Application::with_platform(...).run(|cx| { ... })`
    over the target's `gpui_platform_*` backend crate, [ADR 010](adr/0010-direct-gpui-platform-backends.md)), connect
@@ -624,9 +629,23 @@ code. Slag's `fs` global is the main OS surface:
   every path and rejects reads/writes outside the root.
 
 The policy is stored in the snapshot manifest and applied by the runner.
-Network access is not part of v1 (no `fetch`/sockets host module); GPUI's HTTP
-client is only relevant if remote images are added later. Adding capabilities
-should grow this table rather than silently enabling globals.
+
+Web Storage is a separate capability ([ADR 020](adr/0020-capability-backed-storage.md)):
+
+- `storage = false` (default) keeps `Storage`, `localStorage` and
+  `sessionStorage` detectable but every method throws a capability error; no
+  file is read or written;
+- `storage = true` persists `localStorage` as `storage.json` under the
+  platform app-data directory for the package name, with `sessionStorage` in
+  memory for the run;
+- `storage = "some/dir"` persists `localStorage` under that directory
+  (relative to the executable, or the project root for disk runs).
+
+Storage is app-scoped with no origin model. Development reloads preserve both
+areas across the realm swap. Network access is not part of v1 (no
+`fetch`/sockets host module); GPUI's HTTP client is only relevant if remote
+images are added later. Adding capabilities should grow this table rather than
+silently enabling globals.
 
 ## Targets and release
 
@@ -675,8 +694,8 @@ The `basic`/`full` mode, dev payload override and plugin-host distribution
 questions were resolved by ADRs 015–017; remaining:
 
 1. **`fs` defaults and capability surface**: full fs access by default (as
-   proposed) versus opt-in per project; what is the first additional capability
-   (dialogs/clipboard/network)?
+   proposed) versus opt-in per project; storage is the first additional
+   capability (ADR 020), and network access/`fetch` remains out of v1.
 2. **TypeScript template**: `korvid init` still scaffolds the `.js` counter
    fixture (the React template ships `.jsx` with `jsx: react-jsx` setup);
    decide whether the counter template should also offer a `.ts` variant with a

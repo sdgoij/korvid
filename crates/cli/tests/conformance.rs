@@ -9,7 +9,7 @@ use cli::compile;
 use cli::project::{FileKind, Project};
 use cli::snapshot;
 use korvid::slag::JsValue;
-use korvid::snapshot::{Snapshot, SnapshotFs};
+use korvid::snapshot::{Snapshot, SnapshotFs, SnapshotStorage};
 use korvid::{Bundle, Headless, HostBuilder};
 
 /// A test builder with the example host plugin's surface (the plugin crate is
@@ -234,6 +234,52 @@ fn new_fs_and_disabled_fs_capabilities_round_trip() -> Result<(), String> {
 }
 
 #[test]
+fn compiled_storage_capability_round_trips_and_persists() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    write(
+        dir.path(),
+        "korvid.toml",
+        b"[package]\nname = \"demo\"\n[build]\ninclude = [\"src/**\"]\n[capabilities]\nfs = false\nstorage = \"data\"\n",
+    );
+    write(
+        dir.path(),
+        "src/main.js",
+        b"import { div } from \"korvid\";\nexport default async function main(app) {\n  await app.openWindow({}, () => {\n    const before = localStorage.getItem(\"greeting\");\n    localStorage.setItem(\"greeting\", before === null ? \"hello\" : before);\n    return div().child(\"stored=\" + localStorage.getItem(\"greeting\") + \"|before=\" + before);\n  });\n}\n",
+    );
+    let mut project = Project::load(dir.path()).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot = snapshot::encode_snapshot(&project, "t", Some(&program)).map_err(|error| error.to_string())?;
+    let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    assert_eq!(parsed.storage, SnapshotStorage::Rooted("data".to_owned()));
+    let bundle = parsed.into_bundle(dir.path(), Vec::new());
+    let first = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let tree = first.render(1).map_err(|error| error.to_string())?;
+    assert!(
+        tree.contains("stored=hello|before=null"),
+        "unexpected first tree: {tree}"
+    );
+    let second = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let tree = second.render(1).map_err(|error| error.to_string())?;
+    assert!(
+        tree.contains("stored=hello|before=hello"),
+        "unexpected second tree: {tree}"
+    );
+    assert!(
+        dir.path().join("data").join("storage.json").is_file(),
+        "storage file was not written"
+    );
+
+    project.manifest.capabilities.storage = cli::manifest::StorageSetting::Disabled;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot = snapshot::encode_snapshot(&project, "t", Some(&program)).map_err(|error| error.to_string())?;
+    let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    assert_eq!(parsed.storage, SnapshotStorage::Disabled);
+    Ok(())
+}
+
+#[test]
 fn changing_a_file_changes_the_payload_but_identical_inputs_do_not() -> Result<(), String> {
     let dir = fixture_project()?;
     let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
@@ -385,9 +431,11 @@ fn disk_config(root: &Path, project: &Project) -> korvid::DiskConfig {
     }
     korvid::DiskConfig {
         root: root.to_path_buf(),
+        name: project.manifest.package.name.clone(),
         entry: project.manifest.package.entry.clone(),
         includes,
         fs: None,
+        storage: None,
         watch: false,
     }
 }

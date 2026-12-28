@@ -105,7 +105,7 @@ mod tests {
 
     use std::rc::Rc;
 
-    use crate::disk::DiskConfig;
+    use crate::disk::{DiskConfig, DiskStorage};
     use crate::host::Shared;
     use crate::host_builder::{HostBuilder, HostFactory};
     use crate::runner::{Bundle, FileKind};
@@ -1247,9 +1247,11 @@ export default function main() {}
         write(RELOAD_APP_V1);
         let config = DiskConfig {
             root: root.to_path_buf(),
+            name: "demo".to_owned(),
             entry: "src/main.js".to_owned(),
             includes: vec!["src/**".to_owned()],
             fs: None,
+            storage: None,
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1403,9 +1405,11 @@ export default function main(app) {
         write(RELOAD_STATE_V1);
         let config = DiskConfig {
             root: root.to_path_buf(),
+            name: "demo".to_owned(),
             entry: "src/main.js".to_owned(),
             includes: vec!["src/**".to_owned()],
             fs: None,
+            storage: None,
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1499,6 +1503,105 @@ export default function main(app) {
         );
     }
 
+    const STORAGE_RELOAD_V1: &str = r#"
+import { div } from "korvid";
+
+export default function main(app) {
+  app.openWindow({ title: "Storage", width: 400, height: 300 }, () => {
+    localStorage.setItem("local", "saved");
+    sessionStorage.setItem("session", "alive");
+    return div()
+      .size(400, 300)
+      .child("version=one")
+      .child("local=" + localStorage.getItem("local"))
+      .child("session=" + sessionStorage.getItem("session"));
+  });
+}
+"#;
+
+    const STORAGE_RELOAD_V2: &str = r#"
+import { div } from "korvid";
+
+export default function main(app) {
+  app.openWindow({ title: "Storage", width: 400, height: 300 }, () =>
+    div()
+      .size(400, 300)
+      .child("version=two")
+      .child("local=" + localStorage.getItem("local"))
+      .child("session=" + sessionStorage.getItem("session")),
+  );
+}
+"#;
+
+    #[gpui::test]
+    fn reload_preserves_web_storage_areas(cx: &mut gpui::TestAppContext) {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        };
+        let root = dir.path();
+        let main_path = root.join("src").join("main.js");
+        if let Err(error) = std::fs::create_dir_all(main_path.parent().unwrap_or(root)) {
+            panic!("create src: {error}");
+        }
+        let write = |source: &str| {
+            if let Err(error) = std::fs::write(&main_path, source) {
+                panic!("write main.js: {error}");
+            }
+        };
+        write(STORAGE_RELOAD_V1);
+        let config = DiskConfig {
+            root: root.to_path_buf(),
+            name: "demo".to_owned(),
+            entry: "src/main.js".to_owned(),
+            includes: vec!["src/**".to_owned()],
+            fs: None,
+            storage: Some(DiskStorage::Rooted("data".to_owned())),
+            watch: false,
+        };
+        let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
+        let bundle = match config.load_bundle(Vec::new()) {
+            Ok(bundle) => bundle,
+            Err(error) => panic!("load bundle: {error}"),
+        };
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("prepare: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let before = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render before reload: {error}"),
+        };
+        assert!(before.contains("version=one"), "{before}");
+        assert!(before.contains("local=saved"), "{before}");
+        assert!(before.contains("session=alive"), "{before}");
+
+        write(STORAGE_RELOAD_V2);
+        if let Err(error) = cx.update(|cx| shared.reload(cx, &config, &factory)) {
+            panic!("reload failed: {error}");
+        }
+        cx.run_until_parked();
+        let after = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render after reload: {error}"),
+        };
+        assert!(after.contains("version=two"), "{after}");
+        assert!(
+            after.contains("local=saved"),
+            "localStorage must survive reload: {after}"
+        );
+        assert!(
+            after.contains("session=alive"),
+            "sessionStorage must survive reload: {after}"
+        );
+        assert!(
+            root.join("data").join("storage.json").is_file(),
+            "localStorage was not persisted under the configured directory"
+        );
+    }
+
     #[gpui::test]
     fn dev_error_overlay_draws_over_the_app_and_clears(cx: &mut gpui::TestAppContext) {
         let dir = match tempfile::tempdir() {
@@ -1518,9 +1621,11 @@ export default function main(app) {
         write(RELOAD_STATE_V1);
         let config = DiskConfig {
             root: root.to_path_buf(),
+            name: "demo".to_owned(),
             entry: "src/main.js".to_owned(),
             includes: vec!["src/**".to_owned()],
             fs: None,
+            storage: None,
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1634,9 +1739,11 @@ export default function main(app) {
         write(RELOAD_WINDOWS_V1);
         let config = DiskConfig {
             root: root.to_path_buf(),
+            name: "demo".to_owned(),
             entry: "src/main.js".to_owned(),
             includes: vec!["src/**".to_owned()],
             fs: None,
+            storage: None,
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1776,9 +1883,11 @@ export default function main(app) {
         write(RELOAD_INPUT_V1);
         let config = DiskConfig {
             root: root.to_path_buf(),
+            name: "demo".to_owned(),
             entry: "src/main.js".to_owned(),
             includes: vec!["src/**".to_owned()],
             fs: None,
+            storage: None,
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));

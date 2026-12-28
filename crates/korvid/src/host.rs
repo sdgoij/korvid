@@ -26,6 +26,7 @@ use crate::node_modules::NODE_MODULE_SOURCES;
 use crate::options::{AppAction, DEFAULT_HEIGHT, DEFAULT_WIDTH, WindowAction, WindowOptionsSpec};
 use crate::paths;
 use crate::runner::{Bundle, FileKind, FsCapability, RunnerError};
+use crate::storage::{StorageArea, StorageState};
 use crate::view::JsView;
 
 pub(crate) const PRELUDE_SOURCE: &str = include_str!("prelude.js");
@@ -104,6 +105,7 @@ struct HostState {
     entry_path: String,
     argv: Vec<String>,
     clipboard: Option<String>,
+    storage: StorageState,
     focus: HashMap<u64, HashMap<String, FocusEntry>>,
     focus_used: HashSet<String>,
     inputs: HashMap<u64, HashMap<String, Entity<TextInputState>>>,
@@ -251,6 +253,7 @@ impl Shared {
         let state = Rc::new(RefCell::new(HostState {
             entry_path: bundle.entry().to_owned(),
             argv: bundle.argv().to_vec(),
+            storage: StorageState::load(bundle.storage().clone()),
             ..HostState::default()
         }));
         let shared = Self {
@@ -549,7 +552,7 @@ impl Shared {
             let state = new_inner.state.borrow();
             state.pending_opens.iter().map(|open| open.window_id).collect()
         };
-        let (carried_focus, carried_inputs) = {
+        let (carried_focus, carried_inputs, carried_storage) = {
             let mut state = old_state.borrow_mut();
             let mut focus = HashMap::new();
             let mut inputs = HashMap::new();
@@ -561,7 +564,8 @@ impl Shared {
                     inputs.insert(*window_id, entries);
                 }
             }
-            (focus, inputs)
+            let storage = std::mem::take(&mut state.storage);
+            (focus, inputs, storage)
         };
         old_assets.replace_from(&new_inner.assets);
         {
@@ -573,6 +577,7 @@ impl Shared {
             state.frame_epoch = old_epoch;
             state.focus = carried_focus;
             state.inputs = carried_inputs;
+            state.storage = carried_storage;
         }
         *self.inner.borrow_mut() = SharedInner {
             engine: new_inner.engine.clone(),
@@ -2060,6 +2065,46 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("assetReadText", asset_read_text)?;
 
+    let storage_get_shared = shared.clone();
+    let storage_get = context.create_function(
+        "storageGet",
+        2,
+        Box::new(move |call| native_storage_get(call, &storage_get_shared)),
+    )?;
+    bridge.set("storageGet", storage_get)?;
+
+    let storage_set_shared = shared.clone();
+    let storage_set = context.create_function(
+        "storageSet",
+        3,
+        Box::new(move |call| native_storage_set(call, &storage_set_shared)),
+    )?;
+    bridge.set("storageSet", storage_set)?;
+
+    let storage_remove_shared = shared.clone();
+    let storage_remove = context.create_function(
+        "storageRemove",
+        2,
+        Box::new(move |call| native_storage_remove(call, &storage_remove_shared)),
+    )?;
+    bridge.set("storageRemove", storage_remove)?;
+
+    let storage_clear_shared = shared.clone();
+    let storage_clear = context.create_function(
+        "storageClear",
+        1,
+        Box::new(move |call| native_storage_clear(call, &storage_clear_shared)),
+    )?;
+    bridge.set("storageClear", storage_clear)?;
+
+    let storage_keys_shared = shared.clone();
+    let storage_keys = context.create_function(
+        "storageKeys",
+        1,
+        Box::new(move |call| native_storage_keys(call, &storage_keys_shared)),
+    )?;
+    bridge.set("storageKeys", storage_keys)?;
+
     context.set_global("__korvid", bridge.as_value())?;
     Ok(())
 }
@@ -2340,6 +2385,71 @@ fn native_asset_read_text(call: &FunctionCall<'_>, shared: &Shared) -> Result<Js
         Ok(None) => Ok(JsValue::null()),
         Err(message) => Err(JsError::new(ErrorKind::Error, format!("assetReadText: {message}"))),
     }
+}
+
+fn storage_area(call: &FunctionCall<'_>, what: &str) -> Result<StorageArea, JsError> {
+    let area = call
+        .arg(0)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error(format!("{what}: expected a storage area string")))?;
+    StorageArea::parse(&area).ok_or_else(|| type_error(format!("{what}: unknown storage area `{area}`")))
+}
+
+fn storage_string(call: &FunctionCall<'_>, index: usize, what: &str) -> Result<String, JsError> {
+    call.arg(index)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error(format!("{what}: expected a string")))
+}
+
+fn storage_failure(message: String) -> JsError {
+    JsError::new(ErrorKind::Error, format!("korvid: {message}"))
+}
+
+fn native_storage_get(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let area = storage_area(call, "storageGet")?;
+    let key = storage_string(call, 1, "storageGet")?;
+    let state_rc = shared.state();
+    let state = state_rc.borrow();
+    match state.storage.get(area, &key).map_err(storage_failure)? {
+        Some(value) => Ok(JsValue::string(value)),
+        None => Ok(JsValue::null()),
+    }
+}
+
+fn native_storage_set(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let area = storage_area(call, "storageSet")?;
+    let key = storage_string(call, 1, "storageSet")?;
+    let value = storage_string(call, 2, "storageSet")?;
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    state.storage.set(area, key, value).map_err(storage_failure)?;
+    Ok(JsValue::undefined())
+}
+
+fn native_storage_remove(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let area = storage_area(call, "storageRemove")?;
+    let key = storage_string(call, 1, "storageRemove")?;
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    state.storage.remove(area, &key).map_err(storage_failure)?;
+    Ok(JsValue::undefined())
+}
+
+fn native_storage_clear(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let area = storage_area(call, "storageClear")?;
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    state.storage.clear(area).map_err(storage_failure)?;
+    Ok(JsValue::undefined())
+}
+
+fn native_storage_keys(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let area = storage_area(call, "storageKeys")?;
+    let state_rc = shared.state();
+    let state = state_rc.borrow();
+    let keys = state.storage.keys(area).map_err(storage_failure)?;
+    let json = serde_json::to_string(&keys).map_err(|error| type_error(format!("storageKeys: {error}")))?;
+    Ok(JsValue::string(json))
 }
 
 fn native_process_argv(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
