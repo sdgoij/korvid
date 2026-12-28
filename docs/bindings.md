@@ -76,7 +76,8 @@ documented form.
 The prelude also installs web-standard basics on `globalThis` when absent
 (`TextEncoder`/`TextDecoder`, `atob`/`btoa`, `performance`, `URL`/
 `URLSearchParams`, `structuredClone`, `EventTarget`/`Event`/`CustomEvent`,
-`AbortController`/`AbortSignal`) and a `process` object backed by the bridge
+`AbortController`/`AbortSignal`, `requestAnimationFrame`/`cancelAnimationFrame`,
+`navigator` with a clipboard) and a `process` object backed by the bridge
 (`argv`, `env`, `cwd`, `platform`, `arch`, `version`, `versions`, `pid`,
 `nextTick`). Installation is pure JS and never calls a host operation.
 
@@ -333,6 +334,7 @@ the bridge up lazily at call time and only talks to GPUI through it:
 |---|---|
 | `openWindow(windowId, optionsJson)` | Queue a GPUI window for `windowId`. |
 | `notify(windowId)` | Mark a window dirty so the host notifies `JsView`. |
+| `requestFrame()` | Request an animation frame for `requestAnimationFrame` callbacks. |
 | `windowAction(windowId, action, value)` | `setTitle`, `close`, `refresh`, `activate`, `focus` (value is the element id). |
 | `appAction(action, value)` | `quit`, `activate`. |
 | `windowInfo(windowId)` | Cached window JSON (`title`, `bounds`, `viewportSize`, `isActive`) or `null`. |
@@ -370,6 +372,13 @@ each entry into JS (initial launch, event/focus dispatch, timer wake, window
 open resolution and each render). `writeText` queues the write for when JS
 returns and updates the snapshot immediately so a later `readText()` in the same
 turn sees the new text.
+
+Animation frames are queued in the prelude; the first pending callback calls
+`requestFrame()`. The host then runs `__korvid_animation_frame(timestamp)`
+before drawing the next GPUI frame (`Window::on_next_frame`), with a 16 ms
+timer fallback so a closing or idle window cannot stall animations. Each
+headless `render` advances one frame, and the timestamp uses the same monotonic
+clock as `performance.now()`.
 
 GPUI takes a window out of `App::windows()` while it is being updated, which is
 where event handlers run. Window actions and re-render notifications issued from

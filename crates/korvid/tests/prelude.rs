@@ -16,6 +16,7 @@ const FAKE_BRIDGE: &str = r#"
 globalThis.__calls = {
   opens: [],
   notifies: [],
+  frames: [],
   windowActions: [],
   appActions: [],
   clipboardWrites: [],
@@ -42,6 +43,9 @@ globalThis.__korvid = {
   },
   notify(windowId) {
     globalThis.__calls.notifies.push(windowId);
+  },
+  requestFrame() {
+    globalThis.__calls.frames.push(true);
   },
   windowAction(windowId, action, value) {
     globalThis.__calls.windowActions.push([windowId, action, value]);
@@ -2194,6 +2198,127 @@ globalThis.__web_probe = {
         ])
     );
     assert_eq!(probe["performance"], serde_json::json!([12.5, 13.25, true]));
+    Ok(())
+}
+
+#[test]
+fn web_animation_frames_dispatch_in_order_and_schedule_the_next_frame() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let probe = r#"
+import "korvid";
+
+const order = [];
+let secondId = 0;
+requestAnimationFrame((timestamp) => {
+  order.push(["first", typeof timestamp, timestamp]);
+  cancelAnimationFrame(secondId);
+  requestAnimationFrame((nextTimestamp) => {
+    order.push(["next", nextTimestamp]);
+  });
+});
+secondId = requestAnimationFrame(() => {
+  order.push(["cancelled"]);
+});
+const canceledId = requestAnimationFrame(() => {
+  order.push(["canceled-before"]);
+});
+cancelAnimationFrame(canceledId);
+let badCallback = "";
+try {
+  requestAnimationFrame(null);
+} catch (error) {
+  badCallback = error instanceof TypeError ? error.message : "other";
+}
+
+globalThis.__raf_probe = {
+  before: order.slice(),
+  types: [
+    typeof requestAnimationFrame,
+    typeof cancelAnimationFrame,
+    Object.keys(globalThis).indexOf("requestAnimationFrame") !== -1,
+    Object.keys(globalThis).indexOf("cancelAnimationFrame") !== -1,
+  ],
+  badCallback: badCallback,
+};
+globalThis.__korvid_animation_frame(10.5);
+globalThis.__raf_after_first = order.slice();
+globalThis.__korvid_animation_frame(21.5);
+globalThis.__raf_after_second = order.slice();
+"#;
+    evaluate(&mut context, "probe.js", probe)?;
+    let probe = global_json(&mut context, "globalThis.__raf_probe")?;
+    assert_eq!(probe["before"], serde_json::json!([]));
+    assert_eq!(
+        probe["types"],
+        serde_json::json!(["function", "function", false, false])
+    );
+    assert!(
+        probe["badCallback"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("requestAnimationFrame expects a function"),
+        "unexpected callback error: {}",
+        probe["badCallback"]
+    );
+    let frames = calls(&mut context, "frames")?;
+    let frame_count = frames.as_array().map(Vec::len).unwrap_or(0);
+    assert_eq!(
+        frame_count, 2,
+        "each frame request should reach the bridge once: {frames}"
+    );
+    let first = global_json(&mut context, "globalThis.__raf_after_first")?;
+    assert_eq!(first, serde_json::json!([["first", "number", 10.5]]));
+    let second = global_json(&mut context, "globalThis.__raf_after_second")?;
+    assert_eq!(second, serde_json::json!([["first", "number", 10.5], ["next", 21.5]]));
+    Ok(())
+}
+
+#[test]
+fn navigator_clipboard_bridges_the_host_clipboard() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let probe = r#"
+import "korvid";
+
+const write = navigator.clipboard.writeText("from navigator");
+globalThis.__clipboard_probe = {
+  types: [
+    typeof navigator,
+    typeof navigator.clipboard,
+    typeof navigator.clipboard.readText,
+    typeof navigator.clipboard.writeText,
+    Object.keys(globalThis).indexOf("navigator") !== -1,
+  ],
+  promises: [write instanceof Promise, navigator.clipboard.readText() instanceof Promise],
+};
+globalThis.__clipboard_roundtrip = null;
+write.then(() => navigator.clipboard.readText()).then((text) => {
+  globalThis.__clipboard_roundtrip = text;
+});
+"#;
+    evaluate(&mut context, "probe.js", probe)?;
+    let probe = global_json(&mut context, "globalThis.__clipboard_probe")?;
+    assert_eq!(
+        probe["types"],
+        serde_json::json!(["object", "object", "function", "function", false])
+    );
+    assert_eq!(probe["promises"], serde_json::json!([true, true]));
+    context.run_jobs()?;
+    assert_eq!(
+        calls(&mut context, "clipboardWrites")?,
+        serde_json::json!(["from navigator"])
+    );
+    assert_eq!(
+        context.eval("globalThis.__clipboard_roundtrip")?.as_string().as_deref(),
+        Some("from navigator")
+    );
+    context.eval(
+        "globalThis.__clipboard = null; globalThis.__clipboard_empty = null; navigator.clipboard.readText().then((text) => { globalThis.__clipboard_empty = text; });",
+    )?;
+    context.run_jobs()?;
+    assert_eq!(
+        context.eval("globalThis.__clipboard_empty")?.as_string().as_deref(),
+        Some("")
+    );
     Ok(())
 }
 

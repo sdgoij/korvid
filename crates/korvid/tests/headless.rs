@@ -259,6 +259,56 @@ fn node_builtins_load_through_the_host_module_resolver() -> Result<(), String> {
     Ok(())
 }
 
+const FRAMES_APP: &str = r#"
+import { div, useEffect, useState } from "korvid";
+
+function Frames() {
+  const [frames, setFrames] = useState([]);
+  useEffect(() => {
+    let cancelled = false;
+    let count = 0;
+    const tick = (timestamp) => {
+      if (cancelled) return;
+      count += 1;
+      const label = typeof timestamp === "number" && timestamp >= 0 ? "ok" : "bad";
+      setFrames((previous) => previous.concat(label));
+      if (count < 2) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+    const canceled = requestAnimationFrame(() => {
+      setFrames((previous) => previous.concat("canceled"));
+    });
+    cancelAnimationFrame(canceled);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  return div().child("frames=" + frames.join(","));
+}
+
+export default async function main(app) {
+  await app.openWindow({}, Frames);
+}
+"#;
+
+#[test]
+fn animation_frames_run_before_the_next_headless_render() -> Result<(), String> {
+    let app = launch(FRAMES_APP).map_err(|error| error.to_string())?;
+    let first = parse(&app.render(1)?);
+    assert_eq!(texts(&first), vec!["frames="], "unexpected first frame: {first}");
+    let second = parse(&app.render(1)?);
+    assert_eq!(texts(&second), vec!["frames=ok"], "unexpected second frame: {second}");
+    let third = parse(&app.render(1)?);
+    assert_eq!(texts(&third), vec!["frames=ok,ok"], "unexpected third frame: {third}");
+    let fourth = parse(&app.render(1)?);
+    assert_eq!(
+        texts(&fourth),
+        vec!["frames=ok,ok"],
+        "unexpected fourth frame: {fourth}"
+    );
+    Ok(())
+}
+
 const CAPABILITIES_APP: &str = r#"
 import { div } from "korvid";
 

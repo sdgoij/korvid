@@ -513,7 +513,8 @@ headroom fix) and regenerate any compiled snapshots because Slag's snapshot
 
 ## Browser and Node API plan
 
-- Status: Proposal; milestones 1-3 implemented, later milestones pending
+- Status: Proposal; milestones 1-3 implemented; milestone 4 partially implemented
+  (`requestAnimationFrame`, `navigator.clipboard`), later milestones pending
 - Scope: the basics needed by React-era app and library code, not a DOM
   emulator and not full Node compatibility
 
@@ -569,8 +570,13 @@ headroom fix) and regenerate any compiled snapshots because Slag's snapshot
   specifiers, plus a prelude-installed `process` object (`argv`, `env`, `cwd`,
   `platform`, `arch`, `version`, `versions`, `pid`, `nextTick`) backed by host
   bridge functions.
-- Still missing for app and library code: host capabilities for network/storage/
-  layout measurement, and host-backed web API mappings.
+- Milestone 4 adds `requestAnimationFrame`/`cancelAnimationFrame` (a prelude
+  queue driven by the `requestFrame` bridge: the next GPUI frame runs callbacks
+  before drawing, with a 16 ms timer fallback, and each headless render advances
+  one frame) and `navigator.clipboard` (`readText`/`writeText` promises over the
+  existing clipboard bridge).
+- Still missing for app and library code: storage and layout-measurement host
+  capabilities, and network access.
 
 ### Milestones
 
@@ -595,9 +601,14 @@ headroom fix) and regenerate any compiled snapshots because Slag's snapshot
    Deferred: streams, `async_hooks`, `worker_threads`, `vm`, `http`, `crypto`,
    `child_process`. Each accepted module gets Deno/Node-derived conformance
    cases and named unsupported-surface diagnostics.
-4. **Host-backed web APIs.** Map only where a real operation exists; add a
-   capability row for anything with side effects (network/storage) rather than
-   enabling it silently.
+4. **Host-backed web APIs (partial).** `requestAnimationFrame`/
+   `cancelAnimationFrame` map to the host frame loop (GPUI window
+   `on_next_frame` plus a 16 ms timer fallback; headless renders advance one
+   frame each). `navigator.clipboard` maps to the existing clipboard bridge as
+   promises. Deferred: `localStorage`/`sessionStorage` (need a capability-backed
+   store rather than enabling side effects silently), layout measurement
+   (`getBoundingClientRect`/observers need a GPUI layout host op) and `fetch`
+   (needs a network capability).
 5. **Deferred/non-goals.** DOM/document/window emulation, CSSOM, HTML entity
    parsing, forms, XHR, WebSocket/EventSource in v1, IndexedDB, WebGL/WebAudio,
    iframes/shadow DOM, browser history. `getBoundingClientRect`/observers wait
@@ -611,8 +622,8 @@ headroom fix) and regenerate any compiled snapshots because Slag's snapshot
 | `setTimeout`/`setInterval`/`queueMicrotask` | Slag timer/job queue + GPUI pump | exists |
 | `TextEncoder`/`TextDecoder`, `atob`/`btoa` | pure-JS prelude globals | milestone 1 |
 | `performance.now`/`timeOrigin` | Rust `Instant` via host bridge | milestone 1 |
-| `requestAnimationFrame`/`cancelAnimationFrame` | GPUI frame notify/refresh (with timer fallback) | later |
-| `navigator.clipboard` | existing `Window` clipboard bridge | later mapping |
+| `requestAnimationFrame`/`cancelAnimationFrame` | prelude queue on `requestFrame`: next GPUI frame before draw, 16 ms timer fallback | milestone 4 |
+| `navigator.clipboard` | existing clipboard bridge as Promise-based `readText`/`writeText` | milestone 4 |
 | `window`/`document`/elements | not mapped; use Korvid `app`/`Window` and the React host tree | non-goal |
 | `fetch`/`Headers`/`Request`/`Response` | async Rust HTTP host op, `[capabilities] net` | out of v1 |
 | `localStorage`/`sessionStorage` | capability-backed app store (no origin model) | later |

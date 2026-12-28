@@ -194,6 +194,63 @@ export default async function main(app) {
         cx.run_until_parked();
     }
 
+    const FRAME_APP: &str = r#"
+import { div, useEffect, useState } from "korvid";
+
+function App() {
+  const [frame, setFrame] = useState("waiting");
+  useEffect(() => {
+    requestAnimationFrame((timestamp) => {
+      setFrame(typeof timestamp === "number" && timestamp >= 0 ? "frame-ok" : "frame-bad");
+    });
+  }, []);
+  return div().flex().flexCol().size(400, 300).child(frame);
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Frames", width: 400, height: 300 }, App);
+}
+"#;
+
+    #[gpui::test]
+    fn animation_frames_reach_the_gpui_frame_loop(cx: &mut gpui::TestAppContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", FRAME_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+
+        let initial = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed: {error}"),
+        };
+        assert!(initial.contains("waiting"), "unexpected first tree: {initial}");
+
+        visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        visual.run_until_parked();
+
+        let json = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed: {error}"),
+        };
+        assert!(json.contains("frame-ok"), "animation frame did not run: {json}");
+        drop(visual);
+        cx.run_until_parked();
+    }
+
     const FOCUS_APP: &str = r#"
 import { div, useState, useEffect, useWindow } from "korvid";
 

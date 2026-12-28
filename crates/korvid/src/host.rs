@@ -43,6 +43,10 @@ pub(crate) const TEST_MODULE_SOURCE: &str = include_str!("test_module.js");
 /// runaway loop: fail the call instead of hanging the test process.
 const MAX_HEADLESS_SETTLE_ROUNDS: usize = 100;
 
+/// How long the animation-frame timer fallback waits when no GPUI frame is
+/// available (about one frame at 60 Hz).
+const ANIMATION_FRAME_FALLBACK: Duration = Duration::from_millis(16);
+
 /// The origin of `performance.now()`: a monotonic host clock, started on the
 /// first read so the value is independent of wall-clock changes.
 static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
@@ -80,6 +84,9 @@ struct HostState {
     actions: Vec<Action>,
     dirty: HashSet<u64>,
     next_ticket: u64,
+    frame_requested: bool,
+    frame_scheduled: bool,
+    frame_epoch: u64,
     fatal: Option<String>,
     quitting: bool,
     entry_path: String,
@@ -457,10 +464,12 @@ impl Shared {
         };
         old_assets.replace_from(&new_inner.assets);
         {
+            let old_epoch = old_state.borrow().frame_epoch;
             let state_rc = new_inner.state.clone();
             let mut state = state_rc.borrow_mut();
             state.window_closed_subscription = subscription;
             state.reusable = handles;
+            state.frame_epoch = old_epoch;
         }
         *self.inner.borrow_mut() = SharedInner {
             engine: new_inner.engine.clone(),
@@ -748,7 +757,10 @@ impl Shared {
     fn has_pending_effects(&self) -> bool {
         let state_rc = self.state();
         let state = state_rc.borrow();
-        !state.pending_opens.is_empty() || !state.actions.is_empty() || !state.dirty.is_empty()
+        !state.pending_opens.is_empty()
+            || !state.actions.is_empty()
+            || !state.dirty.is_empty()
+            || (state.frame_requested && !state.frame_scheduled)
     }
 
     fn process_effects_app(&self, cx: &mut App) {
@@ -787,6 +799,7 @@ impl Shared {
         let quitting = self.state().borrow().quitting;
         if !quitting {
             self.schedule_pump_app(cx);
+            self.schedule_animation_frame(cx);
         }
     }
 
@@ -1361,6 +1374,67 @@ impl Shared {
         .detach();
     }
 
+    /// Schedule the next animation frame requested from JS. A live window's
+    /// next GPUI frame runs the callbacks before drawing; a 16 ms timer is
+    /// armed as well so a closing or idle window never stalls the loop.
+    fn schedule_animation_frame(&self, cx: &mut App) {
+        let token = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            if state.frame_scheduled || !state.frame_requested {
+                return;
+            }
+            state.frame_scheduled = true;
+            state.frame_epoch = state.frame_epoch.wrapping_add(1);
+            state.frame_epoch
+        };
+        let handle = {
+            let state_rc = self.state();
+            let state = state_rc.borrow();
+            let mut entries: Vec<(u64, AnyWindowHandle)> = state
+                .windows
+                .iter()
+                .filter_map(|(id, slot)| slot.handle.map(|handle| (*id, handle)))
+                .collect();
+            entries.sort_by_key(|(id, _)| *id);
+            entries.into_iter().next().map(|(_, handle)| handle)
+        };
+        if let Some(any_handle) = handle
+            && let Some(view) = any_handle.downcast::<JsView>()
+        {
+            let shared = self.clone();
+            let _ = view.update(cx, |_view, window, _cx| {
+                window.on_next_frame(move |_window, cx| {
+                    shared.run_animation_frame(cx, token);
+                });
+            });
+        }
+        let shared = self.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            cx.background_executor().timer(ANIMATION_FRAME_FALLBACK).await;
+            cx.update(|cx| shared.run_animation_frame(cx, token));
+        })
+        .detach();
+    }
+
+    fn run_animation_frame(&self, cx: &mut App, token: u64) {
+        {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            if !state.frame_scheduled || state.frame_epoch != token {
+                return;
+            }
+            state.frame_scheduled = false;
+            state.frame_requested = false;
+        }
+        self.sync_app_state(cx);
+        let timestamp = monotonic_millis();
+        if let Err(error) = self.call_global("__korvid_animation_frame", &[JsValue::number(timestamp)]) {
+            eprintln!("korvid: animation frame error: {error}");
+        }
+        self.process_effects_app(cx);
+    }
+
     /// Run `main(app)` and settle its effects without GPUI (the headless test
     /// renderer). Window opens resolve immediately with a synthesized window
     /// whose geometry comes from the options.
@@ -1380,6 +1454,7 @@ impl Shared {
     /// Render a window's element description, then run the effects that render
     /// queued and pump jobs, matching the order of a GPUI frame.
     pub(crate) fn render_headless(&self, window_id: u64) -> Result<String, String> {
+        self.run_animation_frame_headless()?;
         let tree = self.render_json(window_id)?;
         self.flush_effects(window_id)?;
         self.process_effects_headless()?;
@@ -1533,6 +1608,22 @@ impl Shared {
             Some(error) => Err(format!("unhandled error in a job: {error}")),
         }
     }
+
+    /// Run one pending animation frame before a headless render, so each
+    /// explicit `render` advances the same callbacks a GPUI frame would.
+    fn run_animation_frame_headless(&self) -> Result<(), String> {
+        {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            if state.frame_scheduled || !state.frame_requested {
+                return Ok(());
+            }
+            state.frame_requested = false;
+        }
+        let timestamp = monotonic_millis();
+        self.call_global("__korvid_animation_frame", &[JsValue::number(timestamp)])?;
+        self.process_effects_headless()
+    }
 }
 
 fn host_callbacks() -> HostCallbacks {
@@ -1602,6 +1693,14 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     let notify_shared = shared.clone();
     let notify = context.create_function("notify", 1, Box::new(move |call| native_notify(call, &notify_shared)))?;
     bridge.set("notify", notify)?;
+
+    let request_frame_shared = shared.clone();
+    let request_frame = context.create_function(
+        "requestFrame",
+        0,
+        Box::new(move |call| native_request_frame(call, &request_frame_shared)),
+    )?;
+    bridge.set("requestFrame", request_frame)?;
 
     let window_shared = shared.clone();
     let window_action = context.create_function(
@@ -1850,6 +1949,11 @@ fn native_notify(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, Js
     if state.windows.contains_key(&window_id) {
         state.dirty.insert(window_id);
     }
+    Ok(JsValue::undefined())
+}
+
+fn native_request_frame(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    shared.state().borrow_mut().frame_requested = true;
     Ok(JsValue::undefined())
 }
 

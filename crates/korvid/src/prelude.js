@@ -1972,6 +1972,80 @@ function defineGlobal(name, value) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Host-backed web APIs (animation frames and clipboard)
+// ---------------------------------------------------------------------------
+
+let nextAnimationFrameId = 1;
+const animationFrameCallbacks = new Map();
+let animationFramePending = false;
+
+function requestAnimationFrame(callback) {
+  if (typeof callback !== "function") {
+    throw new TypeError("korvid: requestAnimationFrame expects a function");
+  }
+  const id = nextAnimationFrameId++;
+  animationFrameCallbacks.set(id, callback);
+  if (!animationFramePending) {
+    animationFramePending = true;
+    try {
+      bridge().requestFrame();
+    } catch (error) {
+      animationFramePending = false;
+      animationFrameCallbacks.delete(id);
+      throw error;
+    }
+  }
+  return id;
+}
+
+function cancelAnimationFrame(id) {
+  animationFrameCallbacks.delete(id);
+}
+
+function runAnimationFrame(timestamp) {
+  animationFramePending = false;
+  // Snapshot the ids so callbacks registered during this frame run next frame,
+  // and look each callback up at invocation time so a cancel takes effect.
+  const ids = Array.from(animationFrameCallbacks.keys());
+  for (const id of ids) {
+    const callback = animationFrameCallbacks.get(id);
+    if (callback === undefined) {
+      continue;
+    }
+    animationFrameCallbacks.delete(id);
+    try {
+      callback(timestamp);
+    } catch (error) {
+      console.error("korvid: error in requestAnimationFrame callback: " + errorText(error));
+    }
+  }
+}
+
+const navigatorObject = {
+  clipboard: {
+    readText() {
+      try {
+        const text = app.clipboard.readText();
+        return Promise.resolve(text === null ? "" : text);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    },
+    writeText(text) {
+      try {
+        if (typeof text === "symbol") {
+          throw new TypeError("korvid: navigator.clipboard.writeText expects a string");
+        }
+        app.clipboard.writeText(String(text));
+        return Promise.resolve();
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    },
+  },
+};
+
 function installWebBasics() {
   if (typeof globalThis.TextEncoder === "undefined") {
     defineGlobal("TextEncoder", TextEncoder);
@@ -2023,6 +2097,15 @@ function installWebBasics() {
   }
   if (typeof globalThis.AbortSignal === "undefined") {
     defineGlobal("AbortSignal", AbortSignal);
+  }
+  if (typeof globalThis.requestAnimationFrame === "undefined") {
+    defineGlobal("requestAnimationFrame", requestAnimationFrame);
+  }
+  if (typeof globalThis.cancelAnimationFrame === "undefined") {
+    defineGlobal("cancelAnimationFrame", cancelAnimationFrame);
+  }
+  if (typeof globalThis.navigator === "undefined") {
+    defineGlobal("navigator", navigatorObject);
   }
 }
 
@@ -4264,6 +4347,10 @@ globalThis.__korvid_run_main = function (mainFn) {
 
 globalThis.__korvid_render = function (windowId) {
   return renderWindow(windowId);
+};
+
+globalThis.__korvid_animation_frame = function (timestamp) {
+  runAnimationFrame(timestamp);
 };
 
 globalThis.__korvid_render_item = function (windowId, handlerId, start, end) {
