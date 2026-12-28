@@ -34,8 +34,20 @@ pub struct DiskConfig {
     pub watch: bool,
 }
 
-/// A cheap snapshot of the included files used by the dev watcher.
-pub type Fingerprint = Vec<(String, u64, Option<SystemTime>)>;
+/// A snapshot of the included files used by the dev watcher: relative path,
+/// byte length, modification time and content checksum. The checksum keeps
+/// same-size edits visible even when the filesystem timestamp has coarse
+/// granularity (for example two writes within one tick on Windows).
+pub type Fingerprint = Vec<(String, u64, Option<SystemTime>, u64)>;
+
+fn content_checksum(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 
 impl DiskConfig {
     /// Read `KORVID_DISK_CONFIG`, or `None` for an embedded (built) app.
@@ -89,7 +101,8 @@ impl DiskConfig {
         Ok(bundle)
     }
 
-    /// Metadata for every included file, for change detection.
+    /// Metadata and content checksum for every included file, for change
+    /// detection.
     pub fn fingerprint(&self) -> Result<Fingerprint, String> {
         let paths = self.matching_paths()?;
         let mut out = Vec::with_capacity(paths.len());
@@ -97,7 +110,13 @@ impl DiskConfig {
             let full = self.root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
             let metadata =
                 std::fs::metadata(&full).map_err(|error| format!("cannot stat `{}`: {error}", full.display()))?;
-            out.push((relative, metadata.len(), metadata.modified().ok()));
+            let bytes = std::fs::read(&full).map_err(|error| format!("cannot read `{}`: {error}", full.display()))?;
+            out.push((
+                relative,
+                metadata.len(),
+                metadata.modified().ok(),
+                content_checksum(&bytes),
+            ));
         }
         Ok(out)
     }
@@ -295,6 +314,35 @@ mod tests {
         write(root, "src/new.js", b"export {};");
         let added = config.fingerprint()?;
         assert_ne!(after, added);
+        Ok(())
+    }
+
+    #[test]
+    fn fingerprint_detects_same_size_same_mtime_content_changes() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write(root, "src/main.js", b"one");
+        let path = root.join("src").join("main.js");
+        let modified = std::fs::metadata(&path)
+            .map_err(|error| error.to_string())?
+            .modified()
+            .map_err(|error| error.to_string())?;
+        let config = config(root);
+        let before = config.fingerprint()?;
+        write(root, "src/main.js", b"two");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .map_err(|error| error.to_string())?;
+        file.set_modified(modified).map_err(|error| error.to_string())?;
+        drop(file);
+        let after = config.fingerprint()?;
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before[0].0, after[0].0);
+        assert_eq!(before[0].1, after[0].1, "the edits must have the same size");
+        assert_eq!(before[0].2, after[0].2, "the edits must have the same mtime");
+        assert_ne!(before[0].3, after[0].3, "checksums must differ");
+        assert_ne!(before, after);
         Ok(())
     }
 
