@@ -328,7 +328,10 @@ the promise resolves. Host node refs expose `getBoundingClientRect()`,
 `window.elementBounds`/`window.measure`: bounds are recorded from GPUI prepaint
 in window coordinates; `window.measure` runs its callback after the next layout
 pass (headless tests run it immediately with `null`, so React ref helpers
-report zeros there).
+report zeros there). `renderer.injectIntoDevTools()` injects the reconciler
+into `globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__` when a React DevTools-compatible
+hook is installed (and the adapter tries this automatically before rendering a
+window); no DevTools frontend is bundled.
 
 `examples/react` is the fixture: its `vendor-src/react-app.jsx` is bundled to
 `src/vendor/react-app.js` by `npm run build:vendor` (esbuild,
@@ -485,8 +488,10 @@ safer first cut.
   libraries are in scope initially.
 - **Server components / Next.js / SSR** are out of scope. The reconciler used
   here is the client renderer.
-- **React DevTools / Fast Refresh** are not part of the first cut; the dev
-  reload behavior remains the realm swap (state reset).
+- **React DevTools / Fast Refresh**: the adapter can inject the reconciler into
+  an installed `__REACT_DEVTOOLS_GLOBAL_HOOK__` (explicitly or automatically
+  before rendering), but Korvid ships no DevTools frontend/panel and no Fast
+  Refresh; dev reload remains the realm swap (state reset).
 - **View transitions, resources, singletons, hydration, suspendy commits** are
   deliberately unimplemented stubs. Suspense fallbacks plus element/text
   `hide`/`unhide` are supported; automatic retries after a promise resolves use
@@ -700,9 +705,11 @@ compile, and its test module.
    layout and `examples/react` tests. Portals are implemented through
    `renderer.createPortal(children, container, key?)` into mounted host element
    refs, with overlay presentation via normal `absolute`/`inset` style props
-   (no separate overlay root yet). Remaining: `uniformList` integration (needs
-   a React-aware item bridge or separate root), the DevTools hook, performance
-   validation against the prelude path, and state-preserving dev reload.
+   (no separate overlay root yet). DevTools hook injection is wired through
+   `renderer.injectIntoDevTools()` and attempted automatically when a hook is
+   installed, without bundling a frontend. Remaining: `uniformList` integration
+   (needs a React-aware item bridge or separate root), performance validation
+   against the prelude path, and state-preserving dev reload.
 
 ## Browser and Node API plan
 

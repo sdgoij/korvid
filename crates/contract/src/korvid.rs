@@ -1972,6 +1972,16 @@ normal style decides how the portal content is presented (for example an
 `absolute` + `inset: 0` element for an overlay). Portal events bubble through
 the target element's host ancestors."###,
                         ),
+                        method(
+                            "injectIntoDevTools",
+                            "",
+                            &[],
+                            "boolean",
+                            r###"Inject this reconciler into `globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__`
+when a React DevTools-compatible hook is installed. The adapter also tries
+this automatically before rendering a window; returns `true` once the
+reconciler has been injected."###,
+                        ),
                     ],
                     r###"A react-reconciler instance bound to Korvid's host config. It keeps one
 React root per Korvid window, notifies the window after commits, flushes

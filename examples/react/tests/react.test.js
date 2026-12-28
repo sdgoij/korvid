@@ -250,6 +250,32 @@ test("react portals render into host element containers", () => {
   expect(message).toContain("Korvid host element");
 });
 
+test("react injects into an installed DevTools hook once", () => {
+  const calls = [];
+  globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+    supportsFiber: true,
+    isDisabled: false,
+    checkDCE: true,
+    inject(internals) {
+      calls.push({
+        version: internals.version,
+        rendererPackageName: internals.rendererPackageName,
+        reconcilerVersion: internals.reconcilerVersion,
+        hasDispatcher: internals.currentDispatcherRef !== null && typeof internals.currentDispatcherRef === "object",
+      });
+      return 1;
+    },
+  };
+  expect(react.injectIntoDevTools()).toBe(true);
+  expect(calls.length).toBe(1);
+  expect(calls[0].rendererPackageName).toBe("korvid/react");
+  expect(calls[0].reconcilerVersion).toBe("19.3.0");
+  expect(calls[0].hasDispatcher).toBe(true);
+  expect(react.injectIntoDevTools()).toBe(true);
+  expect(calls.length).toBe(1);
+  delete globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__;
+});
+
 test("react rejects unsupported props with explicit errors", () => {
   const cases = [
     [classNameElement, "className is not supported"],

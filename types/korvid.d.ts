@@ -1575,6 +1575,14 @@ declare module "korvid/react" {
       container: ReactHostNode,
       key?: Key,
     ): unknown;
+
+    /**
+     * Inject this reconciler into `globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__`
+     * when a React DevTools-compatible hook is installed. The adapter also tries
+     * this automatically before rendering a window; returns `true` once the
+     * reconciler has been injected.
+     */
+    injectIntoDevTools(): boolean;
   }
 
   /**

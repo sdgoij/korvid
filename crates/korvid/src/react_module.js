@@ -1190,6 +1190,23 @@ export function createReactRenderer(reconcilerFactory) {
   ) {
     throw new TypeError("korvid/react: the reconciler factory did not return a react-reconciler instance");
   }
+  let devtoolsAttempted = false;
+  let devtoolsInjected = false;
+
+  function injectDevTools() {
+    if (devtoolsInjected) {
+      return true;
+    }
+    if (typeof reconciler.injectIntoDevTools !== "function") {
+      return false;
+    }
+    if (typeof globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ === "undefined") {
+      return false;
+    }
+    devtoolsAttempted = true;
+    devtoolsInjected = reconciler.injectIntoDevTools() === true;
+    return devtoolsInjected;
+  }
 
   function reportError(label) {
     return (error) => {
@@ -1224,6 +1241,9 @@ export function createReactRenderer(reconcilerFactory) {
 
     return {
       render(windowId) {
+        if (!devtoolsAttempted) {
+          injectDevTools();
+        }
         let entry = roots.get(windowId);
         if (entry === undefined) {
           const container = {
@@ -1335,6 +1355,10 @@ export function createReactRenderer(reconcilerFactory) {
         return reconciler.createPortal(children, container, null);
       }
       return reconciler.createPortal(children, container, null, key);
+    },
+
+    injectIntoDevTools() {
+      return injectDevTools();
     },
   };
   return renderer;
