@@ -11,7 +11,7 @@ intentionally decoupled from Slag ([ADR 0001](adr/0001-name-korvid.md)).
   mental model: builders that read like Tailwind, a window that owns a root
   component, explicit shared state, and re-render on notification.
 - Run on the pinned Slag embedding surface
-  (`slag = { git = "https://github.com/sdgoij/slag", rev = "d977d16ae209107af8a5986f1324f7c0c31f25d4" }`)
+  (`slag = { git = "https://github.com/sdgoij/slag", rev = "187870662928f711bf60bb7c41f02fc3acea1d1f" }`)
   and GPUI `0.3` through the per-target backend crates ([ADR 010](adr/0010-direct-gpui-platform-backends.md)).
 - Keep the JS layer thin and portable: components, hooks and state live in a
   JS prelude; Rust converts a plain element description into GPUI elements.

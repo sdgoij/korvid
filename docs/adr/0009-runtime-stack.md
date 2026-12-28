@@ -16,7 +16,7 @@ first implementation milestone.
 ### Dependencies
 
 - **Slag** is pinned to
-  `{ git = "https://github.com/sdgoij/slag", rev = "d977d16ae209107af8a5986f1324f7c0c31f25d4" }`.
+  `{ git = "https://github.com/sdgoij/slag", rev = "187870662928f711bf60bb7c41f02fc3acea1d1f" }`.
   Changing the rev is a deliberate dependency change with a reason in the
   commit (and a test run against the embedding API it touches).
 - **GPUI** is `0.3.0`. On Linux the `wayland` and `x11` features are named
@@ -97,3 +97,6 @@ first implementation milestone.
   (`1a577d34`) and configurable classic/module JSX (`d977d16a`). Slag's snapshot
   format moved to version 3, so compiled snapshots from the old pin are
   refused and must be regenerated.
+- 2026-12-28: The Slag pin moved to `18787066` for the development module hot
+  replacement API (`Context::replace_modules`, `module_dependencies`,
+  `module_importers`; Slag ADR 019). The Slag snapshot format is unchanged.

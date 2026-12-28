@@ -28,7 +28,9 @@ headroom failure on a larger thread (`1a577d34`), and the JSX extension gained
 a configurable classic factory with module-source support (`d977d16a`). Korvid
 now pins `d977d16a`, so the first implementation step is done: the spike was
 re-run on that pin, including the unminified development bundle and a module
-using classic `React.createElement` JSX. Step 2 adds the built-in
+using classic `React.createElement` JSX. The pin has since moved to
+`18787066`, which adds Slag's development module hot replacement API
+(`docs/adr/0022-module-hot-replacement-and-fast-refresh.md`). Step 2 adds the built-in
 `"korvid/react"` adapter and `examples/react` fixture (mount, updates, keyed
 reorder and effects). Step 3 adds the synthetic React event layer (capture and
 bubble, `stopPropagation`/`preventDefault`, update priorities), `input`
@@ -590,9 +592,11 @@ modules, snapshots carry per-module config, and the CLI exposes
 `--jsx-factory React.createElement --jsx-fragment React.Fragment`. What remains
 upstream is the automatic runtime (synthetic `react/jsx-runtime` imports,
 `jsx`/`jsxs`/`Fragment`, dev mode and key/spread rules), so esbuild's
-`--jsx=automatic` is still required for that workflow. Korvid now pins
-`d977d16a`; compiled snapshots from the previous pin carry Slag snapshot format
-version 2 and are refused, so regenerate any cached compiled snapshots.
+`--jsx=automatic` is still required for that workflow. Korvid pins
+`18787066`, which carries Slag's development module hot replacement API
+alongside the format 3 module records; compiled snapshots from pins before
+`d977d16a` carry Slag snapshot format version 2 and are refused, so regenerate
+any cached compiled snapshots.
 
 ### Project setup and tooling decisions (step 4)
 
@@ -680,12 +684,14 @@ compile, and its test module.
   conformance test that builds a small tree, updates it, reorders keys, and
   exercises input/focus/effects. Consider supporting an explicit tested range
   or mapping to a specific React version.
-- **Slag pin and snapshot compatibility**: Korvid pins `d977d16a`, which
-  includes the parser headroom fix (`1a577d34`) and configurable JSX
-  (`d977d16a`). That brings unminified dev bundle support and module-level
-  classic JSX, but Slag's snapshot records changed (`FORMAT_VERSION` 2 -> 3),
-  so cached compiled snapshots from the old pin must be regenerated
-  (`target/korvid` extracts and artifacts).
+- **Slag pin and snapshot compatibility**: Korvid pins `18787066`, which
+  includes the parser headroom fix (`1a577d34`), configurable JSX
+  (`d977d16a`) and Slag's development module hot replacement API (Slag ADR 019,
+  no snapshot format change). The pin brings unminified dev bundle support and
+  module-level classic JSX; snapshot records from pins before `d977d16a`
+  changed (`FORMAT_VERSION` 2 -> 3) and are refused, so cached compiled
+  snapshots from those pins must be regenerated (`target/korvid` extracts and
+  artifacts).
 - **Automatic JSX runtime gap**: Slag's configurable JSX is classic-only today.
   `jsx=automatic` output imports `react/jsx-runtime`, so until Slag's phase 2
   lands (synthetic runtime imports, `jsx`/`jsxs`/`jsxDEV`, key/spread rules)
