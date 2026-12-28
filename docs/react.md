@@ -1,0 +1,651 @@
+# React on Korvid: custom renderer research
+
+- Status: Research and design proposal (no decision taken)
+- Date: 2026-12-28
+- Related: [ADR 004](adr/0004-state-model.md), [ADR 006](adr/0006-js-module-resolution.md),
+  [ADR 009](adr/0009-runtime-stack.md), [ADR 011](adr/0011-headless-js-tests.md),
+  [ADR 012](adr/0012-native-single-line-text-input.md),
+  [ADR 017](adr/0017-compiled-slag-snapshots.md),
+  [ADR 018](adr/0018-rust-owned-js-contract-schema.md);
+  `docs/bindings.md`, `docs/cli.md`
+
+## Summary
+
+Running React on Korvid is feasible and does not require changing the Rust
+rendering pipeline. React 19 and `react-reconciler` in mutation mode can own a
+plain JavaScript host tree whose commit phase serializes to the same element
+description JSON that `crates/korvid/src/convert.rs` already turns into GPUI
+elements.
+
+A throwaway spike (React 19.3.1, `react-reconciler` 0.34.0, `scheduler` 0.28.0,
+bundled to one ESM module with esbuild) ran on the pinned Slag rev under the
+headless `korvid test` runner. Mounting a component, flushing a state update,
+keyed reordering, host refs and `useEffect` all worked. The production bundle
+also passed the `korvid check` snapshot compile step (ADR 017).
+
+Two Slag prerequisites have since landed upstream: the parser retries a
+native-stack headroom failure on a larger thread (`1a577d34`), and the JSX
+extension gained a configurable classic factory with module-source support
+(`d977d16a`). Korvid's dependency pin (`baa9810`) predates both, so the first
+implementation step is the pin bump.
+
+Two things this document is careful about:
+
+- **Scope**: a custom renderer runs React's component model (function
+  components, hooks, context, state, reconciliation) against Korvid host
+  primitives. It does not make web React apps run unchanged: there is no DOM,
+  no CSS engine, no `className`, no DOM measurement and no `react-dom`.
+- **Ownership**: `react-reconciler`'s host config is explicitly experimental and
+  does not follow React's versioning (its README says so). The adapter must be
+  isolated, pinned in lockstep with `react` and `scheduler`, and covered by
+  conformance tests so a version bump has a small, testable blast radius.
+
+## Verified spike
+
+Packages pulled from npm on 2026-12-28:
+
+| Package | Version | Notes |
+|---|---|---|
+| `react` | 19.3.1 | No `react-dom`; no DOM globals used |
+| `react-reconciler` | 0.34.0 | Peer `react ^19.3.0`, depends on `scheduler ^0.28.0` |
+| `scheduler` | 0.28.0 | Falls back to `Date.now` and `setTimeout` when `performance`/`MessageChannel` are absent |
+
+Build command that produced the tested module:
+
+```sh
+esbuild app.jsx --bundle --format=esm --platform=neutral --jsx=automatic \
+  --define:process.env.NODE_ENV='"production"' \
+  --external:korvid --external:korvid/* \
+  --outfile=src/vendor/react-app.js
+```
+
+The test module (about 6 KB of source plus the React runtime) ran in the
+existing `tests/react.test.js` flow on the real runner with
+`KORVID_DISK_CONFIG` and `KORVID_TEST=1`; `target/debug/runner.exe` was rebuilt
+first because the pre-existing binary predated ADR 016.
+
+Spike tests that passed:
+
+| Test | What it proves |
+|---|---|
+| Render a component | `createInstance` / `createTextInstance` / `appendInitialChild` / `appendChildToContainer` / `resetAfterCommit` path works; JSX through `react/jsx-runtime` works |
+| Flush a state update | React 19's sync commit path works through `flushSyncFromReconciler` and mutates host nodes |
+| Keyed reorder | `insertBefore` and `commitUpdate` keep child order correct |
+| Refs and effects | `getPublicInstance` supplies ref values; `flushPassiveEffects` runs `useEffect` |
+
+Observed facts that matter for the design:
+
+- **Production bundle compiles to a snapshot.** `korvid check` succeeded on the
+  production esbuild output (2 files, 943,267-byte payload in the dev-min case;
+  3 files, 1,662,632 bytes with the unminified production bundle). No top-level
+  host call tripped ADR 017's purity rule. The production `react-reconciler` and
+  `scheduler` contain no `eval` or `new Function`; the only `window` reference
+  is guarded by `typeof window`.
+- **Sizes.** React + reconciler + scheduler + a sample component: about 147 KB
+  minified ESM (production), 496 KB unminified (production), 282 KB minified
+  (development). Compare with the prelude's own size when pricing startup and
+  snapshot bytes.
+- **Slag's host environment is enough.** Slag installs `console`, `setTimeout`,
+  `setInterval`, `clearTimeout`, `clearInterval` and `queueMicrotask`; it has no
+  `MessageChannel`, `requestAnimationFrame` or `setImmediate`. Korvid's prelude
+  now installs `performance.now`/`timeOrigin` from a monotonic host clock, so
+  `scheduler` 0.28 takes its `performance.now` path; with no `MessageChannel` it
+  still schedules through `setTimeout`, and those paths work on Slag.
+- **`resolveUpdatePriority` must be stateful.** The spike initially returned a
+  constant `DefaultEventPriority` from `resolveUpdatePriority()` while
+  `setCurrentUpdatePriority()` stored into a variable. Updates then got a
+  default lane, and `flushSyncFromReconciler` never flushed them. Returning the
+  stored priority fixed sync updates. This is the React 19 replacement for the
+  older `getCurrentEventPriority` host config field.
+- **`updateContainerSync` does not flush by itself.** In 0.34.0 it enqueues work
+  and returns the lane; `flushSyncFromReconciler(fn)` is the custom-renderer
+  form of `flushSync` and flushes in its `finally` path. `flushPassiveEffects()`
+  is exported separately for effects.
+- **Development build and Slag's parser (fixed in Slag).** The unminified
+  development bundle initially failed `korvid check` (and test-module load) with
+  `Source is nested too deeply`. Its maximum parser depth was only 26, so the
+  refusal was the parser's native-stack headroom probe on the default 1 MiB
+  Windows thread, not `MAX_PARSE_DEPTH` (96). Slag now reports the two causes
+  distinctly and retries a headroom refusal on a scoped 16 MiB thread
+  (`1a577d34`), so the unminified development bundle parses once Korvid's pin
+  includes that fix. The minified development and production bundles already
+  compiled on the older pin.
+- **Headless tests do not advance timers.** An `async` test awaiting
+  `setTimeout(30)` failed with `test did not settle after 100 rounds of pending
+  jobs`: `run_jobs_headless` drains microtasks but does not wait for timer
+  deadlines. Sync updates inside `flushSyncFromReconciler` pass. React's normal
+  scheduled work works in the real GPUI host, which pumps timers
+  (`next_pump_delay` -> `timer_tick` -> `run_jobs`), but headless tests need
+  explicit flush or a way to advance timers.
+- **Slag's JSX parser now supports a configurable classic factory and module
+  sources.** The parser formerly hardcoded `rlx.h(...)` and was reachable only
+  through script eval (`eval_jsx`), not ESM module sources. Slag `d977d16a`
+  replaces the boolean switch with `JsxConfig`: a validated classic factory
+  path (`React.createElement`) and a fragment strategy (`Array`, `Element` such
+  as `React.Fragment`, or `Unsupported`). It adds `parse_script_with_jsx` /
+  `parse_module_with_jsx`, script and module runtime configuration
+  (`Context::eval_with_jsx`, `set_jsx_config`, per-source
+  `add_module_source_with_jsx`), CLI `--jsx-factory` / `--jsx-fragment` flags,
+  and per-module snapshot records (`FORMAT_VERSION` 2 -> 3). Classic React JSX
+  therefore no longer needs an external transform when a `React` binding is in
+  scope, but the automatic runtime (`react/jsx-runtime` imports, `jsx`/`jsxs`,
+  `jsxDEV`) remains a Slag phase-2 follow-up. React itself is CommonJS and
+  still needs bundling to ESM by the app's toolchain.
+
+## How a React custom renderer is shaped
+
+A custom renderer is `react-reconciler` plus a host config object. React owns
+the fiber tree, scheduling, hooks, context, error boundaries, Suspense and
+reconciliation; the host config owns "instances" (host nodes) and commit
+mutations. Events are **not** part of `react-reconciler`; the renderer implements
+them (React Native, react-three-fiber and Ink all do their own event handling).
+
+Ink 8.0.0 (terminal renderer) depends on `react-reconciler ^0.34.0` and
+`yoga-layout`; `@react-three/fiber` 9.8.2 develops against
+`react-reconciler ^0.34.0`. Both are useful peer references; React Native's
+Fabric/Paper configs are the upstream examples linked from the reconciler
+README.
+
+### Mode and API surface (verified against 0.34.0)
+
+Use **mutation mode** (`supportsMutation: true`, `supportsPersistence: false`,
+`supportsHydration: false`), matching a host that builds a new tree per
+response and mutates nodes incrementally otherwise.
+
+Core entry points exported by the package:
+
+```js
+const renderer = Reconciler(hostConfig);
+const root = renderer.createContainer(
+  containerInfo, tag, hydrationCallbacks, isStrictMode,
+  concurrentUpdatesByDefaultOverride, identifierPrefix,
+  onUncaughtError, onCaughtError, onRecoverableError,
+  onDefaultTransitionIndicator,
+);
+renderer.updateContainer(element, root, null, null);
+renderer.flushSyncFromReconciler(() => { /* update */ });
+renderer.flushPassiveEffects();
+```
+
+`tag` is `ConcurrentRoot` (1) or `LegacyRoot` (0) from
+`react-reconciler/constants`. `IdentifierPrefix` can stay empty; error callbacks
+should route to Korvid's error reporting rather than throwing out of commit.
+
+Host config members that the spike needed (signatures are the 0.34.0 call
+shapes, not the older README wording):
+
+| Group | Members | Notes |
+|---|---|---|
+| Identity | `rendererVersion`, `rendererPackageName`, `isPrimaryRenderer: true`, `supportsMutation: true`, `supportsPersistence: false`, `supportsHydration: false`, `supportsResources: false`, `supportsSingletons: false`, `supportsTestSelectors: false` | Optional feature flags must be explicitly false or absent |
+| Instances | `createInstance(type, props, rootContainer, hostContext, internalHandle)`, `createTextInstance(text, rootContainer, hostContext, internalHandle)`, `appendInitialChild(parent, child)`, `finalizeInitialChildren(instance, type, props, hostContext)`, `shouldSetTextContent(type, props)` | Render phase; do not touch other nodes or register events here |
+| Commit | `prepareForCommit(containerInfo)`, `resetAfterCommit(containerInfo)`, `commitUpdate(instance, type, oldProps, newProps, internalHandle)`, `commitTextUpdate(textInstance, oldText, newText)`, `commitMount(instance, type, props, internalHandle)`, `appendChild`, `appendChildToContainer`, `insertBefore`, `insertInContainerBefore`, `removeChild`, `removeChildFromContainer`, `clearContainer`, `resetTextContent`, `detachDeletedInstance` | `resetAfterCommit` is the notify/commit hook |
+| Context/refs | `getRootHostContext`, `getChildHostContext`, `getPublicInstance(instance)`, `preparePortalMount` | Return `null`/parent context; public instance becomes `ref.current` |
+| Timing | `scheduleTimeout`, `cancelTimeout`, `noTimeout`, `supportsMicrotasks: true`, `scheduleMicrotask: queueMicrotask` | Map to Slag's globals; `noTimeout` can be `-1` |
+| Priority | `getCurrentUpdatePriority`, `setCurrentUpdatePriority`, `resolveUpdatePriority` | `resolveUpdatePriority` must return the value stored by `setCurrentUpdatePriority`; event dispatch sets `DiscreteEventPriority`/`ContinuousEventPriority` around handlers |
+| Suspense/commits | `maySuspendCommit`, `maySuspendCommitOnUpdate`, `maySuspendCommitInSyncRender`, `preloadInstance`, `startSuspendingCommit`, `suspendInstance`, `waitForCommitToBeReady` | Stub to false/empty/null when suspendy commit is not implemented |
+| Hiding | `hideInstance`, `hideTextInstance`, `unhideInstance`, `unhideTextInstance` | Map to hidden style; needed for Suspense fallbacks |
+
+Fields for persistence, hydration, resources, singletons, test selectors and
+view transitions can be omitted or left undefined; the reconciler only calls
+them when their feature flag is enabled. `commitUpdate` in 0.34.0 passes
+`(instance, type, oldProps, newProps, internalHandle)`; `finalizeInitialChildren`
+receives `(instance, type, props, hostContext)`. Re-check these signatures on
+every reconciler bump.
+
+## Proposed architecture
+
+The existing pipeline is pull-based and already a good seam:
+
+```mermaid
+graph TD
+    A["React app JSX (bundled with react, react-reconciler)"] --> B["korvid/react adapter: host config + React root"]
+    B --> C["Host instances = descriptor tree (plain JS)"]
+    C --> D["__korvid_render(windowId): serialize descriptors to JSON"]
+    D --> E["Rust view.rs / convert.rs: NodeDesc -> GPUI elements"]
+    E --> F["GPUI window"]
+    F --> G["Native events: __korvid_dispatch -> adapter -> React synthetic event"]
+    G --> B
+```
+
+### Seams in the current code
+
+- `JsView::render` (`crates/korvid/src/view.rs`) calls `shared.render_json(window_id)`
+  and then `convert::build` on the JSON.
+- `Shared::render_json` (`crates/korvid/src/host.rs`) calls the global
+  `__korvid_render(windowId)` (installed in `crates/korvid/src/prelude.js`).
+- `renderWindow` in the prelude walks the component tree into `NodeDesc`-shaped
+  JSON. `NodeDesc` is decoded in `crates/korvid/src/convert.rs`.
+- Interactive identity is the descriptor `id`: `convert.rs` calls
+  `element.id(node.id.clone())`, and focus handles are keyed by the same string
+  (`shared.focus_handle_for(window_id, &node.id, cx)`). React instances must
+  therefore emit stable, unique ids.
+- Event handlers live in the prelude's private `handlers` table, are referenced
+  from descriptors as numeric ids, are pruned per render by `renderWindow`'s
+  `usedHandlers` set, and are dispatched by `globalThis.__korvid_dispatch`.
+  `__korvid_flush_effects` runs prelude effects after the GPUI conversion;
+  `__korvid_window_gone` drops per-window state.
+- Windows are registered in the prelude's `windows` map by `app.openWindow`,
+  which currently requires a synchronous component function.
+- Built-in subpath modules have one pattern already: `"korvid/test"` is a
+  source file added with `Context::add_module_source` (`host.rs`), allowed by
+  `resolve_specifier` (`paths.rs`), and backed by globals installed by the
+  prelude. A new `"korvid/react"` module would follow that shape and also needs
+  the ADR 018 contract schema/generator update if it is public API.
+
+No Rust converter change is needed for the tree itself if the adapter emits the
+existing descriptor shape. Rust work is limited to registering a built-in
+module and, if chosen, adding a small renderer hook.
+
+### Adapter responsibilities
+
+A new built-in `"korvid/react"` module (small, with no React dependency of its
+own) would provide:
+
+1. A host-config factory for mutation mode. It creates host instances that
+   hold `{ type, props, children, parent, id, ... }` and serialize to `NodeDesc`.
+2. A root/window bridge: register a React root as the renderer for a window,
+   install `__korvid_render` delegation for that window, call
+   `bridge().notify(windowId)` from `resetAfterCommit`, and unmount on window
+   close/reload.
+3. Access to the prelude's handler table, notify, effect flush and window
+   cleanup. Either export narrow internal helpers from `"korvid"` or place the
+   adapter's small plumbing in the prelude and have `"korvid/react"` call it.
+   `registerHandler` currently derives `windowId` from the prelude's active
+   render state, so React handler registration needs an explicit window id or a
+   renderer-aware registration path; pruning must also use React's used-handler
+   set so stale closures do not leak.
+
+The React runtime itself stays supplied by the app's bundle (`react`,
+`react-reconciler`, `react/jsx-runtime`). That preserves ADR 006's "pre-bundled
+or vendored by the user's toolchain" model and keeps the adapter independent of
+a particular React release. The adapter receives or constructs the renderer
+through the app entry (for example an exported helper that takes the reconciler
+factory and the element).
+
+### Host vocabulary and descriptors
+
+React host types can be the Korvid primitive names directly:
+
+| React type | Descriptor `type` | Notes |
+|---|---|---|
+| `div` (or a `View` alias) | `div` | Flex container; note `div()` in the prelude defaults to flex; descriptor JSON is explicit |
+| `text` / `Text` | `text` | Text children become `ChildDesc::Text` strings; `text` builds through `build_box` |
+| `img` | `img` | `src`, `objectFit`; leaf |
+| `svg` | `svg` | exactly one of `path`, `externalPath`, `data`; leaf |
+| `canvas` | `canvas` | `paint` handler id; leaf and non-interactive |
+| `input` | `input` | `value`, `defaultValue`, `placeholder`, `disabled`; input events |
+| `uniformList` | `uniformList` | `count` + `renderItem` handler id; needs a separate virtualization story (below) |
+| unknown type | render error | The converter rejects unknown types with the node path |
+
+Descriptor fields map as follows:
+
+- `id`: explicit React `id` prop if present (with duplicate detection, as the
+  prelude does), otherwise a synthetic id from the stable React host instance
+  (for example `r<instanceCounter>`). Do not derive it from position: React
+  host instances survive reorders and GPUI retained state (hover/focus/scroll)
+  keys on this id.
+- `path`: diagnostic path built from the host parent chain and child index;
+  converter errors and canvas/event reporting use it.
+- `style`: build the snake_case style map from the React `style` prop (or
+  direct style props). The valid keys and value shapes are the existing
+  converter contract; reuse prelude validation where possible so errors match.
+- `states`: pseudo-state refinements (`hover`, `active`, `focus`,
+  `focusVisible`, `groupHover`) cannot be expressed with CSS `:hover`; expose
+  them as props/objects (for example `hoverStyle`) mapping to the descriptor.
+- `focusable`: React `tabIndex` / `focusable` / focus event props turn on the
+  focusable descriptor and tab index; `autoFocus` can call `window.focus(id)` in
+  `commitMount`.
+- `accessibility`: map `role`, `aria-*` / `accessibilityId`, label/description/
+  keyshortcuts and state/value props to the existing conversion table.
+- `events`: React event props map to descriptor event keys with handler ids.
+- `props`: leaf-specific props (`img`, `svg`, `canvas`, `input`, `uniformList`).
+- Children: text and numbers become descriptor text children; arrays are
+  flattened (React already flattens children into the element's props);
+  elements become child descriptors.
+
+### Events
+
+Because React reconciler does not provide events, the adapter implements the
+React-facing event model:
+
+- Map React props (`onClick`, `onAuxClick`, `onMouseDown`, `onMouseUp`,
+  `onMouseMove`, `onMouseEnter`, `onMouseLeave`, `onKeyDown`, `onKeyUp`,
+  `onFocus`, `onBlur`, `onScroll`, `onInput`, `onChange`, `onSubmit`, ...) to
+  the descriptor `events` map and the prelude handler table.
+- Build a synthetic event object with the fields React components expect
+  (`type`, `target`, `currentTarget`, `nativeEvent`, `preventDefault`,
+  `stopPropagation`, plus Korvid payload fields such as position, modifiers,
+  key, value and selection). `target`/`currentTarget` should be public host
+  instances, not raw internal nodes.
+- Emulate bubbling/capture by walking the React host parent chain in the
+  adapter, since GPUI dispatches to the element that received the event rather
+  than doing DOM-style delegation. `stopPropagation` stops the walk;
+  `preventDefault` is a synthetic flag unless a host action exists.
+- Set update priority for the duration of dispatch and restore it afterwards:
+  discrete events (click, key, input) -> `DiscreteEventPriority`; continuous
+  events (move, scroll) -> `ContinuousEventPriority`; otherwise default. This is
+  what makes `resolveUpdatePriority` produce the right lane.
+- `onFocus`/`onBlur` require a focusable element in the descriptor; React
+  bubbles focus/blur, so the adapter may need to walk ancestors or register
+  focus handlers where the host requires them.
+- For `input`, React's `onChange` is the text-change event; map it to Korvid's
+  input event (UTF-16 selection offsets, IME/commit payloads already exist per
+  ADR 012). Controlled `value` updates must flow through descriptor updates
+  without clobbering an active native selection.
+- `disabled` and `tabIndex` need to suppress pointer/focus dispatch according to
+  React semantics.
+
+### Lifecycle, re-render, effects
+
+- `resetAfterCommit(container)` marks the window dirty and notifies GPUI; the
+  next `JsView::render` pulls `__korvid_render(windowId)`, which serializes the
+  React root's current descriptor tree. This matches the prelude's existing
+  pull model and needs no incremental native tree protocol.
+- Passive effects: `useLayoutEffect` runs inside React's commit;
+  `useEffect` runs when the adapter calls `renderer.flushPassiveEffects()`.
+  Hook that into the existing post-render effect flush (`__korvid_flush_effects`
+  / `flush_effects`) so effects run after the frame is built, matching the
+  prelude's effect timing. React's scheduler may also schedule the flush on its
+  own; `flushPassiveEffects` is idempotent.
+- One React root per Korvid window (`openWindow` promise still resolves after
+  the first render). Closing a window or `__korvid_window_gone` should unmount
+  the React root, clear its container, and prune its handlers. `korvid dev`
+  realm reloads recreate React roots and reset React state, as existing prelude
+  state resets today.
+- `commitContainer`/portal targets: map a portal to an overlay/root container
+  only after a host overlay primitive exists; otherwise treat portals as an
+  explicit unsupported feature.
+
+### Styling and web compatibility
+
+Korvid's style surface is GPUI flexbox with lengths, colours, gap, padding,
+borders, text styling and interaction states. There is no CSS cascade, selector
+engine, media query support, grid, or animation engine yet. A React adapter
+should therefore target a React Native-like style prop (inline style objects or
+direct style props) rather than `className`. If web React compatibility is a
+goal later, a CSS subset compiler (or Tailwind-to-style compilation) is a
+separate large project.
+
+HTML tag names could be accepted as aliases for host primitives, but doing so
+without DOM/CSS semantics creates surprising expectations; explicit Korvid host
+components (or documented lowercase aliases with a small style mapping) are the
+safer first cut.
+
+## Limitations and out-of-scope items
+
+- **Web React apps are not drop-in.** Anything importing `react-dom`, using
+  `className`/CSS, refs with DOM methods, `document`/`window` APIs, portals with
+  DOM targets, or layout measurement will not work. Libraries that only depend
+  on `react` (hooks, context, reducers, state libraries, sync external stores)
+  are candidates.
+- **No DOM measurement.** Korvid does not expose arbitrary element layout
+  bounds back to JS today; components/libraries that measure and position
+  elements need a future host measurement API.
+- **`uniformList` + React.** React's hooks cannot be called inside the
+  `renderItem` callback without a separate React root or a flush-based
+  workaround. Initially, React apps can render regular clipped/overflowing
+  `div` lists; true virtualization needs design work (a React-aware render item
+  bridge or a bridge-level item renderer).
+- **Third-party renderer dependencies.** Components built for React Native
+  (e.g. `react-native` views/Yoga/measure APIs) and web (DOM) do not work
+  without a compatibility layer; only Korvid host components and React-only
+  libraries are in scope initially.
+- **Server components / Next.js / SSR** are out of scope. The reconciler used
+  here is the client renderer.
+- **React DevTools / Fast Refresh** are not part of the first cut; the dev
+  reload behavior remains the realm swap (state reset).
+- **View transitions, resources, singletons, hydration, suspendy commits** are
+  deliberately unimplemented stubs; Suspense fallbacks themselves are supported
+  by the reconciler and only need `hide`/`unhide`.
+
+## Distribution and JSX workflow options
+
+ADR 006 says no npm resolution and no bundled package manager; third-party
+packages are pre-bundled or vendored by the user's toolchain. Three ways to
+ship React support:
+
+1. **Thin adapter + user-bundled React (recommended first step).** Korvid ships
+   the `"korvid/react"` adapter only. The app bundles `react`,
+   `react-reconciler` and its JSX with its own esbuild/Vite/etc. output into
+   `src/` (the spike used esbuild with `--jsx=automatic` and `korvid`/`korvid/*`
+   marked external). Korvid keeps no React copy, and the user controls the
+   pinned React version. Cost: the app needs a JS build/watch step before or
+   alongside `korvid dev`; the adapter must be version-tolerant or pinned to a
+   tested reconciler range. With Slag's classic JSX lowering (after the pin
+   bump), the bundler can leave classic JSX in place if `React` is in scope;
+   `--jsx=automatic` still needs esbuild until Slag's automatic runtime lands.
+2. **Built-in vendored React module.** Ship a pre-bundled React + reconciler as
+   a Korvid built-in module (maybe `"korvid/react"` exposing React and
+   `createRoot`). Zero setup for classic JSX with Slag's classic lowering and a
+   bundled React binding (the automatic runtime still needs Slag phase 2 or an
+   external transform), but adds ~150 KB (minified) to the runtime artifact,
+   makes Korvid the React version owner, needs a NOTICE/license decision, and
+   conflicts with users wanting a different React version. Only worth it after
+   the adapter is proven.
+3. **CLI transform/bundler.** Add esbuild/oxc-based TypeScript/JSX transform
+   (and possibly npm resolution) to `korvid build`/`dev`. This is the largest
+   change and conflicts with ADR 006 v1; it would need a new ADR. It might be
+   phased as "transform only" (input stays ESM, dependencies still vendored)
+   before any package resolution.
+
+Upstream Slag option: this has largely landed for classic JSX in Slag
+`d977d16a`. The parser and runtime accept `JsxConfig` in scripts and ES
+modules, snapshots carry per-module config, and the CLI exposes
+`--jsx-factory React.createElement --jsx-fragment React.Fragment`. What remains
+upstream is the automatic runtime (synthetic `react/jsx-runtime` imports,
+`jsx`/`jsxs`/`Fragment`, dev mode and key/spread rules), so esbuild's
+`--jsx=automatic` is still required for that workflow. Korvid also has to bump
+its pinned Slag revision (`baa9810`, which predates both this and the parser
+headroom fix) and regenerate any compiled snapshots because Slag's snapshot
+`FORMAT_VERSION` moved from 2 to 3.
+
+## Risks and open questions
+
+- **Reconciler version churn**: host config signatures and required stubs
+  changed between React 18 and 19 (and between 0.34 minor releases it is
+  experimental). Pin `react`, `react-reconciler`, `scheduler` together; add a
+  conformance test that builds a small tree, updates it, reorders keys, and
+  exercises input/focus/effects. Consider supporting an explicit tested range
+  or mapping to a specific React version.
+- **Slag pin and snapshot compatibility**: Korvid's `Cargo.toml` still pins
+  `baa9810`, before the parser headroom fix (`1a577d34`) and configurable JSX
+  (`d977d16a`). Bumping the pin brings unminified dev bundle support and
+  module-level classic JSX, but Slag's snapshot records changed
+  (`FORMAT_VERSION` 2 -> 3), so any cached compiled snapshots must be
+  regenerated and the pin bump verified with `just gate`.
+- **Automatic JSX runtime gap**: Slag's configurable JSX is classic-only today.
+  `jsx=automatic` output imports `react/jsx-runtime`, so until Slag's phase 2
+  lands (synthetic runtime imports, `jsx`/`jsxs`/`jsxDEV`, key/spread rules)
+  the recommended esbuild path should keep transforming JSX itself. A
+  Slag-classic-only path needs `React.createElement` lowering and `React`
+  visible in the module.
+- **Scheduler/timing**: in the real GPUI host, React's scheduler timers go
+  through Slag's job pump; verify discrete-event latency and whether the
+  microtask flush after `__korvid_dispatch` happens before the next GPUI frame.
+  Headless tests do not advance timers, so either add a test-mode timer advance
+  or require `flushSync` in tests.
+- **Handler table ownership**: the prelude's handler table is private and its
+  pruning depends on the prelude's render state. React's adapter must either
+  share a renderer-aware registry or the prelude must expose narrow internal
+  hooks; leaking handler closures across renders is a realistic failure mode.
+- **Stable ids**: synthetic ids must be unique across the tree and stable across
+  updates; user-supplied ids can collide with synthetic ones. This also affects
+  `window.focus(id)` and accessibility node ids.
+- **Snapshot size and startup**: a React app carries ~150 KB of JS source
+  (larger in Slag's compiled snapshot representation) plus VDOM work per
+  update. Measure startup and update cost against the prelude's direct
+  component walk before promising React as the default authoring layer.
+- **Capability surface**: React's production build uses no `eval`, but dev
+  builds or third-party libraries may; `check` will reject host calls during
+  module evaluation per ADR 017, so the UX for third-party bundles needs
+  documentation and named diagnostics.
+- **Licensing/notice** if React is ever vendored into the Korvid artifact
+  (MIT requires retaining the notice).
+
+## Suggested path
+
+0. **Spike (done)**: validate React 19 + reconciler 0.34 + scheduler 0.28 on
+   Slag, headless test runner, snapshot compile, sizes, and host-config
+   gotchas. Slag now carries the prerequisites upstream: the headroom retry
+   (`1a577d34`) and configurable classic/module JSX (`d977d16a`).
+1. **Pin bump and smoke test**: move `Cargo.toml` off `baa9810` to a Slag
+   revision carrying both fixes, regenerate any compiled snapshots for
+   `FORMAT_VERSION` 3, and re-run the spike, including the unminified
+   development bundle and a module using classic `React.createElement` JSX.
+2. **Adapter module and fixture**: add `"korvid/react"` (built-in adapter with
+   no React dependency), a `renderTree`-style descriptor serializer, host
+   config, window registration and notify; add a fixture app whose vendor JS is
+   produced by the documented esbuild command; cover mount/update/keyed
+   reorder/effects in `korvid test` and add the contract/type generation if the
+   module is public.
+3. **Events, input, focus, accessibility**: synthetic event dispatch with
+   bubbling/priorities, `onChange`/`onInput` and controlled inputs, focusable
+   mapping, ARIA mapping; GPUI integration tests mirroring the existing
+   input/focus tests.
+4. **Tooling/template**: decide adapter distribution and JSX workflow (see
+   options above), document the esbuild invocation and TypeScript
+   `jsx: react-jsx` setup, and decide whether the template uses Slag's classic
+   JSX lowering or keeps an external transform while Slag's automatic runtime
+   is pending.
+5. **Advanced**: Suspense hide/unhide, portals/overlays, `uniformList`
+   integration, measurement API for refs, DevTools hook, performance
+   validation, state-preserving dev reload.
+
+## Browser and Node API plan
+
+- Status: Proposal; milestone 1 implemented, later milestones pending
+- Scope: the basics needed by React-era app and library code, not a DOM
+  emulator and not full Node compatibility
+
+### Principles
+
+- **Separate neutral standards from host-backed operations.** Environment-
+  neutral APIs (`TextEncoder`/`TextDecoder`, `atob`/`btoa`, `URL`/
+  `URLSearchParams`, `structuredClone`, `EventTarget`, `AbortController`,
+  `performance.now`) are pure JS or engine built-ins. APIs with real side
+  effects or window state (`requestAnimationFrame`, clipboard, layout
+  measurement, storage, network) map through the Korvid host bridge or GPUI.
+  DOM, CSSOM, HTML parsing, forms, XHR, WebGL/WebAudio, iframes, Service
+  Workers and browser history are explicit non-goals; React uses its custom
+  host tree and synthetic events instead.
+- **Korvid owns its JS environment.** Slag supplies the ECMA-262 core plus the
+  existing host-installed facilities (`console`, timers, `queueMicrotask`, `fs`,
+  `process.argv`). Web-standard basics that need no GPUI operation start as
+  pure JS in `crates/korvid/src/prelude.js`; they are installed on `globalThis`
+  only when absent so a future Slag or host built-in wins. Host-backed methods
+  look up the `__korvid` bridge at call time.
+- **Snapshot purity (ADR 017).** Installing globals or evaluating built-in
+  modules must not call host operations. Async APIs return promises settled by
+  the job pump; host operations are capability-gated by `korvid.toml`.
+- **Deno is a semantics and test oracle, not a dependency.** Deno's `ext/node`
+  and `ext/web` polyfills are MIT-licensed JS over Deno ops. Port small pure-JS
+  modules and tests with attribution/NOTICE, and rewrite ops as Korvid bridge
+  functions or Slag host calls. Do not pull `deno_core`/tokio; Slag is
+  single-threaded and snapshot-based.
+- **Node modules are built-in ES modules.** Register the accepted `node:*`
+  specifiers beside `"korvid"` and `"korvid/test"` (resolved explicitly, no
+  npm/bare-package resolution; ADR 006 unchanged). The CLI `check` static import
+  scan must accept the same allow-list, and snapshots carry them as ordinary JS
+  modules with no new Slag module kind.
+
+### Already present
+
+- Slag: `console`, `setTimeout`/`setInterval`/clear, `queueMicrotask`, `Date`,
+  `JSON`, typed arrays, promises/async, `fs` global (manifest-gated),
+  `process.argv`.
+- Korvid: `app`/`Window` handles, window actions/info, clipboard read/write,
+  events/focus/input, canvas painting, assets, `korvid/test`, the `__korvid`
+  native bridge and `[capabilities] fs`.
+- Milestone 1 adds pure-JS `TextEncoder`, UTF-8 `TextDecoder`, `atob`/`btoa`
+  and `performance.now`/`timeOrigin` (via the host bridge's `monotonicNow()`).
+- Still missing for app and library code: the rest of the neutral web globals,
+  Node core built-ins, and host capabilities for network/storage/layout
+  measurement.
+
+### Milestones
+
+1. **Encoding and clock basics (done).** Pure-JS `TextEncoder` and
+   UTF-8 `TextDecoder` (label aliases, `fatal`, `ignoreBOM`, streaming,
+   `encodeInto`), `atob`/`btoa` (forgiving-base64 whitespace), and
+   `performance.now`/`timeOrigin` backed by a Rust monotonic clock on the host
+   bridge. Legacy encodings (windows-1252, UTF-16, Shift_JIS, ...) are deferred;
+   errors that browsers report as `DOMException` carry the spec error name on
+   `Error.name` until a `DOMException` type lands.
+2. **Core neutral objects.** `URL`/`URLSearchParams`, `structuredClone`
+   (cycles, `Map`/`Set`/`Date`/`RegExp`/`ArrayBuffer`/typed arrays; transfer
+   list later), `EventTarget`/`Event`/`CustomEvent`, `AbortController`/
+   `AbortSignal`.
+3. **Node core subset.** `node:path`, `node:url`, `node:events`, `node:util`
+   subset (`format`/`inspect` basics), `node:buffer`, `node:process` subset
+   (`argv`, `env`, `cwd`, `platform`, `versions`, `nextTick`), `node:fs` and
+   `node:fs/promises` wrapping the existing Slag `fs` operations, `node:assert`.
+   Deferred: streams, `async_hooks`, `worker_threads`, `vm`, `http`, `crypto`,
+   `child_process`. Each accepted module gets Deno/Node-derived conformance
+   cases and named unsupported-surface diagnostics.
+4. **Host-backed web APIs.** Map only where a real operation exists; add a
+   capability row for anything with side effects (network/storage) rather than
+   enabling it silently.
+5. **Deferred/non-goals.** DOM/document/window emulation, CSSOM, HTML entity
+   parsing, forms, XHR, WebSocket/EventSource in v1, IndexedDB, WebGL/WebAudio,
+   iframes/shadow DOM, browser history. `getBoundingClientRect`/observers wait
+   for a layout-measurement host API; canvases remain the Korvid `canvas`
+   element and paint callback, not `HTMLCanvasElement`/2D contexts.
+
+### Browser API mapping
+
+| Browser API | Korvid mapping | Status |
+|---|---|---|
+| `setTimeout`/`setInterval`/`queueMicrotask` | Slag timer/job queue + GPUI pump | exists |
+| `TextEncoder`/`TextDecoder`, `atob`/`btoa` | pure-JS prelude globals | milestone 1 |
+| `performance.now`/`timeOrigin` | Rust `Instant` via host bridge | milestone 1 |
+| `requestAnimationFrame`/`cancelAnimationFrame` | GPUI frame notify/refresh (with timer fallback) | later |
+| `navigator.clipboard` | existing `Window` clipboard bridge | later mapping |
+| `window`/`document`/elements | not mapped; use Korvid `app`/`Window` and the React host tree | non-goal |
+| `fetch`/`Headers`/`Request`/`Response` | async Rust HTTP host op, `[capabilities] net` | out of v1 |
+| `localStorage`/`sessionStorage` | capability-backed app store (no origin model) | later |
+| `getBoundingClientRect`/`ResizeObserver` | layout-measurement host op after GPUI exposes it | later |
+| `canvas`/WebGL/WebAudio | Korvid `canvas` paint callback only | non-goal |
+| `history`/`location` | app-level navigation/title; no browser history | non-goal |
+
+### Risks and open questions
+
+- **Snapshot size and startup**: every built-in JS byte is captured in compiled
+  snapshots; keep prelude additions small and measure `korvid check` payload
+  growth for each slice. Node modules should be added individually rather than
+  as one large bundle.
+- **Sync/async mismatch**: web APIs such as storage and layout measurement are
+  synchronous while GPUI operations and IO may be async. Prefer explicit Korvid
+  async APIs or defer an API rather than block the UI thread or fake a sync
+  layout result.
+- **Capability and privacy defaults**: `process.env` and network access can leak
+  host secrets; decide allow-lists/defaults in an ADR before enabling. The
+  existing `[capabilities] fs` row is the pattern to follow.
+- **Conformance oracle**: Deno's tests are the reference for accepted Node/web
+  behavior, but version differences and unsupported families need an explicit
+  skip list so a "basic" module is not claimed compatible before its tests
+  pass.
+
+## Reproduction notes
+
+The spike lived outside the repository (a temporary project with
+`korvid.toml`, `src/main.js` and a generated `tests/react.test.js`) and was not
+committed. To reproduce:
+
+1. In a temp directory install `react@19.3.1`, `react-reconciler@0.34.0`,
+   `scheduler@0.28.0` and `esbuild`.
+2. Write a host config implementing the table above with a plain host tree
+   (`createNode`, `attach`, `insert`, `detach`), and a tiny component using
+   `React.useState`, keys, `ref` and `useEffect`.
+3. Bundle the test (which imports `test`/`expect` from `"korvid/test"`) with
+   the esbuild command from the top of this document, marking `korvid` and
+   `korvid/*` external.
+4. Run the rebuilt runner headlessly:
+
+```sh
+KORVID_TEST=1 \
+KORVID_DISK_CONFIG='{"root":"<project>","entry":"src/main.js","includes":["src/**","tests/**"],"fs":false,"watch":false}' \
+target/debug/runner.exe
+```
+
+5. Optionally run `korvid check` in the project directory to exercise the
+   compiled-snapshot path.

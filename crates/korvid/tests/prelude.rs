@@ -63,6 +63,9 @@ globalThis.__korvid = {
   activeWindow() {
     return globalThis.__active_window;
   },
+  monotonicNow() {
+    return globalThis.__now_ms === undefined ? 0 : globalThis.__now_ms;
+  },
   assetList() {
     return JSON.stringify(Object.keys(globalThis.__assets).sort());
   },
@@ -1997,5 +2000,164 @@ fn media_constructors_and_painter_validate_arguments() -> Result<(), Box<dyn Err
         "{}",
         paint_texts[1]
     );
+    Ok(())
+}
+
+#[test]
+fn web_basics_provide_encoding_base64_and_performance() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let probe = r#"
+import "korvid";
+
+function hex(bytes, count) {
+  const length = count === undefined ? bytes.length : count;
+  let out = "";
+  for (let index = 0; index < length; index++) {
+    out += (bytes[index] < 16 ? "0" : "") + bytes[index].toString(16);
+  }
+  return out;
+}
+
+const encoder = new TextEncoder();
+const utf8 = encoder.encode("Aé€😀");
+const lone = encoder.encode("\ud800");
+const intoBuffer = new Uint8Array(4);
+const intoFull = encoder.encodeInto("€", intoBuffer);
+const intoTiny = encoder.encodeInto("€x", new Uint8Array(2));
+const intoPair = encoder.encodeInto("😀a", new Uint8Array(4));
+const intoAscii = encoder.encodeInto("ab", new Uint8Array(1));
+
+const decoder = new TextDecoder();
+const unicode = decoder.decode(utf8);
+const withBom = new Uint8Array([0xef, 0xbb, 0xbf, 0x61]);
+const bomDefault = decoder.decode(withBom);
+const bomKept = new TextDecoder(" UTF-8 ", { ignoreBOM: true }).decode(withBom);
+const invalid = decoder.decode(new Uint8Array([0x61, 0xff, 0x62]));
+let fatalError = "";
+try {
+  new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array([0xff]));
+} catch (error) {
+  fatalError = error.name + ":" + (error instanceof TypeError);
+}
+const streamDecoder = new TextDecoder();
+const streamA = streamDecoder.decode(new Uint8Array([0xe2, 0x82]), { stream: true });
+const streamB = streamDecoder.decode(new Uint8Array([0xac]), { stream: true });
+const streamDone = streamDecoder.decode(new Uint8Array([0x21]));
+let badLabel = "";
+try {
+  new TextDecoder("windows-1252");
+} catch (error) {
+  badLabel = error.name;
+}
+const view = new DataView(new ArrayBuffer(2));
+view.setUint8(0, 0x68);
+view.setUint8(1, 0x69);
+const arrayBufferText = decoder.decode(new Uint8Array([0x68, 0x69]).buffer);
+
+globalThis.__now_ms = 12.5;
+const nowA = performance.now();
+globalThis.__now_ms = 13.25;
+const nowB = performance.now();
+const timeOrigin = performance.timeOrigin;
+
+globalThis.__web_probe = {
+  types: [
+    typeof TextEncoder,
+    typeof TextDecoder,
+    typeof atob,
+    typeof btoa,
+    typeof performance,
+    typeof performance.now,
+  ],
+  enumerable: [
+    Object.keys(globalThis).indexOf("TextEncoder") !== -1,
+    Object.keys(globalThis).indexOf("atob") !== -1,
+    Object.keys(globalThis).indexOf("performance") !== -1,
+  ],
+  encoding: encoder.encoding,
+  decoderEncoding: decoder.encoding,
+  utf8: hex(utf8),
+  lone: hex(lone),
+  intoFull: [intoFull.read, intoFull.written, hex(intoBuffer, intoFull.written)],
+  intoTiny: [intoTiny.read, intoTiny.written],
+  intoPair: [intoPair.read, intoPair.written],
+  intoAscii: [intoAscii.read, intoAscii.written],
+  unicode: unicode,
+  bomDefault: bomDefault,
+  bomKept: [bomKept.length, bomKept.charCodeAt(0)],
+  invalid: invalid,
+  fatalError: fatalError,
+  stream: [streamA, streamB, streamDone],
+  badLabel: badLabel,
+  dataView: decoder.decode(view),
+  arrayBuffer: arrayBufferText,
+  base64: [
+    btoa("hello"),
+    btoa("\u00ff"),
+    atob("aGVsbG8="),
+    atob("aGVs bG8"),
+    atob("YQ=="),
+    atob("YQ"),
+    atob(""),
+  ],
+  base64Errors: (() => {
+    const names = [];
+    const attempts = [
+      () => btoa("\u0100"),
+      () => atob("!!!!"),
+      () => atob("a"),
+      () => atob("YQ="),
+    ];
+    for (const attempt of attempts) {
+      try {
+        attempt();
+        names.push("none");
+      } catch (error) {
+        names.push(error.name);
+      }
+    }
+    return names;
+  })(),
+  performance: [nowA, nowB, Math.abs(timeOrigin - (Date.now() - 13.25)) < 2000],
+};
+"#;
+    evaluate(&mut context, "probe.js", probe)?;
+    let probe = global_json(&mut context, "globalThis.__web_probe")?;
+    assert_eq!(
+        probe["types"],
+        serde_json::json!(["function", "function", "function", "function", "object", "function"])
+    );
+    assert_eq!(probe["enumerable"], serde_json::json!([false, false, false]));
+    assert_eq!(probe["encoding"], "utf-8");
+    assert_eq!(probe["decoderEncoding"], "utf-8");
+    assert_eq!(probe["utf8"], "41c3a9e282acf09f9880");
+    assert_eq!(probe["lone"], "efbfbd");
+    assert_eq!(probe["intoFull"], serde_json::json!([1, 3, "e282ac"]));
+    assert_eq!(probe["intoTiny"], serde_json::json!([0, 0]));
+    assert_eq!(probe["intoPair"], serde_json::json!([2, 4]));
+    assert_eq!(probe["intoAscii"], serde_json::json!([1, 1]));
+    assert_eq!(probe["unicode"], "Aé€😀");
+    assert_eq!(probe["bomDefault"], "a");
+    assert_eq!(probe["bomKept"], serde_json::json!([2, 0xfeff]));
+    assert_eq!(probe["invalid"], "a\u{fffd}b");
+    assert_eq!(probe["fatalError"], "TypeError:true");
+    assert_eq!(probe["stream"], serde_json::json!(["", "€", "!"]));
+    assert_eq!(probe["badLabel"], "RangeError");
+    assert_eq!(probe["dataView"], "hi");
+    assert_eq!(probe["arrayBuffer"], "hi");
+    assert_eq!(
+        probe["base64"],
+        serde_json::json!(["aGVsbG8=", "/w==", "hello", "hello", "a", "a", ""])
+    );
+    assert_eq!(
+        probe["base64Errors"],
+        serde_json::json!([
+            "InvalidCharacterError",
+            "InvalidCharacterError",
+            "InvalidCharacterError",
+            "InvalidCharacterError"
+        ])
+    );
+    assert_eq!(probe["performance"], serde_json::json!([12.5, 13.25, true]));
     Ok(())
 }

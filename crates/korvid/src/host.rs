@@ -5,7 +5,8 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyWindowHandle, App, AppContext, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Subscription, Window,
@@ -40,6 +41,14 @@ pub(crate) const TEST_MODULE_SOURCE: &str = include_str!("test_module.js");
 /// A headless app whose effects and jobs keep re-queueing without settling is a
 /// runaway loop: fail the call instead of hanging the test process.
 const MAX_HEADLESS_SETTLE_ROUNDS: usize = 100;
+
+/// The origin of `performance.now()`: a monotonic host clock, started on the
+/// first read so the value is independent of wall-clock changes.
+static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
+fn monotonic_millis() -> f64 {
+    MONOTONIC_ORIGIN.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
+}
 
 #[derive(Clone)]
 pub(crate) struct Shared {
@@ -1642,6 +1651,13 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("activeWindow", active_window)?;
 
+    let monotonic_now = context.create_function(
+        "monotonicNow",
+        0,
+        Box::new(|_call| Ok(JsValue::number(monotonic_millis()))),
+    )?;
+    bridge.set("monotonicNow", monotonic_now)?;
+
     let list_shared = shared.clone();
     let asset_list = context.create_function(
         "assetList",
@@ -2009,6 +2025,23 @@ mod tests {
                 .map_err(|error| RunnerError::Engine(describe_js_error(&mut engine, &error)))?;
         }
         assert!(shared.state().borrow().dirty.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn web_basics_use_the_host_clock_and_bridge() -> Result<(), RunnerError> {
+        let (shared, _entry) = prepared()?;
+        let first = eval_value(&shared, "performance.now()")?
+            .as_number()
+            .ok_or_else(|| RunnerError::Engine("performance.now did not answer a number".to_owned()))?;
+        assert!(first.is_finite() && first >= 0.0, "{first}");
+        std::thread::sleep(Duration::from_millis(5));
+        let second = eval_value(&shared, "performance.now()")?
+            .as_number()
+            .ok_or_else(|| RunnerError::Engine("performance.now did not answer a number".to_owned()))?;
+        assert!(second >= first, "{second} < {first}");
+        let decoded = eval_value(&shared, "new TextDecoder().decode(new TextEncoder().encode('ok'))")?;
+        assert_eq!(decoded.as_string().as_deref(), Some("ok"));
         Ok(())
     }
 

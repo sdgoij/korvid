@@ -30,6 +30,7 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     clipboardRead: "clipboard.readText",
     clipboardWrite: "clipboard.writeText",
     activeWindow: "app.activeWindow",
+    monotonicNow: "performance.now",
     assetList: "assets.list",
     assetHas: "assets.has",
     assetReadBase64: "assets.read",

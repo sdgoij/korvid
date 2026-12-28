@@ -119,6 +119,455 @@ function missingAsset(path) {
 }
 
 // ---------------------------------------------------------------------------
+// Web-standard basics (browser-neutral)
+// ---------------------------------------------------------------------------
+
+// These globals are installed only when absent, so a future Slag or host
+// built-in wins. They are pure JS: installing them during module evaluation
+// must stay safe for compiled snapshots (ADR 017).
+
+const ASCII_WHITESPACE_TRIM = /^[\t\n\f\r ]+|[\t\n\f\r ]+$/g;
+const ASCII_WHITESPACE_ALL = /[\t\n\f\r ]/g;
+
+function webApiError(name, message) {
+  const error = new Error(message);
+  error.name = name;
+  return error;
+}
+
+function codeUnitsToString(units) {
+  let out = "";
+  for (let index = 0; index < units.length; index += 0x8000) {
+    out += String.fromCharCode.apply(null, units.slice(index, index + 0x8000));
+  }
+  return out;
+}
+
+// HTML forgiving-base64 (atob/btoa).
+function base64Index(character) {
+  const value = BASE64_ALPHABET.indexOf(character);
+  if (value < 0) {
+    throw webApiError("InvalidCharacterError", "atob: the string to be decoded is not correctly encoded");
+  }
+  return value;
+}
+
+function atob(data) {
+  if (arguments.length === 0) {
+    throw new TypeError("atob: 1 argument required, but only 0 present");
+  }
+  let text = String(data).replace(ASCII_WHITESPACE_ALL, "");
+  if (text.length === 0) {
+    return "";
+  }
+  if (text.length % 4 === 0) {
+    if (text.endsWith("==")) {
+      text = text.slice(0, -2);
+    } else if (text.endsWith("=")) {
+      text = text.slice(0, -1);
+    }
+  }
+  if (text.length % 4 === 1) {
+    throw webApiError("InvalidCharacterError", "atob: the string to be decoded is not correctly encoded");
+  }
+  if (text.indexOf("=") !== -1) {
+    throw webApiError("InvalidCharacterError", "atob: the string to be decoded is not correctly encoded");
+  }
+  const units = [];
+  for (let index = 0; index < text.length; index += 4) {
+    const remaining = text.length - index;
+    const c0 = base64Index(text[index]);
+    const c1 = base64Index(text[index + 1]);
+    const c2 = remaining > 2 ? base64Index(text[index + 2]) : 0;
+    const c3 = remaining > 3 ? base64Index(text[index + 3]) : 0;
+    const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+    units.push((n >> 16) & 255);
+    if (remaining > 2) {
+      units.push((n >> 8) & 255);
+    }
+    if (remaining > 3) {
+      units.push(n & 255);
+    }
+  }
+  return codeUnitsToString(units);
+}
+
+function btoa(data) {
+  if (arguments.length === 0) {
+    throw new TypeError("btoa: 1 argument required, but only 0 present");
+  }
+  const text = String(data);
+  const bytes = new Uint8Array(text.length);
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    if (code > 0xff) {
+      throw webApiError(
+        "InvalidCharacterError",
+        "btoa: the string to be encoded contains characters outside of the Latin1 range",
+      );
+    }
+    bytes[index] = code;
+  }
+  return encodeBase64(bytes);
+}
+
+// WHATWG UTF-8 encoding: lone surrogates become U+FFFD.
+function utf8CodePoint(text, index) {
+  let code = text.charCodeAt(index);
+  let units = 1;
+  if (code >= 0xd800 && code <= 0xdbff) {
+    if (index + 1 < text.length) {
+      const next = text.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+        units = 2;
+      } else {
+        code = 0xfffd;
+      }
+    } else {
+      code = 0xfffd;
+    }
+  } else if (code >= 0xdc00 && code <= 0xdfff) {
+    code = 0xfffd;
+  }
+  return [code, units];
+}
+
+function utf8Width(code) {
+  if (code < 0x80) {
+    return 1;
+  }
+  if (code < 0x800) {
+    return 2;
+  }
+  if (code < 0x10000) {
+    return 3;
+  }
+  return 4;
+}
+
+function utf8Write(destination, offset, code) {
+  if (code < 0x80) {
+    destination[offset] = code;
+    return 1;
+  }
+  if (code < 0x800) {
+    destination[offset] = 0xc0 | (code >> 6);
+    destination[offset + 1] = 0x80 | (code & 0x3f);
+    return 2;
+  }
+  if (code < 0x10000) {
+    destination[offset] = 0xe0 | (code >> 12);
+    destination[offset + 1] = 0x80 | ((code >> 6) & 0x3f);
+    destination[offset + 2] = 0x80 | (code & 0x3f);
+    return 3;
+  }
+  destination[offset] = 0xf0 | (code >> 18);
+  destination[offset + 1] = 0x80 | ((code >> 12) & 0x3f);
+  destination[offset + 2] = 0x80 | ((code >> 6) & 0x3f);
+  destination[offset + 3] = 0x80 | (code & 0x3f);
+  return 4;
+}
+
+class TextEncoder {
+  get encoding() {
+    return "utf-8";
+  }
+
+  encode(input = "") {
+    const text = input === undefined ? "" : String(input);
+    const buffer = new Uint8Array(text.length * 3);
+    let written = 0;
+    for (let index = 0; index < text.length; ) {
+      const decoded = utf8CodePoint(text, index);
+      written += utf8Write(buffer, written, decoded[0]);
+      index += decoded[1];
+    }
+    const out = new Uint8Array(written);
+    for (let index = 0; index < written; index++) {
+      out[index] = buffer[index];
+    }
+    return out;
+  }
+
+  encodeInto(input = "", destination) {
+    if (arguments.length < 2) {
+      throw new TypeError("TextEncoder.encodeInto: 2 arguments required");
+    }
+    if (!(destination instanceof Uint8Array)) {
+      throw new TypeError("TextEncoder.encodeInto: destination must be a Uint8Array");
+    }
+    const text = input === undefined ? "" : String(input);
+    const length = destination.length;
+    let read = 0;
+    let written = 0;
+    while (read < text.length) {
+      const decoded = utf8CodePoint(text, read);
+      const width = utf8Width(decoded[0]);
+      if (written + width > length) {
+        break;
+      }
+      written += utf8Write(destination, written, decoded[0]);
+      read += decoded[1];
+    }
+    return { read: read, written: written };
+  }
+}
+
+function utf8EncodingLabel(label) {
+  const normalized = String(label).replace(ASCII_WHITESPACE_TRIM, "").toLowerCase();
+  switch (normalized) {
+    case "unicode-1-1-utf-8":
+    case "unicode11utf8":
+    case "unicode20utf8":
+    case "utf-8":
+    case "utf8":
+    case "x-unicode20utf8":
+      return "utf-8";
+    default:
+      return null;
+  }
+}
+
+function newTextDecoderState() {
+  return {
+    needed: 0,
+    codePoint: 0,
+    lower: 0x80,
+    upper: 0xbf,
+    bomChecked: false,
+    bomPending: [],
+  };
+}
+
+function decodeUtf8(bytes, state, fatal, ignoreBOM, stream) {
+  const units = [];
+  function replacement() {
+    if (fatal) {
+      throw new TypeError("TextDecoder: invalid UTF-8 sequence");
+    }
+    units.push(0xfffd);
+  }
+  function emitCodePoint(code) {
+    if (code <= 0xffff) {
+      units.push(code);
+    } else {
+      const offset = code - 0x10000;
+      units.push(0xd800 + (offset >> 10));
+      units.push(0xdc00 + (offset & 0x3ff));
+    }
+  }
+  function processByte(byte) {
+    for (;;) {
+      if (state.needed === 0) {
+        if (byte <= 0x7f) {
+          units.push(byte);
+        } else if (byte >= 0xc2 && byte <= 0xdf) {
+          state.needed = 1;
+          state.codePoint = byte & 0x1f;
+          state.lower = 0x80;
+          state.upper = 0xbf;
+        } else if (byte === 0xe0) {
+          state.needed = 2;
+          state.codePoint = byte & 0x0f;
+          state.lower = 0xa0;
+          state.upper = 0xbf;
+        } else if (byte >= 0xe1 && byte <= 0xec) {
+          state.needed = 2;
+          state.codePoint = byte & 0x0f;
+          state.lower = 0x80;
+          state.upper = 0xbf;
+        } else if (byte === 0xed) {
+          state.needed = 2;
+          state.codePoint = byte & 0x0f;
+          state.lower = 0x80;
+          state.upper = 0x9f;
+        } else if (byte >= 0xee && byte <= 0xef) {
+          state.needed = 2;
+          state.codePoint = byte & 0x0f;
+          state.lower = 0x80;
+          state.upper = 0xbf;
+        } else if (byte === 0xf0) {
+          state.needed = 3;
+          state.codePoint = byte & 0x07;
+          state.lower = 0x90;
+          state.upper = 0xbf;
+        } else if (byte >= 0xf1 && byte <= 0xf3) {
+          state.needed = 3;
+          state.codePoint = byte & 0x07;
+          state.lower = 0x80;
+          state.upper = 0xbf;
+        } else if (byte === 0xf4) {
+          state.needed = 3;
+          state.codePoint = byte & 0x07;
+          state.lower = 0x80;
+          state.upper = 0x8f;
+        } else {
+          replacement();
+        }
+        return;
+      }
+      if (byte < state.lower || byte > state.upper) {
+        state.needed = 0;
+        state.codePoint = 0;
+        state.lower = 0x80;
+        state.upper = 0xbf;
+        replacement();
+        continue;
+      }
+      state.codePoint = (state.codePoint << 6) | (byte & 0x3f);
+      state.needed -= 1;
+      state.lower = 0x80;
+      state.upper = 0xbf;
+      if (state.needed === 0) {
+        emitCodePoint(state.codePoint);
+        state.codePoint = 0;
+      }
+      return;
+    }
+  }
+
+  let index = 0;
+  let pending = state.bomPending;
+  if (!state.bomChecked) {
+    while (pending.length < 3 && index < bytes.length) {
+      pending.push(bytes[index++]);
+    }
+    let decided = false;
+    if (pending.length >= 3) {
+      decided = true;
+    } else if (pending.length > 0 && pending[0] !== 0xef) {
+      decided = true;
+    } else if (pending.length >= 2 && pending[1] !== 0xbb) {
+      decided = true;
+    } else if (!stream) {
+      decided = true;
+    }
+    if (!decided) {
+      state.bomPending = pending;
+      return "";
+    }
+    state.bomChecked = true;
+    state.bomPending = [];
+    if (!ignoreBOM && pending.length >= 3 && pending[0] === 0xef && pending[1] === 0xbb && pending[2] === 0xbf) {
+      pending = [];
+    }
+    for (let position = 0; position < pending.length; position++) {
+      processByte(pending[position]);
+    }
+  }
+  for (; index < bytes.length; index++) {
+    processByte(bytes[index]);
+  }
+  if (!stream && state.needed > 0) {
+    state.needed = 0;
+    state.codePoint = 0;
+    state.lower = 0x80;
+    state.upper = 0xbf;
+    replacement();
+  }
+  return codeUnitsToString(units);
+}
+
+class TextDecoder {
+  constructor(label = "utf-8", options = undefined) {
+    const encoding = utf8EncodingLabel(label);
+    if (encoding === null) {
+      throw new RangeError("TextDecoder: unsupported encoding label `" + String(label) + "`");
+    }
+    let fatal = false;
+    let ignoreBOM = false;
+    if (options !== undefined && options !== null) {
+      if (typeof options !== "object" && typeof options !== "function") {
+        throw new TypeError("TextDecoder: options must be an object");
+      }
+      fatal = Boolean(options.fatal);
+      ignoreBOM = Boolean(options.ignoreBOM);
+    }
+    this._encoding = encoding;
+    this._fatal = fatal;
+    this._ignoreBOM = ignoreBOM;
+    this._state = newTextDecoderState();
+  }
+
+  get encoding() {
+    return this._encoding;
+  }
+
+  get fatal() {
+    return this._fatal;
+  }
+
+  get ignoreBOM() {
+    return this._ignoreBOM;
+  }
+
+  decode(input = undefined, options = undefined) {
+    let bytes;
+    if (input === undefined) {
+      bytes = new Uint8Array(0);
+    } else if (input instanceof ArrayBuffer) {
+      bytes = new Uint8Array(input);
+    } else if (ArrayBuffer.isView(input)) {
+      bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    } else {
+      throw new TypeError("TextDecoder.decode: input must be an ArrayBuffer or ArrayBufferView");
+    }
+    let stream = false;
+    if (options !== undefined && options !== null) {
+      if (typeof options !== "object" && typeof options !== "function") {
+        throw new TypeError("TextDecoder.decode: options must be an object");
+      }
+      stream = Boolean(options.stream);
+    }
+    const result = decodeUtf8(bytes, this._state, this._fatal, this._ignoreBOM, stream);
+    if (!stream) {
+      this._state = newTextDecoderState();
+    }
+    return result;
+  }
+}
+
+function defineGlobal(name, value) {
+  Object.defineProperty(globalThis, name, {
+    value: value,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+}
+
+function installWebBasics() {
+  if (typeof globalThis.TextEncoder === "undefined") {
+    defineGlobal("TextEncoder", TextEncoder);
+  }
+  if (typeof globalThis.TextDecoder === "undefined") {
+    defineGlobal("TextDecoder", TextDecoder);
+  }
+  if (typeof globalThis.atob === "undefined") {
+    defineGlobal("atob", atob);
+  }
+  if (typeof globalThis.btoa === "undefined") {
+    defineGlobal("btoa", btoa);
+  }
+  if (typeof globalThis.performance === "undefined") {
+    const performanceObject = {
+      now() {
+        return bridge().monotonicNow();
+      },
+    };
+    Object.defineProperty(performanceObject, "timeOrigin", {
+      get() {
+        return Date.now() - bridge().monotonicNow();
+      },
+      enumerable: true,
+      configurable: true,
+    });
+    defineGlobal("performance", performanceObject);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Snapshot assets
 // ---------------------------------------------------------------------------
 
@@ -2214,6 +2663,11 @@ const app = {
     },
   },
 };
+
+// Install the browser-neutral basics at module evaluation. Host-backed methods
+// look up the bridge at call time, so a compiled snapshot restores beside the
+// fresh runtime bridge.
+installWebBasics();
 
 // ---------------------------------------------------------------------------
 // Host entry points (not part of the public module exports)

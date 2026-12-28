@@ -327,6 +327,7 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `windowInfo(windowId)` | Cached window JSON (`title`, `bounds`, `viewportSize`, `isActive`) or `null`. |
 | `clipboardRead()` / `clipboardWrite(text)` | Snapshot read / queued write. |
 | `activeWindow()` | The id of the cached active window, or `null`. |
+| `monotonicNow()` | Milliseconds from the host's monotonic clock (`performance.now`). |
 | `assetList()` | JSON array of every snapshot path, sorted. |
 | `assetHas(path)` | Whether the path exists in the snapshot. |
 | `assetReadBase64(path)` | Base64 bytes, or `null` when the path is missing. |
@@ -335,8 +336,11 @@ the bridge up lazily at call time and only talks to GPUI through it:
 Binary asset data crosses the JSON bridge as base64 text because the pinned
 Slag callback surface has no ergonomic way to hand a Rust-owned buffer to a
 JS caller. The prelude decodes the base64 with its own small implementation
-(this Slag pin has no `atob`/`TextDecoder`), and `assets.read`/`assets.readText`
-turn a `null` reply into a "not in the snapshot" error naming the path.
+(this Slag pin has no `atob`/`TextDecoder`; the prelude now installs web
+basics when absent, but the asset path keeps its private decoder so a script
+replacing those globals cannot break asset loading), and
+`assets.read`/`assets.readText` turn a `null` reply into a "not in the snapshot"
+error naming the path.
 
 Window state is cached from the live `Window` when `openWindow` resolves and on
 every `JsView::render`, because native callbacks run inside Slag without a
