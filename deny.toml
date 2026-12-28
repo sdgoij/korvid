@@ -53,6 +53,9 @@ allow = [
     "Zlib",
     "0BSD",
     "CC0-1.0",
+    # Mozilla root certificate data bundled by webpki-roots for the ureq/rustls
+    # network transport (ADR 021).
+    "CDLA-Permissive-2.0",
     "Unicode-3.0",
     "MPL-2.0",
     "BSL-1.0",

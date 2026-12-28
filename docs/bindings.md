@@ -392,6 +392,8 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `assetReadText(path)` | UTF-8 text, or `null` when missing; throws for non-UTF-8 bytes. |
 | `storageGet(area, key)` / `storageSet(area, key, value)` / `storageRemove(area, key)` / `storageClear(area)` | Web Storage operations for `"local"` or `"session"`; throws when `[capabilities] storage` is disabled. |
 | `storageKeys(area)` | JSON array of keys in sorted order (`Storage.length`/`key(index)`). |
+| `fetchStart(requestJson)` | Validate a normalized fetch request and capability, queue it off the UI thread, and return its numeric id; throws a `TypeError` for capability/scheme/argument failures. |
+| `fetchAbort(id)` | Mark an in-flight request abandoned (the promise already rejected in JS). |
 
 Binary asset data crosses the JSON bridge as base64 text because the pinned
 Slag callback surface has no ergonomic way to hand a Rust-owned buffer to a
@@ -423,6 +425,34 @@ prelude globals still exist, but every method throws an `Error` naming the
 capability. `Storage` methods coerce keys/values with `String(...)` (symbols
 throw a `TypeError`), expose `getItem`/`setItem`/`removeItem`/`clear`/`key` and
 a `length` getter; named property access is not implemented.
+
+Network access is capability-gated by `[capabilities] net` (ADR 021). The
+prelude installs `fetch`, `Headers`, `Request` and `Response` in every realm;
+when disabled or outside the host allowlist, `fetch` returns a rejected
+`TypeError` before any transport or socket work. URLs must be absolute and use
+`http`/`https`. Request bodies accept strings, `URLSearchParams`,
+`ArrayBuffer` and `ArrayBufferView` (no `Blob`/`FormData`/streams); response
+bodies are buffered (no `ReadableStream`) and exposed through `text()`, `json()`,
+`arrayBuffer()`, `bytes()` and `clone()`. Redirects are followed up to 10 hops
+in the Korvid network layer, with the capability re-checked on every hop and
+Fetch method rewrites on 301/302/303; `redirect: "error"` rejects and
+`redirect: "manual"` returns the raw redirect response. Both request and
+response bodies are capped at 64 MiB. There is no origin/CORS, cookie jar, HTTP
+cache or proxy emulation, and `AbortSignal` aborts reject promptly through
+`fetchAbort` (an in-flight blocking exchange finishes in the background and is
+discarded).
+
+`fetchStart` queues a `FetchJob` in host state; `process_effects_app` runs it on
+a GPUI background worker and delivers the pre-encoded result to the UI thread
+via `globalThis.__korvid_fetch_settle(id, resultJson)`, while headless settling
+runs the injected transport synchronously. Pending request ids are tracked in
+host state so aborted or reload-abandoned completions are dropped. Tests inject
+a deterministic transport with `HostBuilder::net_transport(Arc<dyn
+NetTransport>)`; the default `ureq` transport is lazily constructed only when
+the capability is enabled and follows no redirects itself. A request JSON
+carries `method`, `url`, `headers` (`[name, value]` pairs), base64 `body` and
+`redirect`; a response result carries `status`, `statusText`, `url`,
+`redirected`, `headers` pairs and base64 `body`, or `{ error: { kind, message } }`.
 
 Animation frames are queued in the prelude; the first pending callback calls
 `requestFrame()`. The host then runs `__korvid_animation_frame(timestamp)`
@@ -479,7 +509,10 @@ of `set` calls produces one render.
 Everything that touches Slag, GPUI or DOM-like state runs on GPUI's UI thread.
 Input callbacks run synchronously inside a GPUI event; a long JS handler blocks
 the frame, so expensive work must be chunked (or moved to a future worker/WASM
-path). There is no JS worker in v1.
+path). There is no JS worker in v1. The `fetch` transport is the one off-thread
+operation: only its Rust HTTP exchange and JSON/base64 preparation run on a
+background worker, and the Slag promise is settled after returning to the UI
+thread through `__korvid_fetch_settle`.
 
 Slag's `Context` has its own promise and timer queues (`setTimeout`,
 `setInterval`, `queueMicrotask`, promises). The host keeps them alive:

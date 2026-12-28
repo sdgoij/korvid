@@ -104,11 +104,13 @@ mod tests {
     use gpui::{Modifiers, VisualTestContext, point, px};
 
     use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
 
     use crate::disk::{DiskConfig, DiskStorage};
     use crate::host::Shared;
     use crate::host_builder::{HostBuilder, HostFactory};
-    use crate::runner::{Bundle, FileKind};
+    use crate::net::{NetError, NetRequest, NetResponse, NetTransport};
+    use crate::runner::{Bundle, FileKind, NetCapability};
 
     const CLICK_APP: &str = r#"
 import { div, useState } from "korvid";
@@ -1252,6 +1254,7 @@ export default function main() {}
             includes: vec!["src/**".to_owned()],
             fs: None,
             storage: None,
+            net: None,
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1410,6 +1413,7 @@ export default function main(app) {
             includes: vec!["src/**".to_owned()],
             fs: None,
             storage: None,
+            net: None,
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1557,6 +1561,7 @@ export default function main(app) {
             includes: vec!["src/**".to_owned()],
             fs: None,
             storage: Some(DiskStorage::Rooted("data".to_owned())),
+            net: None,
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1602,6 +1607,66 @@ export default function main(app) {
         );
     }
 
+    struct ViewFakeNet {
+        requests: Mutex<Vec<NetRequest>>,
+    }
+
+    impl NetTransport for ViewFakeNet {
+        fn send(&self, request: NetRequest) -> Result<NetResponse, NetError> {
+            match self.requests.lock() {
+                Ok(mut guard) => guard.push(request),
+                Err(poisoned) => poisoned.into_inner().push(request),
+            }
+            Ok(NetResponse {
+                status: 200,
+                status_text: "OK".to_owned(),
+                headers: vec![("x-answer".to_owned(), "42".to_owned())],
+                body: b"hello".to_vec(),
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn fetch_resolves_through_the_gpui_background_path(cx: &mut gpui::TestAppContext) {
+        const FETCH_APP: &str = r#"
+import { div } from "korvid";
+
+export default async function main(app) {
+  const response = await fetch("https://api.example.com/data");
+  const text = await response.text();
+  await app.openWindow({}, () => div().child("got=" + text + "|answer=" + response.headers.get("x-answer")));
+}
+"#;
+        let net = Arc::new(ViewFakeNet {
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut host = HostBuilder::new();
+        if let Err(error) = host.net_transport(net.clone()) {
+            panic!("transport: {error}");
+        }
+        let bundle = Bundle::new("src/main.js")
+            .add_source("src/main.js", FETCH_APP)
+            .with_net(NetCapability::AllowList(vec!["api.example.com".to_owned()]));
+        let (shared, entry) = match Shared::prepare(&bundle, host) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("prepare: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1, "main opened one window");
+        let json = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render: {error}"),
+        };
+        assert!(json.contains("got=hello|answer=42"), "unexpected render: {json}");
+        let recorded = match net.requests.lock() {
+            Ok(guard) => guard.len(),
+            Err(poisoned) => poisoned.into_inner().len(),
+        };
+        assert_eq!(recorded, 1);
+    }
+
     #[gpui::test]
     fn dev_error_overlay_draws_over_the_app_and_clears(cx: &mut gpui::TestAppContext) {
         let dir = match tempfile::tempdir() {
@@ -1626,6 +1691,7 @@ export default function main(app) {
             includes: vec!["src/**".to_owned()],
             fs: None,
             storage: None,
+            net: None,
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1744,6 +1810,7 @@ export default function main(app) {
             includes: vec!["src/**".to_owned()],
             fs: None,
             storage: None,
+            net: None,
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1888,6 +1955,7 @@ export default function main(app) {
             includes: vec!["src/**".to_owned()],
             fs: None,
             storage: None,
+            net: None,
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));

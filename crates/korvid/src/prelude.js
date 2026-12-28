@@ -2211,6 +2211,502 @@ class Storage {
 const localStorageObject = new Storage(storageToken, "local");
 const sessionStorageObject = new Storage(storageToken, "session");
 
+// ---------------------------------------------------------------------------
+// fetch / Headers / Request / Response (ADR 021)
+// ---------------------------------------------------------------------------
+
+const pendingFetches = new Map();
+const REDIRECT_MODES = ["follow", "error", "manual"];
+const FORBIDDEN_FETCH_METHODS = ["CONNECT", "TRACE", "TRACK"];
+const STANDARD_FETCH_METHODS = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"];
+const HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9a-zA-Z]+$/;
+
+function headerString(value, label) {
+  if (typeof value === "symbol") {
+    throw new TypeError("korvid: " + label + " expects a string, got a symbol");
+  }
+  return String(value);
+}
+
+function headerNameText(name) {
+  const text = headerString(name, "Headers name").toLowerCase();
+  if (!HEADER_NAME_PATTERN.test(text)) {
+    throw new TypeError("korvid: invalid header name `" + text + "`");
+  }
+  return text;
+}
+
+function headerValueText(value) {
+  const text = headerString(value, "Headers value").replace(/^[ \t]+|[ \t]+$/g, "");
+  if (text.indexOf("\r") >= 0 || text.indexOf("\n") >= 0 || text.indexOf("\0") >= 0) {
+    throw new TypeError("korvid: invalid header value");
+  }
+  return text;
+}
+
+class Headers {
+  constructor(init = undefined) {
+    this.__values = new Map();
+    if (init === undefined || init === null) {
+      return;
+    }
+    if (init instanceof Headers) {
+      for (const [name, list] of init.__values) {
+        this.__values.set(name, list.slice());
+      }
+      return;
+    }
+    if (typeof init === "object" && typeof init[Symbol.iterator] === "function") {
+      for (const pair of init) {
+        if (pair === null || typeof pair !== "object" || pair.length !== 2) {
+          throw new TypeError("korvid: Headers pairs must have two entries");
+        }
+        this.append(pair[0], pair[1]);
+      }
+      return;
+    }
+    if (typeof init === "object") {
+      for (const name of Object.keys(init)) {
+        this.append(name, init[name]);
+      }
+      return;
+    }
+    throw new TypeError("korvid: Headers init must be an object, Headers or pairs");
+  }
+
+  append(name, value) {
+    const key = headerNameText(name);
+    const text = headerValueText(value);
+    const list = this.__values.get(key);
+    if (list === undefined) {
+      this.__values.set(key, [text]);
+    } else {
+      list.push(text);
+    }
+  }
+
+  delete(name) {
+    this.__values.delete(headerNameText(name));
+  }
+
+  get(name) {
+    const list = this.__values.get(headerNameText(name));
+    return list === undefined ? null : list.join(", ");
+  }
+
+  getSetCookie() {
+    const list = this.__values.get("set-cookie");
+    return list === undefined ? [] : list.slice();
+  }
+
+  has(name) {
+    return this.__values.has(headerNameText(name));
+  }
+
+  set(name, value) {
+    this.__values.set(headerNameText(name), [headerValueText(value)]);
+  }
+
+  forEach(callback, thisArg = undefined) {
+    if (typeof callback !== "function") {
+      throw new TypeError("korvid: Headers.forEach expects a function");
+    }
+    for (const [name, value] of this.entries()) {
+      callback.call(thisArg, value, name, this);
+    }
+  }
+
+  entries() {
+    const output = [];
+    for (const [name, list] of this.__values) {
+      output.push([name, list.join(", ")]);
+    }
+    return output[Symbol.iterator]();
+  }
+
+  keys() {
+    const output = [];
+    for (const name of this.__values.keys()) {
+      output.push(name);
+    }
+    return output[Symbol.iterator]();
+  }
+
+  values() {
+    const output = [];
+    for (const list of this.__values.values()) {
+      output.push(list.join(", "));
+    }
+    return output[Symbol.iterator]();
+  }
+}
+
+Object.defineProperty(Headers.prototype, Symbol.iterator, {
+  value: Headers.prototype.entries,
+  writable: true,
+  configurable: true,
+});
+
+function serializeHeaders(headers) {
+  const pairs = [];
+  for (const [name, list] of headers.__values) {
+    for (const value of list) {
+      pairs.push([name, value]);
+    }
+  }
+  return pairs;
+}
+
+function fetchUrl(input, label) {
+  if (input instanceof URL) {
+    return input.href;
+  }
+  if (typeof input === "string") {
+    return new URL(input).href;
+  }
+  throw new TypeError("korvid: " + label + " URL must be a string or URL");
+}
+
+function fetchBodyBytes(body, label) {
+  if (body === null || body === undefined) {
+    return { present: false, bytes: null, contentType: null };
+  }
+  if (typeof body === "string") {
+    return {
+      present: true,
+      bytes: new TextEncoder().encode(body),
+      contentType: "text/plain;charset=UTF-8",
+    };
+  }
+  if (body instanceof URLSearchParams) {
+    return {
+      present: true,
+      bytes: new TextEncoder().encode(body.toString()),
+      contentType: "application/x-www-form-urlencoded;charset=UTF-8",
+    };
+  }
+  if (body instanceof ArrayBuffer) {
+    return { present: true, bytes: new Uint8Array(body), contentType: null };
+  }
+  if (ArrayBuffer.isView(body)) {
+    return {
+      present: true,
+      bytes: new Uint8Array(new Uint8Array(body.buffer, body.byteOffset, body.byteLength)),
+      contentType: null,
+    };
+  }
+  throw new TypeError(
+    "korvid: " + label + " body must be a string, URLSearchParams, ArrayBuffer or ArrayBufferView",
+  );
+}
+
+class Request {
+  constructor(input, init = undefined) {
+    let base = null;
+    let url;
+    if (input instanceof Request) {
+      base = input;
+      url = input.__url;
+    } else {
+      url = fetchUrl(input, "Request");
+    }
+    const options = init === undefined || init === null ? {} : init;
+    if (typeof options !== "object") {
+      throw new TypeError("korvid: Request init must be an object");
+    }
+    let method = options.method !== undefined ? options.method : base !== null ? base.__method : "GET";
+    if (typeof method !== "string") {
+      throw new TypeError("korvid: Request method must be a string");
+    }
+    const upper = method.toUpperCase();
+    method = STANDARD_FETCH_METHODS.includes(upper) ? upper : method;
+    if (!HEADER_NAME_PATTERN.test(method)) {
+      throw new TypeError("korvid: invalid HTTP method `" + method + "`");
+    }
+    if (FORBIDDEN_FETCH_METHODS.includes(method.toUpperCase())) {
+      throw new TypeError("korvid: HTTP method `" + method + "` is not allowed");
+    }
+    let headers = new Headers(base !== null ? base.__headers : undefined);
+    if (options.headers !== undefined) {
+      headers = new Headers(options.headers);
+    }
+    let bodyState = {
+      present: base !== null && base.__body !== null,
+      bytes: base !== null && base.__body !== null ? new Uint8Array(base.__body) : null,
+      contentType: null,
+    };
+    if (options.body !== undefined) {
+      bodyState = fetchBodyBytes(options.body, "Request");
+      if (bodyState.present && bodyState.contentType !== null && !headers.has("content-type")) {
+        headers.set("content-type", bodyState.contentType);
+      }
+    }
+    if ((method === "GET" || method === "HEAD") && bodyState.present) {
+      throw new TypeError("korvid: a GET or HEAD request must not have a body");
+    }
+    let signal = base !== null ? base.__signal : null;
+    if (options.signal !== undefined) {
+      if (options.signal !== null && !(options.signal instanceof AbortSignal)) {
+        throw new TypeError("korvid: Request signal must be an AbortSignal");
+      }
+      signal = options.signal;
+    }
+    let redirect = base !== null ? base.__redirect : "follow";
+    if (options.redirect !== undefined) {
+      if (!REDIRECT_MODES.includes(options.redirect)) {
+        throw new TypeError("korvid: unsupported redirect mode `" + options.redirect + "`");
+      }
+      redirect = options.redirect;
+    }
+    this.__url = url;
+    this.__method = method;
+    this.__headers = headers;
+    this.__body = bodyState.present ? bodyState.bytes : null;
+    this.__signal = signal;
+    this.__redirect = redirect;
+    this.__bodyUsed = false;
+  }
+
+  get url() {
+    return this.__url;
+  }
+
+  get method() {
+    return this.__method;
+  }
+
+  get headers() {
+    return this.__headers;
+  }
+
+  get body() {
+    return this.__body === null ? null : new Uint8Array(this.__body);
+  }
+
+  get signal() {
+    return this.__signal;
+  }
+
+  get redirect() {
+    return this.__redirect;
+  }
+
+  get bodyUsed() {
+    return this.__bodyUsed;
+  }
+
+  clone() {
+    if (this.__bodyUsed) {
+      throw new TypeError("korvid: Request body already used");
+    }
+    const copy = new Request(this.__url, {
+      method: this.__method,
+      headers: this.__headers,
+      signal: this.__signal,
+      redirect: this.__redirect,
+    });
+    copy.__body = this.__body === null ? null : new Uint8Array(this.__body);
+    return copy;
+  }
+}
+
+function createResponse(status, statusText, headerPairs, bodyBytes, url, redirected) {
+  const response = Object.create(Response.prototype);
+  response.__status = status;
+  response.__statusText = statusText;
+  response.__headers = new Headers(headerPairs);
+  response.__body = bodyBytes === null ? null : new Uint8Array(bodyBytes);
+  response.__url = url;
+  response.__redirected = redirected;
+  response.__type = "basic";
+  response.__bodyUsed = false;
+  return response;
+}
+
+class Response {
+  constructor(body = null, init = undefined) {
+    const options = init === undefined || init === null ? {} : init;
+    if (typeof options !== "object") {
+      throw new TypeError("korvid: Response init must be an object");
+    }
+    let status = options.status === undefined ? 200 : Number(options.status);
+    if (!Number.isInteger(status) || status < 200 || status > 599) {
+      throw new RangeError("korvid: Response status must be an integer between 200 and 599");
+    }
+    const statusText = options.statusText === undefined ? "" : headerString(options.statusText, "Response statusText");
+    if (statusText.indexOf("\r") >= 0 || statusText.indexOf("\n") >= 0) {
+      throw new TypeError("korvid: invalid Response statusText");
+    }
+    let bodyBytes = null;
+    if (body !== null && body !== undefined) {
+      bodyBytes = fetchBodyBytes(body, "Response").bytes;
+    }
+    const response = createResponse(status, statusText, options.headers, bodyBytes, "", false);
+    this.__status = response.__status;
+    this.__statusText = response.__statusText;
+    this.__headers = response.__headers;
+    this.__body = response.__body;
+    this.__url = response.__url;
+    this.__redirected = response.__redirected;
+    this.__type = response.__type;
+    this.__bodyUsed = response.__bodyUsed;
+  }
+
+  get status() {
+    return this.__status;
+  }
+
+  get statusText() {
+    return this.__statusText;
+  }
+
+  get ok() {
+    return this.__status >= 200 && this.__status < 300;
+  }
+
+  get url() {
+    return this.__url;
+  }
+
+  get redirected() {
+    return this.__redirected;
+  }
+
+  get type() {
+    return this.__type;
+  }
+
+  get headers() {
+    return this.__headers;
+  }
+
+  get body() {
+    return null;
+  }
+
+  get bodyUsed() {
+    return this.__bodyUsed;
+  }
+
+  __consume() {
+    if (this.__bodyUsed) {
+      throw new TypeError("korvid: Response body already used");
+    }
+    this.__bodyUsed = true;
+    return this.__body === null ? new Uint8Array(0) : this.__body;
+  }
+
+  text() {
+    try {
+      return Promise.resolve(new TextDecoder().decode(this.__consume()));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  json() {
+    try {
+      return Promise.resolve(JSON.parse(new TextDecoder().decode(this.__consume())));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  arrayBuffer() {
+    try {
+      const bytes = this.__consume();
+      return Promise.resolve(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  bytes() {
+    try {
+      return Promise.resolve(new Uint8Array(this.__consume()));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  clone() {
+    if (this.__bodyUsed) {
+      throw new TypeError("korvid: Response body already used");
+    }
+    return createResponse(
+      this.__status,
+      this.__statusText,
+      serializeHeaders(this.__headers),
+      this.__body === null ? null : new Uint8Array(this.__body),
+      this.__url,
+      this.__redirected,
+    );
+  }
+}
+
+function abortReason(signal) {
+  if (signal !== null && signal.reason !== undefined) {
+    return signal.reason;
+  }
+  return abortError("AbortError", "fetch aborted");
+}
+
+function fetch(input, init = undefined) {
+  let request;
+  try {
+    request = new Request(input, init);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  const signal = request.__signal;
+  if (signal !== null && signal.aborted) {
+    return Promise.reject(abortReason(signal));
+  }
+  let payload;
+  try {
+    payload = JSON.stringify({
+      method: request.__method,
+      url: request.__url,
+      headers: serializeHeaders(request.__headers),
+      body: request.__body === null ? "" : encodeBase64(request.__body),
+      redirect: request.__redirect,
+    });
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  let id;
+  try {
+    id = bridge().fetchStart(payload);
+  } catch (error) {
+    if (error !== null && typeof error === "object" && error.korvidBuildTime === true) {
+      throw error;
+    }
+    return Promise.reject(error);
+  }
+  if (request.__body !== null) {
+    request.__bodyUsed = true;
+  }
+  return new Promise((resolve, reject) => {
+    const entry = { resolve: resolve, reject: reject, signal: signal, abortListener: null };
+    pendingFetches.set(id, entry);
+    if (signal !== null) {
+      entry.abortListener = function () {
+        if (!pendingFetches.has(id)) {
+          return;
+        }
+        pendingFetches.delete(id);
+        try {
+          bridge().fetchAbort(id);
+        } catch (error) {
+          // The host may already have settled or forgotten the request.
+        }
+        reject(abortReason(signal));
+      };
+      signal.addEventListener("abort", entry.abortListener, { once: true });
+    }
+  });
+}
+
 const navigatorObject = {
   clipboard: {
     readText() {
@@ -2307,6 +2803,18 @@ function installWebBasics() {
   }
   if (typeof globalThis.sessionStorage === "undefined") {
     defineGlobal("sessionStorage", sessionStorageObject);
+  }
+  if (typeof globalThis.Headers === "undefined") {
+    defineGlobal("Headers", Headers);
+  }
+  if (typeof globalThis.Request === "undefined") {
+    defineGlobal("Request", Request);
+  }
+  if (typeof globalThis.Response === "undefined") {
+    defineGlobal("Response", Response);
+  }
+  if (typeof globalThis.fetch === "undefined") {
+    defineGlobal("fetch", fetch);
   }
 }
 
@@ -5173,6 +5681,52 @@ globalThis.__korvid_render = function (windowId) {
 
 globalThis.__korvid_animation_frame = function (timestamp) {
   runAnimationFrame(timestamp);
+};
+
+globalThis.__korvid_fetch_settle = function (id, resultJson) {
+  const entry = pendingFetches.get(id);
+  if (entry === undefined) {
+    return;
+  }
+  pendingFetches.delete(id);
+  if (entry.signal !== null && entry.abortListener !== null) {
+    entry.signal.removeEventListener("abort", entry.abortListener);
+  }
+  let result;
+  try {
+    result = JSON.parse(resultJson);
+  } catch (error) {
+    entry.reject(new TypeError("fetch failed: invalid host response"));
+    return;
+  }
+  if (result !== null && typeof result === "object" && result.error !== undefined && result.error !== null) {
+    const message = typeof result.error.message === "string" ? result.error.message : "network error";
+    if (result.error.kind === "abort") {
+      entry.reject(abortError("AbortError", message));
+    } else {
+      const text =
+        message.indexOf("korvid:") === 0 || message.indexOf("fetch failed") === 0
+          ? message
+          : "fetch failed: " + message;
+      entry.reject(new TypeError(text));
+    }
+    return;
+  }
+  try {
+    const body =
+      typeof result.body === "string" && result.body.length > 0 ? decodeBase64(result.body) : new Uint8Array(0);
+    const response = createResponse(
+      typeof result.status === "number" ? result.status : 200,
+      typeof result.statusText === "string" ? result.statusText : "",
+      result.headers,
+      body,
+      typeof result.url === "string" ? result.url : "",
+      result.redirected === true,
+    );
+    entry.resolve(response);
+  } catch (error) {
+    entry.reject(error);
+  }
 };
 
 globalThis.__korvid_notify_window = function (windowId) {

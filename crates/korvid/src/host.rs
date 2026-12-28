@@ -1,11 +1,12 @@
 //! The host: one Slag context, the native bridge installed on
 //! `globalThis.__korvid`, module resolution, event dispatch, the job pump and
-//! the GPUI window registry. Everything runs on GPUI's UI thread.
+//! the GPUI window registry. Slag and GPUI work runs on GPUI's UI thread; only
+//! the network transport runs on a background worker (ADR 021).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -22,10 +23,11 @@ use crate::assets::Assets;
 use crate::disk::{self, DiskConfig};
 use crate::host_builder::{HostBuilder, HostFactory, HostResult};
 use crate::input::{InputSpec, TextInputState};
+use crate::net::{self, FetchJob, FetchOutcome, NetTransport};
 use crate::node_modules::NODE_MODULE_SOURCES;
 use crate::options::{AppAction, DEFAULT_HEIGHT, DEFAULT_WIDTH, WindowAction, WindowOptionsSpec};
 use crate::paths;
-use crate::runner::{Bundle, FileKind, FsCapability, RunnerError};
+use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, RunnerError};
 use crate::storage::{StorageArea, StorageState};
 use crate::view::JsView;
 
@@ -106,6 +108,11 @@ struct HostState {
     argv: Vec<String>,
     clipboard: Option<String>,
     storage: StorageState,
+    net: NetCapability,
+    net_transport: Option<Arc<dyn NetTransport>>,
+    next_fetch_id: u64,
+    fetch_jobs: Vec<FetchJob>,
+    active_fetches: HashSet<u64>,
     focus: HashMap<u64, HashMap<String, FocusEntry>>,
     focus_used: HashSet<String>,
     inputs: HashMap<u64, HashMap<String, Entity<TextInputState>>>,
@@ -234,6 +241,7 @@ impl Shared {
     /// (`launch`). A compiled bundle restores its program snapshot instead of
     /// compiling the module graph (ADR 017).
     pub(crate) fn prepare(bundle: &Bundle, host: HostBuilder) -> Result<(Self, PreparedEntry), RunnerError> {
+        let injected_transport = host.net_transport.clone();
         let mut context = JsContext::new()
             .map_err(|error| RunnerError::Engine(format!("Slag context creation failed: {}", error.message)))?;
         context.set_host_callbacks(host_callbacks());
@@ -250,10 +258,18 @@ impl Shared {
             })?,
         }
         let engine = Rc::new(RefCell::new(context));
+        let net_capability = bundle.net().clone();
+        let net_transport = match (&injected_transport, &net_capability) {
+            (Some(transport), _) => Some(transport.clone()),
+            (None, NetCapability::Disabled) => None,
+            (None, _) => Some(net::default_transport()),
+        };
         let state = Rc::new(RefCell::new(HostState {
             entry_path: bundle.entry().to_owned(),
             argv: bundle.argv().to_vec(),
             storage: StorageState::load(bundle.storage().clone()),
+            net: net_capability,
+            net_transport,
             ..HostState::default()
         }));
         let shared = Self {
@@ -552,7 +568,7 @@ impl Shared {
             let state = new_inner.state.borrow();
             state.pending_opens.iter().map(|open| open.window_id).collect()
         };
-        let (carried_focus, carried_inputs, carried_storage) = {
+        let (carried_focus, carried_inputs, carried_storage, next_fetch_id) = {
             let mut state = old_state.borrow_mut();
             let mut focus = HashMap::new();
             let mut inputs = HashMap::new();
@@ -565,7 +581,8 @@ impl Shared {
                 }
             }
             let storage = std::mem::take(&mut state.storage);
-            (focus, inputs, storage)
+            let next_fetch_id = state.next_fetch_id;
+            (focus, inputs, storage, next_fetch_id)
         };
         old_assets.replace_from(&new_inner.assets);
         {
@@ -578,6 +595,9 @@ impl Shared {
             state.focus = carried_focus;
             state.inputs = carried_inputs;
             state.storage = carried_storage;
+            // Keep fetch ids unique across the realm swap so a late completion
+            // from the old realm cannot settle a new request with the same id.
+            state.next_fetch_id = next_fetch_id;
         }
         *self.inner.borrow_mut() = SharedInner {
             engine: new_inner.engine.clone(),
@@ -903,7 +923,22 @@ impl Shared {
         !state.pending_opens.is_empty()
             || !state.actions.is_empty()
             || !state.dirty.is_empty()
+            || !state.fetch_jobs.is_empty()
             || (state.frame_requested && !state.frame_scheduled)
+    }
+
+    fn drain_fetch_jobs(&self) -> Vec<FetchJob> {
+        let state_rc = self.state();
+        let mut state = state_rc.borrow_mut();
+        let pending = std::mem::take(&mut state.fetch_jobs);
+        let active = state.active_fetches.clone();
+        pending.into_iter().filter(|job| active.contains(&job.id)).collect()
+    }
+
+    fn fetch_transport(&self) -> (Option<Arc<dyn NetTransport>>, NetCapability) {
+        let state_rc = self.state();
+        let state = state_rc.borrow();
+        (state.net_transport.clone(), state.net.clone())
     }
 
     fn process_effects_app(&self, cx: &mut App) {
@@ -939,11 +974,89 @@ impl Shared {
         for window_id in dirty {
             self.notify_window(cx, window_id);
         }
+        self.dispatch_fetches_app(cx);
         let quitting = self.state().borrow().quitting;
         if !quitting {
             self.schedule_pump_app(cx);
             self.schedule_animation_frame(cx);
         }
+    }
+
+    fn dispatch_fetches_app(&self, cx: &mut App) {
+        let jobs = self.drain_fetch_jobs();
+        if jobs.is_empty() {
+            return;
+        }
+        let (transport, capability) = self.fetch_transport();
+        for job in jobs {
+            let Some(transport) = transport.clone() else {
+                self.deliver_fetch_app(
+                    cx,
+                    net::failure_outcome(job.id, "fetch failed: network transport is unavailable"),
+                );
+                continue;
+            };
+            let capability = capability.clone();
+            let shared = self.clone();
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                let outcome = cx
+                    .background_executor()
+                    .spawn(async move { net::execute_fetch(&transport, &capability, job.id, job.request) })
+                    .await;
+                cx.update(|cx| shared.deliver_fetch_app(cx, outcome));
+            })
+            .detach();
+        }
+    }
+
+    fn deliver_fetch_app(&self, cx: &mut App, outcome: FetchOutcome) {
+        let active = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            state.active_fetches.remove(&outcome.id)
+        };
+        if !active {
+            return;
+        }
+        if let Err(error) = self.call_global(
+            "__korvid_fetch_settle",
+            &[JsValue::number(outcome.id as f64), JsValue::string(outcome.result_json)],
+        ) {
+            eprintln!("korvid: fetch settle failed: {error}");
+        }
+        self.process_effects_app(cx);
+    }
+
+    fn deliver_fetch_headless(&self, outcome: FetchOutcome) -> Result<(), String> {
+        let active = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            state.active_fetches.remove(&outcome.id)
+        };
+        if !active {
+            return Ok(());
+        }
+        self.call_global(
+            "__korvid_fetch_settle",
+            &[JsValue::number(outcome.id as f64), JsValue::string(outcome.result_json)],
+        )?;
+        Ok(())
+    }
+
+    fn run_fetches_headless(&self) -> Result<(), String> {
+        let jobs = self.drain_fetch_jobs();
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let (transport, capability) = self.fetch_transport();
+        for job in jobs {
+            let outcome = match &transport {
+                Some(transport) => net::execute_fetch(transport, &capability, job.id, job.request),
+                None => net::failure_outcome(job.id, "fetch failed: network transport is unavailable"),
+            };
+            self.deliver_fetch_headless(outcome)?;
+        }
+        Ok(())
     }
 
     fn begin_open(&self, cx: &mut App, open: PendingOpen) {
@@ -1700,11 +1813,12 @@ impl Shared {
             for action in actions {
                 self.apply_action_headless(action)?;
             }
+            self.run_fetches_headless()?;
             self.run_jobs_headless()?;
             let pending = {
                 let state_rc = self.state();
                 let state = state_rc.borrow();
-                !state.actions.is_empty() || !state.pending_opens.is_empty()
+                !state.actions.is_empty() || !state.pending_opens.is_empty() || !state.fetch_jobs.is_empty()
             };
             if !pending {
                 return Ok(());
@@ -2105,6 +2219,22 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("storageKeys", storage_keys)?;
 
+    let fetch_start_shared = shared.clone();
+    let fetch_start = context.create_function(
+        "fetchStart",
+        1,
+        Box::new(move |call| native_fetch_start(call, &fetch_start_shared)),
+    )?;
+    bridge.set("fetchStart", fetch_start)?;
+
+    let fetch_abort_shared = shared.clone();
+    let fetch_abort = context.create_function(
+        "fetchAbort",
+        1,
+        Box::new(move |call| native_fetch_abort(call, &fetch_abort_shared)),
+    )?;
+    bridge.set("fetchAbort", fetch_abort)?;
+
     context.set_global("__korvid", bridge.as_value())?;
     Ok(())
 }
@@ -2118,6 +2248,7 @@ fn install_host(context: &mut JsContext, host: HostBuilder) -> Result<Vec<Launch
         globals,
         modules,
         launch_hooks,
+        net_transport: _,
     } = host;
     for global in globals {
         let name = global.name.clone();
@@ -2385,6 +2516,34 @@ fn native_asset_read_text(call: &FunctionCall<'_>, shared: &Shared) -> Result<Js
         Ok(None) => Ok(JsValue::null()),
         Err(message) => Err(JsError::new(ErrorKind::Error, format!("assetReadText: {message}"))),
     }
+}
+
+fn fetch_error(message: String) -> JsError {
+    JsError::new(ErrorKind::TypeError, message)
+}
+
+fn native_fetch_start(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let payload = call
+        .arg(0)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error("fetchStart: expected a request JSON string"))?;
+    let request = net::parse_request(&payload).map_err(fetch_error)?;
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    net::authorize_url(&state.net, &request.url).map_err(fetch_error)?;
+    state.next_fetch_id += 1;
+    let id = state.next_fetch_id;
+    state.active_fetches.insert(id);
+    state.fetch_jobs.push(FetchJob { id, request });
+    Ok(JsValue::number(id as f64))
+}
+
+fn native_fetch_abort(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "fetchAbort")?;
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    state.active_fetches.remove(&id);
+    Ok(JsValue::undefined())
 }
 
 fn storage_area(call: &FunctionCall<'_>, what: &str) -> Result<StorageArea, JsError> {

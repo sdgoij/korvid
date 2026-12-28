@@ -32,6 +32,11 @@ syn = { version = "2", features = ["full"] }
 # Cross-platform filesystem notifications for the dev watchers (CC0-1.0).
 notify = "8"
 
+# Blocking HTTP client for the network capability (MIT OR Apache-2.0; ADR 021).
+ureq = "3"
+# URL parsing for network capability checks (MIT OR Apache-2.0).
+url = "2"
+
 # Temp directories for tests that write snapshots or build projects.
 tempfile = "3"
 

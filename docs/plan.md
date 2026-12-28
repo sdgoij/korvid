@@ -177,7 +177,9 @@ Subsequent status: development reloads now use filesystem notifications and show
 failed reloads in an in-window overlay; `ResizeObserver` is available for host
 nodes/refs; and Web Storage is implemented as a manifest capability (ADR 020,
 `[capabilities] storage` with persistent `localStorage` and in-memory
-`sessionStorage`). Network access is designed in
-[ADR 021](adr/0021-network-capability-and-fetch.md) (`[capabilities] net`, host
-allowlists, buffered `fetch` over an off-thread transport with per-hop redirect
-checks); implementation is pending.
+`sessionStorage`). Network access is implemented per
+[ADR 021](adr/0021-network-capability-and-fetch.md): `[capabilities] net`
+(disabled by default, optional host allowlist), buffered `fetch`/`Headers`/
+`Request`/`Response` with absolute http/https URLs, per-hop redirect checks, a
+64 MiB body cap, and an off-thread blocking `ureq` transport behind an
+injectable `HostBuilder` seam. No tests perform real network I/O.

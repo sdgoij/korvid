@@ -10,8 +10,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::net;
 use crate::paths;
-use crate::runner::{Bundle, FileKind, FsCapability, SourceFile, StorageCapability};
+use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, SourceFile, StorageCapability};
 
 /// The snapshot footer is the last 64 bytes of the artifact.
 pub const FOOTER_LEN: usize = 64;
@@ -158,6 +159,17 @@ pub enum SnapshotStorage {
     Rooted(String),
 }
 
+/// The manifest's `net` capability (ADR 021).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotNet {
+    /// `fetch()` rejects without opening a socket.
+    Disabled,
+    /// Any `http`/`https` destination.
+    Unrestricted,
+    /// Only hosts matching these patterns (`host` or `*.host`).
+    AllowList(Vec<String>),
+}
+
 /// A validated snapshot payload: the manifest fields the runtime needs, the
 /// file table in sorted path order, and the compiled Slag program snapshot a
 /// compiled build carries (ADR 017).
@@ -168,6 +180,7 @@ pub struct Snapshot {
     pub entry: String,
     pub fs: SnapshotFs,
     pub storage: SnapshotStorage,
+    pub net: SnapshotNet,
     pub files: Vec<SourceFile>,
     pub program: Option<Vec<u8>>,
 }
@@ -208,6 +221,45 @@ impl Snapshot {
             other => {
                 return Err(SnapshotError::InvalidManifest(format!(
                     "capabilities.storage must be true, false or a non-empty directory string, got {other}"
+                )));
+            }
+        };
+        let net = match manifest.capabilities.net {
+            Value::Bool(false) => SnapshotNet::Disabled,
+            Value::Bool(true) => SnapshotNet::Unrestricted,
+            Value::String(pattern) => {
+                if !net::is_valid_pattern(&pattern) {
+                    return Err(SnapshotError::InvalidManifest(format!(
+                        "capabilities.net pattern `{pattern}` must be a hostname or `*.hostname`"
+                    )));
+                }
+                SnapshotNet::AllowList(vec![pattern])
+            }
+            Value::Array(items) => {
+                if items.is_empty() {
+                    return Err(SnapshotError::InvalidManifest(
+                        "capabilities.net must allow at least one host".to_owned(),
+                    ));
+                }
+                let mut patterns = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(pattern) = item.as_str() else {
+                        return Err(SnapshotError::InvalidManifest(format!(
+                            "capabilities.net patterns must be strings, got {item}"
+                        )));
+                    };
+                    if !net::is_valid_pattern(pattern) {
+                        return Err(SnapshotError::InvalidManifest(format!(
+                            "capabilities.net pattern `{pattern}` must be a hostname or `*.hostname`"
+                        )));
+                    }
+                    patterns.push(pattern.to_owned());
+                }
+                SnapshotNet::AllowList(patterns)
+            }
+            other => {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "capabilities.net must be true, false, a host pattern or an array of patterns, got {other}"
                 )));
             }
         };
@@ -362,6 +414,7 @@ impl Snapshot {
             entry: manifest.entry,
             fs,
             storage,
+            net,
             files,
             program,
         })
@@ -439,9 +492,15 @@ impl Snapshot {
             }
             SnapshotStorage::Rooted(root) => StorageCapability::Persistent(base_dir.join(root)),
         };
+        let net = match self.net {
+            SnapshotNet::Disabled => NetCapability::Disabled,
+            SnapshotNet::Unrestricted => NetCapability::Unrestricted,
+            SnapshotNet::AllowList(patterns) => NetCapability::AllowList(patterns),
+        };
         let mut bundle = Bundle::new(self.entry)
             .with_fs(fs)
             .with_storage(storage)
+            .with_net(net)
             .with_argv(argv);
         for file in self.files {
             bundle = bundle.add_source_file(file);
@@ -468,11 +527,13 @@ struct ManifestJson {
 #[serde(deny_unknown_fields)]
 struct CapabilitiesJson {
     fs: Value,
-    #[serde(default = "default_storage_capability")]
+    #[serde(default = "default_capability")]
     storage: Value,
+    #[serde(default = "default_capability")]
+    net: Value,
 }
 
-fn default_storage_capability() -> Value {
+fn default_capability() -> Value {
     Value::Bool(false)
 }
 
@@ -669,6 +730,7 @@ mod tests {
         assert_eq!(snapshot.entry, "src/main.js");
         assert_eq!(snapshot.fs, SnapshotFs::Full);
         assert_eq!(snapshot.storage, SnapshotStorage::Disabled);
+        assert_eq!(snapshot.net, SnapshotNet::Disabled);
         assert_eq!(snapshot.files.len(), 2);
         assert!(
             snapshot.program.is_none(),
@@ -757,6 +819,66 @@ mod tests {
             Snapshot::parse(&empty),
             Err(SnapshotError::InvalidManifest(_))
         ));
+    }
+
+    #[test]
+    fn decodes_the_net_capability_forms() {
+        let with_net = |net: &str| {
+            format!(
+                r#"{{"name":"demo","version":"0.1.0","entry":"src/main.js","capabilities":{{"fs":true,"storage":false,"net":{net}}},"build":{{"cli":"0.1.0","slag_rev":"rev","target":"triple"}}}}"#
+            )
+        };
+        let disabled = payload(&with_net("false"), &[("src/main.js", 1, b"x")]);
+        assert_eq!(
+            match Snapshot::parse(&disabled) {
+                Ok(snapshot) => snapshot.net,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            SnapshotNet::Disabled
+        );
+        let enabled = payload(&with_net("true"), &[("src/main.js", 1, b"x")]);
+        assert_eq!(
+            match Snapshot::parse(&enabled) {
+                Ok(snapshot) => snapshot.net,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            SnapshotNet::Unrestricted
+        );
+        let single = payload(&with_net(r#""api.example.com""#), &[("src/main.js", 1, b"x")]);
+        assert_eq!(
+            match Snapshot::parse(&single) {
+                Ok(snapshot) => snapshot.net,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            SnapshotNet::AllowList(vec!["api.example.com".to_owned()])
+        );
+        let list = payload(
+            &with_net(r#"["api.example.com","*.cdn.example.com"]"#),
+            &[("src/main.js", 1, b"x")],
+        );
+        assert_eq!(
+            match Snapshot::parse(&list) {
+                Ok(snapshot) => snapshot.net,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            SnapshotNet::AllowList(vec!["api.example.com".to_owned(), "*.cdn.example.com".to_owned()])
+        );
+        let missing = payload(MANIFEST, &[("src/main.js", 1, b"x")]);
+        assert_eq!(
+            match Snapshot::parse(&missing) {
+                Ok(snapshot) => snapshot.net,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            SnapshotNet::Disabled
+        );
+        for bad in ["3", "[]", r#"[""]"#, r#"["https://api.example.com"]"#] {
+            let data = payload(&with_net(bad), &[("src/main.js", 1, b"x")]);
+            let error = match Snapshot::parse(&data) {
+                Ok(_) => panic!("{bad} must be rejected"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains("capabilities.net"), "{error}");
+        }
     }
 
     #[test]
@@ -1050,6 +1172,20 @@ mod tests {
         assert_eq!(
             bundle.storage(),
             &StorageCapability::Persistent(PathBuf::from("/apps/demo").join("cache"))
+        );
+
+        let net_payload = payload(
+            r#"{"name":"demo","version":"0.1.0","entry":"src/main.js","capabilities":{"fs":false,"storage":false,"net":["api.example.com"]},"build":{"cli":"0.1.0","slag_rev":"rev","target":"triple"}}"#,
+            &[("src/main.js", 1, b"x")],
+        );
+        let snapshot = match Snapshot::parse(&net_payload) {
+            Ok(snapshot) => snapshot,
+            Err(error) => panic!("parse failed: {error}"),
+        };
+        let bundle = snapshot.into_bundle(Path::new("/apps/demo"), Vec::new());
+        assert_eq!(
+            bundle.net(),
+            &NetCapability::AllowList(vec!["api.example.com".to_owned()])
         );
     }
 }

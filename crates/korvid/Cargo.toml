@@ -18,6 +18,8 @@ serde.workspace = true
 serde_json.workspace = true
 slag.workspace = true
 thiserror.workspace = true
+ureq.workspace = true
+url.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 gpui_platform_windows.workspace = true

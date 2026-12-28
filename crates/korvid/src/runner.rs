@@ -59,6 +59,19 @@ pub enum StorageCapability {
     Persistent(PathBuf),
 }
 
+/// The capability policy for network access (`fetch`, ADR 021). Disabled by
+/// default; `AllowList` patterns are hostnames or `*.` wildcard suffix matches.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum NetCapability {
+    /// No network access; `fetch()` rejects without opening a socket.
+    #[default]
+    Disabled,
+    /// Any `http://` or `https://` destination.
+    Unrestricted,
+    /// Only destinations whose hostname matches one of these patterns.
+    AllowList(Vec<String>),
+}
+
 /// The in-memory files an app is made of plus the capability policy and argv
 /// the host installs. The snapshot loader and the tests both build one of
 /// these and hand it to [`run`].
@@ -68,6 +81,7 @@ pub struct Bundle {
     files: Vec<SourceFile>,
     fs: FsCapability,
     storage: StorageCapability,
+    net: NetCapability,
     argv: Vec<String>,
     program: Option<Vec<u8>>,
 }
@@ -79,6 +93,7 @@ impl Bundle {
             files: Vec::new(),
             fs: FsCapability::Full,
             storage: StorageCapability::Disabled,
+            net: NetCapability::Disabled,
             argv: Vec::new(),
             program: None,
         }
@@ -109,6 +124,12 @@ impl Bundle {
         self
     }
 
+    /// Set the network capability policy.
+    pub fn with_net(mut self, net: NetCapability) -> Self {
+        self.net = net;
+        self
+    }
+
     /// Set the `process.argv` array installed in the JS realm (empty omits the
     /// `process` global).
     pub fn with_argv(mut self, argv: Vec<String>) -> Self {
@@ -128,6 +149,10 @@ impl Bundle {
 
     pub(crate) fn storage(&self) -> &StorageCapability {
         &self.storage
+    }
+
+    pub(crate) fn net(&self) -> &NetCapability {
+        &self.net
     }
 
     pub(crate) fn argv(&self) -> &[String] {

@@ -10,7 +10,7 @@ use thiserror::Error;
 use crate::build::{self, BuildError};
 use crate::check::{self, CheckError};
 
-use crate::manifest::{self, FsSetting, ManifestError, StorageSetting};
+use crate::manifest::{self, FsSetting, ManifestError, NetSetting, StorageSetting};
 use crate::project::{Project, ProjectError};
 use crate::runners;
 use crate::snapshot;
@@ -284,6 +284,16 @@ pub(crate) fn disk_config(project: &Project, watch: bool, extra_includes: &[&str
         StorageSetting::Enabled => serde_json::Value::Bool(true),
         StorageSetting::Rooted(path) => serde_json::Value::String(path.clone()),
     };
+    let net = match &project.manifest.capabilities.net {
+        NetSetting::Disabled => serde_json::Value::Bool(false),
+        NetSetting::Unrestricted => serde_json::Value::Bool(true),
+        NetSetting::AllowList(patterns) => serde_json::Value::Array(
+            patterns
+                .iter()
+                .map(|pattern| serde_json::Value::String(pattern.clone()))
+                .collect(),
+        ),
+    };
     serde_json::json!({
         "root": root.to_string_lossy(),
         "name": project.manifest.package.name,
@@ -291,6 +301,7 @@ pub(crate) fn disk_config(project: &Project, watch: bool, extra_includes: &[&str
         "includes": includes,
         "fs": fs,
         "storage": storage,
+        "net": net,
         "watch": watch,
     })
     .to_string()
@@ -581,7 +592,7 @@ mod tests {
         let root = dir.path();
         std::fs::write(
             root.join("korvid.toml"),
-            "[package]\nname = \"demo\"\n[build]\ninclude = [\"src/**\"]\n",
+            "[package]\nname = \"demo\"\n[build]\ninclude = [\"src/**\"]\n[capabilities]\nstorage = true\nnet = [\"api.example.com\", \"*.cdn.example.com\"]\n",
         )
         .map_err(|error| error.to_string())?;
         std::fs::create_dir_all(root.join("src")).map_err(|error| error.to_string())?;
@@ -593,6 +604,12 @@ mod tests {
         assert_eq!(value["entry"], "src/main.js");
         assert_eq!(value["watch"], true);
         assert_eq!(value["fs"], true);
+        assert_eq!(value["name"], "demo");
+        assert_eq!(value["storage"], true);
+        assert_eq!(
+            value["net"],
+            serde_json::json!(["api.example.com", "*.cdn.example.com"])
+        );
         let includes: Vec<&str> = value["includes"]
             .as_array()
             .ok_or_else(|| "includes must be an array".to_owned())?

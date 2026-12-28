@@ -40,6 +40,9 @@ globalThis.__window_info = {
 };
 globalThis.__clipboard = null;
 globalThis.__storage = { local: {}, session: {} };
+globalThis.__fetch_requests = [];
+globalThis.__fetch_aborted = [];
+globalThis.__fetch_next = 1;
 globalThis.__active_window = 1;
 globalThis.__assets = {
   "assets/logo.png": { base64: "AQID", text: null },
@@ -99,6 +102,14 @@ globalThis.__korvid = {
   },
   storageKeys(area) {
     return JSON.stringify(Object.keys(globalThis.__storage[area]).sort());
+  },
+  fetchStart(requestJson) {
+    const id = globalThis.__fetch_next++;
+    globalThis.__fetch_requests.push([id, requestJson]);
+    return id;
+  },
+  fetchAbort(id) {
+    globalThis.__fetch_aborted.push(id);
   },
   activeWindow() {
     return globalThis.__active_window;
@@ -2604,6 +2615,206 @@ globalThis.__storage_probe = {
             .as_str()
             .unwrap_or_default()
             .contains("expects a string")
+    );
+    Ok(())
+}
+
+#[test]
+fn fetch_sends_requests_and_settles_responses() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let probe = r#"
+import "korvid";
+
+const headers = new Headers({ "X-Test": " one " });
+headers.append("X-Test", "two");
+const request = new Request("https://api.example.com/data?x=1", {
+  method: "post",
+  headers: headers,
+  body: "hello",
+});
+const clone = request.clone();
+globalThis.__fetch_probe_request = {
+  url: request.url,
+  method: request.method,
+  header: request.headers.get("x-test"),
+  contentType: request.headers.get("content-type"),
+  bodyLength: request.body === null ? -1 : request.body.length,
+  bodyText: new TextDecoder().decode(request.body),
+  clone: [clone.url, clone.method, clone.headers.get("x-test")],
+};
+globalThis.__fetch_probe_result = null;
+fetch(request).then(async (response) => {
+  const copy = response.clone();
+  const text = await response.text();
+  let secondRead = "";
+  try {
+    await response.text();
+  } catch (error) {
+    secondRead = error instanceof TypeError ? error.message : "other";
+  }
+  const copyText = await copy.text();
+  globalThis.__fetch_probe_result = {
+    status: response.status,
+    ok: response.ok,
+    url: response.url,
+    redirected: response.redirected,
+    answer: response.headers.get("x-answer"),
+    cookies: response.headers.getSetCookie(),
+    text: text,
+    copyText: copyText,
+    used: response.bodyUsed,
+    secondRead: secondRead,
+  };
+});
+
+const controller = new AbortController();
+const aborted = fetch("https://api.example.com/abort", { signal: controller.signal });
+globalThis.__fetch_abort_result = null;
+aborted.then(
+  () => {
+    globalThis.__fetch_abort_result = "resolved";
+  },
+  (error) => {
+    globalThis.__fetch_abort_result = error.name + ":" + error.message;
+  },
+);
+globalThis.__abort_fetch = () => controller.abort();
+"#;
+    evaluate(&mut context, "probe.js", probe)?;
+
+    let requests = global_json(&mut context, "globalThis.__fetch_requests")?;
+    assert_eq!(requests.as_array().map(Vec::len), Some(2));
+    let first = serde_json::from_str::<Value>(requests[0][1].as_str().ok_or("fetch request payload is not a string")?)?;
+    assert_eq!(first["method"], "POST");
+    assert_eq!(first["url"], "https://api.example.com/data?x=1");
+    assert_eq!(first["redirect"], "follow");
+    assert_eq!(first["body"], "aGVsbG8=");
+    assert_eq!(
+        first["headers"],
+        serde_json::json!([
+            ["x-test", "one"],
+            ["x-test", "two"],
+            ["content-type", "text/plain;charset=UTF-8"],
+        ])
+    );
+    let probe_request = global_json(&mut context, "globalThis.__fetch_probe_request")?;
+    assert_eq!(probe_request["url"], "https://api.example.com/data?x=1");
+    assert_eq!(probe_request["method"], "POST");
+    assert_eq!(probe_request["contentType"], "text/plain;charset=UTF-8");
+    assert_eq!(probe_request["bodyLength"], 5);
+    assert_eq!(probe_request["bodyText"], "hello");
+    assert_eq!(
+        probe_request["clone"],
+        serde_json::json!(["https://api.example.com/data?x=1", "POST", "one, two"])
+    );
+
+    let result_json = serde_json::json!({
+        "status": 201,
+        "statusText": "Created",
+        "url": "https://api.example.com/final",
+        "redirected": true,
+        "headers": [["x-answer", "42"], ["set-cookie", "a=1"], ["set-cookie", "b=2"]],
+        "body": "aGVsbG8=",
+    })
+    .to_string();
+    call_global(
+        &mut context,
+        "__korvid_fetch_settle",
+        &[
+            JsValue::number(requests[0][0].as_u64().unwrap_or(0) as f64),
+            JsValue::string(result_json),
+        ],
+    )?;
+    context.run_jobs()?;
+    let result = global_json(&mut context, "globalThis.__fetch_probe_result")?;
+    assert_eq!(result["status"], 201);
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["url"], "https://api.example.com/final");
+    assert_eq!(result["redirected"], true);
+    assert_eq!(result["answer"], "42");
+    assert_eq!(result["cookies"], serde_json::json!(["a=1", "b=2"]));
+    assert_eq!(result["text"], "hello");
+    assert_eq!(result["copyText"], "hello");
+    assert_eq!(result["used"], true);
+    assert!(
+        result["secondRead"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("body already used")
+    );
+
+    call_global(&mut context, "__abort_fetch", &[])?;
+    context.run_jobs()?;
+    let aborted = global_json(&mut context, "globalThis.__fetch_aborted")?;
+    assert_eq!(aborted, serde_json::json!([requests[1][0].as_u64().unwrap_or(0)]));
+    let abort_result = context
+        .eval("globalThis.__fetch_abort_result")?
+        .as_string()
+        .unwrap_or_default();
+    assert!(abort_result.starts_with("AbortError:"), "{abort_result}");
+    Ok(())
+}
+
+#[test]
+fn response_constructors_expose_buffered_bodies() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let probe = r#"
+import "korvid";
+
+const response = new Response(JSON.stringify({ ok: 1 }), {
+  status: 201,
+  statusText: "Created",
+  headers: { "X-Test": "yes" },
+});
+const binary = new Response(new Uint8Array([1, 2, 3, 4]));
+globalThis.__response_probe = {
+  status: response.status,
+  statusText: response.statusText,
+  ok: response.ok,
+  header: response.headers.get("x-test"),
+  type: response.type,
+  body: response.body,
+  url: response.url,
+  redirected: response.redirected,
+};
+globalThis.__response_json = null;
+response.json().then((value) => {
+  globalThis.__response_json = value;
+});
+globalThis.__response_ab = null;
+binary.arrayBuffer().then((buffer) => {
+  globalThis.__response_ab = Array.from(new Uint8Array(buffer));
+});
+let badStatus = "";
+try {
+  new Response("x", { status: 99 });
+} catch (error) {
+  badStatus = error.name;
+}
+globalThis.__response_bad_status = badStatus;
+"#;
+    evaluate(&mut context, "probe.js", probe)?;
+    context.run_jobs()?;
+    let probe = global_json(&mut context, "globalThis.__response_probe")?;
+    assert_eq!(probe["status"], 201);
+    assert_eq!(probe["statusText"], "Created");
+    assert_eq!(probe["ok"], true);
+    assert_eq!(probe["header"], "yes");
+    assert_eq!(probe["type"], "basic");
+    assert_eq!(probe["body"], serde_json::Value::Null);
+    assert_eq!(probe["url"], "");
+    assert_eq!(probe["redirected"], false);
+    assert_eq!(
+        global_json(&mut context, "globalThis.__response_json")?,
+        serde_json::json!({ "ok": 1 })
+    );
+    assert_eq!(
+        global_json(&mut context, "globalThis.__response_ab")?,
+        serde_json::json!([1, 2, 3, 4])
+    );
+    assert_eq!(
+        global_json(&mut context, "globalThis.__response_bad_status")?,
+        "RangeError"
     );
     Ok(())
 }

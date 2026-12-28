@@ -8,7 +8,7 @@
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::manifest::{FsSetting, StorageSetting};
+use crate::manifest::{FsSetting, NetSetting, StorageSetting};
 use crate::project::{FileEntry, FileKind, Project};
 
 pub const FOOTER_LEN: usize = 64;
@@ -53,6 +53,7 @@ struct ManifestJson<'a> {
 struct CapabilitiesJson<'a> {
     fs: FsJson<'a>,
     storage: FsJson<'a>,
+    net: NetJson<'a>,
 }
 
 #[derive(Serialize)]
@@ -60,6 +61,13 @@ struct CapabilitiesJson<'a> {
 enum FsJson<'a> {
     Bool(bool),
     Root(&'a str),
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum NetJson<'a> {
+    Bool(bool),
+    Patterns(&'a [String]),
 }
 
 #[derive(Serialize)]
@@ -110,6 +118,11 @@ pub fn encode_payload(project: &Project, target: &str, program: Option<&[u8]>) -
                 StorageSetting::Disabled => FsJson::Bool(false),
                 StorageSetting::Enabled => FsJson::Bool(true),
                 StorageSetting::Rooted(root) => FsJson::Root(root),
+            },
+            net: match &project.manifest.capabilities.net {
+                NetSetting::Disabled => NetJson::Bool(false),
+                NetSetting::Unrestricted => NetJson::Bool(true),
+                NetSetting::AllowList(patterns) => NetJson::Patterns(patterns),
             },
         },
         build: BuildJson {
@@ -250,7 +263,7 @@ mod tests {
 
     fn project() -> Project {
         let manifest = match Manifest::parse(
-            "[package]\nname = \"demo\"\nversion = \"0.2.0\"\nentry = \"src/main.js\"\n[capabilities]\nfs = \"data\"\nstorage = \"cache\"\n",
+            "[package]\nname = \"demo\"\nversion = \"0.2.0\"\nentry = \"src/main.js\"\n[capabilities]\nfs = \"data\"\nstorage = \"cache\"\nnet = [\"api.example.com\", \"*.cdn.example.com\"]\n",
         ) {
             Ok(manifest) => manifest,
             Err(error) => panic!("fixture manifest: {error}"),
@@ -325,6 +338,10 @@ mod tests {
         assert_eq!(manifest["entry"], "src/main.js");
         assert_eq!(manifest["capabilities"]["fs"], "data");
         assert_eq!(manifest["capabilities"]["storage"], "cache");
+        assert_eq!(
+            manifest["capabilities"]["net"],
+            serde_json::json!(["api.example.com", "*.cdn.example.com"])
+        );
         assert_eq!(manifest["build"]["cli"], CLI_VERSION);
         assert_eq!(manifest["build"]["slag_rev"], SLAG_REV);
         assert_eq!(manifest["build"]["target"], "x86_64-unknown-linux-gnu");
@@ -465,6 +482,30 @@ mod tests {
         };
         let manifest_len = u32_at(&payload, 24) as usize;
         assert!(String::from_utf8_lossy(&payload[32..32 + manifest_len]).contains("\"fs\":true"));
+    }
+
+    #[test]
+    fn encodes_net_capabilities() {
+        for (setting, expected) in [
+            (NetSetting::Disabled, "\"net\":false"),
+            (NetSetting::Unrestricted, "\"net\":true"),
+            (
+                NetSetting::AllowList(vec!["api.example.com".to_owned()]),
+                "\"net\":[\"api.example.com\"]",
+            ),
+        ] {
+            let mut project = project();
+            project.manifest.capabilities.net = setting;
+            let payload = match encode_payload(&project, "t", None) {
+                Ok(payload) => payload,
+                Err(error) => panic!("encode failed: {error}"),
+            };
+            let manifest_len = u32_at(&payload, 24) as usize;
+            assert!(
+                String::from_utf8_lossy(&payload[32..32 + manifest_len]).contains(expected),
+                "net capability is serialized as {expected}"
+            );
+        }
     }
 
     #[test]

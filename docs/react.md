@@ -515,6 +515,11 @@ safer first cut.
   and `Storage` brand checks beyond methods are limited, and top-level storage
   reads during module evaluation are rejected by snapshot purity (read inside
   `main`, components, effects or event handlers).
+- **Network is capability-gated and buffered.** `[capabilities] net` (ADR 021)
+  defaults off; only absolute `http`/`https` URLs are fetchable; request and
+  response bodies are buffered with a 64 MiB cap; `Blob`/`FormData`/streams,
+  cookies, CORS/preflight, cache, proxy configuration and platform certificate
+  stores are deferred. In-flight work is abandoned on dev reload.
 - **`canvas` + React.** The adapter currently rejects `canvas` with an
   explicit unsupported error; it needs a paint callback-to-handler bridge.
 - **`uniformList` item lifetime.** `uniformList` renders each visible index
@@ -780,8 +785,7 @@ compile, and its test module.
 
 ## Browser and Node API plan
 
-- Status: Proposal; milestones 1-4 implemented; network `fetch` is designed
-  (ADR 021) and pending implementation, later milestones pending
+- Status: Proposal; milestones 1-5 implemented, later milestones pending
 - Scope: the basics needed by React-era app and library code, not a DOM
   emulator and not full Node compatibility
 
@@ -845,8 +849,8 @@ compile, and its test module.
   existing element-bounds host op and frame loop, and capability-backed
   `localStorage`/`sessionStorage` (ADR 020: app-scoped store, disabled by
   default, persistent `localStorage` JSON, in-memory `sessionStorage`).
-- Still missing for app and library code: network access (`fetch`; ADR 021
-  accepted, implementation pending).
+- Milestone 5 adds network access: `fetch`/`Headers`/`Request`/`Response`,
+  capability-gated by `[capabilities] net` (ADR 021).
 
 ### Milestones
 
@@ -881,11 +885,11 @@ compile, and its test module.
    app-scoped stores gated by `[capabilities] storage` (ADR 020): disabled by
    default, persistent `localStorage` under the configured directory or
    platform app-data directory, memory-only `sessionStorage`, both preserved
-   across development reloads. `fetch` is designed in ADR 021 (below).
-5. **Network `fetch` (accepted, pending implementation).** `[capabilities] net`
-   gates `fetch`/`Headers`/`Request`/`Response` (disabled by default; `true` or
-   a host allowlist), checked at request start and on every redirect hop. Only
-   `http`/`https` are allowed; requests and buffered responses are capped at
+   across development reloads.
+5. **Network `fetch` (done).** `[capabilities] net` gates `fetch`/`Headers`/
+   `Request`/`Response` (disabled by default; `true`, a host pattern or a list),
+   checked at request start and on every redirect hop. Only `http`/`https`
+   absolute URLs are allowed; request and buffered response bodies are capped at
    64 MiB; transport runs off the UI thread through an injectable seam with
    `ureq` as the default backend; no cookies, CORS or proxy model. See
    [ADR 021](adr/0021-network-capability-and-fetch.md).
@@ -906,7 +910,7 @@ compile, and its test module.
 | `requestAnimationFrame`/`cancelAnimationFrame` | prelude queue on `requestFrame`: next GPUI frame before draw, 16 ms timer fallback | milestone 4 |
 | `navigator.clipboard` | existing clipboard bridge as Promise-based `readText`/`writeText` | milestone 4 |
 | `window`/`document`/elements | not mapped; use Korvid `app`/`Window` and the React host tree | non-goal |
-| `fetch`/`Headers`/`Request`/`Response` | buffered async HTTP via host bridge, gated by `[capabilities] net` (host allowlist, redirect checks) | ADR 021 (pending) |
+| `fetch`/`Headers`/`Request`/`Response` | buffered async HTTP via host bridge, gated by `[capabilities] net` (host allowlist, redirect checks) | milestone 5 |
 | `localStorage`/`sessionStorage` | app-scoped store gated by `[capabilities] storage` (persistent `localStorage`, session-only `sessionStorage`) | milestone 4 |
 | `getBoundingClientRect`/`ResizeObserver` | React refs expose rects; `ResizeObserver` observes host nodes/refs on the frame loop | milestone 4 |
 | `canvas`/WebGL/WebAudio | Korvid `canvas` paint callback only | non-goal |

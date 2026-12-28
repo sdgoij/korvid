@@ -648,8 +648,7 @@ Web Storage is a separate capability ([ADR 020](adr/0020-capability-backed-stora
 Storage is app-scoped with no origin model. Development reloads preserve both
 areas across the realm swap.
 
-Network access is its own capability ([ADR 021](adr/0021-network-capability-and-fetch.md),
-accepted and pending implementation):
+Network access is its own capability ([ADR 021](adr/0021-network-capability-and-fetch.md)):
 
 - `net = false` (default) keeps `fetch` feature-detectable but every call
   rejects with a capability error; no transport or socket is created;
@@ -658,10 +657,14 @@ accepted and pending implementation):
   hostnames, with wildcard subdomain matching and ports ignored. Redirects are
   followed up to 10 hops and each hop is checked against the allowlist.
 
-`fetch` is buffered (no streaming), has no cookie jar, origin/CORS or proxy
-model, and only permits `http`/`https`. GPUI's HTTP client is not used for
-remote images in v1. Adding capabilities should grow this table rather than
-silently enabling globals.
+`fetch` is buffered (no streaming; request and response bodies are capped at
+64 MiB), has no cookie jar, origin/CORS or proxy model, requires absolute
+`http`/`https` URLs and follows redirects up to 10 hops with every hop checked.
+The default transport is a blocking `ureq` client on a background worker (built
+only when `net` is enabled); tests and host plugins can inject a transport
+through `HostBuilder`. GPUI's HTTP client is not used for remote images in v1.
+Adding capabilities should grow this table rather than silently enabling
+globals.
 
 ## Targets and release
 
@@ -711,8 +714,8 @@ questions were resolved by ADRs 015–017; remaining:
 
 1. **`fs` defaults and capability surface**: full fs access by default (as
    proposed) versus opt-in per project; storage (ADR 020) and network access
-   (ADR 021) are additional capabilities, and the remaining capability
-   questions are dialogs and clipboard surface design.
+   (ADR 021) are implemented as additional capabilities, and the remaining
+   capability questions are dialogs and clipboard surface design.
 2. **TypeScript template**: `korvid init` still scaffolds the `.js` counter
    fixture (the React template ships `.jsx` with `jsx: react-jsx` setup);
    decide whether the counter template should also offer a `.ts` variant with a

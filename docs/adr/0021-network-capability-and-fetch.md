@@ -96,10 +96,11 @@ second runtime and the workspace avoids tokio for the web polyfills.
     (`ReadableStream`, `resp.body`) is deferred. Reading consumes the body;
     `clone()` is allowed only before consumption. `json()` decodes UTF-8 and
     parses with `JSON.parse`.
-  - **`fetch(input, init?)`** accepts a URL string, `URL` or `Request`. HTTP
-    error statuses resolve normally with `ok = false`; transport, TLS, scheme
-    and capability failures reject with a `TypeError`; abort rejects with an
-    `Error` named `"AbortError"` (the existing prelude abort helper).
+  - **`fetch(input, init?)`** accepts an absolute URL string, `URL` or
+    `Request` (there is no document base URL). HTTP error statuses resolve
+    normally with `ok = false`; transport, TLS, scheme and capability failures
+    reject with a `TypeError`; abort rejects with an `Error` named
+    `"AbortError"` (the existing prelude abort helper).
   - **Abort works through the existing `AbortSignal`.** An already-aborted
     signal rejects without starting a request; aborting in flight rejects the
     promise promptly (`AbortSignal.timeout` works) and asks the host to cancel

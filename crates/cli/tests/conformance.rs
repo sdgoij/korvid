@@ -9,7 +9,7 @@ use cli::compile;
 use cli::project::{FileKind, Project};
 use cli::snapshot;
 use korvid::slag::JsValue;
-use korvid::snapshot::{Snapshot, SnapshotFs, SnapshotStorage};
+use korvid::snapshot::{Snapshot, SnapshotFs, SnapshotNet, SnapshotStorage};
 use korvid::{Bundle, Headless, HostBuilder};
 
 /// A test builder with the example host plugin's surface (the plugin crate is
@@ -280,6 +280,34 @@ fn compiled_storage_capability_round_trips_and_persists() -> Result<(), String> 
 }
 
 #[test]
+fn compiled_net_capability_round_trips_and_blocks_disallowed_hosts() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    write(
+        dir.path(),
+        "korvid.toml",
+        b"[package]\nname = \"demo\"\n[build]\ninclude = [\"src/**\"]\n[capabilities]\nfs = false\nnet = \"api.example.com\"\n",
+    );
+    write(
+        dir.path(),
+        "src/main.js",
+        b"import { div } from \"korvid\";\nexport default async function main(app) {\n  let result = \"\";\n  try {\n    await fetch(\"https://evil.example/data\");\n    result = \"resolved\";\n  } catch (error) {\n    result = error.name + \":\" + error.message;\n  }\n  await app.openWindow({}, () => div().child(result));\n}\n",
+    );
+    let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot = snapshot::encode_snapshot(&project, "t", Some(&program)).map_err(|error| error.to_string())?;
+    let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    assert_eq!(parsed.net, SnapshotNet::AllowList(vec!["api.example.com".to_owned()]));
+    let bundle = parsed.into_bundle(dir.path(), Vec::new());
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let tree = app.render(1).map_err(|error| error.to_string())?;
+    assert!(tree.contains("TypeError"), "unexpected tree: {tree}");
+    assert!(tree.contains("evil.example"), "unexpected tree: {tree}");
+    assert!(tree.contains("not allowed"), "unexpected tree: {tree}");
+    Ok(())
+}
+
+#[test]
 fn changing_a_file_changes_the_payload_but_identical_inputs_do_not() -> Result<(), String> {
     let dir = fixture_project()?;
     let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
@@ -436,6 +464,7 @@ fn disk_config(root: &Path, project: &Project) -> korvid::DiskConfig {
         includes,
         fs: None,
         storage: None,
+        net: None,
         watch: false,
     }
 }

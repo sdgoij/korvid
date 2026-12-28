@@ -1,7 +1,13 @@
 //! The headless test renderer: the real Slag host and JS prelude running
 //! without a GPUI window, driven through the public `korvid::Headless` API.
 
-use korvid::{Bundle, FileKind, FsCapability, Headless, RunnerError, StorageCapability};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use korvid::{
+    Bundle, FileKind, FsCapability, Headless, HostBuilder, NetCapability, NetError, NetRequest, NetResponse,
+    NetTransport, RunnerError, StorageCapability,
+};
 use serde_json::Value;
 
 fn parse(json: &str) -> Value {
@@ -400,6 +406,234 @@ fn storage_capability_gates_and_persists_web_storage() -> Result<(), String> {
     let stored = std::fs::read_to_string(dir.path().join("storage.json"))
         .map_err(|error| format!("read storage file: {error}"))?;
     assert!(stored.contains("\"count\""), "unexpected storage file: {stored}");
+    Ok(())
+}
+
+struct FakeNet {
+    requests: Mutex<Vec<NetRequest>>,
+    responses: Mutex<VecDeque<Result<NetResponse, NetError>>>,
+}
+
+impl FakeNet {
+    fn new(responses: Vec<Result<NetResponse, NetError>>) -> Arc<Self> {
+        Arc::new(Self {
+            requests: Mutex::new(Vec::new()),
+            responses: Mutex::new(responses.into()),
+        })
+    }
+
+    fn recorded(&self) -> Vec<NetRequest> {
+        match self.requests.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+}
+
+impl NetTransport for FakeNet {
+    fn send(&self, request: NetRequest) -> Result<NetResponse, NetError> {
+        match self.requests.lock() {
+            Ok(mut guard) => guard.push(request),
+            Err(poisoned) => poisoned.into_inner().push(request),
+        }
+        let next = match self.responses.lock() {
+            Ok(mut guard) => guard.pop_front(),
+            Err(poisoned) => poisoned.into_inner().pop_front(),
+        };
+        next.unwrap_or_else(|| {
+            Ok(NetResponse {
+                status: 200,
+                status_text: "OK".to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+        })
+    }
+}
+
+fn net_response(status: u16, headers: &[(&str, &str)], body: &str) -> Result<NetResponse, NetError> {
+    Ok(NetResponse {
+        status,
+        status_text: "".to_owned(),
+        headers: headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        body: body.as_bytes().to_vec(),
+    })
+}
+
+const FETCH_APP: &str = r#"
+import { div } from "korvid";
+
+export default async function main(app) {
+  let summary = "";
+  try {
+    const response = await fetch("https://api.example.com/v1/items?q=1", {
+      method: "POST",
+      headers: { "X-Test": "value", "Content-Type": "application/json" },
+      body: JSON.stringify({ hello: "world" }),
+    });
+    const text = await response.text();
+    summary = [
+      "status=" + response.status,
+      "ok=" + response.ok,
+      "url=" + response.url,
+      "redirected=" + response.redirected,
+      "answer=" + response.headers.get("x-answer"),
+      "text=" + text,
+    ].join("|");
+  } catch (error) {
+    summary = "error=" + error.name + ":" + error.message;
+  }
+  await app.openWindow({}, () => div().child(summary));
+}
+"#;
+
+fn launch_with_net(source: &str, capability: NetCapability, net: Arc<FakeNet>) -> Result<Headless, String> {
+    let mut host = HostBuilder::new();
+    host.net_transport(net)?;
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", source)
+        .with_net(capability);
+    Headless::launch_with_host(&bundle, host).map_err(|error| error.to_string())
+}
+
+#[test]
+fn fetch_round_trips_through_an_injected_transport() -> Result<(), String> {
+    let net = FakeNet::new(vec![net_response(201, &[("x-answer", "42")], "pong")]);
+    let app = launch_with_net(
+        FETCH_APP,
+        NetCapability::AllowList(vec!["api.example.com".to_owned()]),
+        net.clone(),
+    )?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(
+        texts(&tree),
+        vec!["status=201|ok=true|url=https://api.example.com/v1/items?q=1|redirected=false|answer=42|text=pong"]
+    );
+    let requests = net.recorded();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].url, "https://api.example.com/v1/items?q=1");
+    assert!(
+        requests[0].headers.contains(&("x-test".to_owned(), "value".to_owned())),
+        "missing x-test header: {:?}",
+        requests[0].headers
+    );
+    assert!(
+        requests[0]
+            .headers
+            .contains(&("content-type".to_owned(), "application/json".to_owned())),
+        "missing content-type header: {:?}",
+        requests[0].headers
+    );
+    assert_eq!(requests[0].body, br#"{"hello":"world"}"#);
+    Ok(())
+}
+
+#[test]
+fn fetch_enforces_the_capability_and_redirects() -> Result<(), String> {
+    let disabled_net = FakeNet::new(Vec::new());
+    let app = launch_with_net(FETCH_APP, NetCapability::Disabled, disabled_net.clone())?;
+    let tree = parse(&app.render(1)?);
+    let summary = texts(&tree).join("");
+    assert!(summary.starts_with("error=TypeError:"), "{summary}");
+    assert!(summary.contains("network access is disabled"), "{summary}");
+    assert!(disabled_net.recorded().is_empty());
+
+    let denied_net = FakeNet::new(Vec::new());
+    let app = launch_with_net(
+        FETCH_APP,
+        NetCapability::AllowList(vec!["other.example".to_owned()]),
+        denied_net.clone(),
+    )?;
+    let tree = parse(&app.render(1)?);
+    let summary = texts(&tree).join("");
+    assert!(
+        summary.contains("network access to `api.example.com` is not allowed"),
+        "{summary}"
+    );
+    assert!(denied_net.recorded().is_empty());
+
+    let redirect_net = FakeNet::new(vec![
+        net_response(302, &[("location", "https://evil.example/next")], ""),
+        net_response(200, &[], "should not be reached"),
+    ]);
+    let app = launch_with_net(
+        FETCH_APP,
+        NetCapability::AllowList(vec!["api.example.com".to_owned()]),
+        redirect_net.clone(),
+    )?;
+    let tree = parse(&app.render(1)?);
+    let summary = texts(&tree).join("");
+    assert!(
+        summary.contains("network access to `evil.example` is not allowed"),
+        "{summary}"
+    );
+    assert_eq!(redirect_net.recorded().len(), 1);
+
+    let allowed_net = FakeNet::new(vec![
+        net_response(302, &[("location", "/moved")], ""),
+        net_response(200, &[("x-answer", "42")], "done"),
+    ]);
+    let app = launch_with_net(
+        FETCH_APP,
+        NetCapability::AllowList(vec!["api.example.com".to_owned()]),
+        allowed_net.clone(),
+    )?;
+    let tree = parse(&app.render(1)?);
+    let summary = texts(&tree).join("");
+    assert!(
+        summary.contains("status=200")
+            && summary.contains("url=https://api.example.com/moved")
+            && summary.contains("redirected=true")
+            && summary.contains("text=done"),
+        "{summary}"
+    );
+    let requests = allowed_net.recorded();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].url, "https://api.example.com/moved");
+    Ok(())
+}
+
+#[test]
+fn fetch_reports_transport_failures_and_aborts() -> Result<(), String> {
+    let failing_net = FakeNet::new(vec![Err(NetError::Timeout("timed out".to_owned()))]);
+    let app = launch_with_net(
+        FETCH_APP,
+        NetCapability::AllowList(vec!["api.example.com".to_owned()]),
+        failing_net,
+    )?;
+    let tree = parse(&app.render(1)?);
+    let summary = texts(&tree).join("");
+    assert!(summary.contains("error=TypeError:fetch failed: timed out"), "{summary}");
+
+    let abort_app = r#"
+import { div } from "korvid";
+
+export default async function main(app) {
+  let summary = "";
+  const controller = new AbortController();
+  controller.abort();
+  try {
+    await fetch("https://api.example.com/v1/items", { signal: controller.signal });
+    summary = "resolved";
+  } catch (error) {
+    summary = "abort=" + error.name;
+  }
+  await app.openWindow({}, () => div().child(summary));
+}
+"#;
+    let abort_net = FakeNet::new(Vec::new());
+    let app = launch_with_net(
+        abort_app,
+        NetCapability::AllowList(vec!["api.example.com".to_owned()]),
+        abort_net.clone(),
+    )?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(texts(&tree), vec!["abort=AbortError"]);
+    assert!(abort_net.recorded().is_empty());
     Ok(())
 }
 

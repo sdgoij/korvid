@@ -11,7 +11,8 @@ use glob::Pattern;
 use notify::Watcher;
 use serde::{Deserialize, Serialize};
 
-use crate::runner::{Bundle, FileKind, FsCapability, RunnerError, StorageCapability};
+use crate::net;
+use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, RunnerError, StorageCapability};
 use crate::storage::default_storage_dir;
 
 pub const DISK_CONFIG_ENV: &str = "KORVID_DISK_CONFIG";
@@ -32,6 +33,15 @@ pub enum DiskStorage {
     Rooted(String),
 }
 
+/// The manifest's `net` capability in the disk config JSON (ADR 021).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DiskNet {
+    Toggle(bool),
+    Single(String),
+    List(Vec<String>),
+}
+
 /// Where a development run reads the project from, supplied by the CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskConfig {
@@ -44,6 +54,8 @@ pub struct DiskConfig {
     pub fs: Option<DiskFs>,
     #[serde(default)]
     pub storage: Option<DiskStorage>,
+    #[serde(default)]
+    pub net: Option<DiskNet>,
     #[serde(default)]
     pub watch: bool,
 }
@@ -93,14 +105,36 @@ impl DiskConfig {
         }
     }
 
+    fn net_capability(&self) -> Result<NetCapability, String> {
+        let patterns = match &self.net {
+            None | Some(DiskNet::Toggle(false)) => return Ok(NetCapability::Disabled),
+            Some(DiskNet::Toggle(true)) => return Ok(NetCapability::Unrestricted),
+            Some(DiskNet::Single(pattern)) => vec![pattern.clone()],
+            Some(DiskNet::List(patterns)) => patterns.clone(),
+        };
+        if patterns.is_empty() {
+            return Err("capabilities.net must allow at least one host".to_owned());
+        }
+        for pattern in &patterns {
+            if !net::is_valid_pattern(pattern) {
+                return Err(format!(
+                    "capabilities.net pattern `{pattern}` must be a hostname or `*.hostname`"
+                ));
+            }
+        }
+        Ok(NetCapability::AllowList(patterns))
+    }
+
     /// Read the project's included files from disk into a source bundle.
     pub fn load_bundle(&self, argv: Vec<String>) -> Result<Bundle, RunnerError> {
         let paths = self
             .matching_paths()
             .map_err(|message| RunnerError::Startup(format!("cannot read project from disk: {message}")))?;
+        let net = self.net_capability().map_err(RunnerError::Capability)?;
         let mut bundle = Bundle::new(self.entry.clone())
             .with_fs(self.capability())
             .with_storage(self.storage_capability())
+            .with_net(net)
             .with_argv(argv);
         for relative in paths {
             let full = self.root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -388,6 +422,7 @@ mod tests {
             includes: vec!["src/**".to_owned(), "assets/**".to_owned()],
             fs: None,
             storage: None,
+            net: None,
             watch: false,
         }
     }
@@ -435,6 +470,27 @@ mod tests {
         );
         storage.storage = Some(DiskStorage::Toggle(true));
         assert!(matches!(storage.storage_capability(), StorageCapability::Persistent(_)));
+
+        let mut net = config(dir.path());
+        assert_eq!(net.net_capability(), Ok(NetCapability::Disabled));
+        net.net = Some(DiskNet::Toggle(true));
+        assert_eq!(net.net_capability(), Ok(NetCapability::Unrestricted));
+        net.net = Some(DiskNet::Single("api.example.com".to_owned()));
+        assert_eq!(
+            net.net_capability(),
+            Ok(NetCapability::AllowList(vec!["api.example.com".to_owned()]))
+        );
+        net.net = Some(DiskNet::List(vec!["a.example".to_owned(), "*.b.example".to_owned()]));
+        assert_eq!(
+            net.net_capability(),
+            Ok(NetCapability::AllowList(vec![
+                "a.example".to_owned(),
+                "*.b.example".to_owned()
+            ]))
+        );
+        net.net = Some(DiskNet::List(vec!["https://bad.example".to_owned()]));
+        assert!(net.net_capability().is_err());
+
         let json = serde_json::to_string(&rooted).map_err(|error| error.to_string())?;
         let parsed: DiskConfig = serde_json::from_str(&json).map_err(|error| error.to_string())?;
         assert_eq!(parsed, rooted);
@@ -496,6 +552,7 @@ mod tests {
             includes: vec!["src/**".to_owned()],
             fs: None,
             storage: None,
+            net: None,
             watch: true,
         };
         let (sender, receiver) = std::sync::mpsc::channel::<()>();
@@ -530,6 +587,7 @@ mod tests {
             includes: vec!["src/**".to_owned()],
             fs: None,
             storage: None,
+            net: None,
             watch: true,
         };
         let (sender, receiver) = std::sync::mpsc::channel::<()>();

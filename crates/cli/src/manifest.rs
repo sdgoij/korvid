@@ -84,6 +84,8 @@ pub struct CapabilitiesSection {
     pub fs: FsSetting,
     #[serde(default)]
     pub storage: StorageSetting,
+    #[serde(default)]
+    pub net: NetSetting,
 }
 
 /// `fs = true`, `fs = false` or `fs = "dir"`.
@@ -162,6 +164,54 @@ impl<'de> Deserialize<'de> for StorageSetting {
         }
 
         deserializer.deserialize_any(StorageVisitor)
+    }
+}
+
+/// `net = false` (default), `net = true`, a host pattern, or a list of them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum NetSetting {
+    /// No network access; `fetch()` rejects.
+    #[default]
+    Disabled,
+    /// Any `http`/`https` destination.
+    Unrestricted,
+    /// Only hosts matching these patterns (`host` or `*.host`).
+    AllowList(Vec<String>),
+}
+
+impl<'de> Deserialize<'de> for NetSetting {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NetVisitor;
+
+        impl<'de> Visitor<'de> for NetVisitor {
+            type Value = NetSetting;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("true, false, a host pattern or an array of host patterns")
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    NetSetting::Unrestricted
+                } else {
+                    NetSetting::Disabled
+                })
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(NetSetting::AllowList(vec![value.to_owned()]))
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut patterns = Vec::new();
+                while let Some(pattern) = seq.next_element::<String>()? {
+                    patterns.push(pattern);
+                }
+                Ok(NetSetting::AllowList(patterns))
+            }
+        }
+
+        deserializer.deserialize_any(NetVisitor)
     }
 }
 
@@ -249,6 +299,20 @@ impl Manifest {
                 "capabilities.storage directory must not be empty".to_owned(),
             ));
         }
+        if let NetSetting::AllowList(patterns) = &self.capabilities.net {
+            if patterns.is_empty() {
+                return Err(ManifestError::Invalid(
+                    "capabilities.net must allow at least one host".to_owned(),
+                ));
+            }
+            for pattern in patterns {
+                if !is_valid_net_pattern(pattern) {
+                    return Err(ManifestError::Invalid(format!(
+                        "capabilities.net pattern `{pattern}` must be a hostname or `*.hostname`"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -278,6 +342,33 @@ fn is_valid_version(version: &str) -> bool {
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '+' | '_'))
 }
 
+/// A host pattern is an exact hostname/IP or a leading `*.` wildcard; ports,
+/// schemes, paths and whitespace are rejected.
+fn is_valid_net_pattern(pattern: &str) -> bool {
+    if pattern.is_empty() || pattern.trim() != pattern {
+        return false;
+    }
+    let host = pattern.strip_prefix("*.").unwrap_or(pattern);
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || host.contains('*')
+        || host
+            .chars()
+            .any(|character| character.is_whitespace() || matches!(character, '/' | '\\' | '?' | '#' | '@'))
+    {
+        return false;
+    }
+    if host.starts_with('[') {
+        return host.ends_with(']')
+            && host[1..host.len() - 1]
+                .chars()
+                .all(|character| character.is_ascii_hexdigit() || matches!(character, ':' | '.'));
+    }
+    !host.contains(':')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,6 +385,7 @@ include = ["src/**", "assets/**", "extra/*.json"]
 [capabilities]
 fs = "data"
 storage = "cache"
+net = ["api.example.com", "*.cdn.example.com"]
 "#;
 
     #[test]
@@ -311,6 +403,10 @@ storage = "cache"
             manifest.capabilities.storage,
             StorageSetting::Rooted("cache".to_owned())
         );
+        assert_eq!(
+            manifest.capabilities.net,
+            NetSetting::AllowList(vec!["api.example.com".to_owned(), "*.cdn.example.com".to_owned()])
+        );
         assert!(manifest.validate().is_ok());
     }
 
@@ -325,6 +421,7 @@ storage = "cache"
         assert_eq!(manifest.build.include, ["src/**", "assets/**"]);
         assert_eq!(manifest.capabilities.fs, FsSetting::Full);
         assert_eq!(manifest.capabilities.storage, StorageSetting::Disabled);
+        assert_eq!(manifest.capabilities.net, NetSetting::Disabled);
         assert!(manifest.validate().is_ok());
     }
 
@@ -388,6 +485,62 @@ storage = "cache"
             Err(error) => panic!("parse failed: {error}"),
         };
         assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn net_capability_accepts_booleans_hosts_and_lists_and_validates_patterns() {
+        let disabled = Manifest::parse("[package]\nname = \"demo\"\n[capabilities]\nnet = false\n");
+        assert_eq!(
+            match disabled {
+                Ok(manifest) => manifest.capabilities.net,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            NetSetting::Disabled
+        );
+        let enabled = Manifest::parse("[package]\nname = \"demo\"\n[capabilities]\nnet = true\n");
+        assert_eq!(
+            match enabled {
+                Ok(manifest) => manifest.capabilities.net,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            NetSetting::Unrestricted
+        );
+        let single = Manifest::parse("[package]\nname = \"demo\"\n[capabilities]\nnet = \"api.example.com\"\n");
+        assert_eq!(
+            match single {
+                Ok(manifest) => manifest.capabilities.net,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            NetSetting::AllowList(vec!["api.example.com".to_owned()])
+        );
+        let list =
+            Manifest::parse("[package]\nname = \"demo\"\n[capabilities]\nnet = [\"a.example\", \"*.b.example\"]\n");
+        assert_eq!(
+            match list {
+                Ok(manifest) => manifest.capabilities.net,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            NetSetting::AllowList(vec!["a.example".to_owned(), "*.b.example".to_owned()])
+        );
+        let error = match Manifest::parse("[package]\nname = \"demo\"\n[capabilities]\nnet = 3\n") {
+            Ok(_) => panic!("a numeric net capability must fail"),
+            Err(error) => error,
+        };
+        assert!(error.contains("host pattern"), "{error}");
+        for invalid in [
+            "[package]\nname = \"demo\"\n[capabilities]\nnet = []\n",
+            "[package]\nname = \"demo\"\n[capabilities]\nnet = [\"\"]\n",
+            "[package]\nname = \"demo\"\n[capabilities]\nnet = [\"https://a.example\"]\n",
+            "[package]\nname = \"demo\"\n[capabilities]\nnet = [\"a.example:443\"]\n",
+            "[package]\nname = \"demo\"\n[capabilities]\nnet = [\"*.\"]\n",
+            "[package]\nname = \"demo\"\n[capabilities]\nnet = [\"a*b.example\"]\n",
+        ] {
+            let manifest = match Manifest::parse(invalid) {
+                Ok(manifest) => manifest,
+                Err(error) => panic!("`{invalid}` did not parse: {error}"),
+            };
+            assert!(manifest.validate().is_err(), "`{invalid}` should be rejected");
+        }
     }
 
     #[test]

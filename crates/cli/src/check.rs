@@ -576,6 +576,24 @@ mod tests {
         let dir = match project(
             &[(
                 "src/main.js",
+                b"const pending = fetch(\"https://api.example.com/data\");\nexport default function main() {}\n",
+            )],
+            MANIFEST,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let error = match check(dir.path()) {
+            Ok(_) => panic!("a top-level fetch call must fail check"),
+            Err(error) => error,
+        };
+        let text = error.to_string();
+        assert!(text.contains("fetch"), "{text}");
+        assert!(text.contains("build time"), "{text}");
+
+        let dir = match project(
+            &[(
+                "src/main.js",
                 b"import * as ns from \"my_native\";\nexport default function main() { return ns; }\n",
             )],
             MANIFEST,

@@ -6,8 +6,11 @@
 //! crate does not need a second ABI.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use slag::{Context, FunctionCall, HostFn, JsError, JsValue};
+
+use crate::net::NetTransport;
 
 /// The result of a host registration call: an error message for diagnostics.
 pub type HostResult = Result<(), String>;
@@ -78,6 +81,7 @@ pub struct HostBuilder {
     pub(crate) globals: Vec<HostFnDef>,
     pub(crate) modules: Vec<HostModule>,
     pub(crate) launch_hooks: Vec<LaunchHook>,
+    pub(crate) net_transport: Option<Arc<dyn NetTransport>>,
 }
 
 impl HostBuilder {
@@ -130,6 +134,17 @@ impl HostBuilder {
         };
         build(&mut module)?;
         self.modules.push(module);
+        Ok(())
+    }
+
+    /// Install a custom network transport (ADR 021). Tests use a deterministic
+    /// fake; host plugins may supply their own client. Defaults to the built-in
+    /// blocking transport when `[capabilities] net` is enabled.
+    pub fn net_transport(&mut self, transport: Arc<dyn NetTransport>) -> HostResult {
+        if self.net_transport.is_some() {
+            return Err("network transport is already set".to_owned());
+        }
+        self.net_transport = Some(transport);
         Ok(())
     }
 

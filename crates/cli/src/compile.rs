@@ -62,13 +62,17 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     storageRemove: "Web Storage",
     storageClear: "Web Storage",
     storageKeys: "Web Storage",
+    fetchStart: "fetch",
+    fetchAbort: "fetch",
   };
   const stub = {};
   for (const name of Object.keys(labels)) {
     stub[name] = () => {
-      throw new Error(
+      const error = new Error(
         "korvid: " + labels[name] + " is not available while modules evaluate at build time; move host calls into a component, effect or event handler",
       );
+      error.korvidBuildTime = true;
+      throw error;
     };
   }
   globalThis.__korvid = stub;
