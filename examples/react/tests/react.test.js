@@ -29,7 +29,11 @@ import {
   resetInputLog,
   resetStopState,
   stopElement,
+  resolveSuspense,
+  retrySuspendedSuspense,
   stopState,
+  suspenseElement,
+  suspendEverything,
   titleElement,
   unknownAriaElement,
   unknownEventElement,
@@ -182,6 +186,29 @@ test("react maps aria props to Korvid accessibility descriptors", () => {
     minNumericValue: 0,
     maxNumericValue: 10,
   });
+});
+
+test("react suspense hides and restores the content tree", async () => {
+  const view = render(react.component(suspenseElement));
+  expect(view.find("suspense-content")).not.toBeNull();
+  expect(view.find("suspense-shell").style.hidden).toBeUndefined();
+  react.flushSync(() => {
+    suspendEverything();
+  });
+  expect(view.text()).toContain("Loading...");
+  const hiddenShell = view.find("suspense-shell");
+  expect(hiddenShell).not.toBeNull();
+  expect(hiddenShell.style.hidden).toBe(true);
+  resolveSuspense();
+  await Promise.resolve();
+  await Promise.resolve();
+  react.flushSync(() => {
+    retrySuspendedSuspense();
+  });
+  expect(view.text()).toContain("Loaded content");
+  expect(view.text()).not.toContain("Loading...");
+  expect(view.find("suspense-content")).not.toBeNull();
+  expect(view.find("suspense-shell").style.hidden).toBeUndefined();
 });
 
 test("react rejects unsupported props with explicit errors", () => {

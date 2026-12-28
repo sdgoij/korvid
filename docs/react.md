@@ -313,7 +313,11 @@ to the descriptor `accessibility` table with string/number normalization.
 Unsupported props (`className`, unknown `on*`/`aria-*`, non-function event
 handlers, `disabled` outside `<input>`) fail with explicit errors naming the
 element path; `canvas`, `uniformList` and portals remain explicit unsupported
-errors until later steps.
+errors until later steps. Suspense hiding is wired through `hideInstance`/
+`unhideInstance` (`style.hidden` on the descriptor) and `hideTextInstance`/
+`unhideTextInstance` (hidden text serializes as empty); the `examples/react`
+test suspends mounted content, checks the hidden subtree and restores it after
+the promise resolves.
 
 `examples/react` is the fixture: its `vendor-src/react-app.jsx` is bundled to
 `src/vendor/react-app.js` by `npm run build:vendor` (esbuild,
@@ -448,11 +452,12 @@ safer first cut.
   bounds back to JS today; components/libraries that measure and position
   elements need a future host measurement API.
 - **`canvas`/`uniformList` + React.** The adapter currently rejects both host
-  types (and portals) with explicit unsupported errors. React's hooks cannot be
-  called inside the `renderItem` callback without a separate React root or a
-  flush-based workaround. Initially, React apps can render regular
-  clipped/overflowing `div` lists; true virtualization needs design work (a
-  React-aware render item bridge or a bridge-level item renderer).
+  types (and portals) with explicit unsupported errors. `canvas` needs a paint
+  callback-to-handler bridge; React's hooks cannot be called inside the
+  `renderItem` callback without a separate React root or a flush-based
+  workaround. Initially, React apps can render regular clipped/overflowing
+  `div` lists; true virtualization needs design work (a React-aware render item
+  bridge or a bridge-level item renderer).
 - **Third-party renderer dependencies.** Components built for React Native
   (e.g. `react-native` views/Yoga/measure APIs) and web (DOM) do not work
   without a compatibility layer; only Korvid host components and React-only
@@ -462,8 +467,10 @@ safer first cut.
 - **React DevTools / Fast Refresh** are not part of the first cut; the dev
   reload behavior remains the realm swap (state reset).
 - **View transitions, resources, singletons, hydration, suspendy commits** are
-  deliberately unimplemented stubs; Suspense fallbacks themselves are supported
-  by the reconciler and only need `hide`/`unhide`.
+  deliberately unimplemented stubs. Suspense fallbacks plus element/text
+  `hide`/`unhide` are supported; automatic retries after a promise resolves use
+  React's scheduler timers (the real GPUI host pumps them; headless tests force
+  a retry after resolving the promise).
 
 ## Distribution and JSX workflow options
 
@@ -661,9 +668,13 @@ compile, and its test module.
    `package.json` with the pinned `build:vendor` esbuild command, a
    `tsconfig.json` with `jsx: react-jsx`, `.gitignore`, `korvid.d.ts` and
    assets; the esbuild invocation and TypeScript setup are documented above.
-5. **Advanced**: Suspense hide/unhide, portals/overlays, `uniformList`
-   integration, measurement API for refs, DevTools hook, performance
-   validation, state-preserving dev reload.
+5. **Advanced (in progress)**: Suspense hide/unhide is implemented and covered
+   by the `examples/react` suite (hidden host instances map to descriptor
+   `style.hidden`, hidden text serializes as empty, and a resolved promise
+   restores the subtree). Remaining: portals/overlays (needs a host overlay
+   primitive), `uniformList` integration (needs a React-aware item bridge or
+   separate root), a measurement API for refs, the DevTools hook, performance
+   validation against the prelude path, and state-preserving dev reload.
 
 ## Browser and Node API plan
 

@@ -273,6 +273,67 @@ export function A11yRange() {
   );
 }
 
+let suspensePromise = null;
+let resolveSuspensePromise = null;
+let suspenseBlocked = false;
+let suspendSuspense = null;
+let retrySuspense = null;
+
+function currentSuspensePromise() {
+  if (suspensePromise === null) {
+    suspensePromise = new Promise((resolve) => {
+      resolveSuspensePromise = resolve;
+    });
+  }
+  return suspensePromise;
+}
+
+function SuspenseContent() {
+  if (suspenseBlocked) {
+    React.use(currentSuspensePromise());
+  }
+  return (
+    <div id="suspense-content" style={{ flex: true, flexCol: true, p: 8 }}>
+      <text>Loaded content</text>
+    </div>
+  );
+}
+
+export function SuspensePanel() {
+  const [blocked, setBlocked] = React.useState(false);
+  const [, setTick] = React.useState(0);
+  suspenseBlocked = blocked;
+  suspendSuspense = () => setBlocked(true);
+  retrySuspense = () => setTick((tick) => tick + 1);
+  return (
+    <React.Suspense fallback={<text id="suspense-fallback">Loading...</text>}>
+      <div id="suspense-shell" style={{ flex: true, flexCol: true }}>
+        <SuspenseContent />
+      </div>
+    </React.Suspense>
+  );
+}
+
+export function suspendEverything() {
+  if (suspendSuspense !== null) {
+    suspendSuspense();
+  }
+}
+
+export function resolveSuspense() {
+  if (resolveSuspensePromise !== null) {
+    const resolve = resolveSuspensePromise;
+    resolveSuspensePromise = null;
+    resolve("ready");
+  }
+}
+
+export function retrySuspendedSuspense() {
+  if (retrySuspense !== null) {
+    retrySuspense();
+  }
+}
+
 export const titleElement = <Title />;
 export const counterElement = <Counter />;
 export const listElement = <KeyedList />;
@@ -285,6 +346,7 @@ export const focusElement = <FocusPanel />;
 export const inputElement = <InputPanel />;
 export const a11yElement = <A11yPanel />;
 export const a11yRangeElement = <A11yRange />;
+export const suspenseElement = <SuspensePanel />;
 
 export const classNameElement = <div id="bad-class" className="x" />;
 export const unknownEventElement = <div id="bad-event" onFoo={() => {}} />;
