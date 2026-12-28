@@ -80,8 +80,9 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
 ## Remaining open questions
 
 - **State-preserving hot reload**: ADR 016 ships the state-reset realm swap
-  with reused windows; decide later whether hook/entity state should survive
-  reloads.
+  with reused windows; state preservation is proposed in
+  [`docs/hot-reload.md`](hot-reload.md) (keyed hook/entity/input state across
+  realms, React state on top via keyed entities; Fast Refresh separate).
 
 - **Plugin module validation**: with no manifest module list, `check` accepts
   bare specifiers when the project carries a host plugin; decide whether

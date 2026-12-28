@@ -728,7 +728,8 @@ compile, and its test module.
    korvid --test performance -- --ignored --nocapture`): launch ~1.7x, mount
    ~1.3x, updates ~3.1x and idle renders ~1.3x of an equivalent prelude
    component (see the risks section for the numbers). Remaining:
-   state-preserving dev reload (a general runtime capability, not React only).
+   state-preserving dev reload (a general runtime capability, not React only),
+   planned in [`docs/hot-reload.md`](hot-reload.md).
 
 ## Browser and Node API plan
 
