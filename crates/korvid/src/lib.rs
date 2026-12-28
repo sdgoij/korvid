@@ -9,6 +9,7 @@ mod base64;
 mod convert;
 pub mod disk;
 mod host;
+mod hot;
 mod input;
 mod measure;
 mod net;

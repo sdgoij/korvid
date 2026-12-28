@@ -2,7 +2,7 @@
 //! project's modules and assets from its root instead of an embedded snapshot.
 //! The CLI passes the project description in `KORVID_DISK_CONFIG` as JSON.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -223,12 +223,13 @@ fn file_kind(path: &str) -> FileKind {
 }
 
 /// Start the filesystem watcher for a disk project (ADR 016). Events are
-/// filtered to the include globs, debounced, and delivered as one `()` per
-/// settled change. The background thread exits when the receiver is gone or
-/// `stop` is set.
+/// filtered to the include globs, debounced, and delivered as the set of
+/// changed project-relative paths per settled change (an empty path means the
+/// watcher asked for a rescan). The background thread exits when the receiver
+/// is gone or `stop` is set.
 pub(crate) fn spawn_watch(
     config: DiskConfig,
-    sender: std::sync::mpsc::Sender<()>,
+    sender: std::sync::mpsc::Sender<Vec<String>>,
     stop: std::sync::Arc<AtomicBool>,
 ) -> Result<(), String> {
     let patterns = config.patterns()?;
@@ -317,12 +318,13 @@ fn debounce_events(
     root: &Path,
     patterns: &[Pattern],
     receiver: &std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
-    sender: &std::sync::mpsc::Sender<()>,
+    sender: &std::sync::mpsc::Sender<Vec<String>>,
     stop: &AtomicBool,
 ) {
     const DEBOUNCE: Duration = Duration::from_millis(200);
     const IDLE: Duration = Duration::from_millis(200);
     let mut changed_at: Option<Instant> = None;
+    let mut changed: BTreeSet<String> = BTreeSet::new();
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -333,7 +335,9 @@ fn debounce_events(
         };
         match receiver.recv_timeout(wait) {
             Ok(Ok(event)) => {
-                if event_relevant(root, patterns, &event) {
+                let paths = event_paths(root, patterns, &event);
+                if !paths.is_empty() {
+                    changed.extend(paths);
                     changed_at = Some(Instant::now());
                 }
             }
@@ -345,25 +349,31 @@ fn debounce_events(
             && at.elapsed() >= DEBOUNCE
         {
             changed_at = None;
-            if sender.send(()).is_err() {
+            let paths: Vec<String> = std::mem::take(&mut changed).into_iter().collect();
+            if sender.send(paths).is_err() {
                 return;
             }
         }
     }
 }
 
-fn event_relevant(root: &Path, patterns: &[Pattern], event: &notify::Event) -> bool {
+fn event_paths(root: &Path, patterns: &[Pattern], event: &notify::Event) -> Vec<String> {
     if event.kind.is_access() {
-        return false;
+        return Vec::new();
     }
     if event.need_rescan() {
-        return true;
+        return vec![String::new()];
     }
-    event
-        .paths
-        .iter()
-        .filter_map(|path| relative_event_path(root, path))
-        .any(|relative| path_relevant(&relative, patterns))
+    let mut paths = Vec::new();
+    for path in &event.paths {
+        let Some(relative) = relative_event_path(root, path) else {
+            continue;
+        };
+        if relative.is_empty() || path_relevant(&relative, patterns) {
+            paths.push(relative);
+        }
+    }
+    paths
 }
 
 fn relative_event_path(root: &Path, path: &Path) -> Option<String> {
@@ -555,22 +565,24 @@ mod tests {
             net: None,
             watch: true,
         };
-        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        let (sender, receiver) = std::sync::mpsc::channel::<Vec<String>>();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         spawn_watch(config, sender, stop.clone())?;
         write(root, "src/main.js", b"two");
-        receiver
+        let changed = receiver
             .recv_timeout(Duration::from_secs(5))
             .map_err(|error| format!("no change notification: {error}"))?;
+        assert!(changed.contains(&"src/main.js".to_owned()), "{changed:?}");
         match receiver.recv_timeout(Duration::from_millis(400)) {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("watcher stopped".to_owned()),
-            Ok(()) => return Err("a settled change must be reported once".to_owned()),
+            Ok(paths) => return Err(format!("a settled change must be reported once: {paths:?}")),
         }
         write(root, "src/new.js", b"export {};");
-        receiver
+        let created = receiver
             .recv_timeout(Duration::from_secs(5))
             .map_err(|error| format!("no create notification: {error}"))?;
+        assert!(created.contains(&"src/new.js".to_owned()), "{created:?}");
         stop.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -590,7 +602,7 @@ mod tests {
             net: None,
             watch: true,
         };
-        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        let (sender, receiver) = std::sync::mpsc::channel::<Vec<String>>();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         spawn_watch(config, sender, stop.clone())?;
         write(root, "notes.txt", b"ignored");
@@ -599,12 +611,13 @@ mod tests {
         match receiver.recv_timeout(Duration::from_millis(600)) {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("watcher stopped".to_owned()),
-            Ok(()) => return Err("an ignored change must not be reported".to_owned()),
+            Ok(paths) => return Err(format!("an ignored change must not be reported: {paths:?}")),
         }
         write(root, "src/main.js", b"two");
-        receiver
+        let changed = receiver
             .recv_timeout(Duration::from_secs(5))
             .map_err(|error| format!("no change notification: {error}"))?;
+        assert!(changed.contains(&"src/main.js".to_owned()), "{changed:?}");
         stop.store(true, Ordering::Relaxed);
         Ok(())
     }

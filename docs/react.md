@@ -478,9 +478,10 @@ A keyed entity restores across reload because it is part of the snapshot;
 unkeyed entities and React component hooks reset. `examples/react` exercises
 this pattern with `PersistentPanel` and
 `tests/react.test.js`'s keyed-entity test. Arbitrary React component-local
-hooks need the Fast Refresh/module hot-replacement track, designed in
-[ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md) and pending the
-Slag module-replacement API (implementation required).
+hooks need the Fast Refresh/module hot-replacement track designed in
+[ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md): the Slag
+module-replacement API and Korvid's hot-update planner have landed, while the
+React adapter option and dev build tooling are still pending.
 
 ### Styling and web compatibility
 
@@ -543,13 +544,12 @@ safer first cut.
   here is the client renderer.
 - **React DevTools / Fast Refresh**: the adapter can inject the reconciler into
   an installed `__REACT_DEVTOOLS_GLOBAL_HOOK__` (explicitly or automatically
-  before rendering), but Korvid ships no DevTools frontend/panel, and Fast
-  Refresh is designed in
-  [ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md) but not
-  implemented yet (it requires a Slag module hot-replacement API and a pinned
-  bump). Dev reload remains the realm swap: Korvid hook slots, keyed entities,
-  input and focus are preserved (ADR 019), while React component-local hooks
-  reset unless backed by keyed entities.
+  before rendering), but Korvid ships no DevTools frontend/panel. The Slag
+  module hot-replacement API and Korvid's hot-update planner are in place
+  (ADR 022), while the adapter's Fast Refresh option and the two-part dev
+  build are pending. Dev reload remains the realm swap: Korvid hook slots,
+  keyed entities, input and focus are preserved (ADR 019), while React
+  component-local hooks reset unless backed by keyed entities.
 - **View transitions, resources, singletons, hydration, suspendy commits** are
   deliberately unimplemented stubs. Suspense fallbacks plus element/text
   `hide`/`unhide` are supported; automatic retries after a promise resolves use

@@ -16,12 +16,13 @@ use gpui::{
 use slag::api::ModuleStatus;
 use slag::{
     Context as JsContext, ErrorKind, FunctionCall, HostCallbacks, HostHooks, JsError, JsModule, JsString, JsValue,
-    ModuleNamespacePhase, ModuleSourceKind,
+    ModuleNamespacePhase, ModuleReplaceError, ModuleSourceKind, ModuleUpdate,
 };
 
 use crate::assets::Assets;
 use crate::disk::{self, DiskConfig};
 use crate::host_builder::{HostBuilder, HostFactory, HostResult};
+use crate::hot;
 use crate::input::{InputSpec, TextInputState};
 use crate::net::{self, FetchJob, FetchOutcome, NetTransport};
 use crate::node_modules::NODE_MODULE_SOURCES;
@@ -82,6 +83,24 @@ struct SharedInner {
 pub(crate) enum PreparedEntry {
     Source(JsModule),
     Compiled(JsModule),
+}
+
+/// What a settled file change did: a Slag hot module update in place, or the
+/// ADR 019 realm swap fallback.
+pub(crate) enum ChangeOutcome {
+    Hot,
+    Reload,
+}
+
+enum HotAttempt {
+    /// Modules were replaced and the prelude hot-apply handlers ran.
+    Applied,
+    /// The change is not hot-safe (or no handler is registered): the caller
+    /// must run the full realm reload.
+    Fallback(String),
+    /// The hot-eligible batch failed while parsing, linking or evaluating new
+    /// code; the live graph is unchanged and the error goes to the dev overlay.
+    Error(String),
 }
 
 #[derive(Default)]
@@ -497,6 +516,152 @@ impl Shared {
         outcome
     }
 
+    /// Apply one settled batch of file changes from the dev watcher: try a
+    /// Slag module hot update when the realm registered a hot-apply handler
+    /// (ADR 022), and fall back to the ADR 019 realm swap for everything that
+    /// is not hot-safe.
+    pub(crate) fn apply_changes(
+        &self,
+        cx: &mut App,
+        config: &DiskConfig,
+        factory: &HostFactory,
+        changed: &[String],
+    ) -> Result<ChangeOutcome, String> {
+        match self.try_hot_update(changed, config) {
+            HotAttempt::Applied => {
+                self.set_reload_error(cx, None);
+                self.timer_tick(cx);
+                Ok(ChangeOutcome::Hot)
+            }
+            HotAttempt::Error(message) => {
+                self.set_reload_error(cx, Some(message.clone()));
+                Err(message)
+            }
+            HotAttempt::Fallback(_reason) => {
+                self.reload(cx, config, factory)?;
+                Ok(ChangeOutcome::Reload)
+            }
+        }
+    }
+
+    fn hot_module_ids(&self, entry_point: &str) -> Result<HashSet<String>, String> {
+        let value = self.call_global(entry_point, &[])?;
+        let text = value
+            .as_string()
+            .ok_or_else(|| format!("{entry_point}: returned a non-string"))?;
+        let ids: Vec<String> =
+            serde_json::from_str(&text).map_err(|error| format!("{entry_point}: invalid module id list: {error}"))?;
+        Ok(ids.into_iter().collect())
+    }
+
+    /// Attempt a development module hot replacement for `changed` paths.
+    /// Returns `Applied` only after the Slag batch commits and the prelude
+    /// hot-apply entry point succeeds.
+    fn try_hot_update(&self, changed: &[String], config: &DiskConfig) -> HotAttempt {
+        let active = match self.call_global("__korvid_hot_active", &[]) {
+            Ok(value) => value.as_boolean().unwrap_or(false),
+            Err(_) => return HotAttempt::Fallback("hot hooks are not installed".to_owned()),
+        };
+        if !active {
+            return HotAttempt::Fallback("no hot-apply handler is registered".to_owned());
+        }
+        let boundaries = match self.hot_module_ids("__korvid_hot_boundaries") {
+            Ok(ids) => ids,
+            Err(reason) => return HotAttempt::Fallback(reason),
+        };
+        let stable = match self.hot_module_ids("__korvid_hot_stable_modules") {
+            Ok(ids) => ids,
+            Err(reason) => return HotAttempt::Fallback(reason),
+        };
+        let argv = self.state().borrow().argv.clone();
+        let bundle = match config.load_bundle(argv) {
+            Ok(bundle) => bundle,
+            Err(_) => return HotAttempt::Fallback("the project bundle could not be read".to_owned()),
+        };
+        let files: HashMap<&str, _> = bundle.files().iter().map(|file| (file.path.as_str(), file)).collect();
+        for path in changed {
+            let Some(file) = files.get(path.as_str()) else {
+                return HotAttempt::Fallback(format!("changed path `{path}` is not in the project bundle"));
+            };
+            if file.kind != FileKind::Js {
+                return HotAttempt::Fallback(format!("changed path `{path}` is not a JavaScript module"));
+            }
+        }
+        let entry = config.entry.clone();
+        let staging = {
+            let engine_rc = self.engine();
+            let mut engine = engine_rc.borrow_mut();
+            (|| -> Result<(), HotAttempt> {
+                let plan = hot::plan_hot_update(&mut engine, &entry, changed, &boundaries, &stable)
+                    .map_err(HotAttempt::Fallback)?;
+                let mut updates = Vec::with_capacity(plan.modules.len());
+                for module in &plan.modules {
+                    let Some(file) = files.get(module.as_str()) else {
+                        return Err(HotAttempt::Fallback(format!(
+                            "hot module `{module}` is not in the project bundle"
+                        )));
+                    };
+                    if file.kind != FileKind::Js {
+                        return Err(HotAttempt::Fallback(format!(
+                            "hot module `{module}` is not a JavaScript module"
+                        )));
+                    }
+                    let source = std::str::from_utf8(&file.bytes)
+                        .map_err(|_| HotAttempt::Fallback(format!("hot module `{module}` is not UTF-8")))?;
+                    updates.push(ModuleUpdate::new(module.clone(), source));
+                }
+
+                // Keep the old source of every loaded module in the batch so a
+                // failed staged evaluation can restore the host source table
+                // the live graph's future imports resolve through.
+                let loaded = engine.loaded_modules().map_err(HotAttempt::Fallback)?;
+                let mut old_sources = Vec::new();
+                for module in loaded {
+                    let Some(name) = module.name() else {
+                        continue;
+                    };
+                    if !plan.modules.contains(&name) {
+                        continue;
+                    }
+                    if let Some(source) = module.as_api_module().source_text() {
+                        old_sources.push((name, source));
+                    }
+                }
+
+                for file in bundle.files() {
+                    engine.add_module_source(&file.path, &file.bytes, module_kind(file.kind));
+                }
+
+                match engine.replace_modules(&updates) {
+                    Ok(()) => Ok(()),
+                    Err(ModuleReplaceError::Js { specifier, error }) => {
+                        let message = format!("{specifier}: {}", describe_js_error(&mut engine, &error));
+                        for (name, source) in &old_sources {
+                            engine.add_module_source(name, source.as_bytes(), ModuleSourceKind::Js);
+                        }
+                        Err(HotAttempt::Error(message))
+                    }
+                    Err(ModuleReplaceError::IncompatibleExports { specifier, reason }) => Err(HotAttempt::Fallback(
+                        format!("incompatible exports in `{specifier}`: {reason}"),
+                    )),
+                    Err(ModuleReplaceError::UnsupportedModule { specifier, reason }) => Err(HotAttempt::Fallback(
+                        format!("module `{specifier}` cannot be hot-replaced: {reason}"),
+                    )),
+                    Err(ModuleReplaceError::UnknownModule { specifier }) => {
+                        Err(HotAttempt::Fallback(format!("module `{specifier}` is not loaded")))
+                    }
+                }
+            })()
+        };
+        if let Err(attempt) = staging {
+            return attempt;
+        }
+        match self.call_global("__korvid_hot_apply", &[]) {
+            Ok(_) => HotAttempt::Applied,
+            Err(error) => HotAttempt::Error(error),
+        }
+    }
+
     fn reload_realm(&self, cx: &mut App, config: &DiskConfig, factory: &HostFactory) -> Result<(), String> {
         let argv: Vec<String> = std::env::args_os()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -622,10 +787,11 @@ impl Shared {
         }
     }
 
-    /// Start the in-runner debounced disk watcher; each settled change reloads
-    /// the realm on the UI thread.
+    /// Start the in-runner debounced disk watcher; each settled change runs a
+    /// Slag hot update when the realm opted in, or reloads the realm on the UI
+    /// thread (ADR 016/022).
     pub(crate) fn spawn_watcher(&self, cx: &mut App, config: DiskConfig, factory: HostFactory) {
-        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        let (sender, receiver) = std::sync::mpsc::channel::<Vec<String>>();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Err(error) = disk::spawn_watch(config.clone(), sender, stop.clone()) {
             eprintln!("korvid: cannot watch project files: {error}");
@@ -635,16 +801,21 @@ impl Shared {
         cx.spawn(async move |cx: &mut AsyncApp| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
-                let mut changed = false;
-                while receiver.try_recv().is_ok() {
-                    changed = true;
+                let mut changed_paths: Vec<String> = Vec::new();
+                while let Ok(paths) = receiver.try_recv() {
+                    for path in paths {
+                        if !changed_paths.contains(&path) {
+                            changed_paths.push(path);
+                        }
+                    }
                 }
-                if !changed {
+                if changed_paths.is_empty() {
                     continue;
                 }
-                let outcome = cx.update(|cx| shared.reload(cx, &config, &factory));
+                let outcome = cx.update(|cx| shared.apply_changes(cx, &config, &factory, &changed_paths));
                 match outcome {
-                    Ok(()) => eprintln!("korvid: reloaded"),
+                    Ok(ChangeOutcome::Hot) => eprintln!("korvid: hot updated"),
+                    Ok(ChangeOutcome::Reload) => eprintln!("korvid: reloaded"),
                     Err(message) => eprintln!("korvid: reload failed: {message}"),
                 }
                 if shared.state().borrow().quitting {
@@ -2874,6 +3045,325 @@ mod tests {
             state.actions.last(),
             Some(Action::Window { window_id: 1, action: WindowAction::Focus(element) }) if element == "box"
         ));
+        Ok(())
+    }
+
+    fn write_hot_file(root: &std::path::Path, relative: &str, source: &str) {
+        let path = root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Some(parent) = path.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            panic!("create {}: {error}", parent.display());
+        }
+        if let Err(error) = std::fs::write(&path, source) {
+            panic!("write {}: {error}", path.display());
+        }
+    }
+
+    fn hot_config(root: &std::path::Path) -> DiskConfig {
+        DiskConfig {
+            root: root.to_path_buf(),
+            name: "hot-demo".to_owned(),
+            entry: "src/main.js".to_owned(),
+            includes: vec!["src/**".to_owned()],
+            fs: None,
+            storage: None,
+            net: None,
+            watch: false,
+        }
+    }
+
+    fn launch_hot(config: &DiskConfig) -> Result<Shared, String> {
+        let bundle = config.load_bundle(Vec::new()).map_err(|error| error.to_string())?;
+        let (shared, entry) = Shared::prepare(&bundle, HostBuilder::new()).map_err(|error| error.to_string())?;
+        shared.launch_headless(entry)?;
+        Ok(shared)
+    }
+
+    fn eval_string(shared: &Shared, source: &str) -> Result<String, String> {
+        eval_value(shared, source)
+            .map(|value| value.as_string().unwrap_or_default())
+            .map_err(|error| error.to_string())
+    }
+
+    fn eval_number(shared: &Shared, source: &str) -> Result<Option<f64>, String> {
+        eval_value(shared, source)
+            .map(|value| value.as_number())
+            .map_err(|error| error.to_string())
+    }
+
+    const HOT_MAIN: &str = r#"
+import { div } from "korvid";
+import { label } from "./app.js";
+
+function App() {
+  return div().size(300, 200).child("label=" + label);
+}
+
+export default function main(app) {
+  globalThis.__korvid_hot_register_handler(() => {
+    globalThis.__hotApplied = (globalThis.__hotApplied || 0) + 1;
+  });
+  globalThis.__readLabel = () => label;
+  app.openWindow({ title: "Hot", width: 300, height: 200 }, App);
+}
+"#;
+
+    #[test]
+    fn hot_update_replaces_a_boundary_and_runs_the_handler() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write_hot_file(root, "src/main.js", HOT_MAIN);
+        write_hot_file(
+            root,
+            "src/app.js",
+            "globalThis.__korvid_hot_boundary('src/app.js');\n\
+             globalThis.__appTop = (globalThis.__appTop || 0) + 1;\n\
+             export const label = 'one';",
+        );
+        let config = hot_config(root);
+        let shared = launch_hot(&config)?;
+        assert!(shared.render_headless(1)?.contains("label=one"));
+
+        write_hot_file(
+            root,
+            "src/app.js",
+            "globalThis.__korvid_hot_boundary('src/app.js');\n\
+             globalThis.__appTop = (globalThis.__appTop || 0) + 1;\n\
+             export const label = 'two';",
+        );
+        match shared.try_hot_update(&["src/app.js".to_owned()], &config) {
+            HotAttempt::Applied => {}
+            HotAttempt::Fallback(reason) => return Err(format!("unexpected fallback: {reason}")),
+            HotAttempt::Error(message) => return Err(format!("unexpected hot error: {message}")),
+        }
+        assert_eq!(eval_string(&shared, "globalThis.__readLabel()")?, "two");
+        assert_eq!(eval_number(&shared, "globalThis.__hotApplied")?, Some(1.0));
+        assert_eq!(
+            eval_number(&shared, "globalThis.__appTop")?,
+            Some(2.0),
+            "the changed boundary module re-evaluated"
+        );
+        assert!(
+            shared.state().borrow().dirty.contains(&1),
+            "hot apply notified the window"
+        );
+        assert!(shared.render_headless(1)?.contains("label=two"));
+        Ok(())
+    }
+
+    #[test]
+    fn hot_update_propagates_a_helper_to_its_boundary() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write_hot_file(root, "src/main.js", HOT_MAIN);
+        write_hot_file(
+            root,
+            "src/app.js",
+            "globalThis.__korvid_hot_boundary('src/app.js');\n\
+             import { label as utilLabel } from './util.js';\n\
+             globalThis.__appTop = (globalThis.__appTop || 0) + 1;\n\
+             export const label = '[' + utilLabel + ']';",
+        );
+        write_hot_file(
+            root,
+            "src/util.js",
+            "globalThis.__utilTop = (globalThis.__utilTop || 0) + 1;\nexport const label = 'one';",
+        );
+        let config = hot_config(root);
+        let shared = launch_hot(&config)?;
+        assert!(shared.render_headless(1)?.contains("label=[one]"));
+
+        write_hot_file(
+            root,
+            "src/util.js",
+            "globalThis.__utilTop = (globalThis.__utilTop || 0) + 1;\nexport const label = 'two';",
+        );
+        match shared.try_hot_update(&["src/util.js".to_owned()], &config) {
+            HotAttempt::Applied => {}
+            HotAttempt::Fallback(reason) => return Err(format!("unexpected fallback: {reason}")),
+            HotAttempt::Error(message) => return Err(format!("unexpected hot error: {message}")),
+        }
+        assert_eq!(eval_string(&shared, "globalThis.__readLabel()")?, "[two]");
+        assert_eq!(
+            eval_number(&shared, "globalThis.__appTop")?,
+            Some(2.0),
+            "the importing boundary re-evaluated with the changed helper"
+        );
+        assert_eq!(
+            eval_number(&shared, "globalThis.__utilTop")?,
+            Some(2.0),
+            "the changed helper re-evaluated"
+        );
+        assert!(shared.render_headless(1)?.contains("label=[two]"));
+        Ok(())
+    }
+
+    #[test]
+    fn hot_update_errors_keep_the_old_graph_and_fallbacks_reject_unsafe_changes() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write_hot_file(root, "src/main.js", HOT_MAIN);
+        write_hot_file(
+            root,
+            "src/app.js",
+            "globalThis.__korvid_hot_boundary('src/app.js');\nexport const label = 'one';",
+        );
+        write_hot_file(root, "src/unused.js", "export const unused = 1;");
+        write_hot_file(root, "src/data.json", r#"{"n":1}"#);
+        let config = hot_config(root);
+        let shared = launch_hot(&config)?;
+        assert!(shared.render_headless(1)?.contains("label=one"));
+
+        // A syntax error is a hot-eligible failure: old graph live, no reload.
+        write_hot_file(
+            root,
+            "src/app.js",
+            "globalThis.__korvid_hot_boundary('src/app.js');\nexport const label = ;",
+        );
+        match shared.try_hot_update(&["src/app.js".to_owned()], &config) {
+            HotAttempt::Error(message) => assert!(message.contains("src/app.js"), "{message}"),
+            HotAttempt::Applied => return Err("a syntax error must not apply".to_owned()),
+            HotAttempt::Fallback(reason) => return Err(format!("a syntax error must not fall back: {reason}")),
+        }
+        assert_eq!(eval_string(&shared, "globalThis.__readLabel()")?, "one");
+        assert_eq!(eval_number(&shared, "globalThis.__hotApplied")?, None);
+
+        // The next valid change recovers.
+        write_hot_file(
+            root,
+            "src/app.js",
+            "globalThis.__korvid_hot_boundary('src/app.js');\nexport const label = 'two';",
+        );
+        match shared.try_hot_update(&["src/app.js".to_owned()], &config) {
+            HotAttempt::Applied => {}
+            other => return Err(format!("recovery should apply: {}", hot_attempt_label(&other))),
+        }
+        assert_eq!(eval_string(&shared, "globalThis.__readLabel()")?, "two");
+
+        // Interface changes, non-JS changes, entry changes and unloaded modules
+        // all ask for the realm swap.
+        write_hot_file(
+            root,
+            "src/app.js",
+            "globalThis.__korvid_hot_boundary('src/app.js');\nexport const label = 'two';\nexport const extra = 1;",
+        );
+        match shared.try_hot_update(&["src/app.js".to_owned()], &config) {
+            HotAttempt::Fallback(_) => {}
+            other => {
+                return Err(format!(
+                    "interface change must fall back: {}",
+                    hot_attempt_label(&other)
+                ));
+            }
+        }
+        match shared.try_hot_update(&["src/data.json".to_owned()], &config) {
+            HotAttempt::Fallback(_) => {}
+            other => return Err(format!("non-JS change must fall back: {}", hot_attempt_label(&other))),
+        }
+        match shared.try_hot_update(&["src/unused.js".to_owned()], &config) {
+            HotAttempt::Fallback(_) => {}
+            other => return Err(format!("unloaded module must fall back: {}", hot_attempt_label(&other))),
+        }
+        match shared.try_hot_update(&["src/main.js".to_owned()], &config) {
+            HotAttempt::Fallback(_) => {}
+            other => return Err(format!("entry change must fall back: {}", hot_attempt_label(&other))),
+        }
+        Ok(())
+    }
+
+    fn hot_attempt_label(attempt: &HotAttempt) -> &'static str {
+        match attempt {
+            HotAttempt::Applied => "applied",
+            HotAttempt::Fallback(_) => "fallback",
+            HotAttempt::Error(_) => "error",
+        }
+    }
+
+    #[test]
+    fn hot_update_falls_back_without_a_handler_and_for_stable_modules() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write_hot_file(
+            root,
+            "src/main.js",
+            "import { div } from 'korvid';\nexport default function main(app) { app.openWindow({ title: 'Plain', width: 200, height: 100 }, div()); }",
+        );
+        write_hot_file(root, "src/app.js", "export const label = 'one';");
+        let config = hot_config(root);
+        let shared = launch_hot(&config)?;
+        match shared.try_hot_update(&["src/app.js".to_owned()], &config) {
+            HotAttempt::Fallback(_) => {}
+            other => return Err(format!("no handler must fall back: {}", hot_attempt_label(&other))),
+        }
+        drop(shared);
+
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write_hot_file(
+            root,
+            "src/main.js",
+            "import { div } from 'korvid';\nimport { tag } from './vendor.js';\n\
+             function App() { return div().size(200, 100).child(tag); }\n\
+             export default function main(app) {\n\
+               globalThis.__korvid_hot_register_handler(() => {});\n\
+               globalThis.__korvid_hot_boundary('src/app.js');\n\
+               app.openWindow({ title: 'Vendor', width: 200, height: 100 }, App);\n\
+             }",
+        );
+        write_hot_file(
+            root,
+            "src/vendor.js",
+            "globalThis.__korvid_hot_stable('src/vendor.js');\nexport const tag = 'v1';",
+        );
+        write_hot_file(root, "src/app.js", "export const label = 'one';");
+        let config = hot_config(root);
+        let shared = launch_hot(&config)?;
+        write_hot_file(
+            root,
+            "src/vendor.js",
+            "globalThis.__korvid_hot_stable('src/vendor.js');\nexport const tag = 'v2';",
+        );
+        match shared.try_hot_update(&["src/vendor.js".to_owned()], &config) {
+            HotAttempt::Fallback(_) => {}
+            other => {
+                return Err(format!(
+                    "stable module change must fall back: {}",
+                    hot_attempt_label(&other)
+                ));
+            }
+        }
+        drop(shared);
+
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write_hot_file(
+            root,
+            "src/main.js",
+            "import { div } from 'korvid';\nimport { label } from './helper.js';\n\
+             function App() { return div().size(200, 100).child(label); }\n\
+             export default function main(app) {\n\
+               globalThis.__korvid_hot_register_handler(() => {});\n\
+               app.openWindow({ title: 'Entry Path', width: 200, height: 100 }, App);\n\
+             }",
+        );
+        write_hot_file(root, "src/helper.js", "export const label = 'one';");
+        let config = hot_config(root);
+        let shared = launch_hot(&config)?;
+        write_hot_file(root, "src/helper.js", "export const label = 'two';");
+        match shared.try_hot_update(&["src/helper.js".to_owned()], &config) {
+            HotAttempt::Fallback(_) => {}
+            other => {
+                return Err(format!(
+                    "entry propagation must fall back: {}",
+                    hot_attempt_label(&other)
+                ));
+            }
+        }
+        assert!(
+            shared.render_headless(1)?.contains("one"),
+            "the fallback decision leaves the old graph live"
+        );
         Ok(())
     }
 }

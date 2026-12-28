@@ -3523,6 +3523,51 @@ fn evaluate_prelude(context: &mut Context) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[test]
+fn hot_update_hooks_register_handlers_boundaries_and_stable_modules() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    evaluate_prelude(&mut context)?;
+    assert_eq!(
+        call_global(&mut context, "__korvid_hot_active", &[])?.as_boolean(),
+        Some(false)
+    );
+    context.eval(
+        r#"
+        globalThis.__hotRuns = 0;
+        __korvid_hot_register_handler(() => {
+          globalThis.__hotRuns = globalThis.__hotRuns + 1;
+        });
+        __korvid_hot_boundary("src/App.js");
+        __korvid_hot_boundary("src/Panel.js");
+        __korvid_hot_stable("src/vendor.js");
+        "#,
+    )?;
+    assert_eq!(
+        call_global(&mut context, "__korvid_hot_active", &[])?.as_boolean(),
+        Some(true)
+    );
+    let boundaries: Value = serde_json::from_str(
+        call_global(&mut context, "__korvid_hot_boundaries", &[])?
+            .as_string()
+            .ok_or("boundaries did not return a string")?
+            .as_str(),
+    )?;
+    assert_eq!(boundaries, serde_json::json!(["src/App.js", "src/Panel.js"]));
+    let stable: Value = serde_json::from_str(
+        call_global(&mut context, "__korvid_hot_stable_modules", &[])?
+            .as_string()
+            .ok_or("stable modules did not return a string")?
+            .as_str(),
+    )?;
+    assert_eq!(stable, serde_json::json!(["src/vendor.js"]));
+    call_global(&mut context, "__korvid_hot_apply", &[])?;
+    assert_eq!(context.eval("globalThis.__hotRuns")?.as_number(), Some(1.0));
+
+    let missing = context.eval("__korvid_hot_boundary(5)");
+    assert!(missing.is_err(), "a non-string module id must be refused");
+    Ok(())
+}
+
 fn hot_export(context: &mut Context) -> Result<String, Box<dyn Error>> {
     let value = match call_global(context, "__korvid_hot_export", &[]) {
         Ok(value) => value,

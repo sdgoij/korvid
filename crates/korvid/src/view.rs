@@ -107,7 +107,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::disk::{DiskConfig, DiskStorage};
-    use crate::host::Shared;
+    use crate::host::{ChangeOutcome, Shared};
     use crate::host_builder::{HostBuilder, HostFactory};
     use crate::net::{NetError, NetRequest, NetResponse, NetTransport};
     use crate::runner::{Bundle, FileKind, NetCapability};
@@ -2032,5 +2032,157 @@ export default function main(app) {
         assert!(edited.contains("selection=2-2"), "{edited}");
         drop(visual);
         cx.run_until_parked();
+    }
+
+    const HOT_VIEW_MAIN: &str = r#"
+import { div } from "korvid";
+import { label } from "./app.js";
+
+function App() {
+  return div().size(300, 200).child("label=" + label);
+}
+
+export default function main(app) {
+  globalThis.__korvid_hot_register_handler(() => {
+    globalThis.__hotApplied = (globalThis.__hotApplied || 0) + 1;
+  });
+  app.openWindow({ title: "Hot", width: 300, height: 200 }, App);
+}
+"#;
+
+    #[gpui::test]
+    fn hot_update_shows_errors_and_recovers_without_swapping_the_realm(cx: &mut gpui::TestAppContext) {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        };
+        let root = dir.path();
+        let main_path = root.join("src").join("main.js");
+        let app_path = root.join("src").join("app.js");
+        if let Err(error) = std::fs::create_dir_all(root.join("src")) {
+            panic!("create src: {error}");
+        }
+        let write = |path: &std::path::Path, source: &str| {
+            if let Err(error) = std::fs::write(path, source) {
+                panic!("write {}: {error}", path.display());
+            }
+        };
+        write(&main_path, HOT_VIEW_MAIN);
+        write(
+            &app_path,
+            "globalThis.__korvid_hot_boundary('src/app.js');\nexport const label = 'one';",
+        );
+        let config = DiskConfig {
+            root: root.to_path_buf(),
+            name: "hot-demo".to_owned(),
+            entry: "src/main.js".to_owned(),
+            includes: vec!["src/**".to_owned()],
+            fs: None,
+            storage: None,
+            net: None,
+            watch: false,
+        };
+        let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
+        let bundle = match config.load_bundle(Vec::new()) {
+            Ok(bundle) => bundle,
+            Err(error) => panic!("load bundle: {error}"),
+        };
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("prepare: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        assert!(shared.render_json(1).is_ok_and(|json| json.contains("label=one")));
+
+        write(
+            &app_path,
+            "globalThis.__korvid_hot_boundary('src/app.js');\nexport const label = ;",
+        );
+        let outcome = cx.update(|cx| shared.apply_changes(cx, &config, &factory, &["src/app.js".to_owned()]));
+        let error = match outcome {
+            Ok(_) => panic!("a syntax error must be reported"),
+            Err(error) => error,
+        };
+        assert!(error.contains("src/app.js"), "{error}");
+        assert!(
+            shared.reload_error().is_some(),
+            "the dev overlay must show the hot error"
+        );
+        assert!(shared.render_json(1).is_ok_and(|json| json.contains("label=one")));
+
+        write(
+            &app_path,
+            "globalThis.__korvid_hot_boundary('src/app.js');\nexport const label = 'two';",
+        );
+        let outcome = cx.update(|cx| shared.apply_changes(cx, &config, &factory, &["src/app.js".to_owned()]));
+        match outcome {
+            Ok(ChangeOutcome::Hot) => {}
+            Ok(ChangeOutcome::Reload) => panic!("a boundary edit must hot update"),
+            Err(error) => panic!("hot update failed: {error}"),
+        }
+        assert!(
+            shared.reload_error().is_none(),
+            "a successful hot update clears the overlay"
+        );
+        assert!(shared.render_json(1).is_ok_and(|json| json.contains("label=two")));
+        assert_eq!(cx.update(|cx| cx.windows()).len(), 1, "the realm was not swapped");
+    }
+
+    #[gpui::test]
+    fn hot_update_falls_back_to_realm_reload_without_a_handler(cx: &mut gpui::TestAppContext) {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        };
+        let root = dir.path();
+        let main_path = root.join("src").join("main.js");
+        if let Err(error) = std::fs::create_dir_all(root.join("src")) {
+            panic!("create src: {error}");
+        }
+        let plain = |text: &str| {
+            format!(
+                "import {{ div }} from 'korvid';\n\
+                 function App() {{ return div().size(200, 100).child('{text}'); }}\n\
+                 export default function main(app) {{ app.openWindow({{ title: 'Plain', width: 200, height: 100 }}, App); }}"
+            )
+        };
+        if let Err(error) = std::fs::write(&main_path, plain("plain one")) {
+            panic!("write main.js: {error}");
+        }
+        let config = DiskConfig {
+            root: root.to_path_buf(),
+            name: "plain-demo".to_owned(),
+            entry: "src/main.js".to_owned(),
+            includes: vec!["src/**".to_owned()],
+            fs: None,
+            storage: None,
+            net: None,
+            watch: false,
+        };
+        let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
+        let bundle = match config.load_bundle(Vec::new()) {
+            Ok(bundle) => bundle,
+            Err(error) => panic!("load bundle: {error}"),
+        };
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("prepare: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        assert!(shared.render_json(1).is_ok_and(|json| json.contains("plain one")));
+
+        if let Err(error) = std::fs::write(&main_path, plain("plain two")) {
+            panic!("write main.js: {error}");
+        }
+        let outcome = cx.update(|cx| shared.apply_changes(cx, &config, &factory, &["src/main.js".to_owned()]));
+        match outcome {
+            Ok(ChangeOutcome::Reload) => {}
+            Ok(ChangeOutcome::Hot) => panic!("a realm without a hot handler must reload"),
+            Err(error) => panic!("fallback reload failed: {error}"),
+        }
+        cx.run_until_parked();
+        assert!(shared.render_json(1).is_ok_and(|json| json.contains("plain two")));
     }
 }

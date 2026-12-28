@@ -185,10 +185,12 @@ nodes/refs; and Web Storage is implemented as a manifest capability (ADR 020,
 injectable `HostBuilder` seam. No tests perform real network I/O.
 
 Module hot replacement and React Fast Refresh are designed in
-[ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md) and pending
-implementation: Slag needs a development-only staged module-replacement API
-(stable export interfaces, commit-time import retargeting, graph
-introspection), Korvid needs a hot-update planner with fallback to the ADR 019
-realm swap, `createReactRenderer` gains an optional `{ fastRefresh }` option,
-and the React template/example gains a two-part dev build (stable vendor module
-plus per-file ESM with `react-refresh`).
+[ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md). The Slag API
+(development staged replacement, stable export interfaces, commit-time import
+retargeting, graph introspection) landed at `18787066` and is pinned; Korvid's
+watcher now delivers changed paths and `crates/korvid/src/hot.rs` plans
+boundary propagation with fallback to the ADR 019 realm swap, running through
+`Shared::apply_changes` and the prelude hot hooks. Remaining: the React
+adapter's optional `{ fastRefresh }` option and the React template/example's
+two-part dev build (stable vendor module plus per-file ESM with
+`react-refresh`).

@@ -7,8 +7,8 @@
   [ADR 018](adr/0018-rust-owned-js-contract-schema.md);
   `docs/bindings.md`, `docs/cli.md`, `docs/react.md`; module hot replacement
   and React Fast Refresh are designed in
-  [ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md) (implementation
-  pending)
+  [ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md) (Slag API and
+  Korvid planner landed; React adapter/tooling pending)
 
 ## Summary
 
@@ -280,16 +280,25 @@ body) requires keeping the live React tree and swapping component
 implementations, which is what Fast Refresh does. The design is recorded in
 [ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md):
 
-- Slag gains a development-only staged module replacement API (re-evaluate
-  changed modules in the same realm, retarget import bindings at commit, keep
-  stable export interfaces); this requires an upstream Slag addition and pin
-  bump.
-- Korvid classifies file changes as hot-eligible, propagates them to React
-  refresh boundary modules, and falls back to this ADR's realm swap for
-  incompatible exports, entry/vendor/TLA/error cases.
-- The app toolchain emits a stable vendor module plus per-app-file ESM with a
-  `react-refresh` transform, and `createReactRenderer` takes an optional
-  `{ fastRefresh }` option connecting the refresh runtime to the live
+- Slag's development-only staged module replacement API landed upstream
+  (`18787066`, Slag ADR 019) and is pinned: re-evaluated modules keep their
+  identity and cached namespaces, import bindings retarget at commit, and
+  export interfaces must stay stable.
+- Korvid's watcher now delivers changed paths; `crates/korvid/src/hot.rs`
+  propagates each hot-eligible change through static importers until every path
+  reaches a registered refresh boundary (or falls back for the entry, the
+  stable vendor module, non-JavaScript files, unloaded modules, incompatible
+  exports or active async/TLA modules). `Shared::apply_changes` runs the Slag
+  batch and the prelude `__korvid_hot_apply` handler, or falls back to this
+  ADR's realm swap.
+- The prelude exposes internal hooks for the app's refresh preamble:
+  `__korvid_hot_register_handler`, `__korvid_hot_boundary`,
+  `__korvid_hot_stable`, `__korvid_hot_boundaries`,
+  `__korvid_hot_stable_modules`, `__korvid_hot_active` and
+  `__korvid_hot_apply`. Boundary/stable ids are project-relative module keys.
+- Remaining: the app toolchain emits a stable vendor module plus per-app-file
+  ESM with a `react-refresh` transform, and `createReactRenderer` takes an
+  optional `{ fastRefresh }` option connecting the refresh runtime to the live
   reconciler roots.
 - That track is separate from realm-swap reload and does not block the general
   capability; non-React apps keep using this realm swap.

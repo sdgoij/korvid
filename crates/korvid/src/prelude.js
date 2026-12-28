@@ -5652,6 +5652,67 @@ function hotTeardown() {
 }
 
 // ---------------------------------------------------------------------------
+// Development module hot replacement (ADR 022)
+// ---------------------------------------------------------------------------
+//
+// A realm opts into module hot replacement when the app registers a hot-apply
+// handler (the React adapter does when configured with Fast Refresh). The app's
+// refresh preamble registers the stable vendor module and the refresh boundary
+// module ids; the host's dev planner reads both sets before replacing modules.
+
+const hotHandlers = [];
+const hotBoundaries = new Set();
+const hotStable = new Set();
+
+function hotModuleId(value, label) {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new TypeError("korvid: " + label + " expects a non-empty module id");
+  }
+  return value;
+}
+
+function hotRegisterHandler(handler) {
+  if (typeof handler !== "function") {
+    throw new TypeError("korvid: hot apply handler must be a function");
+  }
+  hotHandlers.push(handler);
+}
+
+function hotMarkBoundary(moduleId) {
+  hotBoundaries.add(hotModuleId(moduleId, "hot boundary"));
+}
+
+function hotMarkStable(moduleId) {
+  hotStable.add(hotModuleId(moduleId, "hot stable module"));
+}
+
+function hotApply() {
+  let failure = null;
+  for (const handler of hotHandlers.slice()) {
+    try {
+      handler();
+    } catch (error) {
+      if (failure === null) {
+        failure = error;
+      }
+    }
+  }
+  for (const windowId of Array.from(windows.keys())) {
+    try {
+      flushWindowEffects(windowId);
+    } catch (error) {
+      if (failure === null) {
+        failure = error;
+      }
+    }
+    notifyWindow(windowId);
+  }
+  if (failure !== null) {
+    throw failure;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Host entry points (not part of the public module exports)
 // ---------------------------------------------------------------------------
 
@@ -5824,6 +5885,34 @@ globalThis.__korvid_hot_teardown = function () {
 
 globalThis.__korvid_hot_prune_windows = function (idsJson) {
   hotPruneWindows(idsJson);
+};
+
+globalThis.__korvid_hot_register_handler = function (handler) {
+  hotRegisterHandler(handler);
+};
+
+globalThis.__korvid_hot_boundary = function (moduleId) {
+  hotMarkBoundary(moduleId);
+};
+
+globalThis.__korvid_hot_stable = function (moduleId) {
+  hotMarkStable(moduleId);
+};
+
+globalThis.__korvid_hot_boundaries = function () {
+  return JSON.stringify(Array.from(hotBoundaries));
+};
+
+globalThis.__korvid_hot_stable_modules = function () {
+  return JSON.stringify(Array.from(hotStable));
+};
+
+globalThis.__korvid_hot_active = function () {
+  return hotHandlers.length > 0;
+};
+
+globalThis.__korvid_hot_apply = function () {
+  hotApply();
 };
 
 globalThis.__korvid_window_gone = function (windowId) {
