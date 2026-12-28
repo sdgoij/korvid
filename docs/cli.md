@@ -111,6 +111,10 @@ fs = true
 # under the platform app-data directory; a string selects that directory
 # relative to the executable (or project root for dev runs).
 storage = false
+# `false` (default) makes `fetch()` reject; `true` allows any http/https host;
+# a string or array lists allowed host patterns (for example "api.example.com"
+# or "*.example.com").
+net = false
 ```
 
 Rules:
@@ -642,9 +646,21 @@ Web Storage is a separate capability ([ADR 020](adr/0020-capability-backed-stora
   (relative to the executable, or the project root for disk runs).
 
 Storage is app-scoped with no origin model. Development reloads preserve both
-areas across the realm swap. Network access is not part of v1 (no
-`fetch`/sockets host module); GPUI's HTTP client is only relevant if remote
-images are added later. Adding capabilities should grow this table rather than
+areas across the realm swap.
+
+Network access is its own capability ([ADR 021](adr/0021-network-capability-and-fetch.md),
+accepted and pending implementation):
+
+- `net = false` (default) keeps `fetch` feature-detectable but every call
+  rejects with a capability error; no transport or socket is created;
+- `net = true` allows any `http://` or `https://` destination;
+- `net = "host"` or `net = ["host", "*.example.com"]` allows only matching
+  hostnames, with wildcard subdomain matching and ports ignored. Redirects are
+  followed up to 10 hops and each hop is checked against the allowlist.
+
+`fetch` is buffered (no streaming), has no cookie jar, origin/CORS or proxy
+model, and only permits `http`/`https`. GPUI's HTTP client is not used for
+remote images in v1. Adding capabilities should grow this table rather than
 silently enabling globals.
 
 ## Targets and release
@@ -694,8 +710,9 @@ The `basic`/`full` mode, dev payload override and plugin-host distribution
 questions were resolved by ADRs 015–017; remaining:
 
 1. **`fs` defaults and capability surface**: full fs access by default (as
-   proposed) versus opt-in per project; storage is the first additional
-   capability (ADR 020), and network access/`fetch` remains out of v1.
+   proposed) versus opt-in per project; storage (ADR 020) and network access
+   (ADR 021) are additional capabilities, and the remaining capability
+   questions are dialogs and clipboard surface design.
 2. **TypeScript template**: `korvid init` still scaffolds the `.js` counter
    fixture (the React template ships `.jsx` with `jsx: react-jsx` setup);
    decide whether the counter template should also offer a `.ts` variant with a

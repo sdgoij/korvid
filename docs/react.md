@@ -780,8 +780,8 @@ compile, and its test module.
 
 ## Browser and Node API plan
 
-- Status: Proposal; milestones 1-4 implemented (network `fetch` deferred), later
-  milestones pending
+- Status: Proposal; milestones 1-4 implemented; network `fetch` is designed
+  (ADR 021) and pending implementation, later milestones pending
 - Scope: the basics needed by React-era app and library code, not a DOM
   emulator and not full Node compatibility
 
@@ -845,7 +845,8 @@ compile, and its test module.
   existing element-bounds host op and frame loop, and capability-backed
   `localStorage`/`sessionStorage` (ADR 020: app-scoped store, disabled by
   default, persistent `localStorage` JSON, in-memory `sessionStorage`).
-- Still missing for app and library code: network access (`fetch`).
+- Still missing for app and library code: network access (`fetch`; ADR 021
+  accepted, implementation pending).
 
 ### Milestones
 
@@ -880,8 +881,15 @@ compile, and its test module.
    app-scoped stores gated by `[capabilities] storage` (ADR 020): disabled by
    default, persistent `localStorage` under the configured directory or
    platform app-data directory, memory-only `sessionStorage`, both preserved
-   across development reloads. Deferred: `fetch` (needs a network capability).
-5. **Deferred/non-goals.** DOM/document/window emulation, CSSOM, HTML entity
+   across development reloads. `fetch` is designed in ADR 021 (below).
+5. **Network `fetch` (accepted, pending implementation).** `[capabilities] net`
+   gates `fetch`/`Headers`/`Request`/`Response` (disabled by default; `true` or
+   a host allowlist), checked at request start and on every redirect hop. Only
+   `http`/`https` are allowed; requests and buffered responses are capped at
+   64 MiB; transport runs off the UI thread through an injectable seam with
+   `ureq` as the default backend; no cookies, CORS or proxy model. See
+   [ADR 021](adr/0021-network-capability-and-fetch.md).
+6. **Deferred/non-goals.** DOM/document/window emulation, CSSOM, HTML entity
    parsing, forms, XHR, WebSocket/EventSource in v1, IndexedDB, WebGL/WebAudio,
    iframes/shadow DOM, browser history. `getBoundingClientRect` is exposed on
    React refs and `ResizeObserver` observes host nodes/refs; canvases remain the
@@ -898,7 +906,7 @@ compile, and its test module.
 | `requestAnimationFrame`/`cancelAnimationFrame` | prelude queue on `requestFrame`: next GPUI frame before draw, 16 ms timer fallback | milestone 4 |
 | `navigator.clipboard` | existing clipboard bridge as Promise-based `readText`/`writeText` | milestone 4 |
 | `window`/`document`/elements | not mapped; use Korvid `app`/`Window` and the React host tree | non-goal |
-| `fetch`/`Headers`/`Request`/`Response` | async Rust HTTP host op, `[capabilities] net` | out of v1 |
+| `fetch`/`Headers`/`Request`/`Response` | buffered async HTTP via host bridge, gated by `[capabilities] net` (host allowlist, redirect checks) | ADR 021 (pending) |
 | `localStorage`/`sessionStorage` | app-scoped store gated by `[capabilities] storage` (persistent `localStorage`, session-only `sessionStorage`) | milestone 4 |
 | `getBoundingClientRect`/`ResizeObserver` | React refs expose rects; `ResizeObserver` observes host nodes/refs on the frame loop | milestone 4 |
 | `canvas`/WebGL/WebAudio | Korvid `canvas` paint callback only | non-goal |
@@ -918,7 +926,8 @@ compile, and its test module.
 - **Capability and privacy defaults**: `process.env` and network access can leak
   host secrets; decide allow-lists/defaults in an ADR before enabling. The
   existing `[capabilities] fs` row is the pattern; storage follows it in
-  ADR 020 with side effects disabled by default (`[capabilities] storage`).
+  ADR 020 (`[capabilities] storage`, disabled by default) and network access in
+  ADR 021 (`[capabilities] net`, disabled by default, optional host allowlist).
 - **Conformance oracle**: Deno's tests are the reference for accepted Node/web
   behavior, but version differences and unsupported families need an explicit
   skip list so a "basic" module is not claimed compatible before its tests
