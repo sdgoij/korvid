@@ -5,7 +5,10 @@
 - Related: [ADR 004](adr/0004-state-model.md), [ADR 016](adr/0016-disk-execution-and-live-reload.md),
   [ADR 017](adr/0017-compiled-slag-snapshots.md),
   [ADR 018](adr/0018-rust-owned-js-contract-schema.md);
-  `docs/bindings.md`, `docs/cli.md`, `docs/react.md`
+  `docs/bindings.md`, `docs/cli.md`, `docs/react.md`; module hot replacement
+  and React Fast Refresh are designed in
+  [ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md) (implementation
+  pending)
 
 ## Summary
 
@@ -79,7 +82,9 @@ previous realm fully intact.
 ## Non-goals
 
 - Module hot replacement or in-place patching inside one realm. That is the
-  React Fast Refresh track and needs a Slag module-invalidation surface.
+  React Fast Refresh track, designed in
+  [ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md); it needs a
+  Slag module-replacement surface and falls back to this ADR's realm swap.
 - Serializing functions, closures, promises, timers, host objects or class
   instances with methods.
 - Preserving module-level plain variables that are not wrapped in a keyed
@@ -102,7 +107,7 @@ previous realm fully intact.
 | `createEntity(initial)` | No | Unkeyed entity resets |
 | `createEntity(initial, { key })` | Yes | Explicit key; data-only value |
 | Entity subscribers/listeners | No | Closures belong to the old realm |
-| React component state | No (realm swap) | Use keyed entities + `useSyncExternalStore`; Fast Refresh is future |
+| React component state | No (realm swap) | Use keyed entities + `useSyncExternalStore`; Fast Refresh is designed in ADR 022 (pending) |
 | React host tree / `uniformList` roots | Rebuilt | Adapter remounts roots; item state via keyed entities |
 | UniformList item frames (prelude) | Yes | Item render path including list path and index |
 | Input text/selection (`HostState.inputs`) | Yes | Reused window slot + element id |
@@ -272,18 +277,22 @@ the general runtime:
 
 Preserving arbitrary React component-local hooks (`useState` in a component
 body) requires keeping the live React tree and swapping component
-implementations, which is what Fast Refresh does:
+implementations, which is what Fast Refresh does. The design is recorded in
+[ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md):
 
-- Slag needs a module hot-replacement surface (re-evaluate changed modules in
-  the same realm while preserving module identity), which ADR 016 records as
-  unavailable today.
-- The app toolchain needs a `react-refresh` integration (component registration
-  and signature transforms; esbuild has no built-in transform, so this is a
-  plugin or Babel step in the app bundle), and the adapter must connect the
-  refresh runtime to the live reconciler roots.
-- That track is separate from realm-swap reload and should not block the
-  general capability. Treat it as a follow-up design once Slag has module hot
-  replacement.
+- Slag gains a development-only staged module replacement API (re-evaluate
+  changed modules in the same realm, retarget import bindings at commit, keep
+  stable export interfaces); this requires an upstream Slag addition and pin
+  bump.
+- Korvid classifies file changes as hot-eligible, propagates them to React
+  refresh boundary modules, and falls back to this ADR's realm swap for
+  incompatible exports, entry/vendor/TLA/error cases.
+- The app toolchain emits a stable vendor module plus per-app-file ESM with a
+  `react-refresh` transform, and `createReactRenderer` takes an optional
+  `{ fastRefresh }` option connecting the refresh runtime to the live
+  reconciler roots.
+- That track is separate from realm-swap reload and does not block the general
+  capability; non-React apps keep using this realm swap.
 
 React host trees and `uniformList` roots remount on reload. GPUI retained
 state may still match when explicit or path-derived element ids line up, and
@@ -400,5 +409,5 @@ data state can live in keyed entities.
    reload tests.
 4. **React layer (done)**: document and test the keyed-entity +
    `useSyncExternalStore` pattern in `examples/react` (`PersistentPanel` and
-   the keyed-entity test); arbitrary React hook state stays behind the future
-   Fast Refresh/module hot-replacement track.
+   the keyed-entity test); arbitrary React hook state moves to the Fast
+   Refresh/module hot-replacement design in ADR 022.

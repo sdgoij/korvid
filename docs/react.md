@@ -476,8 +476,9 @@ A keyed entity restores across reload because it is part of the snapshot;
 unkeyed entities and React component hooks reset. `examples/react` exercises
 this pattern with `PersistentPanel` and
 `tests/react.test.js`'s keyed-entity test. Arbitrary React component-local
-hooks still need the separate Fast Refresh/module hot-replacement track
-(`docs/hot-reload.md`).
+hooks need the Fast Refresh/module hot-replacement track, designed in
+[ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md) and pending the
+Slag module-replacement API (implementation required).
 
 ### Styling and web compatibility
 
@@ -540,10 +541,13 @@ safer first cut.
   here is the client renderer.
 - **React DevTools / Fast Refresh**: the adapter can inject the reconciler into
   an installed `__REACT_DEVTOOLS_GLOBAL_HOOK__` (explicitly or automatically
-  before rendering), but Korvid ships no DevTools frontend/panel and no Fast
-  Refresh. Dev reload remains the realm swap: Korvid hook slots, keyed
-  entities, input and focus are preserved (ADR 019), while React
-  component-local hooks reset unless backed by keyed entities.
+  before rendering), but Korvid ships no DevTools frontend/panel, and Fast
+  Refresh is designed in
+  [ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md) but not
+  implemented yet (it requires a Slag module hot-replacement API and a pinned
+  bump). Dev reload remains the realm swap: Korvid hook slots, keyed entities,
+  input and focus are preserved (ADR 019), while React component-local hooks
+  reset unless backed by keyed entities.
 - **View transitions, resources, singletons, hydration, suspendy commits** are
   deliberately unimplemented stubs. Suspense fallbacks plus element/text
   `hide`/`unhide` are supported; automatic retries after a promise resolves use
@@ -779,9 +783,10 @@ compile, and its test module.
    entities (`createEntity(initial, { key })`), input and focus cross the realm
    swap. React application state builds on keyed entities with
    `useSyncExternalStore`, demonstrated by `PersistentPanel` in
-   `examples/react` and documented above; arbitrary React hook state remains
-   the future Fast Refresh/module hot-replacement track
-   (`docs/hot-reload.md`).
+   `examples/react` and documented above; arbitrary React hook state moves to
+   the Fast Refresh/module hot-replacement track designed in
+   [ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md), pending the
+   Slag module-replacement API and pin bump.
 
 ## Browser and Node API plan
 

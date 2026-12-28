@@ -183,3 +183,12 @@ nodes/refs; and Web Storage is implemented as a manifest capability (ADR 020,
 `Request`/`Response` with absolute http/https URLs, per-hop redirect checks, a
 64 MiB body cap, and an off-thread blocking `ureq` transport behind an
 injectable `HostBuilder` seam. No tests perform real network I/O.
+
+Module hot replacement and React Fast Refresh are designed in
+[ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md) and pending
+implementation: Slag needs a development-only staged module-replacement API
+(stable export interfaces, commit-time import retargeting, graph
+introspection), Korvid needs a hot-update planner with fallback to the ADR 019
+realm swap, `createReactRenderer` gains an optional `{ fastRefresh }` option,
+and the React template/example gains a two-part dev build (stable vendor module
+plus per-file ESM with `react-refresh`).
