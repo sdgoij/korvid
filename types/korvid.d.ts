@@ -1476,7 +1476,48 @@ declare module "korvid/test" {
 }
 
 declare module "korvid/react" {
-  import { App, Component, Window, WindowOptions } from "korvid";
+  import { App, Component, Key, Window, WindowOptions } from "korvid";
+
+  /**
+   * Axis-aligned bounds in window coordinates, matching `getBoundingClientRect()`.
+   */
+  export type ClientRect = { x: number; y: number; left: number; top: number; width: number; height: number; right: number; bottom: number };
+
+  /**
+   * The public instance React refs receive for a Korvid host element. It is also
+   * the container type accepted by `ReactRenderer.createPortal()`.
+   */
+  export interface ReactHostNode {
+    /**
+     * The Korvid host element type (`div`, `text`, ...).
+     */
+    readonly type: string;
+
+    /**
+     * The explicit id prop, or an empty string.
+     */
+    readonly id: string;
+
+    /**
+     * The element's last laid-out bounds in window coordinates. Reports zeros
+     * when the element has not been laid out (including headless tests).
+     */
+    getBoundingClientRect(): ClientRect;
+
+    /**
+     * React Native-style measurement callback after the next layout pass.
+     * `pageX`/`pageY` equal `x`/`y` (window coordinates); unavailable layouts report
+     * zeros.
+     */
+    measure(
+      callback: (x: number, y: number, width: number, height: number, pageX: number, pageY: number) => void,
+    ): void;
+
+    /**
+     * React Native-style callback after the next layout pass with window-relative bounds.
+     */
+    measureInWindow(callback: (x: number, y: number, width: number, height: number) => void): void;
+  }
 
   /**
    * The mutation-mode `react-reconciler` host config for Korvid's descriptor
@@ -1521,6 +1562,19 @@ declare module "korvid/react" {
      * (`reconciler.flushSyncFromReconciler`).
      */
     flushSync<T>(callback: () => T): T;
+
+    /**
+     * Create a React portal rendered into an existing Korvid host element
+     * (ref current). The target element must be mounted in the same window tree; its
+     * normal style decides how the portal content is presented (for example an
+     * `absolute` + `inset: 0` element for an overlay). Portal events bubble through
+     * the target element's host ancestors.
+     */
+    createPortal(
+      children: unknown,
+      container: ReactHostNode,
+      key?: Key,
+    ): unknown;
   }
 
   /**

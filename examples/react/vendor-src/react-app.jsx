@@ -363,6 +363,43 @@ export function MeasurePanel() {
   );
 }
 
+export const portalLog = [];
+
+export function clearPortalLog() {
+  portalLog.length = 0;
+}
+
+let setPortalOpen = null;
+
+export function PortalPanel() {
+  const hostRef = React.useRef(null);
+  const [open, setOpen] = React.useState(false);
+  setPortalOpen = () => setOpen(true);
+  return (
+    <div id="portal-host" style={{ flex: true, flexCol: true, p: 8 }}>
+      <text>portal host</text>
+      <div id="portal-target" ref={hostRef} style={{ absolute: true, inset: 0 }} />
+      {open && hostRef.current !== null
+        ? react.createPortal(
+            <div id="portal-content" style={{ flex: true, flexCol: true, p: 8 }}>
+              <text>Inside portal</text>
+              <div id="portal-button" onClick={() => portalLog.push("clicked")}>
+                <text>Portal click</text>
+              </div>
+            </div>,
+            hostRef.current,
+          )
+        : null}
+    </div>
+  );
+}
+
+export function showPortal() {
+  if (setPortalOpen !== null) {
+    setPortalOpen();
+  }
+}
+
 export const titleElement = <Title />;
 export const counterElement = <Counter />;
 export const listElement = <KeyedList />;
@@ -377,6 +414,7 @@ export const a11yElement = <A11yPanel />;
 export const a11yRangeElement = <A11yRange />;
 export const suspenseElement = <SuspensePanel />;
 export const measureElement = <MeasurePanel />;
+export const portalElement = <PortalPanel />;
 
 export const classNameElement = <div id="bad-class" className="x" />;
 export const unknownEventElement = <div id="bad-event" onFoo={() => {}} />;

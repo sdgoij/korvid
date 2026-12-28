@@ -6,6 +6,7 @@ import {
   bump,
   classNameElement,
   clearEventLog,
+  clearPortalLog,
   clearFocusLog,
   clearHoverLog,
   clearKeyLog,
@@ -26,8 +27,11 @@ import {
   measureElement,
   measured,
   nonFunctionEventElement,
+  portalElement,
+  portalLog,
   react,
   reorder,
+  showPortal,
   resetInputLog,
   resetStopState,
   stopElement,
@@ -222,6 +226,28 @@ test("react refs expose measurement methods", () => {
   expect(measured.rect).toEqual({ x: 0, y: 0, left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 });
   expect(measured.measureArgs).toEqual([0, 0, 0, 0, 0, 0]);
   expect(measured.inWindowArgs).toEqual([0, 0, 0, 0]);
+});
+
+test("react portals render into host element containers", () => {
+  clearPortalLog();
+  const view = render(react.component(portalElement));
+  expect(view.find("portal-target")).not.toBeNull();
+  expect(view.find("portal-content")).toBeNull();
+  react.flushSync(() => {
+    showPortal();
+  });
+  expect(view.find("portal-content")).not.toBeNull();
+  expect(view.text()).toContain("Inside portal");
+  dispatch(view.find("portal-button"), "click");
+  expect(portalLog).toEqual(["clicked"]);
+  let message = null;
+  try {
+    react.createPortal(null, {});
+  } catch (error) {
+    message = error instanceof Error ? error.message : String(error);
+  }
+  expect(message).not.toBeNull();
+  expect(message).toContain("Korvid host element");
 });
 
 test("react rejects unsupported props with explicit errors", () => {

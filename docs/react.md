@@ -312,8 +312,13 @@ Disabled inputs emit no handlers and are not focusable. `aria-label`,
 to the descriptor `accessibility` table with string/number normalization.
 Unsupported props (`className`, unknown `on*`/`aria-*`, non-function event
 handlers, `disabled` outside `<input>`) fail with explicit errors naming the
-element path; `canvas`, `uniformList` and portals remain explicit unsupported
-errors until later steps. Suspense hiding is wired through `hideInstance`/
+element path; `canvas` and `uniformList` remain explicit unsupported errors
+until later steps. Portals are supported through
+`renderer.createPortal(children, container, key?)`, where `container` is a
+Korvid host element ref (`ReactHostNode`); the portal's host parent is the
+container, so events bubble through the container's host ancestors and the
+container's style (for example `absolute` + `inset: 0`) provides overlay
+positioning. Suspense hiding is wired through `hideInstance`/
 `unhideInstance` (`style.hidden` on the descriptor) and `hideTextInstance`/
 `unhideTextInstance` (hidden text serializes as empty); the `examples/react`
 test suspends mounted content, checks the hidden subtree and restores it after
@@ -428,9 +433,11 @@ React-facing event model:
   the React root, clear its container, and prune its handlers. `korvid dev`
   realm reloads recreate React roots and reset React state, as existing prelude
   state resets today.
-- `commitContainer`/portal targets: map a portal to an overlay/root container
-  only after a host overlay primitive exists; otherwise treat portals as an
-  explicit unsupported feature.
+- `commitContainer`/portal targets: portals render into an existing Korvid
+  host element obtained from a ref (`renderer.createPortal(children, container,
+  key)`). The target element's normal style decides presentation (for example
+  `absolute` + `inset: 0` for an overlay); there is no separate window overlay
+  root yet. The target must be mounted in the same window tree.
 
 ### Styling and web compatibility
 
@@ -461,12 +468,17 @@ safer first cut.
   surface; newly mounted elements only have bounds after the next layout pass,
   and headless tests have no layout (bounds are `null`/zero).
 - **`canvas`/`uniformList` + React.** The adapter currently rejects both host
-  types (and portals) with explicit unsupported errors. `canvas` needs a paint
+  types with explicit unsupported errors. `canvas` needs a paint
   callback-to-handler bridge; React's hooks cannot be called inside the
   `renderItem` callback without a separate React root or a flush-based
   workaround. Initially, React apps can render regular clipped/overflowing
   `div` lists; true virtualization needs design work (a React-aware render item
   bridge or a bridge-level item renderer).
+- **Portal placement.** Portals target a mounted Korvid host element ref; there
+  is no dedicated window overlay layer and no DOM `document.body` target. The
+  target must be part of the same window's host tree, and portal events bubble
+  through the target's host ancestors rather than the React portal owner's
+  tree.
 - **Third-party renderer dependencies.** Components built for React Native
   (e.g. `react-native` views/Yoga/measure APIs) and web (DOM) do not work
   without a compatibility layer; only Korvid host components and React-only
@@ -685,10 +697,12 @@ compile, and its test module.
    last laid-out bounds, `window.measure` invokes a callback after the next
    layout pass, and React refs expose `getBoundingClientRect`/`measure`/
    `measureInWindow` (see `docs/bindings.md`); covered by host, prelude, GPUI
-   layout and `examples/react` tests. Remaining: portals/overlays (needs a host
-   overlay primitive), `uniformList` integration (needs a React-aware item
-   bridge or separate root), the DevTools hook, performance validation against
-   the prelude path, and state-preserving dev reload.
+   layout and `examples/react` tests. Portals are implemented through
+   `renderer.createPortal(children, container, key?)` into mounted host element
+   refs, with overlay presentation via normal `absolute`/`inset` style props
+   (no separate overlay root yet). Remaining: `uniformList` integration (needs
+   a React-aware item bridge or separate root), the DevTools hook, performance
+   validation against the prelude path, and state-preserving dev reload.
 
 ## Browser and Node API plan
 

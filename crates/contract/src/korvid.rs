@@ -1861,7 +1861,54 @@ for `"click"`). Throws when the element has no handler for the event."###,
         module(
             "korvid/react",
             &[
-                import(&["App", "Component", "Window", "WindowOptions"], "korvid"),
+                import(&["App", "Component", "Key", "Window", "WindowOptions"], "korvid"),
+                type_alias(
+                    "ClientRect",
+                    "",
+                    "{ x: number; y: number; left: number; top: number; width: number; height: number; right: number; bottom: number }",
+                    "Axis-aligned bounds in window coordinates, matching `getBoundingClientRect()`.",
+                ),
+                interface(
+                    "ReactHostNode",
+                    "",
+                    &[],
+                    &[
+                        ro_prop("type", "string", "The Korvid host element type (`div`, `text`, ...)."),
+                        ro_prop("id", "string", "The explicit id prop, or an empty string."),
+                        method(
+                            "getBoundingClientRect",
+                            "",
+                            &[],
+                            "ClientRect",
+                            r###"The element's last laid-out bounds in window coordinates. Reports zeros
+when the element has not been laid out (including headless tests)."###,
+                        ),
+                        method(
+                            "measure",
+                            "",
+                            &[param(
+                                "callback",
+                                "(x: number, y: number, width: number, height: number, pageX: number, pageY: number) => void",
+                            )],
+                            "void",
+                            r###"React Native-style measurement callback after the next layout pass.
+`pageX`/`pageY` equal `x`/`y` (window coordinates); unavailable layouts report
+zeros."###,
+                        ),
+                        method(
+                            "measureInWindow",
+                            "",
+                            &[param(
+                                "callback",
+                                "(x: number, y: number, width: number, height: number) => void",
+                            )],
+                            "void",
+                            "React Native-style callback after the next layout pass with window-relative bounds.",
+                        ),
+                    ],
+                    r###"The public instance React refs receive for a Korvid host element. It is also
+the container type accepted by `ReactRenderer.createPortal()`."###,
+                ),
                 type_alias(
                     "ReactHostConfig",
                     "",
@@ -1909,6 +1956,21 @@ dependency of its own."###,
                             "T",
                             r###"Run `callback` and flush the React updates it schedules synchronously
 (`reconciler.flushSyncFromReconciler`)."###,
+                        ),
+                        method(
+                            "createPortal",
+                            "",
+                            &[
+                                param("children", "unknown"),
+                                param("container", "ReactHostNode"),
+                                opt_param("key", "Key"),
+                            ],
+                            "unknown",
+                            r###"Create a React portal rendered into an existing Korvid host element
+(ref current). The target element must be mounted in the same window tree; its
+normal style decides how the portal content is presented (for example an
+`absolute` + `inset: 0` element for an overlay). Portal events bubble through
+the target element's host ancestors."###,
                         ),
                     ],
                     r###"A react-reconciler instance bound to Korvid's host config. It keeps one

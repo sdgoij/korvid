@@ -204,6 +204,18 @@ function descriptorIdFor(node) {
   return "r" + node.uid;
 }
 
+function isPortalHostNode(value) {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    typeof value.type === "string" &&
+    value.type !== "#root" &&
+    value.type !== "#text" &&
+    Array.isArray(value.children) &&
+    typeof value.windowId === "number"
+  );
+}
+
 function zeroBounds() {
   return { origin: { x: 0, y: 0 }, size: { width: 0, height: 0 } };
 }
@@ -500,8 +512,12 @@ export function createHostConfig() {
     getPublicInstance(instance) {
       return instance;
     },
-    preparePortalMount() {
-      throw new Error("korvid/react: React portals are not supported");
+    preparePortalMount(containerInfo) {
+      if (!isPortalHostNode(containerInfo)) {
+        throw new TypeError(
+          "korvid/react: a portal container must be a Korvid host element ref (not a DOM node)",
+        );
+      }
     },
 
     scheduleTimeout(fn, delay) {
@@ -1306,6 +1322,19 @@ export function createReactRenderer(reconcilerFactory) {
         throw new TypeError("korvid/react: flushSync expects a function");
       }
       return reconciler.flushSyncFromReconciler(callback);
+    },
+
+    createPortal(children, container, key) {
+      if (typeof reconciler.createPortal !== "function") {
+        throw new Error("korvid/react: this react-reconciler version does not expose createPortal");
+      }
+      if (!isPortalHostNode(container)) {
+        throw new TypeError("korvid/react: createPortal expects a Korvid host element as its container");
+      }
+      if (key === undefined) {
+        return reconciler.createPortal(children, container, null);
+      }
+      return reconciler.createPortal(children, container, null, key);
     },
   };
   return renderer;
