@@ -1,6 +1,6 @@
 # ADR 022 — Module hot replacement and React Fast Refresh
 
-- Status: Accepted; Slag API and pin bump landed (`18787066`), Korvid hot-update planner landed; React adapter and dev build tooling pending
+- Status: Accepted; Slag API and pin bump landed (`18787066`), Korvid hot-update planner and adapter `{ fastRefresh }` option landed; dev build tooling pending
 - Date: 2026-12-28
 - Related: [ADR 004](0004-state-model.md),
   [ADR 006](0006-js-module-resolution.md),

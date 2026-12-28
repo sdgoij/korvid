@@ -1204,8 +1204,34 @@ function renderTree(container, windowId, environment) {
  * Build a React window bridge around a react-reconciler factory. Each
  * component(element) result registers one React root per Korvid window and
  * serializes its host tree to the element descriptor JSON the converter reads.
+ * Passing `{ fastRefresh }` with the app's `react-refresh/runtime` object
+ * installs the DevTools hook before renderer injection and registers a prelude
+ * hot-apply handler that runs `performReactRefresh()`.
  */
-export function createReactRenderer(reconcilerFactory) {
+function normalizeFastRefresh(options) {
+  if (options === undefined || options === null) {
+    return null;
+  }
+  if (typeof options !== "object" || Array.isArray(options)) {
+    throw new TypeError("korvid/react: createReactRenderer options must be an object");
+  }
+  const fastRefresh = options.fastRefresh;
+  if (fastRefresh === undefined || fastRefresh === null) {
+    return null;
+  }
+  if (typeof fastRefresh !== "object" && typeof fastRefresh !== "function") {
+    throw new TypeError("korvid/react: options.fastRefresh must be a refresh runtime object");
+  }
+  if (typeof fastRefresh.injectIntoGlobalHook !== "function") {
+    throw new TypeError("korvid/react: options.fastRefresh.injectIntoGlobalHook must be a function");
+  }
+  if (typeof fastRefresh.performReactRefresh !== "function") {
+    throw new TypeError("korvid/react: options.fastRefresh.performReactRefresh must be a function");
+  }
+  return fastRefresh;
+}
+
+export function createReactRenderer(reconcilerFactory, options) {
   if (typeof reconcilerFactory !== "function") {
     throw new TypeError("korvid/react: createReactRenderer expects a reconciler factory function");
   }
@@ -1221,8 +1247,28 @@ export function createReactRenderer(reconcilerFactory) {
   ) {
     throw new TypeError("korvid/react: the reconciler factory did not return a react-reconciler instance");
   }
+  const fastRefresh = normalizeFastRefresh(options);
+  let refreshHookInjected = false;
   let devtoolsAttempted = false;
   let devtoolsInjected = false;
+
+  function ensureRefreshHook() {
+    if (fastRefresh === null || refreshHookInjected) {
+      return;
+    }
+    fastRefresh.injectIntoGlobalHook(globalThis);
+    refreshHookInjected = true;
+  }
+
+  if (fastRefresh !== null) {
+    const register = globalThis.__korvid_hot_register_handler;
+    if (typeof register !== "function") {
+      throw new Error("korvid/react: the host hot handler table is not installed");
+    }
+    register(function () {
+      fastRefresh.performReactRefresh();
+    });
+  }
 
   function injectDevTools() {
     if (devtoolsInjected) {
@@ -1231,6 +1277,7 @@ export function createReactRenderer(reconcilerFactory) {
     if (typeof reconciler.injectIntoDevTools !== "function") {
       return false;
     }
+    ensureRefreshHook();
     if (typeof globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ === "undefined") {
       return false;
     }

@@ -274,9 +274,15 @@ through the app entry (for example an exported helper that takes the reconciler
 factory and the element).
 
 **Implemented adapter surface (steps 2–3).** `"korvid/react"` exports
-`createHostConfig()` and `createReactRenderer(reconcilerFactory)`, where the
-factory is the app's bundled `react-reconciler` default export; the adapter has
-no React dependency. The returned renderer exposes `reconciler`,
+`createHostConfig()` and
+`createReactRenderer(reconcilerFactory, options?)`, where the factory is the
+app's bundled `react-reconciler` default export; the adapter has no React
+dependency. The optional `options.fastRefresh` takes the app's
+`react-refresh/runtime` object: the adapter installs its DevTools hook before
+its first `reconciler.injectIntoDevTools()` call and registers a prelude
+hot-apply handler that runs `performReactRefresh()`, while keeping the module's
+exports unchanged and the `injectIntoDevTools()` method intact. The returned
+renderer exposes `reconciler`,
 `component(element)`, `openWindow(app, options, element)` and
 `flushSync(callback)`. `component(element)` returns a component carrying the
 window-renderer marker accepted by `app.openWindow` and `korvid test`'s
@@ -338,7 +344,9 @@ pass (headless tests run it immediately with `null`, so React ref helpers
 report zeros there). `renderer.injectIntoDevTools()` injects the reconciler
 into `globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__` when a React DevTools-compatible
 hook is installed (and the adapter tries this automatically before rendering a
-window); no DevTools frontend is bundled.
+window); with `options.fastRefresh` it installs the Fast Refresh hook first so
+the reconciler exposes `scheduleRefresh`/`setRefreshHandler`. No DevTools
+frontend is bundled.
 
 `examples/react` is the fixture: its `vendor-src/react-app.jsx` is bundled to
 `src/vendor/react-app.js` by `npm run build:vendor` (esbuild,
@@ -480,8 +488,9 @@ this pattern with `PersistentPanel` and
 `tests/react.test.js`'s keyed-entity test. Arbitrary React component-local
 hooks need the Fast Refresh/module hot-replacement track designed in
 [ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md): the Slag
-module-replacement API and Korvid's hot-update planner have landed, while the
-React adapter option and dev build tooling are still pending.
+module-replacement API, Korvid's hot-update planner and the adapter's optional
+`{ fastRefresh }` wiring have landed; the two-part dev build tooling is still
+pending.
 
 ### Styling and web compatibility
 
@@ -545,9 +554,9 @@ safer first cut.
 - **React DevTools / Fast Refresh**: the adapter can inject the reconciler into
   an installed `__REACT_DEVTOOLS_GLOBAL_HOOK__` (explicitly or automatically
   before rendering), but Korvid ships no DevTools frontend/panel. The Slag
-  module hot-replacement API and Korvid's hot-update planner are in place
-  (ADR 022), while the adapter's Fast Refresh option and the two-part dev
-  build are pending. Dev reload remains the realm swap: Korvid hook slots,
+  module hot-replacement API, Korvid's hot-update planner and the adapter's
+  `{ fastRefresh }` option are in place (ADR 022), while the two-part dev build
+  is pending. Dev reload remains the realm swap: Korvid hook slots,
   keyed entities, input and focus are preserved (ADR 019), while React
   component-local hooks reset unless backed by keyed entities.
 - **View transitions, resources, singletons, hydration, suspendy commits** are

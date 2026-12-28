@@ -296,10 +296,13 @@ implementations, which is what Fast Refresh does. The design is recorded in
   `__korvid_hot_stable`, `__korvid_hot_boundaries`,
   `__korvid_hot_stable_modules`, `__korvid_hot_active` and
   `__korvid_hot_apply`. Boundary/stable ids are project-relative module keys.
+- `createReactRenderer(reconcilerFactory, options?)` now accepts an optional
+  `{ fastRefresh }` refresh-runtime object: it installs the Fast Refresh
+  DevTools hook before reconciler injection and registers the prelude hot-apply
+  handler that calls `performReactRefresh()`.
 - Remaining: the app toolchain emits a stable vendor module plus per-app-file
-  ESM with a `react-refresh` transform, and `createReactRenderer` takes an
-  optional `{ fastRefresh }` option connecting the refresh runtime to the live
-  reconciler roots.
+  ESM with a `react-refresh` transform and the refresh preamble/boundary
+  markers.
 - That track is separate from realm-swap reload and does not block the general
   capability; non-React apps keep using this realm swap.
 

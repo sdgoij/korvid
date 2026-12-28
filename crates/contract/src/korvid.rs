@@ -2007,13 +2007,54 @@ reconciler has been injected."###,
 React root per Korvid window, notifies the window after commits, flushes
 passive effects after renders and unmounts roots when a window closes."###,
                 ),
+                interface(
+                    "ReactFastRefresh",
+                    "",
+                    &[],
+                    &[
+                        method(
+                            "injectIntoGlobalHook",
+                            "",
+                            &[param("globalObject", "typeof globalThis")],
+                            "void",
+                            r###"Install the React Fast Refresh DevTools hook on `globalObject` before any
+renderer calls `injectIntoDevTools()`."###,
+                        ),
+                        method(
+                            "performReactRefresh",
+                            "",
+                            &[],
+                            "boolean",
+                            r###"Re-evaluate updated component families on the live reconciler roots."###,
+                        ),
+                    ],
+                    r###"The `react-refresh/runtime` surface the adapter drives when its
+`fastRefresh` option is set."###,
+                ),
+                interface(
+                    "ReactRendererOptions",
+                    "",
+                    &[],
+                    &[opt_prop(
+                        "fastRefresh",
+                        "ReactFastRefresh",
+                        r###"Install the React Fast Refresh runtime hooks and register the prelude
+hot-apply handler. Requires the development React build and the app's
+refresh preamble; omit it for production bundles."###,
+                    )],
+                    "Optional settings for `createReactRenderer()`.",
+                ),
                 function(
                     "createReactRenderer",
                     "",
-                    &[param("reconcilerFactory", "(hostConfig: ReactHostConfig) => unknown")],
+                    &[
+                        param("reconcilerFactory", "(hostConfig: ReactHostConfig) => unknown"),
+                        opt_param("options", "ReactRendererOptions"),
+                    ],
                     "ReactRenderer",
                     r###"Create a Korvid React renderer from a `react-reconciler` factory (for
-example the bundled `Reconciler` default export)."###,
+example the bundled `Reconciler` default export), optionally with a Fast
+Refresh runtime for development hot replacement."###,
                 ),
             ],
         ),

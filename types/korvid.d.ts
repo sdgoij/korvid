@@ -1602,10 +1602,41 @@ declare module "korvid/react" {
   }
 
   /**
+   * The `react-refresh/runtime` surface the adapter drives when its
+   * `fastRefresh` option is set.
+   */
+  export interface ReactFastRefresh {
+    /**
+     * Install the React Fast Refresh DevTools hook on `globalObject` before any
+     * renderer calls `injectIntoDevTools()`.
+     */
+    injectIntoGlobalHook(globalObject: typeof globalThis): void;
+
+    /**
+     * Re-evaluate updated component families on the live reconciler roots.
+     */
+    performReactRefresh(): boolean;
+  }
+
+  /**
+   * Optional settings for `createReactRenderer()`.
+   */
+  export interface ReactRendererOptions {
+    /**
+     * Install the React Fast Refresh runtime hooks and register the prelude
+     * hot-apply handler. Requires the development React build and the app's
+     * refresh preamble; omit it for production bundles.
+     */
+    fastRefresh?: ReactFastRefresh;
+  }
+
+  /**
    * Create a Korvid React renderer from a `react-reconciler` factory (for
-   * example the bundled `Reconciler` default export).
+   * example the bundled `Reconciler` default export), optionally with a Fast
+   * Refresh runtime for development hot replacement.
    */
   export function createReactRenderer(
     reconcilerFactory: (hostConfig: ReactHostConfig) => unknown,
+    options?: ReactRendererOptions,
   ): ReactRenderer;
 }

@@ -190,7 +190,7 @@ Module hot replacement and React Fast Refresh are designed in
 retargeting, graph introspection) landed at `18787066` and is pinned; Korvid's
 watcher now delivers changed paths and `crates/korvid/src/hot.rs` plans
 boundary propagation with fallback to the ADR 019 realm swap, running through
-`Shared::apply_changes` and the prelude hot hooks. Remaining: the React
-adapter's optional `{ fastRefresh }` option and the React template/example's
-two-part dev build (stable vendor module plus per-file ESM with
-`react-refresh`).
+`Shared::apply_changes` and the prelude hot hooks. `createReactRenderer` now
+takes an optional `{ fastRefresh }` refresh-runtime object. Remaining: the
+React template/example's two-part dev build (stable vendor module plus
+per-file ESM with `react-refresh`).

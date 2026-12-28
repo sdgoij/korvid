@@ -3568,6 +3568,73 @@ fn hot_update_hooks_register_handlers_boundaries_and_stable_modules() -> Result<
     Ok(())
 }
 
+#[test]
+fn react_adapter_fast_refresh_installs_the_hook_and_registers_the_hot_handler() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    evaluate_prelude(&mut context)?;
+    let probe = r#"
+import "korvid";
+import { createReactRenderer } from "korvid/react";
+
+globalThis.__refreshOrder = [];
+globalThis.__refreshApplied = 0;
+const reconciler = {
+  createContainer() { return {}; },
+  updateContainerSync() {},
+  flushSyncFromReconciler(callback) { return callback(); },
+  flushPassiveEffects() {},
+  injectIntoDevTools() {
+    globalThis.__refreshOrder.push("inject");
+    return true;
+  },
+};
+const runtime = {
+  injectIntoGlobalHook(global) {
+    globalThis.__refreshOrder.push("hook");
+    global.__REACT_DEVTOOLS_GLOBAL_HOOK__ = { inject() { return 1; } };
+  },
+  performReactRefresh() {
+    globalThis.__refreshApplied = globalThis.__refreshApplied + 1;
+    return true;
+  },
+};
+globalThis.__reactRenderer = createReactRenderer(() => reconciler, { fastRefresh: runtime });
+globalThis.__reactRendererInjected = globalThis.__reactRenderer.injectIntoDevTools();
+let invalidRefreshMessage = "";
+try {
+  createReactRenderer(() => reconciler, { fastRefresh: {} });
+} catch (error) {
+  invalidRefreshMessage = error.message;
+}
+globalThis.__invalidRefreshMessage = invalidRefreshMessage;
+"#;
+    evaluate(&mut context, "adapter-probe.js", probe)?;
+    assert_eq!(
+        call_global(&mut context, "__korvid_hot_active", &[])?.as_boolean(),
+        Some(true),
+        "the adapter registered a hot-apply handler"
+    );
+    let order: Value = serde_json::from_str(
+        &context
+            .eval("JSON.stringify(globalThis.__refreshOrder)")?
+            .as_string()
+            .ok_or("order text")?,
+    )?;
+    assert_eq!(order, serde_json::json!(["hook", "inject"]));
+    assert_eq!(
+        context.eval("globalThis.__reactRendererInjected")?.as_boolean(),
+        Some(true)
+    );
+    call_global(&mut context, "__korvid_hot_apply", &[])?;
+    assert_eq!(context.eval("globalThis.__refreshApplied")?.as_number(), Some(1.0));
+    let invalid = context
+        .eval("globalThis.__invalidRefreshMessage")?
+        .as_string()
+        .unwrap_or_default();
+    assert!(invalid.contains("injectIntoGlobalHook"), "{invalid}");
+    Ok(())
+}
+
 fn hot_export(context: &mut Context) -> Result<String, Box<dyn Error>> {
     let value = match call_global(context, "__korvid_hot_export", &[]) {
         Ok(value) => value,
