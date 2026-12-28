@@ -125,6 +125,11 @@ fn context() -> Result<Context, Box<dyn Error>> {
     let mut context = Context::new()?;
     context.eval(FAKE_BRIDGE)?;
     context.add_module_source("korvid", PRELUDE.as_bytes(), ModuleSourceKind::Js);
+    context.add_module_source(
+        "korvid/react",
+        include_str!("../src/react_module.js").as_bytes(),
+        ModuleSourceKind::Js,
+    );
     add_node_modules(&mut context);
     Ok(context)
 }
@@ -1179,6 +1184,31 @@ fn roles_match_the_contract_schema_and_converter() {
         convert_role_names(),
         "convert.rs ROLE_TABLE drifted from crates/contract/src/korvid.rs"
     );
+}
+
+#[test]
+fn react_module_exports_are_declared_in_the_contract() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let probe = r#"
+import * as ns from "korvid/react";
+globalThis.__korvid_react_probe = Object.keys(ns).sort();
+"#;
+    evaluate(&mut context, "probe.js", probe)?;
+    let runtime_names: Vec<String> = serde_json::from_str(
+        &context
+            .eval("JSON.stringify(globalThis.__korvid_react_probe)")?
+            .as_string()
+            .ok_or("probe text")?,
+    )?;
+    assert_eq!(runtime_names, ["createHostConfig", "createReactRenderer"]);
+    let declared = declared_value_names(DTS);
+    for name in &runtime_names {
+        assert!(
+            declared.contains(name),
+            "the react adapter exports `{name}` but types/korvid.d.ts does not declare it"
+        );
+    }
+    Ok(())
 }
 
 #[test]

@@ -94,8 +94,8 @@ Rules:
   workspace whose `default-members`/`members` names the plugin crate). The
   plugin crate declares its `korvid` dependency (including its features) and
   implements `HostPlugin`. Bare module specifiers are accepted by `check` when
-  a host plugin is present (other than the built-in `korvid`/`korvid/test` and
-  `node:` modules); the plugin decides which modules exist. `[full]`
+  a host plugin is present (other than the built-in `korvid`/`korvid/react`/
+  `korvid/test` and `node:` modules); the plugin decides which modules exist. `[full]`
   and `[build].mode` are rejected with plugin-discovery guidance.
 - The manifest is strict: unknown keys and capabilities are errors.
 
@@ -193,15 +193,17 @@ through the same path namespace.
   skips `.git/`, `target/` and `dist/` and follows no symlinks.
 - Static imports are validated at build time (see `check`): each relative
   specifier must resolve to a bundled file, and bare specifiers other than the
-  built-ins (`korvid`, `korvid/test` and the supported `node:` modules:
-  `node:assert`, `node:buffer`, `node:events`, `node:fs`, `node:fs/promises`,
-  `node:path`, `node:process`, `node:url`, `node:util`) are errors. Because the
+  built-ins (`korvid`, `korvid/react`, `korvid/test` and the supported `node:`
+  modules: `node:assert`, `node:buffer`, `node:events`, `node:fs`,
+  `node:fs/promises`, `node:path`, `node:process`, `node:url`, `node:util`) are
+  errors. Because the
   whole `src/**` tree is bundled by default, dynamic `import("./lazy.js")` also
   works for files under `src/`, resolved at runtime against the same table.
 - Specifiers are resolved relative to the importing module's snapshot path;
   `..` is normalised and may not escape the snapshot root. `"korvid"`,
-  `"korvid/test"` and the accepted `node:` modules are built-in modules supplied
-  by the runner; the `node:` modules require the explicit `node:` prefix.
+  `"korvid/react"`, `"korvid/test"` and the accepted `node:` modules are
+  built-in modules supplied by the runner; the `node:` modules require the
+  explicit `node:` prefix.
 - Import attributes (`with { type: "json" }`, `"text"`, `"bytes"`) follow
   Slag's module source-kind rules; the extension table is the default kind.
 - Third-party packages are out of scope for v1: bundle dependencies with your
@@ -507,7 +509,8 @@ Chrome DevTools.
 - every `include` glob resolves, entry is present and is a JS module;
 - parse every JS module as an ES module with Slag's parser and walk its static
   import requests; reject unresolved relative imports and bare specifiers
-  other than `korvid`/`korvid/test` and the supported `node:` built-ins
+  other than `korvid`/`korvid/react`/`korvid/test` and the supported `node:`
+  built-ins
   (unless the project carries a host plugin, which is the authority for its
   built-in modules); report `path:line:col` for syntax errors;
 - parse JSON entries (Slag's `Json` kind validation) and validate `.wasm`
@@ -517,8 +520,8 @@ Chrome DevTools.
   included by broad globs;
 - parse and validate discovered test modules and `tests/**` JS helpers with the
   same rules (relative imports may target project files or other test files;
-  `"korvid/test"` is a built-in specifier like `"korvid"`, and the supported
-  `node:` built-ins are accepted there too);
+  `"korvid/react"` and `"korvid/test"` are built-in specifiers like `"korvid"`,
+  and the supported `node:` built-ins are accepted there too);
 - compare the project's `korvid.d.ts` with the CLI's API version and warn if
   stale.
 

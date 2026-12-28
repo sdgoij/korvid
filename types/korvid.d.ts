@@ -4,8 +4,9 @@
  * API version: 0.1 (major.minor, carried in the snapshot footer; ADR 007).
  *
  * This file is the contract for the built-in `"korvid"` ES module that the
- * host installs into every Slag realm in a Korvid app, plus the `"korvid/test"`
- * module used by `korvid test` (declared at the end of this file). It is
+ * host installs into every Slag realm in a Korvid app, the `"korvid/react"`
+ * adapter, and the `"korvid/test"` module used by `korvid test` (declared at the
+ * end of this file). It is
  * generated from the Rust contract schema in `crates/contract/src/korvid.rs`
  * (run `just types-fix`). The bindings' test suite compiles a fixture against
  * this file and asserts the runtime module exports the same names.
@@ -1456,4 +1457,61 @@ declare module "korvid/test" {
     event: string,
     payload?: unknown,
   ): TestView;
+}
+
+declare module "korvid/react" {
+  import { App, Component, Window, WindowOptions } from "korvid";
+
+  /**
+   * The mutation-mode `react-reconciler` host config for Korvid's descriptor
+   * tree. Pass it to a `react-reconciler` factory; the adapter has no React
+   * dependency of its own.
+   */
+  export type ReactHostConfig = Record<string, unknown>;
+
+  /**
+   * Build the mutation-mode host config for a react-reconciler factory.
+   */
+  export function createHostConfig(): ReactHostConfig;
+
+  /**
+   * A react-reconciler instance bound to Korvid's host config. It keeps one
+   * React root per Korvid window, notifies the window after commits, flushes
+   * passive effects after renders and unmounts roots when a window closes.
+   */
+  export interface ReactRenderer {
+    /**
+     * The reconciler returned by the factory.
+     */
+    readonly reconciler: unknown;
+
+    /**
+     * Wrap a React element as a Korvid window component. Pass it to
+     * `app.openWindow(options, component)` or `render(component)` in tests.
+     */
+    component(element: unknown): Component;
+
+    /**
+     * Open a Korvid window whose renderer is a React root for `element`.
+     */
+    openWindow(
+      app: App,
+      options: WindowOptions,
+      element: unknown,
+    ): Promise<Window>;
+
+    /**
+     * Run `callback` and flush the React updates it schedules synchronously
+     * (`reconciler.flushSyncFromReconciler`).
+     */
+    flushSync<T>(callback: () => T): T;
+  }
+
+  /**
+   * Create a Korvid React renderer from a `react-reconciler` factory (for
+   * example the bundled `Reconciler` default export).
+   */
+  export function createReactRenderer(
+    reconcilerFactory: (hostConfig: ReactHostConfig) => unknown,
+  ): ReactRenderer;
 }

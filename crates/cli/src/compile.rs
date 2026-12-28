@@ -13,6 +13,7 @@ use crate::project::{FileKind, Project, ProjectError};
 
 const PRELUDE_SOURCE: &str = include_str!("../../korvid/src/prelude.js");
 const TEST_MODULE_SOURCE: &str = include_str!("../../korvid/src/test_module.js");
+const REACT_MODULE_SOURCE: &str = include_str!("../../korvid/src/react_module.js");
 const NODE_MODULE_SOURCES: &[(&str, &str)] = &[
     ("node:assert", include_str!("../../korvid/src/node/assert.js")),
     ("node:buffer", include_str!("../../korvid/src/node/buffer.js")),
@@ -92,7 +93,11 @@ struct CompileResolver;
 impl HostHooks for CompileResolver {
     fn resolve_imported_specifier(&self, specifier: &JsString, referrer: Option<&JsString>) -> Option<JsString> {
         let specifier = specifier.to_string_lossy();
-        if specifier == "korvid" || specifier == "korvid/test" || paths::is_node_builtin(&specifier) {
+        if specifier == "korvid"
+            || specifier == "korvid/react"
+            || specifier == "korvid/test"
+            || paths::is_node_builtin(&specifier)
+        {
             return Some(JsString::from_utf8(&specifier));
         }
         let referrer = referrer.map(JsString::to_string_lossy);
@@ -136,6 +141,7 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
         })?;
     evaluate_module(&mut context, &prelude, "korvid")?;
     context.add_module_source("korvid/test", TEST_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
+    context.add_module_source("korvid/react", REACT_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
     for (specifier, source) in NODE_MODULE_SOURCES {
         context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
     }
@@ -167,6 +173,7 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
                     };
                     let specifier = specifier.to_string_lossy();
                     if specifier == "korvid"
+                        || specifier == "korvid/react"
                         || specifier == "korvid/test"
                         || paths::is_node_builtin(&specifier)
                         || specifier.starts_with("./")

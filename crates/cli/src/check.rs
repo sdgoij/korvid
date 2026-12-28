@@ -74,7 +74,8 @@ pub fn verify_project(project: &Project) -> Result<(), CheckError> {
 
 /// Validate the files that join the test snapshot (test modules and `tests/`
 /// helpers). Relative imports may target project files or other test files;
-/// the built-in `"korvid/test"` module is always allowed.
+/// the built-in `"korvid"`/`"korvid/react"`/`"korvid/test"` modules are always
+/// allowed.
 pub fn verify_test_files(project: &Project, tests: &[FileEntry]) -> Result<(), CheckError> {
     let mut known: HashSet<&str> = project.files.iter().map(|file| file.path.as_str()).collect();
     for test in tests {
@@ -140,7 +141,11 @@ fn verify_js(
             continue;
         };
         let specifier = request.to_string_lossy();
-        if specifier == "korvid" || specifier == "korvid/test" || crate::paths::is_node_builtin(&specifier) {
+        if specifier == "korvid"
+            || specifier == "korvid/react"
+            || specifier == "korvid/test"
+            || crate::paths::is_node_builtin(&specifier)
+        {
             continue;
         }
         let position = match module.request_offset(index) {
@@ -460,6 +465,31 @@ mod tests {
             Err(error) => panic!("load failed: {error}"),
         };
         assert!(verify_project(&loaded).is_ok());
+    }
+
+    #[test]
+    fn accepts_builtin_korvid_modules() {
+        let dir = match project(
+            &[
+                (
+                    "src/main.js",
+                    b"import { createReactRenderer } from \"korvid/react\";\nexport default function main() {}\n",
+                ),
+                (
+                    "tests/react.test.js",
+                    b"import { test } from \"korvid/test\";\nimport { createHostConfig } from \"korvid/react\";\ntest(\"x\", () => { void createHostConfig; });\n",
+                ),
+            ],
+            MANIFEST,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let report = match check(dir.path()) {
+            Ok(report) => report,
+            Err(error) => panic!("korvid/react should be a built-in specifier: {error}"),
+        };
+        assert_eq!(report.tests, 1);
     }
 
     #[test]

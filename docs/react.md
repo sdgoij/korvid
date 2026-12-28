@@ -28,7 +28,9 @@ headroom failure on a larger thread (`1a577d34`), and the JSX extension gained
 a configurable classic factory with module-source support (`d977d16a`). Korvid
 now pins `d977d16a`, so the first implementation step is done: the spike was
 re-run on that pin, including the unminified development bundle and a module
-using classic `React.createElement` JSX.
+using classic `React.createElement` JSX. Step 2 adds the built-in
+`"korvid/react"` adapter and `examples/react` fixture (mount, updates, keyed
+reorder and effects).
 
 Two things this document is careful about:
 
@@ -263,6 +265,34 @@ a particular React release. The adapter receives or constructs the renderer
 through the app entry (for example an exported helper that takes the reconciler
 factory and the element).
 
+**Implemented adapter surface (step 2).** `"korvid/react"` exports
+`createHostConfig()` and `createReactRenderer(reconcilerFactory)`, where the
+factory is the app's bundled `react-reconciler` default export; the adapter has
+no React dependency. The returned renderer exposes `reconciler`,
+`component(element)`, `openWindow(app, options, element)` and
+`flushSync(callback)`. `component(element)` returns a component carrying the
+window-renderer marker accepted by `app.openWindow` and `korvid test`'s
+`render(component)`. Each window gets a concurrent React root;
+`resetAfterCommit` notifies that window, `__korvid_flush_effects` runs
+`flushPassiveEffects()` and window close/unmount runs `updateContainerSync(null)`
+to clean up the root.
+
+The descriptor serializer supports host types `div`, `text`, `img` and `svg`,
+with common props `id`, `style` (Korvid descriptor style keys such as
+`flexCol`, `p`, `w`, `h`, `textColor`), state styles (`hoverStyle`,
+`activeStyle`, `focusStyle`, `focusVisibleStyle`, `groupHover`), `group`,
+`focusable` and `tabIndex`. Explicit ids get duplicate detection; otherwise
+host instances use stable synthetic ids (`r<uid>`). Event props (`onClick`, ...)
+and `canvas`/`input`/`uniformList` currently fail with explicit unsupported
+messages until steps 3 and later.
+
+`examples/react` is the fixture: its `vendor-src/react-app.jsx` is bundled to
+`src/vendor/react-app.js` by `npm run build:vendor` (esbuild,
+`--jsx=automatic`, `--minify`, `korvid`/`korvid/*` external) and its
+`tests/react.test.js` covers mount, sync state update, keyed reorder and
+passive effects through `korvid test`. The CLI conformance suite also runs the
+example through `korvid check` and the compiled-snapshot headless path.
+
 ### Host vocabulary and descriptors
 
 React host types can be the Korvid primitive names directly:
@@ -495,12 +525,13 @@ version 2 and are refused, so regenerate any cached compiled snapshots.
    Slag's CLI with `--jsx-factory React.createElement --jsx-fragment
    React.Fragment`. Snapshots from the old pin are refused (`FORMAT_VERSION`
    2 -> 3); regenerate cached artifacts.
-2. **Adapter module and fixture**: add `"korvid/react"` (built-in adapter with
-   no React dependency), a `renderTree`-style descriptor serializer, host
-   config, window registration and notify; add a fixture app whose vendor JS is
-   produced by the documented esbuild command; cover mount/update/keyed
-   reorder/effects in `korvid test` and add the contract/type generation if the
-   module is public.
+2. **Adapter module and fixture (done)**: `"korvid/react"` is the built-in
+   adapter with no React dependency (`createHostConfig`, `createReactRenderer`,
+   descriptor serializer, per-window root registration, notify, effect flush
+   and unmount); `examples/react` is the esbuild-built fixture whose
+   `tests/react.test.js` covers mount/update/keyed reorder/effects in
+   `korvid test`. The contract schema/generator declares the new module and
+   `types/korvid.d.ts` is regenerated.
 3. **Events, input, focus, accessibility**: synthetic event dispatch with
    bubbling/priorities, `onChange`/`onInput` and controlled inputs, focusable
    mapping, ARIA mapping; GPUI integration tests mirroring the existing

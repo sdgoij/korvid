@@ -1,0 +1,15 @@
+{
+  "private": true,
+  "name": "korvid-react-example",
+  "scripts": {
+    "build:vendor": "esbuild vendor-src/react-app.jsx --bundle --format=esm --platform=neutral --jsx=automatic --define:process.env.NODE_ENV='\"production\"' --minify --external:korvid --external:korvid/* --outfile=src/vendor/react-app.js"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-reconciler": "0.34.0",
+    "scheduler": "0.28.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

@@ -39,6 +39,10 @@ const HOST_MODULE_MARKER: &str = "// korvid host module placeholder: ";
 /// hidden global, exposed as named ES module exports.
 pub(crate) const TEST_MODULE_SOURCE: &str = include_str!("test_module.js");
 
+/// The `"korvid/react"` module: the react-reconciler host config and window
+/// bridge, with no React dependency of its own.
+pub(crate) const REACT_MODULE_SOURCE: &str = include_str!("react_module.js");
+
 /// A headless app whose effects and jobs keep re-queueing without settling is a
 /// runaway loop: fail the call instead of hanging the test process.
 const MAX_HEADLESS_SETTLE_ROUNDS: usize = 100;
@@ -314,6 +318,7 @@ impl Shared {
             )));
         }
         context.add_module_source("korvid/test", TEST_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
+        context.add_module_source("korvid/react", REACT_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
         for hook in launch_hooks {
             hook(&mut context).map_err(|message| RunnerError::Host(format!("launch hook failed: {message}")))?;
         }

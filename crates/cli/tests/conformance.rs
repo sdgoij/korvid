@@ -257,6 +257,7 @@ fn example_projects_check_cleanly() -> Result<(), String> {
         ("examples/host", "host-demo", 1, FileKind::Js),
         ("examples/input", "input-demo", 1, FileKind::Js),
         ("examples/list", "list-demo", 1, FileKind::Js),
+        ("examples/react", "react-demo", 2, FileKind::Js),
     ];
     for (relative, name, file_count, entry_kind) in expected {
         let root = repository.join(relative);
@@ -297,6 +298,28 @@ fn compiled_host_payload_loads_with_host_modules() -> Result<(), String> {
     assert!(tree.contains(&format!("platform: {}", std::env::consts::OS)), "{tree}");
     assert!(tree.contains(&format!("pid: {}", std::process::id())), "{tree}");
     assert!(tree.contains("hook: installed by the host launch hook"), "{tree}");
+    Ok(())
+}
+
+#[test]
+fn compiled_react_example_renders_headlessly() -> Result<(), String> {
+    let root = repository().join("examples").join("react");
+    let project = Project::load(&root).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot = snapshot::encode_snapshot(&project, "x86_64-pc-windows-msvc", Some(&program))
+        .map_err(|error| error.to_string())?;
+    let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    let bundle = parsed.into_bundle(&root, Vec::new());
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let window = app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the react example must open a window".to_owned())?;
+    let tree = app.render(window)?;
+    assert!(tree.contains("React on Korvid"), "{tree}");
+    assert!(tree.contains("korvid/react adapter"), "{tree}");
     Ok(())
 }
 
@@ -371,7 +394,12 @@ fn disk_config(root: &Path, project: &Project) -> korvid::DiskConfig {
 
 #[test]
 fn example_tests_run_through_the_headless_test_runner() -> Result<(), String> {
-    for (relative, expected_passed) in [("examples/counter", 3), ("examples/input", 2), ("examples/list", 2)] {
+    for (relative, expected_passed) in [
+        ("examples/counter", 3),
+        ("examples/input", 2),
+        ("examples/list", 2),
+        ("examples/react", 4),
+    ] {
         let root = repository().join(relative);
         let project = Project::load(&root).map_err(|error| error.to_string())?;
         let tests = cli::project::discover_test_files(&root).map_err(|error| error.to_string())?;

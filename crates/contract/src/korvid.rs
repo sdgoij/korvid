@@ -13,8 +13,9 @@ pub const CONTRACT: Contract = Contract {
 API version: 0.1 (major.minor, carried in the snapshot footer; ADR 007).
 
 This file is the contract for the built-in `"korvid"` ES module that the
-host installs into every Slag realm in a Korvid app, plus the `"korvid/test"`
-module used by `korvid test` (declared at the end of this file). It is
+host installs into every Slag realm in a Korvid app, the `"korvid/react"`
+adapter, and the `"korvid/test"` module used by `korvid test` (declared at the
+end of this file). It is
 generated from the Rust contract schema in `crates/contract/src/korvid.rs`
 (run `just types-fix`). The bindings' test suite compiles a fixture against
 this file and asserts the runtime module exports the same names.
@@ -1831,6 +1832,73 @@ state changes made outside event handlers are visible too."###,
 or `find()`), run the effects it queues and re-render. Without `payload`,
 the contract-shaped default payload for the event is used (a primary click
 for `"click"`). Throws when the element has no handler for the event."###,
+                ),
+            ],
+        ),
+        module(
+            "korvid/react",
+            &[
+                import(&["App", "Component", "Window", "WindowOptions"], "korvid"),
+                type_alias(
+                    "ReactHostConfig",
+                    "",
+                    "Record<string, unknown>",
+                    r###"The mutation-mode `react-reconciler` host config for Korvid's descriptor
+tree. Pass it to a `react-reconciler` factory; the adapter has no React
+dependency of its own."###,
+                ),
+                function(
+                    "createHostConfig",
+                    "",
+                    &[],
+                    "ReactHostConfig",
+                    "Build the mutation-mode host config for a react-reconciler factory.",
+                ),
+                interface(
+                    "ReactRenderer",
+                    "",
+                    &[],
+                    &[
+                        ro_prop("reconciler", "unknown", "The reconciler returned by the factory."),
+                        method(
+                            "component",
+                            "",
+                            &[param("element", "unknown")],
+                            "Component",
+                            r###"Wrap a React element as a Korvid window component. Pass it to
+`app.openWindow(options, component)` or `render(component)` in tests."###,
+                        ),
+                        method(
+                            "openWindow",
+                            "",
+                            &[
+                                param("app", "App"),
+                                param("options", "WindowOptions"),
+                                param("element", "unknown"),
+                            ],
+                            "Promise<Window>",
+                            "Open a Korvid window whose renderer is a React root for `element`.",
+                        ),
+                        method(
+                            "flushSync",
+                            "<T>",
+                            &[param("callback", "() => T")],
+                            "T",
+                            r###"Run `callback` and flush the React updates it schedules synchronously
+(`reconciler.flushSyncFromReconciler`)."###,
+                        ),
+                    ],
+                    r###"A react-reconciler instance bound to Korvid's host config. It keeps one
+React root per Korvid window, notifies the window after commits, flushes
+passive effects after renders and unmounts roots when a window closes."###,
+                ),
+                function(
+                    "createReactRenderer",
+                    "",
+                    &[param("reconcilerFactory", "(hostConfig: ReactHostConfig) => unknown")],
+                    "ReactRenderer",
+                    r###"Create a Korvid React renderer from a `react-reconciler` factory (for
+example the bundled `Reconciler` default export)."###,
                 ),
             ],
         ),

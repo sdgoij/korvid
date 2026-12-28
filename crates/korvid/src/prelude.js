@@ -3888,25 +3888,35 @@ function renderWindow(windowId) {
   let root;
   try {
     const rootPath = "w" + windowId + ".0";
-    const result = renderComponent(
-      record.component,
-      { children: undefined },
-      rootPath + "$",
-      windowId,
-    );
-    const output = [];
-    renderChildList([result], rootPath + ".r", output);
-    if (output.length === 1 && typeof output[0] === "object") {
-      root = output[0];
+    const windowRenderer = record.component.__korvidWindowRenderer;
+    if (windowRenderer !== undefined) {
+      root = windowRenderer.render(windowId);
+      if (root === null || typeof root !== "object" || Array.isArray(root)) {
+        throw new Error(
+          "korvid: the window renderer for window " + windowId + " did not return an element descriptor",
+        );
+      }
     } else {
-      root = {
-        type: "div",
-        path: rootPath + ".root",
-        id: rootPath + ".root",
-        style: { flex: true, flexCol: true },
-        events: {},
-        children: output,
-      };
+      const result = renderComponent(
+        record.component,
+        { children: undefined },
+        rootPath + "$",
+        windowId,
+      );
+      const output = [];
+      renderChildList([result], rootPath + ".r", output);
+      if (output.length === 1 && typeof output[0] === "object") {
+        root = output[0];
+      } else {
+        root = {
+          type: "div",
+          path: rootPath + ".root",
+          id: rootPath + ".root",
+          style: { flex: true, flexCol: true },
+          events: {},
+          children: output,
+        };
+      }
     }
   } finally {
     renderState = null;
@@ -3952,6 +3962,13 @@ function flushWindowEffects(windowId) {
   pendingEffectsByWindow.delete(windowId);
   if (pending !== undefined) {
     flushEffects(pending);
+  }
+  const record = windows.get(windowId);
+  if (record !== undefined) {
+    const windowRenderer = record.component.__korvidWindowRenderer;
+    if (windowRenderer !== undefined && typeof windowRenderer.flush === "function") {
+      windowRenderer.flush(windowId);
+    }
   }
 }
 
@@ -4046,6 +4063,7 @@ const windows = new Map();
 let nextWindowId = 1;
 
 function forgetWindow(windowId) {
+  const record = windows.get(windowId);
   windows.delete(windowId);
   pendingEffectsByWindow.delete(windowId);
   itemSeenByWindow.delete(windowId);
@@ -4060,6 +4078,16 @@ function forgetWindow(windowId) {
   for (const [handlerId, entry] of Array.from(handlers)) {
     if (entry.windowId === windowId) {
       handlers.delete(handlerId);
+    }
+  }
+  if (record !== undefined) {
+    const windowRenderer = record.component.__korvidWindowRenderer;
+    if (windowRenderer !== undefined && typeof windowRenderer.dispose === "function") {
+      try {
+        windowRenderer.dispose(windowId);
+      } catch (error) {
+        console.error("korvid: window renderer dispose failed: " + errorText(error));
+      }
     }
   }
 }
@@ -4351,6 +4379,10 @@ globalThis.__korvid_render = function (windowId) {
 
 globalThis.__korvid_animation_frame = function (timestamp) {
   runAnimationFrame(timestamp);
+};
+
+globalThis.__korvid_notify_window = function (windowId) {
+  notifyWindow(windowId);
 };
 
 globalThis.__korvid_render_item = function (windowId, handlerId, start, end) {
@@ -4709,8 +4741,13 @@ function renderTestComponent(component, props) {
   const initialProps = props === undefined || props === null ? {} : Object.assign({}, props);
   const windowId = nextWindowId++;
   const window = createWindowHandle(windowId);
+  const wrapped = () => component(Object.assign({}, initialProps));
+  const windowRenderer = component.__korvidWindowRenderer;
+  if (windowRenderer !== undefined) {
+    Object.defineProperty(wrapped, "__korvidWindowRenderer", { value: windowRenderer });
+  }
   windows.set(windowId, {
-    component: () => component(Object.assign({}, initialProps)),
+    component: wrapped,
     window: window,
     pending: null,
   });

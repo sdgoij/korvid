@@ -44,11 +44,11 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
 
 - installs native functions on a hidden `globalThis.__korvid` object;
 - registers the JS prelude as the built-in `"korvid"` ES module
-  (`Context::add_module_source("korvid", include_str!(...), ModuleSourceKind::Js)`)
-  and the built-in `node:` modules (`node:assert`, `node:buffer`, `node:events`,
-  `node:fs`, `node:fs/promises`, `node:path`, `node:process`, `node:url`,
-  `node:util`) as ordinary JS modules resolvable only by explicit `node:`
-  specifier;
+  (`Context::add_module_source("korvid", include_str!(...), ModuleSourceKind::Js)`),
+  the `"korvid/react"` adapter and `"korvid/test"` modules, and the built-in
+  `node:` modules (`node:assert`, `node:buffer`, `node:events`, `node:fs`,
+  `node:fs/promises`, `node:path`, `node:process`, `node:url`, `node:util`) as
+  ordinary JS modules resolvable only by the explicit built-in specifier;
 - implements `HostHooks` for the snapshot's module resolution (relative paths,
   dynamic imports, `"korvid"` built-in) and routes console output through
   `HostCallbacks`;
@@ -80,6 +80,12 @@ The prelude also installs web-standard basics on `globalThis` when absent
 `navigator` with a clipboard) and a `process` object backed by the bridge
 (`argv`, `env`, `cwd`, `platform`, `arch`, `version`, `versions`, `pid`,
 `nextTick`). Installation is pure JS and never calls a host operation.
+
+A window's component may carry a `__korvidWindowRenderer` hook (used by
+`"korvid/react"`). The prelude delegates that window's `__korvid_render`,
+`__korvid_flush_effects` and `__korvid_window_gone` to the renderer's
+`render`/`flush`/`dispose` methods, and exposes `__korvid_notify_window` for
+its commit notifications.
 
 ### 3. Entry contract
 

@@ -2,6 +2,7 @@
 /dist
 /scratch
 /node_modules
+examples/react/node_modules
 .commit-msg-tmp
 *.log
 .DS_Store
