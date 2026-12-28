@@ -37,17 +37,21 @@ impl Render for JsView {
             .render_json(window_id)
             .and_then(|json| convert::build(&json, &shared, window_id, window, cx).map_err(|error| error.to_string()));
         shared.end_frame(window_id);
-        let element = match built {
+        let (element, rendered) = match built {
             Ok(element) => {
                 if let Err(error) = shared.flush_effects(window_id) {
                     eprintln!("korvid: effect error: {error}");
                 }
-                element
+                (element, true)
             }
             Err(error) => {
                 eprintln!("korvid: render error: {error}");
-                error_element(&error)
+                (error_element(&error), false)
             }
+        };
+        let element = match (rendered, shared.reload_error()) {
+            (true, Some(message)) => dev_error_overlay(element, &message),
+            _ => element,
         };
         if shared.take_dirty(window_id) {
             cx.notify();
@@ -65,6 +69,33 @@ pub(crate) fn error_element(message: &str) -> AnyElement {
         .bg(gpui::hsla(0.0, 0.7, 0.3, 1.0))
         .text_color(gpui::white())
         .child(format!("Korvid render error:\n{message}"))
+        .into_any_element()
+}
+
+/// Overlay a failed development reload on top of the still-running app. The
+/// panel sits at the bottom of the window and is cleared when a reload
+/// succeeds.
+fn dev_error_overlay(content: AnyElement, message: &str) -> AnyElement {
+    div()
+        .relative()
+        .size_full()
+        .child(content)
+        .child(
+            div()
+                .absolute()
+                .bottom(gpui::px(0.0))
+                .left(gpui::px(0.0))
+                .right(gpui::px(0.0))
+                .max_h(gpui::px(240.0))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .p(gpui::px(16.0))
+                .bg(gpui::hsla(0.0, 0.7, 0.3, 1.0))
+                .text_color(gpui::white())
+                .child("Korvid dev reload error")
+                .child(message.to_owned()),
+        )
         .into_any_element()
 }
 
@@ -1435,6 +1466,11 @@ export default function main(app) {
             Err(error) => error,
         };
         assert!(error.contains("src/main.js"), "{error}");
+        let overlay = match shared.reload_error() {
+            Some(message) => message,
+            None => panic!("a failed reload must set the dev error overlay"),
+        };
+        assert!(overlay.contains("src/main.js"), "{overlay}");
         let kept = match shared.render_json(1) {
             Ok(json) => json,
             Err(error) => panic!("render after failed reload: {error}"),
@@ -1442,6 +1478,100 @@ export default function main(app) {
         assert!(kept.contains("version=two"), "{kept}");
         assert!(kept.contains("count=3"), "failed reload must keep state: {kept}");
         assert!(kept.contains("store=3"), "failed reload must keep entities: {kept}");
+
+        write(RELOAD_STATE_V2);
+        if let Err(error) = cx.update(|cx| shared.reload(cx, &config, &factory)) {
+            panic!("recovery reload failed: {error}");
+        }
+        cx.run_until_parked();
+        assert!(
+            shared.reload_error().is_none(),
+            "a successful reload clears the overlay"
+        );
+        let recovered = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render after recovery reload: {error}"),
+        };
+        assert!(recovered.contains("version=two"), "{recovered}");
+        assert!(
+            recovered.contains("count=3"),
+            "state survives a failed reload then success: {recovered}"
+        );
+    }
+
+    #[gpui::test]
+    fn dev_error_overlay_draws_over_the_app_and_clears(cx: &mut gpui::TestAppContext) {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        };
+        let root = dir.path();
+        let main_path = root.join("src").join("main.js");
+        if let Err(error) = std::fs::create_dir_all(main_path.parent().unwrap_or(root)) {
+            panic!("create src: {error}");
+        }
+        let write = |source: &str| {
+            if let Err(error) = std::fs::write(&main_path, source) {
+                panic!("write main.js: {error}");
+            }
+        };
+        write(RELOAD_STATE_V1);
+        let config = DiskConfig {
+            root: root.to_path_buf(),
+            entry: "src/main.js".to_owned(),
+            includes: vec!["src/**".to_owned()],
+            fs: None,
+            watch: false,
+        };
+        let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
+        let bundle = match config.load_bundle(Vec::new()) {
+            Ok(bundle) => bundle,
+            Err(error) => panic!("load bundle: {error}"),
+        };
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("prepare: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+        redraw(&mut visual);
+
+        write("export default function main( {");
+        let error = match cx.update(|cx| shared.reload(cx, &config, &factory)) {
+            Ok(()) => panic!("a syntax error must fail the reload"),
+            Err(error) => error,
+        };
+        assert!(error.contains("src/main.js"), "{error}");
+        assert!(shared.reload_error().is_some(), "the overlay message must be recorded");
+        visual.run_until_parked();
+        redraw(&mut visual);
+        let kept = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render with overlay: {error}"),
+        };
+        assert!(kept.contains("version=one"), "{kept}");
+
+        write(RELOAD_STATE_V2);
+        if let Err(error) = cx.update(|cx| shared.reload(cx, &config, &factory)) {
+            panic!("recovery reload failed: {error}");
+        }
+        assert!(
+            shared.reload_error().is_none(),
+            "a successful reload clears the overlay"
+        );
+        visual.run_until_parked();
+        redraw(&mut visual);
+        let recovered = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render after recovery: {error}"),
+        };
+        assert!(recovered.contains("version=two"), "{recovered}");
+        drop(visual);
+        cx.run_until_parked();
     }
 
     const RELOAD_WINDOWS_V1: &str = r#"

@@ -550,9 +550,10 @@ handles as its third argument.
 - JS exceptions thrown during render or event dispatch are caught at the host
   boundary. The host prints the JS stack (source paths are the project-relative
   snapshot paths) and an error source location. They never panic the Rust host.
-- An uncaught render error leaves the previous frame in place where possible and
-  marks the view as failed; a development-mode error overlay is a planned
-  addition (see Roadmap).
+- A failed development reload keeps the previous realm running and shows an
+  in-window error overlay at the bottom of each window; the next successful
+  reload clears it. An uncaught render error replaces the view with the
+  render-error element.
 - Invalid style/event conversions report the element path, property name and
   offending JS value. Missing assets and unresolvable imports produce explicit
   errors naming the specifier and importer.

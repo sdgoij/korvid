@@ -528,11 +528,11 @@ Conventions:
 Reload is a state-preserving realm swap (ADR 019): windows, data-only hook and
 keyed-entity state, input text/selection and focus survive; derived values,
 effects, unkeyed entities, closures and React reconciler state reset. A failed
-reload prints its diagnostic while the old realm keeps running with its state.
-Arbitrary React hook state needs the separate Fast Refresh/module
-hot-replacement track; the development error overlay remains a future
-improvement. `--inspect` can later expose Slag's inspector/CDP endpoint for
-Chrome DevTools.
+reload prints its diagnostic and shows an in-window dev error overlay while the
+old realm keeps running with its state; the next successful reload clears the
+overlay. Arbitrary React hook state needs the separate Fast Refresh/module
+hot-replacement track. `--inspect` can later expose Slag's inspector/CDP
+endpoint for Chrome DevTools.
 
 ## `check` details
 

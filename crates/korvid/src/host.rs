@@ -97,6 +97,9 @@ struct HostState {
     measure_pending: HashSet<u64>,
     in_frame_window: Option<u64>,
     fatal: Option<String>,
+    /// The last failed development reload, shown as an overlay while the old
+    /// realm keeps running; cleared by the next successful reload.
+    reload_error: Option<String>,
     quitting: bool,
     entry_path: String,
     argv: Vec<String>,
@@ -463,9 +466,19 @@ impl Shared {
 
     /// Replace the live realm with a fresh disk-backed realm (ADR 016). A
     /// failed load, compile, evaluation or `main(app)` leaves the previous
-    /// realm untouched; on success windows are reused by open order and any
-    /// window the new `main` did not open is closed.
+    /// realm untouched and records the error for the dev overlay; on success
+    /// windows are reused by open order, any window the new `main` did not
+    /// open is closed, and the overlay is cleared.
     pub(crate) fn reload(&self, cx: &mut App, config: &DiskConfig, factory: &HostFactory) -> Result<(), String> {
+        let outcome = self.reload_realm(cx, config, factory);
+        match &outcome {
+            Ok(()) => self.set_reload_error(cx, None),
+            Err(message) => self.set_reload_error(cx, Some(message.clone())),
+        }
+        outcome
+    }
+
+    fn reload_realm(&self, cx: &mut App, config: &DiskConfig, factory: &HostFactory) -> Result<(), String> {
         let argv: Vec<String> = std::env::args_os()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect();
@@ -851,6 +864,32 @@ impl Shared {
 
     pub(crate) fn take_fatal(&self) -> Option<String> {
         self.state().borrow_mut().fatal.take()
+    }
+
+    pub(crate) fn reload_error(&self) -> Option<String> {
+        self.state().borrow().reload_error.clone()
+    }
+
+    /// Record or clear the development reload error overlay and repaint every
+    /// window when the message changed.
+    pub(crate) fn set_reload_error(&self, cx: &mut App, message: Option<String>) {
+        let changed = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            if state.reload_error == message {
+                false
+            } else {
+                state.reload_error = message;
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        let windows: Vec<u64> = self.state().borrow().windows.keys().copied().collect();
+        for window_id in windows {
+            self.notify_window(cx, window_id);
+        }
     }
 
     fn has_pending_effects(&self) -> bool {

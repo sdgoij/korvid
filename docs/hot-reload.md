@@ -313,6 +313,8 @@ data state can live in keyed entities.
   reload itself still succeeds.
 - Export/teardown errors: logged as `korvid: hot ...` diagnostics; they never
   block a valid new realm or resurrect a torn-down old one.
+- Failed reloads record the error in `Shared` and show it as an in-window dev
+  overlay over the still-running app; the next successful reload clears it.
 
 ## Tests
 
