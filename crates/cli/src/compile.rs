@@ -36,6 +36,7 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
   const labels = {
     openWindow: "app.openWindow",
     notify: "window updates",
+    stopPropagation: "Event.stopPropagation",
     requestFrame: "requestAnimationFrame",
     windowAction: "Window actions",
     appAction: "app actions",

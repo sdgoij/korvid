@@ -4385,6 +4385,10 @@ globalThis.__korvid_notify_window = function (windowId) {
   notifyWindow(windowId);
 };
 
+globalThis.__korvid_register_handler = function (fn) {
+  return registerHandler(fn);
+};
+
 globalThis.__korvid_render_item = function (windowId, handlerId, start, end) {
   return JSON.stringify(renderItemDescriptors(windowId, handlerId, start, end));
 };

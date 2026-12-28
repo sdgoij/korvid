@@ -91,6 +91,7 @@ struct HostState {
     frame_requested: bool,
     frame_scheduled: bool,
     frame_epoch: u64,
+    stop_propagation: bool,
     fatal: Option<String>,
     quitting: bool,
     entry_path: String,
@@ -717,6 +718,7 @@ impl Shared {
     /// changed (opens, window actions, re-render requests).
     pub(crate) fn dispatch(&self, window_id: u64, handler_id: u64, event_json: &str, cx: &mut App) {
         self.sync_app_state(cx);
+        self.state().borrow_mut().stop_propagation = false;
         let result = self.call_global(
             "__korvid_dispatch",
             &[
@@ -727,6 +729,9 @@ impl Shared {
         );
         if let Err(error) = result {
             eprintln!("korvid: error in event handler: {error}");
+        }
+        if self.state().borrow_mut().stop_propagation {
+            cx.stop_propagation();
         }
         self.process_effects_app(cx);
     }
@@ -1467,14 +1472,17 @@ impl Shared {
     }
 
     pub(crate) fn dispatch_headless(&self, window_id: u64, handler_id: u64, event_json: &str) -> Result<(), String> {
-        self.call_global(
+        self.state().borrow_mut().stop_propagation = false;
+        let result = self.call_global(
             "__korvid_dispatch",
             &[
                 JsValue::number(window_id as f64),
                 JsValue::number(handler_id as f64),
                 JsValue::string(event_json),
             ],
-        )?;
+        );
+        self.state().borrow_mut().stop_propagation = false;
+        result?;
         self.process_effects_headless()
     }
 
@@ -1698,6 +1706,14 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     let notify_shared = shared.clone();
     let notify = context.create_function("notify", 1, Box::new(move |call| native_notify(call, &notify_shared)))?;
     bridge.set("notify", notify)?;
+
+    let stop_shared = shared.clone();
+    let stop_propagation = context.create_function(
+        "stopPropagation",
+        0,
+        Box::new(move |call| native_stop_propagation(call, &stop_shared)),
+    )?;
+    bridge.set("stopPropagation", stop_propagation)?;
 
     let request_frame_shared = shared.clone();
     let request_frame = context.create_function(
@@ -1954,6 +1970,11 @@ fn native_notify(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, Js
     if state.windows.contains_key(&window_id) {
         state.dirty.insert(window_id);
     }
+    Ok(JsValue::undefined())
+}
+
+fn native_stop_propagation(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    shared.state().borrow_mut().stop_propagation = true;
     Ok(JsValue::undefined())
 }
 

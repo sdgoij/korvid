@@ -1,13 +1,38 @@
-import { expect, render, test } from "korvid/test";
+import { dispatch, expect, render, test } from "korvid/test";
 import {
+  a11yElement,
+  a11yRangeElement,
+  bubbleElement,
   bump,
+  classNameElement,
+  clearEventLog,
+  clearFocusLog,
+  clearHoverLog,
+  clearKeyLog,
   counterElement,
+  disabledDivElement,
   effectElement,
   effectLog,
+  eventLog,
+  focusElement,
+  focusLog,
+  hoverElement,
+  hoverLog,
+  inputElement,
+  inputLog,
+  keyElement,
+  keyLog,
   listElement,
+  nonFunctionEventElement,
   react,
   reorder,
+  resetInputLog,
+  resetStopState,
+  stopElement,
+  stopState,
   titleElement,
+  unknownAriaElement,
+  unknownEventElement,
 } from "../src/vendor/react-app.js";
 
 test("react mounts a component tree through the adapter", () => {
@@ -52,4 +77,129 @@ test("react runs effects after commit", () => {
   const view = render(react.component(effectElement));
   expect(effectLog).toEqual(["mounted"]);
   expect(view.text()).toBe("effects");
+});
+
+test("react dispatches click capture and bubble in order", () => {
+  clearEventLog();
+  const view = render(react.component(bubbleElement));
+  const child = view.find("bubble-child");
+  expect(child).not.toBeNull();
+  dispatch(child, "click");
+  expect(eventLog).toEqual([
+    "parent-capture:bubble-parent",
+    "child-capture:bubble-child",
+    "child-bubble:bubble-child",
+    "parent-bubble:bubble-parent",
+  ]);
+});
+
+test("react stops propagation and tracks preventDefault", () => {
+  resetStopState();
+  const view = render(react.component(stopElement));
+  dispatch(view.find("stop-child"), "click");
+  expect(stopState.prevented).toBe(true);
+  expect(stopState.parentCalled).toBe(false);
+});
+
+test("react maps mouse enter and leave to hover events", () => {
+  clearHoverLog();
+  const view = render(react.component(hoverElement));
+  const target = view.find("hover-target");
+  dispatch(target, "hover", true);
+  dispatch(target, "hover", false);
+  expect(hoverLog).toEqual(["enter", "leave"]);
+});
+
+test("react forwards keyboard events with modifier flags", () => {
+  clearKeyLog();
+  const view = render(react.component(keyElement));
+  const target = view.find("key-target");
+  dispatch(target, "keyDown", {
+    key: "A",
+    modifiers: { alt: false, control: true, shift: true, platform: false, function: false },
+    isHeld: false,
+    character: "A",
+  });
+  dispatch(target, "keyUp", {
+    key: "A",
+    modifiers: { alt: false, control: false, shift: false, platform: false, function: false },
+  });
+  expect(keyLog).toEqual(["down:A:true:true", "up:A"]);
+});
+
+test("react focus and blur events bubble to ancestors", () => {
+  clearFocusLog();
+  const view = render(react.component(focusElement));
+  const child = view.find("focus-child");
+  expect(child.focusable).toBeDefined();
+  dispatch(child, "focus");
+  dispatch(child, "blur");
+  expect(focusLog).toEqual(["child-focus", "parent-focus", "child-blur", "parent-blur"]);
+});
+
+test("react wires input value, change and submit events", () => {
+  resetInputLog();
+  const view = render(react.component(inputElement));
+  const input = view.find("name-input");
+  expect(input.props.value).toBe("hello");
+  dispatch(input, "input", { value: "typed", selection: { start: 5, end: 5 } });
+  expect(inputLog.changes).toBe(1);
+  expect(inputLog.lastType).toBe("change");
+  expect(view.find("input-echo").text).toBe("value:typed");
+  expect(view.find("name-input").props.value).toBe("typed");
+  dispatch(view.find("name-input"), "submit", { value: "typed", selection: { start: 5, end: 5 } });
+  expect(inputLog.submits).toBe(1);
+  expect(view.find("submit-echo").text).toBe("submits:1");
+  const disabled = view.find("disabled-input");
+  expect(Object.keys(disabled.events)).toEqual([]);
+  expect(disabled.props.disabled).toBe(true);
+  expect(disabled.focusable).toBeUndefined();
+});
+
+test("react maps aria props to Korvid accessibility descriptors", () => {
+  const view = render(react.component(a11yElement));
+  const tab = view.find("a11y-tab");
+  expect(tab.accessibility).toEqual({
+    role: "tab",
+    label: "Details",
+    selected: true,
+    expanded: false,
+    description: "Opens details",
+    level: 2,
+    positionInSet: 1,
+    sizeOfSet: 3,
+    rowCount: 4,
+    columnCount: 5,
+    orientation: "horizontal",
+  });
+  const rangeView = render(react.component(a11yRangeElement));
+  const range = rangeView.find("a11y-range");
+  expect(range.accessibility).toEqual({
+    role: "slider",
+    toggled: "mixed",
+    value: "seven",
+    numericValue: 7,
+    minNumericValue: 0,
+    maxNumericValue: 10,
+  });
+});
+
+test("react rejects unsupported props with explicit errors", () => {
+  const cases = [
+    [classNameElement, "className is not supported"],
+    [unknownEventElement, "React event prop `onFoo` is not supported"],
+    [unknownAriaElement, "accessibility prop `aria-wat` is not supported"],
+    [nonFunctionEventElement, "onClick at"],
+    [disabledDivElement, "only supported on <input>"],
+  ];
+  for (const [element, expected] of cases) {
+    let message = null;
+    try {
+      render(react.component(element));
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).not.toBeNull();
+    expect(message).toContain(expected);
+  }
 });

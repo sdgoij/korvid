@@ -84,8 +84,10 @@ The prelude also installs web-standard basics on `globalThis` when absent
 A window's component may carry a `__korvidWindowRenderer` hook (used by
 `"korvid/react"`). The prelude delegates that window's `__korvid_render`,
 `__korvid_flush_effects` and `__korvid_window_gone` to the renderer's
-`render`/`flush`/`dispose` methods, and exposes `__korvid_notify_window` for
-its commit notifications.
+`render`/`flush`/`dispose` methods, exposes `__korvid_notify_window` for its
+commit notifications, and exposes `__korvid_register_handler(fn)` so the
+adapter can register event handlers in the same per-window table (and under
+the same per-render pruning) as the prelude's own builders.
 
 ### 3. Entry contract
 
@@ -340,6 +342,7 @@ the bridge up lazily at call time and only talks to GPUI through it:
 |---|---|
 | `openWindow(windowId, optionsJson)` | Queue a GPUI window for `windowId`. |
 | `notify(windowId)` | Mark a window dirty so the host notifies `JsView`. |
+| `stopPropagation()` | Stop GPUI's native bubbling for the event currently being dispatched (`"korvid/react"` calls it after its own synthetic dispatch). |
 | `requestFrame()` | Request an animation frame for `requestAnimationFrame` callbacks. |
 | `windowAction(windowId, action, value)` | `setTitle`, `close`, `refresh`, `activate`, `focus` (value is the element id). |
 | `appAction(action, value)` | `quit`, `activate`. |

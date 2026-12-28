@@ -1,6 +1,6 @@
 # React on Korvid: custom renderer research
 
-- Status: Research and design proposal (no decision taken)
+- Status: Design proposal; steps 0–3 implemented
 - Date: 2026-12-28
 - Related: [ADR 004](adr/0004-state-model.md), [ADR 006](adr/0006-js-module-resolution.md),
   [ADR 009](adr/0009-runtime-stack.md), [ADR 011](adr/0011-headless-js-tests.md),
@@ -30,7 +30,10 @@ now pins `d977d16a`, so the first implementation step is done: the spike was
 re-run on that pin, including the unminified development bundle and a module
 using classic `React.createElement` JSX. Step 2 adds the built-in
 `"korvid/react"` adapter and `examples/react` fixture (mount, updates, keyed
-reorder and effects).
+reorder and effects). Step 3 adds the synthetic React event layer (capture and
+bubble, `stopPropagation`/`preventDefault`, update priorities), `input`
+change/submit events with controlled values, `onMouseEnter`/`onMouseLeave` via
+hover, focus/blur bubbling, and ARIA-to-descriptor accessibility mapping.
 
 Two things this document is careful about:
 
@@ -265,7 +268,7 @@ a particular React release. The adapter receives or constructs the renderer
 through the app entry (for example an exported helper that takes the reconciler
 factory and the element).
 
-**Implemented adapter surface (step 2).** `"korvid/react"` exports
+**Implemented adapter surface (steps 2–3).** `"korvid/react"` exports
 `createHostConfig()` and `createReactRenderer(reconcilerFactory)`, where the
 factory is the app's bundled `react-reconciler` default export; the adapter has
 no React dependency. The returned renderer exposes `reconciler`,
@@ -277,21 +280,47 @@ window-renderer marker accepted by `app.openWindow` and `korvid test`'s
 `flushPassiveEffects()` and window close/unmount runs `updateContainerSync(null)`
 to clean up the root.
 
-The descriptor serializer supports host types `div`, `text`, `img` and `svg`,
-with common props `id`, `style` (Korvid descriptor style keys such as
+The descriptor serializer supports host types `div`, `text`, `img`, `svg` and
+`input`, with common props `id`, `style` (Korvid descriptor style keys such as
 `flexCol`, `p`, `w`, `h`, `textColor`), state styles (`hoverStyle`,
 `activeStyle`, `focusStyle`, `focusVisibleStyle`, `groupHover`), `group`,
-`focusable` and `tabIndex`. Explicit ids get duplicate detection; otherwise
-host instances use stable synthetic ids (`r<uid>`). Event props (`onClick`, ...)
-and `canvas`/`input`/`uniformList` currently fail with explicit unsupported
-messages until steps 3 and later.
+`focusable` and `tabIndex`, plus `role`/`aria-*`/`accessibility*` accessibility
+props. Explicit ids get duplicate detection; otherwise host instances use
+stable synthetic ids (`r<uid>`).
+
+Events (`onClick`, `onClickCapture`, `onAuxClick`, `onMouseDown`, `onMouseUp`,
+`onMouseMove`, `onMouseEnter`/`onMouseLeave`, `onScroll`, `onKeyDown`,
+`onKeyUp`, `onFocus`/`onBlur`, `onInput`/`onChange`, `onSubmit`, and their
+capture variants where applicable) are dispatched by a synthetic event layer:
+capture walks from the root to the target, then bubble walks back down the host
+ancestor chain; `stopPropagation()` halts the walk and the host bridge's
+`stopPropagation()` hook halts GPUI's own bubbling, while `preventDefault()`
+sets the synthetic flag. Discrete events (click, key, focus, input, submit) run
+under `DiscreteEventPriority` and `flushSyncFromReconciler`; continuous events
+(move, scroll, hover) use `ContinuousEventPriority`. `onMouseEnter` and
+`onMouseLeave` map to GPUI's `hover` transition (synthetic `mouseenter` and
+`mouseleave`), `onFocus`/`onBlur` automatically make the element focusable and
+bubble through the ancestor walk, and inputs support `value`, `defaultValue`,
+`placeholder`, `disabled`, controlled `onChange`/`onInput` and `onSubmit`.
+Disabled inputs emit no handlers and are not focusable. `aria-label`,
+`aria-selected`, `aria-expanded`, `aria-checked`/`aria-pressed` (-> `toggled`),
+`aria-valuenow`/`min`/`max`/`text`, `aria-orientation`, `level`, `posinset`,
+`setsize`, row/column counts and the camelCase/`accessibility*` aliases map
+to the descriptor `accessibility` table with string/number normalization.
+Unsupported props (`className`, unknown `on*`/`aria-*`, non-function event
+handlers, `disabled` outside `<input>`) fail with explicit errors naming the
+element path; `canvas`, `uniformList` and portals remain explicit unsupported
+errors until later steps.
 
 `examples/react` is the fixture: its `vendor-src/react-app.jsx` is bundled to
 `src/vendor/react-app.js` by `npm run build:vendor` (esbuild,
 `--jsx=automatic`, `--minify`, `korvid`/`korvid/*` external) and its
-`tests/react.test.js` covers mount, sync state update, keyed reorder and
-passive effects through `korvid test`. The CLI conformance suite also runs the
-example through `korvid check` and the compiled-snapshot headless path.
+`tests/react.test.js` covers mount, sync state update, keyed reorder, passive
+effects, click capture/bubble, propagation stops, hover, keyboard modifiers,
+focus/blur bubbling, controlled input/change/submit, accessibility mapping and
+unsupported-prop errors through `korvid test` (12 tests). The CLI conformance
+suite also runs the example through `korvid check` and the compiled-snapshot
+headless path.
 
 ### Host vocabulary and descriptors
 
@@ -349,9 +378,12 @@ React-facing event model:
   key, value and selection). `target`/`currentTarget` should be public host
   instances, not raw internal nodes.
 - Emulate bubbling/capture by walking the React host parent chain in the
-  adapter, since GPUI dispatches to the element that received the event rather
-  than doing DOM-style delegation. `stopPropagation` stops the walk;
-  `preventDefault` is a synthetic flag unless a host action exists.
+  adapter. GPUI bubbles nested click/key listeners itself, so the adapter
+  registers the inherited event kinds on descendants to hit the deepest
+  handler, runs React's single capture+bubble pass there, and calls the
+  bridge's `stopPropagation()` so GPUI's native bubbling does not dispatch the
+  same event again. `event.stopPropagation()` stops the JS walk;
+  `preventDefault()` is a synthetic flag unless a host action exists.
 - Set update priority for the duration of dispatch and restore it afterwards:
   discrete events (click, key, input) -> `DiscreteEventPriority`; continuous
   events (move, scroll) -> `ContinuousEventPriority`; otherwise default. This is
@@ -412,11 +444,12 @@ safer first cut.
 - **No DOM measurement.** Korvid does not expose arbitrary element layout
   bounds back to JS today; components/libraries that measure and position
   elements need a future host measurement API.
-- **`uniformList` + React.** React's hooks cannot be called inside the
-  `renderItem` callback without a separate React root or a flush-based
-  workaround. Initially, React apps can render regular clipped/overflowing
-  `div` lists; true virtualization needs design work (a React-aware render item
-  bridge or a bridge-level item renderer).
+- **`canvas`/`uniformList` + React.** The adapter currently rejects both host
+  types (and portals) with explicit unsupported errors. React's hooks cannot be
+  called inside the `renderItem` callback without a separate React root or a
+  flush-based workaround. Initially, React apps can render regular
+  clipped/overflowing `div` lists; true virtualization needs design work (a
+  React-aware render item bridge or a bridge-level item renderer).
 - **Third-party renderer dependencies.** Components built for React Native
   (e.g. `react-native` views/Yoga/measure APIs) and web (DOM) do not work
   without a compatibility layer; only Korvid host components and React-only
@@ -532,10 +565,13 @@ version 2 and are refused, so regenerate any cached compiled snapshots.
    `tests/react.test.js` covers mount/update/keyed reorder/effects in
    `korvid test`. The contract schema/generator declares the new module and
    `types/korvid.d.ts` is regenerated.
-3. **Events, input, focus, accessibility**: synthetic event dispatch with
-   bubbling/priorities, `onChange`/`onInput` and controlled inputs, focusable
-   mapping, ARIA mapping; GPUI integration tests mirroring the existing
-   input/focus tests.
+3. **Events, input, focus, accessibility (done)**: synthetic event dispatch
+   with capture/bubble/priorities and native-propagation stop, hover-based
+   `onMouseEnter`/`onMouseLeave`, keyboard modifiers, focus/blur bubbling,
+   `onChange`/`onInput`/`onSubmit` with controlled input values, automatic
+   focusable mapping, and ARIA-to-descriptor accessibility mapping. Covered by
+   the `examples/react` headless tests; GPUI-level dispatch behavior is
+   covered by the existing host event/bubbling tests.
 4. **Tooling/template**: decide adapter distribution and JSX workflow (see
    options above), document the esbuild invocation and TypeScript
    `jsx: react-jsx` setup, and decide whether the template uses Slag's classic

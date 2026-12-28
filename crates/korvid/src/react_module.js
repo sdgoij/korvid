@@ -3,7 +3,9 @@
 // its own bundled react-reconciler factory to createReactRenderer().
 
 const CONCURRENT_ROOT = 1;
-// react-reconciler/constants DefaultEventPriority in the 0.34 host-config ABI.
+// react-reconciler/constants event priorities in the 0.34 host-config ABI.
+const DISCRETE_EVENT_PRIORITY = 2;
+const CONTINUOUS_EVENT_PRIORITY = 8;
 const DEFAULT_EVENT_PRIORITY = 32;
 
 const COMMON_PROPS = new Set([
@@ -22,6 +24,164 @@ const COMMON_PROPS = new Set([
 const LEAF_PROPS = {
   img: new Set(["src", "objectFit"]),
   svg: new Set(["path", "externalPath", "data"]),
+  input: new Set(["value", "defaultValue", "placeholder", "disabled"]),
+};
+
+const EVENT_KIND_BY_PROP = new Map([
+  ["onClick", "click"],
+  ["onClickCapture", "click"],
+  ["onAuxClick", "auxClick"],
+  ["onAuxClickCapture", "auxClick"],
+  ["onMouseDown", "mouseDown"],
+  ["onMouseDownCapture", "mouseDown"],
+  ["onMouseUp", "mouseUp"],
+  ["onMouseUpCapture", "mouseUp"],
+  ["onMouseMove", "mouseMove"],
+  ["onMouseMoveCapture", "mouseMove"],
+  ["onMouseEnter", "hover"],
+  ["onMouseEnterCapture", "hover"],
+  ["onMouseLeave", "hover"],
+  ["onMouseLeaveCapture", "hover"],
+  ["onScroll", "scroll"],
+  ["onScrollCapture", "scroll"],
+  ["onKeyDown", "keyDown"],
+  ["onKeyDownCapture", "keyDown"],
+  ["onKeyUp", "keyUp"],
+  ["onKeyUpCapture", "keyUp"],
+  ["onFocus", "focus"],
+  ["onFocusCapture", "focus"],
+  ["onBlur", "blur"],
+  ["onBlurCapture", "blur"],
+  ["onInput", "input"],
+  ["onInputCapture", "input"],
+  ["onChange", "input"],
+  ["onChangeCapture", "input"],
+  ["onSubmit", "submit"],
+  ["onSubmitCapture", "submit"],
+]);
+
+const EVENT_SPECS = {
+  click: {
+    priority: DISCRETE_EVENT_PRIORITY,
+    nativeBubble: true,
+    variants: [{ type: "click", bubble: "onClick", capture: "onClickCapture" }],
+  },
+  auxClick: {
+    priority: DISCRETE_EVENT_PRIORITY,
+    nativeBubble: true,
+    variants: [{ type: "auxclick", bubble: "onAuxClick", capture: "onAuxClickCapture" }],
+  },
+  mouseDown: {
+    priority: DISCRETE_EVENT_PRIORITY,
+    nativeBubble: true,
+    variants: [{ type: "mousedown", bubble: "onMouseDown", capture: "onMouseDownCapture" }],
+  },
+  mouseUp: {
+    priority: DISCRETE_EVENT_PRIORITY,
+    nativeBubble: true,
+    variants: [{ type: "mouseup", bubble: "onMouseUp", capture: "onMouseUpCapture" }],
+  },
+  mouseMove: {
+    priority: CONTINUOUS_EVENT_PRIORITY,
+    nativeBubble: true,
+    variants: [{ type: "mousemove", bubble: "onMouseMove", capture: "onMouseMoveCapture" }],
+  },
+  scroll: {
+    priority: CONTINUOUS_EVENT_PRIORITY,
+    nativeBubble: true,
+    variants: [{ type: "scroll", bubble: "onScroll", capture: "onScrollCapture" }],
+  },
+  keyDown: {
+    priority: DISCRETE_EVENT_PRIORITY,
+    nativeBubble: true,
+    variants: [{ type: "keydown", bubble: "onKeyDown", capture: "onKeyDownCapture" }],
+  },
+  keyUp: {
+    priority: DISCRETE_EVENT_PRIORITY,
+    nativeBubble: true,
+    variants: [{ type: "keyup", bubble: "onKeyUp", capture: "onKeyUpCapture" }],
+  },
+  focus: {
+    priority: DISCRETE_EVENT_PRIORITY,
+    nativeBubble: false,
+    variants: [{ type: "focus", bubble: "onFocus", capture: "onFocusCapture" }],
+  },
+  blur: {
+    priority: DISCRETE_EVENT_PRIORITY,
+    nativeBubble: false,
+    variants: [{ type: "blur", bubble: "onBlur", capture: "onBlurCapture" }],
+  },
+  input: {
+    priority: DISCRETE_EVENT_PRIORITY,
+    nativeBubble: false,
+    variants: [
+      { type: "input", bubble: "onInput", capture: "onInputCapture" },
+      { type: "change", bubble: "onChange", capture: "onChangeCapture" },
+    ],
+  },
+  submit: {
+    priority: DISCRETE_EVENT_PRIORITY,
+    nativeBubble: false,
+    variants: [{ type: "submit", bubble: "onSubmit", capture: "onSubmitCapture" }],
+  },
+  hover: {
+    priority: CONTINUOUS_EVENT_PRIORITY,
+    nativeBubble: false,
+    hover: true,
+    variants: [],
+  },
+};
+
+const ACCESSIBILITY_PROP_MAP = {
+  role: "role",
+  accessibilityId: "accessibilityId",
+  "aria-label": "label",
+  ariaLabel: "label",
+  accessibilityLabel: "label",
+  "aria-description": "description",
+  ariaDescription: "description",
+  accessibilityHint: "description",
+  "aria-keyshortcuts": "keyshortcuts",
+  ariaKeyshortcuts: "keyshortcuts",
+  "aria-activedescendant": "activeDescendant",
+  ariaActiveDescendant: "activeDescendant",
+  "aria-selected": "selected",
+  ariaSelected: "selected",
+  "aria-expanded": "expanded",
+  ariaExpanded: "expanded",
+  "aria-checked": "toggled",
+  ariaChecked: "toggled",
+  "aria-pressed": "toggled",
+  ariaPressed: "toggled",
+  "aria-valuetext": "value",
+  ariaValueText: "value",
+  ariaValue: "value",
+  "aria-placeholder": "placeholder",
+  ariaPlaceholder: "placeholder",
+  "aria-valuenow": "numericValue",
+  ariaValueNow: "numericValue",
+  "aria-valuemin": "minNumericValue",
+  ariaValueMin: "minNumericValue",
+  "aria-valuemax": "maxNumericValue",
+  ariaValueMax: "maxNumericValue",
+  "aria-orientation": "orientation",
+  ariaOrientation: "orientation",
+  "aria-level": "level",
+  ariaLevel: "level",
+  "aria-posinset": "positionInSet",
+  ariaPosInSet: "positionInSet",
+  ariaPositionInSet: "positionInSet",
+  "aria-setsize": "sizeOfSet",
+  ariaSetSize: "sizeOfSet",
+  ariaSizeOfSet: "sizeOfSet",
+  "aria-rowindex": "rowIndex",
+  ariaRowIndex: "rowIndex",
+  "aria-colindex": "columnIndex",
+  ariaColumnIndex: "columnIndex",
+  "aria-rowcount": "rowCount",
+  ariaRowCount: "rowCount",
+  "aria-colcount": "columnCount",
+  ariaColumnCount: "columnCount",
 };
 
 let nextNodeUid = 1;
@@ -31,6 +191,10 @@ function describeError(error) {
     return error.stack;
   }
   return String(error);
+}
+
+function hostNodeId(props) {
+  return props.id === undefined || props.id === null ? "" : String(props.id);
 }
 
 function normalizeProps(props) {
@@ -107,6 +271,24 @@ function notifyHostWindow(windowId) {
   }
 }
 
+function stopNativePropagation() {
+  const native = globalThis.__korvid;
+  if (native !== undefined && native !== null && typeof native.stopPropagation === "function") {
+    native.stopPropagation();
+  }
+}
+
+function currentNodeTimestamp() {
+  if (
+    typeof performance !== "undefined" &&
+    performance !== null &&
+    typeof performance.now === "function"
+  ) {
+    return performance.now();
+  }
+  return Date.now();
+}
+
 /**
  * Create the react-reconciler mutation-mode host config for Korvid's
  * descriptor tree. The object is stateless across windows apart from the
@@ -130,14 +312,27 @@ export function createHostConfig() {
       if (typeof type !== "string" || type.length === 0) {
         throw new TypeError("korvid/react: host element type must be a non-empty string");
       }
+      const normalized = normalizeProps(props);
+      let value = undefined;
+      if (type === "input") {
+        if (normalized.value !== undefined && normalized.value !== null) {
+          value = String(normalized.value);
+        } else if (normalized.defaultValue !== undefined && normalized.defaultValue !== null) {
+          value = String(normalized.defaultValue);
+        } else {
+          value = "";
+        }
+      }
       return {
         uid: nextNodeUid++,
         type: type,
-        props: normalizeProps(props),
+        props: normalized,
         children: [],
         parent: null,
         text: null,
         hidden: false,
+        value: value,
+        id: hostNodeId(normalized),
       };
     },
     createTextInstance(text) {
@@ -170,7 +365,14 @@ export function createHostConfig() {
       }
     },
     commitUpdate(instance, type, oldProps, newProps) {
-      instance.props = normalizeProps(newProps);
+      const normalized = normalizeProps(newProps);
+      instance.props = normalized;
+      instance.id = hostNodeId(normalized);
+      if (instance.type === "input") {
+        if (normalized.value !== undefined && normalized.value !== null) {
+          instance.value = String(normalized.value);
+        }
+      }
     },
     commitTextUpdate(textInstance, oldText, newText) {
       textInstance.text = String(newText);
@@ -281,9 +483,12 @@ function unsupportedProp(key, type, path) {
   if (key === "className") {
     throw new TypeError("korvid/react: className is not supported; use the style prop at " + path);
   }
-  if (key.startsWith("on")) {
+  if (EVENT_KIND_BY_PROP.has(key) || key.startsWith("on")) {
+    throw new Error("korvid/react: React event prop `" + key + "` is not supported at " + path);
+  }
+  if (key.startsWith("aria")) {
     throw new Error(
-      "korvid/react: React event prop `" + key + "` is not supported yet at " + path,
+      "korvid/react: accessibility prop `" + key + "` is not supported at " + path,
     );
   }
   throw new Error("korvid/react: unsupported prop `" + key + "` on <" + type + "> at " + path);
@@ -298,14 +503,53 @@ function validateNodeProps(node, path) {
     if (allowedLeaf !== undefined && allowedLeaf.has(key)) {
       continue;
     }
+    if (EVENT_KIND_BY_PROP.has(key)) {
+      const handler = node.props[key];
+      if (handler !== undefined && handler !== null && typeof handler !== "function") {
+        throw new TypeError("korvid/react: " + key + " at " + path + " must be a function");
+      }
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(ACCESSIBILITY_PROP_MAP, key)) {
+      continue;
+    }
+    if (key === "disabled" && node.type !== "input") {
+      throw new Error(
+        "korvid/react: prop `disabled` is only supported on <input> at " + path,
+      );
+    }
     unsupportedProp(key, node.type, path);
   }
+}
+
+function collectOwnEventKinds(node) {
+  const kinds = new Set();
+  for (const key of Object.keys(node.props)) {
+    const kind = EVENT_KIND_BY_PROP.get(key);
+    if (kind === undefined) {
+      continue;
+    }
+    const handler = node.props[key];
+    if (typeof handler === "function") {
+      kinds.add(kind);
+    }
+  }
+  return kinds;
+}
+
+function hasFocusEventProps(props) {
+  for (const key of ["onFocus", "onFocusCapture", "onBlur", "onBlurCapture"]) {
+    if (typeof props[key] === "function") {
+      return true;
+    }
+  }
+  return false;
 }
 
 function resolveFocusable(props, path) {
   const tabIndex = props.tabIndex;
   const focusable = props.focusable;
-  if (focusable === false && (tabIndex === undefined || tabIndex === null)) {
+  if (focusable === false) {
     return null;
   }
   if (focusable === undefined && (tabIndex === undefined || tabIndex === null)) {
@@ -326,6 +570,90 @@ function resolveFocusable(props, path) {
     throw new TypeError("korvid/react: focusable at " + path + " must be a boolean or integer");
   }
   return { tabIndex: index };
+}
+
+const ACCESSIBILITY_BOOLEAN_KEYS = new Set(["selected", "expanded", "toggled"]);
+const ACCESSIBILITY_NUMBER_KEYS = new Set([
+  "numericValue",
+  "numericValueStep",
+  "minNumericValue",
+  "maxNumericValue",
+]);
+const ACCESSIBILITY_COUNT_KEYS = new Set([
+  "level",
+  "positionInSet",
+  "sizeOfSet",
+  "rowIndex",
+  "columnIndex",
+  "rowCount",
+  "columnCount",
+]);
+
+function accessibilityBoolean(prop, value, path) {
+  if (typeof value === "boolean") {
+    return value;
+  }
+  if (value === "true") {
+    return true;
+  }
+  if (value === "false") {
+    return false;
+  }
+  throw new TypeError("korvid/react: " + prop + " at " + path + " must be a boolean");
+}
+
+function accessibilityNumber(prop, value, path) {
+  const number = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(number) || (typeof value === "string" && value.trim() === "")) {
+    throw new TypeError("korvid/react: " + prop + " at " + path + " must be a finite number");
+  }
+  return number;
+}
+
+function accessibilityCount(prop, value, path) {
+  const number = accessibilityNumber(prop, value, path);
+  if (!Number.isInteger(number) || number < 0) {
+    throw new TypeError("korvid/react: " + prop + " at " + path + " must be a non-negative integer");
+  }
+  return number;
+}
+
+function buildAccessibility(props, path) {
+  const out = {};
+  for (const prop of Object.keys(props)) {
+    const key = ACCESSIBILITY_PROP_MAP[prop];
+    if (key === undefined) {
+      continue;
+    }
+    const value = props[prop];
+    if (value === undefined || value === null) {
+      continue;
+    }
+    if (key === "activeDescendant") {
+      if (value !== false && value !== "") {
+        out.activeDescendant = true;
+      }
+      continue;
+    }
+    if (ACCESSIBILITY_BOOLEAN_KEYS.has(key)) {
+      if (key === "toggled" && value === "mixed") {
+        out.toggled = "mixed";
+        continue;
+      }
+      out[key] = accessibilityBoolean(prop, value, path);
+      continue;
+    }
+    if (ACCESSIBILITY_NUMBER_KEYS.has(key)) {
+      out[key] = accessibilityNumber(prop, value, path);
+      continue;
+    }
+    if (ACCESSIBILITY_COUNT_KEYS.has(key)) {
+      out[key] = accessibilityCount(prop, value, path);
+      continue;
+    }
+    out[key] = String(value);
+  }
+  return out;
 }
 
 function descriptorPropsFor(node, path) {
@@ -349,8 +677,22 @@ function descriptorPropsFor(node, path) {
       }
       return props;
     }
+    case "input": {
+      const props = {};
+      for (const key of ["value", "defaultValue", "placeholder"]) {
+        if (node.props[key] !== undefined && node.props[key] !== null) {
+          props[key] = String(node.props[key]);
+        }
+      }
+      if (node.props.disabled !== undefined && node.props.disabled !== null) {
+        if (typeof node.props.disabled !== "boolean") {
+          throw new TypeError("korvid/react: disabled at " + path + " must be a boolean");
+        }
+        props.disabled = node.props.disabled;
+      }
+      return props;
+    }
     case "canvas":
-    case "input":
     case "uniformList":
       throw new Error("korvid/react: host type <" + node.type + "> is not supported yet at " + path);
     case "div":
@@ -361,7 +703,196 @@ function descriptorPropsFor(node, path) {
   }
 }
 
-function serializeNode(node, path, explicitIds) {
+function buildSyntheticEvent(type, target, payload, kind) {
+  const event = {
+    type: type,
+    target: target,
+    currentTarget: target,
+    nativeEvent: payload === undefined ? {} : payload,
+    bubbles: kind !== "hover",
+    cancelable: true,
+    defaultPrevented: false,
+    returnValue: true,
+    cancelBubble: false,
+    timeStamp: currentNodeTimestamp(),
+    __stopped: false,
+  };
+  if (payload !== null && typeof payload === "object") {
+    for (const key of Object.keys(payload)) {
+      event[key] = payload[key];
+    }
+    const modifiers = payload.modifiers;
+    if (modifiers !== null && typeof modifiers === "object") {
+      event.altKey = Boolean(modifiers.alt);
+      event.ctrlKey = Boolean(modifiers.control);
+      event.metaKey = Boolean(modifiers.platform);
+      event.shiftKey = Boolean(modifiers.shift);
+      event.fnKey = Boolean(modifiers.function);
+      event.getModifierState = function (state) {
+        if (state === "Alt") {
+          return event.altKey;
+        }
+        if (state === "Control") {
+          return event.ctrlKey;
+        }
+        if (state === "Meta") {
+          return event.metaKey;
+        }
+        if (state === "Shift") {
+          return event.shiftKey;
+        }
+        return false;
+      };
+    }
+    const position = payload.position;
+    if (position !== null && typeof position === "object") {
+      event.clientX = position.x;
+      event.clientY = position.y;
+      event.pageX = position.x;
+      event.pageY = position.y;
+      event.screenX = position.x;
+      event.screenY = position.y;
+    }
+    if (payload.clickCount !== undefined) {
+      event.detail = payload.clickCount;
+    }
+    const selection = payload.selection;
+    if (selection !== null && typeof selection === "object") {
+      event.selectionStart = selection.start;
+      event.selectionEnd = selection.end;
+    }
+  }
+  event.preventDefault = function () {
+    this.defaultPrevented = true;
+    this.returnValue = false;
+  };
+  event.stopPropagation = function () {
+    this.__stopped = true;
+    this.cancelBubble = true;
+  };
+  event.persist = function () {};
+  event.isDefaultPrevented = function () {
+    return this.defaultPrevented;
+  };
+  event.isPropagationStopped = function () {
+    return this.__stopped === true;
+  };
+  return event;
+}
+
+function eventChain(node) {
+  const chain = [];
+  let current = node;
+  while (current !== null && current !== undefined) {
+    if (current.type !== "#root") {
+      chain.push(current);
+    }
+    current = current.parent;
+  }
+  return chain;
+}
+
+function dispatchVariant(node, variant, payload, kind) {
+  const chain = eventChain(node);
+  const event = buildSyntheticEvent(variant.type, node, payload, kind);
+  const captureProp = variant.capture;
+  const bubbleProp = variant.bubble;
+
+  if (captureProp !== undefined) {
+    for (let index = chain.length - 1; index >= 0; index--) {
+      if (event.__stopped) {
+        break;
+      }
+      const current = chain[index];
+      const handler = current.props[captureProp];
+      if (typeof handler === "function") {
+        event.currentTarget = current;
+        handler(event);
+      }
+    }
+  }
+  if (!event.__stopped && bubbleProp !== undefined) {
+    for (let index = 0; index < chain.length; index++) {
+      if (event.__stopped) {
+        break;
+      }
+      const current = chain[index];
+      const handler = current.props[bubbleProp];
+      if (typeof handler === "function") {
+        event.currentTarget = current;
+        handler(event);
+      }
+    }
+  }
+}
+
+function dispatchHoverEvent(node, payload) {
+  const entered = payload === true;
+  const type = entered ? "mouseenter" : "mouseleave";
+  const bubbleProp = entered ? "onMouseEnter" : "onMouseLeave";
+  const captureProp = entered ? "onMouseEnterCapture" : "onMouseLeaveCapture";
+  const event = buildSyntheticEvent(type, node, payload, "hover");
+  const capture = node.props[captureProp];
+  if (typeof capture === "function") {
+    event.currentTarget = node;
+    capture(event);
+  }
+  if (!event.__stopped) {
+    const bubble = node.props[bubbleProp];
+    if (typeof bubble === "function") {
+      event.currentTarget = node;
+      bubble(event);
+    }
+  }
+}
+
+function runEventDispatch(spec, environment, callback) {
+  const previous = environment.hostConfig.getCurrentUpdatePriority();
+  environment.hostConfig.setCurrentUpdatePriority(spec.priority);
+  try {
+    if (spec.priority === DISCRETE_EVENT_PRIORITY) {
+      return environment.reconciler.flushSyncFromReconciler(callback);
+    }
+    return callback();
+  } finally {
+    environment.hostConfig.setCurrentUpdatePriority(previous);
+  }
+}
+
+function dispatchReactEvent(node, kind, payload, environment) {
+  if (node.type === "input" && node.props.disabled === true) {
+    return;
+  }
+  const spec = EVENT_SPECS[kind];
+  if (spec === undefined) {
+    return;
+  }
+  try {
+    if (spec.hover === true) {
+      runEventDispatch(spec, environment, () => dispatchHoverEvent(node, payload));
+      return;
+    }
+    if (
+      node.type === "input" &&
+      payload !== null &&
+      typeof payload === "object" &&
+      typeof payload.value === "string"
+    ) {
+      node.value = payload.value;
+    }
+    runEventDispatch(spec, environment, () => {
+      for (const variant of spec.variants) {
+        dispatchVariant(node, variant, payload, kind);
+      }
+    });
+  } finally {
+    if (spec.nativeBubble) {
+      stopNativePropagation();
+    }
+  }
+}
+
+function serializeNode(node, path, environment, inheritedKinds) {
   if (node === null || typeof node !== "object") {
     throw new Error("korvid/react: invalid host node at " + path);
   }
@@ -373,16 +904,25 @@ function serializeNode(node, path, explicitIds) {
   }
   validateNodeProps(node, path);
 
+  const ownKinds = collectOwnEventKinds(node);
+  const childInheritedKinds = new Set(inheritedKinds);
+  for (const kind of ownKinds) {
+    if (kind !== "hover") {
+      childInheritedKinds.add(kind);
+    }
+  }
+  const disabledInput = node.type === "input" && node.props.disabled === true;
+
   let id;
   if (node.props.id !== undefined && node.props.id !== null) {
     id = String(node.props.id);
-    const previous = explicitIds.get(id);
+    const previous = environment.explicitIds.get(id);
     if (previous !== undefined) {
       throw new Error(
         'korvid: duplicate element id "' + id + '" at ' + path + " (already used at " + previous + ")",
       );
     }
-    explicitIds.set(id, path);
+    environment.explicitIds.set(id, path);
   } else {
     id = "r" + node.uid;
   }
@@ -438,27 +978,78 @@ function serializeNode(node, path, explicitIds) {
   if (node.props.group !== undefined) {
     descriptor.group = String(node.props.group);
   }
-  const focusable = resolveFocusable(node.props, path);
+
+  const hasFocusProps = hasFocusEventProps(node.props);
+  let focusable = resolveFocusable(node.props, path);
+  if (
+    focusable === null &&
+    node.props.focusable !== false &&
+    !disabledInput &&
+    (node.type === "input" || hasFocusProps)
+  ) {
+    focusable = { tabIndex: null };
+  }
+  if (disabledInput) {
+    focusable = null;
+  }
   if (focusable !== null) {
     descriptor.focusable = focusable;
   }
+
+  const accessibility = buildAccessibility(node.props, path);
+  if (Object.keys(accessibility).length > 0) {
+    descriptor.accessibility = accessibility;
+  }
+
   const props = descriptorPropsFor(node, path);
   if (props !== undefined) {
     descriptor.props = props;
   }
 
+  const activeKinds = new Set(inheritedKinds);
+  for (const kind of ownKinds) {
+    activeKinds.add(kind);
+  }
+  const events = {};
+  for (const kind of activeKinds) {
+    if (disabledInput) {
+      continue;
+    }
+    const spec = EVENT_SPECS[kind];
+    if (spec === undefined) {
+      continue;
+    }
+    if ((kind === "input" || kind === "submit") && node.type !== "input") {
+      continue;
+    }
+    if ((kind === "focus" || kind === "blur") && focusable === null) {
+      continue;
+    }
+    events[kind] = environment.bindEvent(node, kind);
+  }
+  descriptor.events = events;
+
   for (let index = 0; index < node.children.length; index++) {
-    descriptor.children.push(serializeNode(node.children[index], path + "." + index, explicitIds));
+    descriptor.children.push(
+      serializeNode(node.children[index], path + "." + index, environment, childInheritedKinds),
+    );
   }
   return descriptor;
 }
 
-function renderTree(container, windowId) {
+function renderTree(container, windowId, environment) {
   const rootPath = "w" + windowId + ".0";
-  const explicitIds = new Map();
+  environment.explicitIds = new Map();
   const children = [];
   for (let index = 0; index < container.children.length; index++) {
-    children.push(serializeNode(container.children[index], rootPath + ".r." + index, explicitIds));
+    children.push(
+      serializeNode(
+        container.children[index],
+        rootPath + ".r." + index,
+        environment,
+        new Set(),
+      ),
+    );
   }
   if (container.children.length === 1 && container.children[0].type !== "#text") {
     return children[0];
@@ -482,7 +1073,8 @@ export function createReactRenderer(reconcilerFactory) {
   if (typeof reconcilerFactory !== "function") {
     throw new TypeError("korvid/react: createReactRenderer expects a reconciler factory function");
   }
-  const reconciler = reconcilerFactory(createHostConfig());
+  const hostConfig = createHostConfig();
+  const reconciler = reconcilerFactory(hostConfig);
   if (
     reconciler === null ||
     typeof reconciler !== "object" ||
@@ -503,6 +1095,24 @@ export function createReactRenderer(reconcilerFactory) {
   const onUncaughtError = reportError("uncaught React error");
   const onCaughtError = reportError("caught React error");
   const onRecoverableError = reportError("recoverable React error");
+
+  const environment = {
+    hostConfig: hostConfig,
+    reconciler: reconciler,
+    explicitIds: new Map(),
+    dispatchEvent(node, kind, payload) {
+      dispatchReactEvent(node, kind, payload, environment);
+    },
+    bindEvent(node, kind) {
+      const register = globalThis.__korvid_register_handler;
+      if (typeof register !== "function") {
+        throw new Error("korvid/react: the host handler table is not installed");
+      }
+      return register(function (payload) {
+        environment.dispatchEvent(node, kind, payload);
+      });
+    },
+  };
 
   function createWindowRenderer(element) {
     const roots = new Map();
@@ -548,7 +1158,7 @@ export function createReactRenderer(reconcilerFactory) {
             container.suppressNotify = false;
           }
         }
-        return renderTree(entry.container, windowId);
+        return renderTree(entry.container, windowId, environment);
       },
 
       flush(windowId) {

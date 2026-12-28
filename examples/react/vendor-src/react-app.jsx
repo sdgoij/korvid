@@ -69,7 +69,225 @@ export function EffectPanel() {
   );
 }
 
+export const eventLog = [];
+
+export function clearEventLog() {
+  eventLog.length = 0;
+}
+
+export function BubblePanel() {
+  return (
+    <div
+      id="bubble-parent"
+      onClickCapture={(event) => eventLog.push("parent-capture:" + event.currentTarget.id)}
+      onClick={(event) => eventLog.push("parent-bubble:" + event.currentTarget.id)}
+      style={{ flex: true, flexCol: true, p: 8 }}
+    >
+      <div
+        id="bubble-child"
+        onClickCapture={(event) => eventLog.push("child-capture:" + event.currentTarget.id)}
+        onClick={(event) => eventLog.push("child-bubble:" + event.currentTarget.id)}
+        style={{ p: 4 }}
+      >
+        <text>bubble</text>
+      </div>
+    </div>
+  );
+}
+
+export const stopState = { prevented: false, parentCalled: false };
+
+export function resetStopState() {
+  stopState.prevented = false;
+  stopState.parentCalled = false;
+}
+
+export function StopPanel() {
+  return (
+    <div
+      id="stop-parent"
+      onClick={() => {
+        stopState.parentCalled = true;
+      }}
+      style={{ flex: true }}
+    >
+      <div
+        id="stop-child"
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          stopState.prevented = event.defaultPrevented;
+        }}
+        style={{ p: 4 }}
+      >
+        <text>stop</text>
+      </div>
+    </div>
+  );
+}
+
+export const hoverLog = [];
+
+export function clearHoverLog() {
+  hoverLog.length = 0;
+}
+
+export function HoverPanel() {
+  return (
+    <div
+      id="hover-target"
+      onMouseEnter={() => hoverLog.push("enter")}
+      onMouseLeave={() => hoverLog.push("leave")}
+      style={{ w: 20, h: 20, flex: true }}
+    >
+      <text>hover</text>
+    </div>
+  );
+}
+
+export const keyLog = [];
+
+export function clearKeyLog() {
+  keyLog.length = 0;
+}
+
+export function KeyPanel() {
+  return (
+    <div
+      id="key-target"
+      focusable={true}
+      onKeyDown={(event) =>
+        keyLog.push("down:" + event.key + ":" + event.shiftKey + ":" + event.ctrlKey)
+      }
+      onKeyUp={(event) => keyLog.push("up:" + event.key)}
+      style={{ flex: true }}
+    >
+      <text>keys</text>
+    </div>
+  );
+}
+
+export const focusLog = [];
+
+export function clearFocusLog() {
+  focusLog.length = 0;
+}
+
+export function FocusPanel() {
+  return (
+    <div
+      id="focus-parent"
+      onFocus={() => focusLog.push("parent-focus")}
+      onBlur={() => focusLog.push("parent-blur")}
+      style={{ flex: true }}
+    >
+      <div
+        id="focus-child"
+        onFocus={() => focusLog.push("child-focus")}
+        onBlur={() => focusLog.push("child-blur")}
+        style={{ p: 4 }}
+      >
+        <text>focus</text>
+      </div>
+    </div>
+  );
+}
+
+export const inputLog = { changes: 0, submits: 0, lastType: null };
+
+export function resetInputLog() {
+  inputLog.changes = 0;
+  inputLog.submits = 0;
+  inputLog.lastType = null;
+}
+
+export function InputPanel() {
+  const [value, setValue] = React.useState("hello");
+  const [submitted, setSubmitted] = React.useState(0);
+  return (
+    <div id="input-panel" style={{ flex: true, flexCol: true }}>
+      <input
+        id="name-input"
+        value={value}
+        placeholder="name"
+        onChange={(event) => {
+          inputLog.changes += 1;
+          inputLog.lastType = event.type;
+          setValue(event.value);
+        }}
+        onSubmit={() => {
+          inputLog.submits += 1;
+          setSubmitted((count) => count + 1);
+        }}
+      />
+      <input
+        id="disabled-input"
+        disabled={true}
+        value="locked"
+        onChange={() => {
+          inputLog.changes += 100;
+        }}
+      />
+      <text id="input-echo">value:{value}</text>
+      <text id="submit-echo">submits:{submitted}</text>
+    </div>
+  );
+}
+
+export function A11yPanel() {
+  return (
+    <div
+      id="a11y-tab"
+      role="tab"
+      aria-label="Details"
+      aria-selected={true}
+      aria-expanded="false"
+      aria-description="Opens details"
+      aria-level={2}
+      aria-posinset={1}
+      aria-setsize={3}
+      aria-rowcount={4}
+      aria-colcount={5}
+      aria-orientation="horizontal"
+      style={{ flex: true }}
+    >
+      <text>a11y</text>
+    </div>
+  );
+}
+
+export function A11yRange() {
+  return (
+    <div
+      id="a11y-range"
+      role="slider"
+      aria-valuenow={7}
+      aria-valuemin="0"
+      aria-valuemax={10}
+      aria-valuetext="seven"
+      aria-checked="mixed"
+      style={{ flex: true }}
+    >
+      <text>range</text>
+    </div>
+  );
+}
+
 export const titleElement = <Title />;
 export const counterElement = <Counter />;
 export const listElement = <KeyedList />;
 export const effectElement = <EffectPanel />;
+export const bubbleElement = <BubblePanel />;
+export const stopElement = <StopPanel />;
+export const hoverElement = <HoverPanel />;
+export const keyElement = <KeyPanel />;
+export const focusElement = <FocusPanel />;
+export const inputElement = <InputPanel />;
+export const a11yElement = <A11yPanel />;
+export const a11yRangeElement = <A11yRange />;
+
+export const classNameElement = <div id="bad-class" className="x" />;
+export const unknownEventElement = <div id="bad-event" onFoo={() => {}} />;
+export const unknownAriaElement = <div id="bad-aria" aria-wat={true} />;
+export const nonFunctionEventElement = <div id="bad-handler" onClick={42} />;
+export const disabledDivElement = <div id="bad-disabled" disabled={true} />;
