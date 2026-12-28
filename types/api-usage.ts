@@ -53,7 +53,7 @@ const Label: Component<LabelProps> = ({ textContent, color, children }) =>
   div().textColor(color ?? white()).child(textContent, children);
 
 const Theme: Context<string> = createContext("dark");
-const Count: Entity<number> = createEntity(0);
+const Count: Entity<number> = createEntity(0, { key: "count" });
 
 function Counter() {
   const [count, setCount] = useState(0);

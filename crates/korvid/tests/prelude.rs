@@ -3113,3 +3113,587 @@ globalThis.__fs_disabled = message;
     assert!(message.contains("capabilities.fs is disabled"), "{message}");
     Ok(())
 }
+
+fn js_error_message(context: &mut Context, error: Box<dyn Error>) -> String {
+    match error.downcast_ref::<JsError>() {
+        Some(js_error) => describe(context, js_error),
+        None => error.to_string(),
+    }
+}
+
+fn evaluate_prelude(context: &mut Context) -> Result<(), Box<dyn Error>> {
+    evaluate(context, "hot-prelude.js", "import \"korvid\";")?;
+    Ok(())
+}
+
+fn hot_export(context: &mut Context) -> Result<String, Box<dyn Error>> {
+    let value = match call_global(context, "__korvid_hot_export", &[]) {
+        Ok(value) => value,
+        Err(error) => return Err(js_error_message(context, error).into()),
+    };
+    value
+        .as_string()
+        .ok_or_else(|| "hot export did not return a string".into())
+}
+
+fn hot_import(context: &mut Context, snapshot: &str) -> Result<(), Box<dyn Error>> {
+    if let Err(error) = call_global(context, "__korvid_hot_import", &[JsValue::string(snapshot)]) {
+        return Err(js_error_message(context, error).into());
+    }
+    Ok(())
+}
+
+fn hot_teardown(context: &mut Context) -> Result<(), Box<dyn Error>> {
+    call_global(context, "__korvid_hot_teardown", &[])?;
+    Ok(())
+}
+
+fn capture_warnings(context: &mut Context) -> Result<(), Box<dyn Error>> {
+    context.eval(
+        r#"
+globalThis.__warnings = [];
+if (typeof console !== "undefined" && console !== null) {
+  console.warn = function () {
+    let message = "";
+    for (let index = 0; index < arguments.length; index++) {
+      if (index > 0) message += " ";
+      message += String(arguments[index]);
+    }
+    globalThis.__warnings.push(message);
+  };
+}
+"#,
+    )?;
+    Ok(())
+}
+
+const HOT_HOOKS_APP_V1: &str = r#"
+import { div, h, createContext, useContext, useState, useReducer, useRef, useMemo, useEffect } from "korvid";
+
+const Theme = createContext("default");
+
+function ThemeReader() {
+  const theme = useContext(Theme);
+  return div().id("theme").child("theme=" + theme);
+}
+
+function App() {
+  const [count, setCount] = useState(10);
+  const [reduced, dispatch] = useReducer((state, action) => state + action, 1);
+  const ref = useRef({ hits: 0 });
+  const memo = useMemo(() => "v1-memo=" + count, [count]);
+  useEffect(() => {
+    globalThis.__effects.push("run");
+    return () => globalThis.__effects.push("cleanup");
+  }, []);
+  return div()
+    .id("app")
+    .child(div().id("count").child("count=" + count))
+    .child(div().id("reduced").child("reduced=" + reduced))
+    .child(div().id("ref").child("ref=" + ref.current.hits))
+    .child(div().id("memo").child(memo))
+    .child(h(Theme.Provider, { value: "v1" }, h(ThemeReader)))
+    .child(
+      div()
+        .id("inc")
+        .onClick(() => {
+          setCount((n) => n + 1);
+          dispatch(2);
+          ref.current.hits += 1;
+        }),
+    );
+}
+
+export default async function main(app) {
+  globalThis.__effects = [];
+  await app.openWindow({}, App);
+}
+"#;
+
+const HOT_HOOKS_APP_V2: &str = r#"
+import { div, h, createContext, useContext, useState, useReducer, useRef, useMemo, useEffect } from "korvid";
+
+const Theme = createContext("default");
+
+function ThemeReader() {
+  const theme = useContext(Theme);
+  return div().id("theme").child("theme=" + theme);
+}
+
+function App() {
+  const [count, setCount] = useState(100);
+  const [reduced, dispatch] = useReducer((state, action) => state + action, 50);
+  const ref = useRef({ hits: 77 });
+  const memo = useMemo(() => "v2-memo=" + count, [count]);
+  useEffect(() => {
+    globalThis.__effects.push("run");
+    return () => globalThis.__effects.push("cleanup");
+  }, []);
+  return div()
+    .id("app")
+    .child(div().id("count").child("count=" + count))
+    .child(div().id("reduced").child("reduced=" + reduced))
+    .child(div().id("ref").child("ref=" + ref.current.hits))
+    .child(div().id("memo").child(memo))
+    .child(h(Theme.Provider, { value: "v2" }, h(ThemeReader)))
+    .child(
+      div()
+        .id("inc")
+        .onClick(() => {
+          setCount((n) => n + 1);
+          dispatch(2);
+          ref.current.hits += 1;
+        }),
+    );
+}
+
+export default async function main(app) {
+  globalThis.__effects = [];
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn hot_snapshot_restores_hook_state_and_rebuilds_derived_state() -> Result<(), Box<dyn Error>> {
+    let mut old = context()?;
+    start_app(&mut old, HOT_HOOKS_APP_V1)?;
+    resolve_open(&mut old, 1)?;
+    let tree = render(&mut old, 1)?;
+    flush_effects(&mut old, 1)?;
+    assert_eq!(
+        global_json(&mut old, "globalThis.__effects")?,
+        serde_json::json!(["run"])
+    );
+    let inc = event_id(&tree["children"][5], "click")?;
+    dispatch(&mut old, 1, inc)?;
+    let tree = render(&mut old, 1)?;
+    assert_eq!(tree["children"][0]["children"][0], "count=11");
+    assert_eq!(tree["children"][1]["children"][0], "reduced=3");
+    assert_eq!(tree["children"][2]["children"][0], "ref=1");
+    assert_eq!(tree["children"][3]["children"][0], "v1-memo=11");
+    assert_eq!(tree["children"][4]["children"][0], "theme=v1");
+
+    let snapshot = hot_export(&mut old)?;
+    assert!(snapshot.contains("\"version\":1"), "{snapshot}");
+
+    let mut new = context()?;
+    evaluate_prelude(&mut new)?;
+    hot_import(&mut new, &snapshot)?;
+    start_app(&mut new, HOT_HOOKS_APP_V2)?;
+    resolve_open(&mut new, 1)?;
+    let tree = render(&mut new, 1)?;
+    assert_eq!(tree["children"][0]["children"][0], "count=11");
+    assert_eq!(tree["children"][1]["children"][0], "reduced=3");
+    assert_eq!(tree["children"][2]["children"][0], "ref=1");
+    assert_eq!(tree["children"][3]["children"][0], "v2-memo=11");
+    assert_eq!(tree["children"][4]["children"][0], "theme=v2");
+    assert_eq!(global_json(&mut new, "globalThis.__effects")?, serde_json::json!([]));
+    flush_effects(&mut new, 1)?;
+    assert_eq!(
+        global_json(&mut new, "globalThis.__effects")?,
+        serde_json::json!(["run"])
+    );
+    Ok(())
+}
+
+const HOT_MISMATCH_APP_V1: &str = r#"
+import { div, useState } from "korvid";
+
+function App() {
+  const [count] = useState(7);
+  return div().id("count").child("count=" + count);
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+const HOT_MISMATCH_APP_V2: &str = r#"
+import { div, useRef, useState } from "korvid";
+
+function App() {
+  const ref = useRef({ value: 5 });
+  const [count] = useState(100);
+  return div()
+    .child(div().id("count").child("count=" + count))
+    .child(div().id("ref").child("ref=" + ref.current.value));
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn hot_snapshot_restarts_a_frame_from_the_first_hook_kind_mismatch() -> Result<(), Box<dyn Error>> {
+    let mut old = context()?;
+    start_app(&mut old, HOT_MISMATCH_APP_V1)?;
+    resolve_open(&mut old, 1)?;
+    let tree = render(&mut old, 1)?;
+    assert_eq!(tree["children"][0], "count=7");
+    let snapshot = hot_export(&mut old)?;
+
+    let mut new = context()?;
+    evaluate_prelude(&mut new)?;
+    hot_import(&mut new, &snapshot)?;
+    start_app(&mut new, HOT_MISMATCH_APP_V2)?;
+    resolve_open(&mut new, 1)?;
+    let tree = render(&mut new, 1)?;
+    assert_eq!(tree["children"][0]["children"][0], "count=100");
+    assert_eq!(tree["children"][1]["children"][0], "ref=5");
+    Ok(())
+}
+
+const HOT_SKIP_APP_V1: &str = r#"
+import { div, useState } from "korvid";
+
+function App() {
+  const [count] = useState(10);
+  const [fn] = useState(() => () => {});
+  const [cyclic] = useState(() => {
+    const value = { name: "loop" };
+    value.self = value;
+    return value;
+  });
+  return div().id("out").child("count=" + count + ",fn=" + typeof fn + ",cyclic=" + (cyclic && cyclic.self === cyclic));
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+const HOT_SKIP_APP_V2: &str = r#"
+import { div, useState } from "korvid";
+
+function App() {
+  const [count] = useState(99);
+  const [fn] = useState("initial");
+  const [cyclic] = useState("fresh");
+  return div().id("out").child("count=" + count + ",fn=" + fn + ",cyclic=" + cyclic);
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn hot_snapshot_skips_non_serializable_hooks_with_a_warning() -> Result<(), Box<dyn Error>> {
+    let mut old = context()?;
+    capture_warnings(&mut old)?;
+    start_app(&mut old, HOT_SKIP_APP_V1)?;
+    resolve_open(&mut old, 1)?;
+    let tree = render(&mut old, 1)?;
+    assert_eq!(tree["children"][0], "count=10,fn=function,cyclic=true");
+
+    let snapshot = hot_export(&mut old)?;
+    let warnings = global_json(&mut old, "globalThis.__warnings")?;
+    let warnings = warnings.as_array().ok_or("warnings array")?;
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings.iter().any(|warning| warning
+            .as_str()
+            .is_some_and(|text| text.contains("cannot serialize function"))),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.as_str().is_some_and(|text| text.contains("cyclic value"))),
+        "{warnings:?}"
+    );
+
+    let mut new = context()?;
+    evaluate_prelude(&mut new)?;
+    hot_import(&mut new, &snapshot)?;
+    start_app(&mut new, HOT_SKIP_APP_V2)?;
+    resolve_open(&mut new, 1)?;
+    let tree = render(&mut new, 1)?;
+    assert_eq!(tree["children"][0], "count=10,fn=initial,cyclic=fresh");
+    Ok(())
+}
+
+const HOT_CODEC_APP_V1: &str = r#"
+import { div, useState } from "korvid";
+
+function describe(value) {
+  return [
+    value.undef === undefined && "undef" in value,
+    Number.isNaN(value.nan),
+    value.infinity === Infinity,
+    value.negInfinity === -Infinity,
+    Object.is(value.negZero, -0),
+    value.date instanceof Date && value.date.getTime() === 1234,
+    value.map instanceof Map && value.map.get("k") === 2,
+    value.set instanceof Set && value.set.has("x"),
+    Array.isArray(value.array) && value.array.length === 3 && value.array[0] === 1 && value.array[1] === "two" && value.array[2] === null,
+    value.object !== null && typeof value.object === "object" && value.object.nested === "ok",
+  ].join(",");
+}
+
+function App() {
+  const [value] = useState(() => ({
+    undef: undefined,
+    nan: NaN,
+    infinity: Infinity,
+    negInfinity: -Infinity,
+    negZero: -0,
+    date: new Date(1234),
+    map: new Map([["k", 2]]),
+    set: new Set(["x"]),
+    array: [1, "two", null],
+    object: { nested: "ok" },
+  }));
+  return div().id("out").child(describe(value));
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+const HOT_CODEC_APP_V2: &str = r#"
+import { div, useState } from "korvid";
+
+function describe(value) {
+  return [
+    value.undef === undefined && "undef" in value,
+    Number.isNaN(value.nan),
+    value.infinity === Infinity,
+    value.negInfinity === -Infinity,
+    Object.is(value.negZero, -0),
+    value.date instanceof Date && value.date.getTime() === 1234,
+    value.map instanceof Map && value.map.get("k") === 2,
+    value.set instanceof Set && value.set.has("x"),
+    Array.isArray(value.array) && value.array.length === 3 && value.array[0] === 1 && value.array[1] === "two" && value.array[2] === null,
+    value.object !== null && typeof value.object === "object" && value.object.nested === "ok",
+  ].join(",");
+}
+
+function App() {
+  const [value] = useState(() => ({}));
+  return div().id("out").child(describe(value));
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn hot_snapshot_round_trips_supported_data_types() -> Result<(), Box<dyn Error>> {
+    let expected = "true,true,true,true,true,true,true,true,true,true";
+    let mut old = context()?;
+    start_app(&mut old, HOT_CODEC_APP_V1)?;
+    resolve_open(&mut old, 1)?;
+    let tree = render(&mut old, 1)?;
+    assert_eq!(tree["children"][0], expected);
+    let snapshot = hot_export(&mut old)?;
+
+    let mut new = context()?;
+    evaluate_prelude(&mut new)?;
+    hot_import(&mut new, &snapshot)?;
+    start_app(&mut new, HOT_CODEC_APP_V2)?;
+    resolve_open(&mut new, 1)?;
+    let tree = render(&mut new, 1)?;
+    assert_eq!(tree["children"][0], expected);
+    Ok(())
+}
+
+const HOT_ENTITY_APP_V1: &str = r#"
+import { div, createEntity } from "korvid";
+
+const store = createEntity({ count: 0 }, { key: "store" });
+const scratch = createEntity(0);
+
+function App() {
+  return div()
+    .id("app")
+    .child(div().id("store").child("store=" + store.get().count))
+    .child(div().id("scratch").child("scratch=" + scratch.get()));
+}
+
+export default async function main(app) {
+  globalThis.__store = store;
+  globalThis.__scratch = scratch;
+  await app.openWindow({}, App);
+}
+"#;
+
+const HOT_ENTITY_APP_V2: &str = r#"
+import { div, createEntity } from "korvid";
+
+const store = createEntity({ count: 100 }, { key: "store" });
+const scratch = createEntity(50);
+
+function App() {
+  return div()
+    .id("app")
+    .child(div().id("store").child("store=" + store.get().count))
+    .child(div().id("scratch").child("scratch=" + scratch.get()));
+}
+
+export default async function main(app) {
+  globalThis.__store = store;
+  globalThis.__scratch = scratch;
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn hot_snapshot_restores_keyed_entities_and_resets_unkeyed_ones() -> Result<(), Box<dyn Error>> {
+    let mut old = context()?;
+    start_app(&mut old, HOT_ENTITY_APP_V1)?;
+    resolve_open(&mut old, 1)?;
+    let tree = render(&mut old, 1)?;
+    assert_eq!(tree["children"][0]["children"][0], "store=0");
+    assert_eq!(tree["children"][1]["children"][0], "scratch=0");
+    old.eval("globalThis.__store.set({ count: 5 }); globalThis.__scratch.set(9);")?;
+    let tree = render(&mut old, 1)?;
+    assert_eq!(tree["children"][0]["children"][0], "store=5");
+    assert_eq!(tree["children"][1]["children"][0], "scratch=9");
+    let snapshot = hot_export(&mut old)?;
+
+    let mut new = context()?;
+    evaluate_prelude(&mut new)?;
+    hot_import(&mut new, &snapshot)?;
+    start_app(&mut new, HOT_ENTITY_APP_V2)?;
+    resolve_open(&mut new, 1)?;
+    let tree = render(&mut new, 1)?;
+    assert_eq!(tree["children"][0]["children"][0], "store=5");
+    assert_eq!(tree["children"][1]["children"][0], "scratch=50");
+    new.eval("globalThis.__store.set({ count: 6 })")?;
+    let tree = render(&mut new, 1)?;
+    assert_eq!(tree["children"][0]["children"][0], "store=6");
+    Ok(())
+}
+
+fn start_app_error(source: &str) -> Result<String, Box<dyn Error>> {
+    let mut context = context()?;
+    let error = expect_error(start_app(&mut context, source));
+    let message = match error.downcast_ref::<JsError>() {
+        Some(js_error) => describe(&mut context, js_error),
+        None => error.to_string(),
+    };
+    Ok(message)
+}
+
+#[test]
+fn keyed_entity_keys_are_validated_and_unique() -> Result<(), Box<dyn Error>> {
+    let duplicate = start_app_error(
+        r#"import { createEntity } from "korvid";
+export default function main() {
+  createEntity(0, { key: "dup" });
+  createEntity(0, { key: "dup" });
+}"#,
+    )?;
+    assert!(duplicate.contains("duplicate entity key"), "{duplicate}");
+    let empty = start_app_error(
+        r#"import { createEntity } from "korvid";
+export default function main() {
+  createEntity(0, { key: "" });
+}"#,
+    )?;
+    assert!(empty.contains("non-empty string"), "{empty}");
+    let non_string = start_app_error(
+        r#"import { createEntity } from "korvid";
+export default function main() {
+  createEntity(0, { key: 3 });
+}"#,
+    )?;
+    assert!(non_string.contains("non-empty string"), "{non_string}");
+    let bad_options = start_app_error(
+        r#"import { createEntity } from "korvid";
+export default function main() {
+  createEntity(0, "key");
+}"#,
+    )?;
+    assert!(bad_options.contains("options object"), "{bad_options}");
+    Ok(())
+}
+
+const HOT_MALFORMED_APP: &str = r#"
+import { div, useState } from "korvid";
+
+function App() {
+  const [count] = useState(42);
+  return div().id("out").child("count=" + count);
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn malformed_or_unknown_hot_snapshots_are_ignored() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    evaluate_prelude(&mut context)?;
+    capture_warnings(&mut context)?;
+    hot_import(&mut context, "not json")?;
+    hot_import(&mut context, r#"{"version":2,"frames":{},"entities":{}}"#)?;
+    let warnings = global_json(&mut context, "globalThis.__warnings")?;
+    let warnings = warnings.as_array().ok_or("warnings array")?;
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.as_str().is_some_and(|text| text.contains("malformed snapshot"))),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|warning| warning
+            .as_str()
+            .is_some_and(|text| text.contains("unsupported snapshot version 2"))),
+        "{warnings:?}"
+    );
+    start_app(&mut context, HOT_MALFORMED_APP)?;
+    resolve_open(&mut context, 1)?;
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][0], "count=42");
+    Ok(())
+}
+
+const HOT_TEARDOWN_APP: &str = r#"
+import { div, useEffect } from "korvid";
+
+function App() {
+  useEffect(() => {
+    globalThis.__log.push("run");
+    return () => globalThis.__log.push("cleanup");
+  }, []);
+  return div().id("app").child("app");
+}
+
+export default async function main(app) {
+  globalThis.__log = [];
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn hot_teardown_runs_effect_cleanups_and_clears_windows() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, HOT_TEARDOWN_APP)?;
+    resolve_open(&mut context, 1)?;
+    render(&mut context, 1)?;
+    flush_effects(&mut context, 1)?;
+    assert_eq!(
+        global_json(&mut context, "globalThis.__log")?,
+        serde_json::json!(["run"])
+    );
+    hot_teardown(&mut context)?;
+    assert_eq!(
+        global_json(&mut context, "globalThis.__log")?,
+        serde_json::json!(["run", "cleanup"])
+    );
+    let error = expect_error(render(&mut context, 1));
+    let message = match error.downcast_ref::<JsError>() {
+        Some(js_error) => describe(&mut context, js_error),
+        None => error.to_string(),
+    };
+    assert!(message.contains("unknown window 1"), "{message}");
+    Ok(())
+}

@@ -438,12 +438,15 @@ feel natural.
    in the tree, with `key` (on `h()` props or `.key()` on elements) resolving
    sibling identity. Hooks must be called unconditionally during a component's
    render; calling one outside a render throws a clear JS error.
-2. **Shared state** (`createEntity(initial)`). An `Entity<T>` is an observable
-   cell with `get/set/update/subscribe`. Reading `get()` during a render records
-   a dependency on the rendering component; `set`/`update` marks dependent
-   components dirty and schedules their windows to re-render. This is the
-   GPUI-entity idea in JS form: a single source of truth passed around by prop
-   or closure without global variables.
+2. **Shared state** (`createEntity(initial, { key? })`). An `Entity<T>` is an
+   observable cell with `get/set/update/subscribe`. Reading `get()` during a
+   render records a dependency on the rendering component; `set`/`update`
+   marks dependent components dirty and schedules their windows to re-render.
+   This is the GPUI-entity idea in JS form: a single source of truth passed
+   around by prop or closure without global variables. An optional `key` opts
+   the entity into state-preserving development reload: its data-only value
+   crosses the realm swap, while an unkeyed entity resets. Keys are unique per
+   realm and intended for module-scope entities (see `docs/hot-reload.md`).
 
 `useEffect` runs after the tree commits (after a render returns and the GPUI
 element tree is built). Cleanups run before the next effect when deps change

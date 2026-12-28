@@ -1284,7 +1284,23 @@ declare module "korvid" {
     subscribe(listener: (value: T) => void): () => void;
   }
 
-  export function createEntity<T>(initial: T): Entity<T>;
+  /**
+   * Options for `createEntity`.
+   */
+  export interface EntityOptions {
+    /**
+     * Stable key for state-preserving development reload. A keyed entity restores
+     * its value across realm reloads; an unkeyed entity resets. Keys must be unique
+     * within a realm and are intended for module-scope entities.
+     */
+    key?: string;
+  }
+
+  /**
+   * Create a shared entity. Pass `{ key }` to preserve its value across
+   * development reloads; the key must be unique in the realm.
+   */
+  export function createEntity<T>(initial: T, options?: EntityOptions): Entity<T>;
 
   /**
    * Read-only access to the files bundled into the snapshot (sources, JSON,

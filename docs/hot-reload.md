@@ -1,6 +1,6 @@
 # State-preserving development reload
 
-- Status: Design proposal; not implemented
+- Status: Design proposal; milestone 1 (prelude snapshot core) implemented
 - Date: 2026-12-28
 - Related: [ADR 004](adr/0004-state-model.md), [ADR 016](adr/0016-disk-execution-and-live-reload.md),
   [ADR 017](adr/0017-compiled-slag-snapshots.md),
@@ -353,9 +353,9 @@ data state can live in keyed entities.
   the order or count of `openWindow` calls can attach state to the wrong
   window or drop it. Decide whether to tag snapshots by window kind/title or
   require a stable open order (as ADR 016 already requires for window reuse).
-- **Getters and proxies.** Encoding plain objects reads properties; getters can
-  execute user code during export. Skipping accessor properties is safer than
-  invoking them; confirm the codec rule.
+- **Getters and proxies.** Encoding plain objects rejects accessor properties
+  instead of invoking getters, and skips the slot with a warning; proxy traps
+  can still run when reading. Document the data-only rule for keyed state.
 - **Entity creation timing.** Module-scope keyed entities restore during entry
   evaluation; keyed entities created lazily in a component still restore when
   first created, but unclaimed pending values live until the next reload.
@@ -371,7 +371,7 @@ data state can live in keyed entities.
 
 ## Suggested implementation order
 
-1. **Prelude snapshot core**: tagged codec, `__korvid_hot_export` /
+1. **Prelude snapshot core (done)**: tagged codec, `__korvid_hot_export` /
    `__korvid_hot_import` / `__korvid_hot_teardown`, pending frame/entity
    tables, keyed `createEntity` option, hook restore/mismatch rules, warnings;
    prelude/headless integration tests.

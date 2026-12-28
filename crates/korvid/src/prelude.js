@@ -3351,6 +3351,9 @@ export function h(component, props, ...children) {
 // are not touched by a render belong to components that left the tree and are
 // dropped afterwards.
 const frames = new Map();
+const keyedEntities = new Map();
+let pendingFrames = new Map();
+let pendingEntities = new Map();
 const contextStacks = new Map();
 const pendingEffectsByWindow = new Map();
 let renderState = null;
@@ -3378,7 +3381,16 @@ function nextHook(frame, kind, name) {
     slot = { kind: kind };
     frame.hooks[index] = slot;
   } else if (slot.kind !== kind) {
-    throw new Error("korvid: hook order changed between renders (" + name + ")");
+    if (frame.hot === true) {
+      // A restored frame whose hook kinds changed across reload starts fresh
+      // from the first mismatch instead of failing the render.
+      frame.hot = false;
+      frame.hooks.length = index;
+      slot = { kind: kind };
+      frame.hooks[index] = slot;
+    } else {
+      throw new Error("korvid: hook order changed between renders (" + name + ")");
+    }
   }
   return slot;
 }
@@ -3584,8 +3596,29 @@ export function useWindow() {
   return renderState.windowHandle;
 }
 
-export function createEntity(initial) {
+export function createEntity(initial, options) {
+  let key = null;
+  if (options !== undefined && options !== null) {
+    if (typeof options !== "object" || Array.isArray(options)) {
+      throw new TypeError("korvid: createEntity expects an options object");
+    }
+    if (options.key !== undefined) {
+      if (typeof options.key !== "string" || options.key.length === 0) {
+        throw new TypeError("korvid: createEntity key must be a non-empty string");
+      }
+      key = options.key;
+    }
+  }
   let value = initial;
+  if (key !== null) {
+    if (keyedEntities.has(key)) {
+      throw new Error('korvid: duplicate entity key "' + key + '"');
+    }
+    if (pendingEntities.has(key)) {
+      value = pendingEntities.get(key);
+      pendingEntities.delete(key);
+    }
+  }
   const listeners = new Set();
   const dependents = new Set();
   function notifyDependents() {
@@ -3642,7 +3675,29 @@ export function createEntity(initial) {
       };
     },
   };
+  if (key !== null) {
+    keyedEntities.set(key, { value: () => value });
+  }
   return entity;
+}
+
+function restoredHookSlots(hooks) {
+  const slots = [];
+  for (let index = 0; index < hooks.length; index++) {
+    const entry = hooks[index];
+    if (entry === null || entry === undefined) {
+      slots[index] = undefined;
+      continue;
+    }
+    if (entry.kind === "state" || entry.kind === "reducer") {
+      slots[index] = { kind: entry.kind, value: entry.value, ready: true };
+    } else if (entry.kind === "ref") {
+      slots[index] = { kind: "ref", value: { current: entry.value }, ready: true };
+    } else {
+      slots[index] = undefined;
+    }
+  }
+  return slots;
 }
 
 function renderComponent(component, props, frameKey, windowId) {
@@ -3655,6 +3710,14 @@ function renderComponent(component, props, frameKey, windowId) {
       dependencies: new Set(),
       nextDependencies: new Set(),
     };
+    const restored = pendingFrames.get(frameKey);
+    if (restored !== undefined) {
+      pendingFrames.delete(frameKey);
+      frame.hooks = restoredHookSlots(restored.hooks);
+      if (frame.hooks.length > 0) {
+        frame.hot = true;
+      }
+    }
     frames.set(frameKey, frame);
   }
   frame.windowId = windowId;
@@ -3664,7 +3727,12 @@ function renderComponent(component, props, frameKey, windowId) {
   renderState.frame = frame;
   frame.index = 0;
   try {
-    return component(props);
+    const result = component(props);
+    if (frame.hot === true) {
+      frame.hooks.length = frame.index;
+      frame.hot = false;
+    }
+    return result;
   } finally {
     renderState.frame = previousFrame;
   }
@@ -3945,6 +4013,7 @@ function renderWindow(windowId) {
     }
   }
   pendingEffectsByWindow.set(windowId, state.pendingEffects);
+  prunePendingWindowFrames(windowId, state.uniformLists.size === 0);
   return JSON.stringify(root);
 }
 
@@ -4087,6 +4156,7 @@ function forgetWindow(windowId) {
   itemSeenByWindow.delete(windowId);
   itemRoundPending.delete(windowId);
   dirtyWindows.delete(windowId);
+  prunePendingWindowFrames(windowId, true);
   for (const [frameKey, frame] of Array.from(frames)) {
     if (frame.windowId === windowId) {
       frames.delete(frameKey);
@@ -4449,6 +4519,396 @@ installWebBasics();
 installProcessBasics();
 
 // ---------------------------------------------------------------------------
+// Development reload state snapshots
+// ---------------------------------------------------------------------------
+//
+// The dev runner exports data-only hook and keyed-entity values from the old
+// realm, imports them into the fresh realm before entry evaluation, and tears
+// the old realm down only after the new main succeeds. Values cross realms as
+// tagged JSON; functions, closures, host objects and cycles are skipped with
+// a warning.
+
+const HOT_SNAPSHOT_VERSION = 1;
+
+function hotErrorMessage(error) {
+  if (error !== null && typeof error === "object" && typeof error.message === "string") {
+    return error.message;
+  }
+  return String(error);
+}
+
+function hotWarn(message) {
+  if (typeof console !== "undefined" && console !== null && typeof console.warn === "function") {
+    console.warn("korvid: " + message);
+  }
+}
+
+function hotHasOwn(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key);
+}
+
+function isHotRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function encodeHotNumber(value) {
+  if (Number.isNaN(value)) {
+    return { $: "n", v: "NaN" };
+  }
+  if (value === Infinity) {
+    return { $: "n", v: "Infinity" };
+  }
+  if (value === -Infinity) {
+    return { $: "n", v: "-Infinity" };
+  }
+  if (Object.is(value, -0)) {
+    return { $: "n", v: "-0" };
+  }
+  return value;
+}
+
+function defineHotKey(object, key, value) {
+  Object.defineProperty(object, key, {
+    value: value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+function encodeHotValue(value, stack) {
+  if (value === null) {
+    return null;
+  }
+  const type = typeof value;
+  if (type === "boolean" || type === "string") {
+    return value;
+  }
+  if (type === "number") {
+    return encodeHotNumber(value);
+  }
+  if (type === "undefined") {
+    return { $: "u" };
+  }
+  if (type !== "object") {
+    throw new Error("cannot serialize " + type);
+  }
+  if (stack.has(value)) {
+    throw new Error("cyclic value");
+  }
+  stack.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const items = [];
+      for (let index = 0; index < value.length; index++) {
+        items.push(index in value ? encodeHotValue(value[index], stack) : { $: "u" });
+      }
+      return { $: "a", v: items };
+    }
+    if (value instanceof Date) {
+      const time = value.getTime();
+      if (Number.isNaN(time)) {
+        throw new Error("invalid Date");
+      }
+      return { $: "d", v: time };
+    }
+    if (value instanceof Map) {
+      const entries = [];
+      for (const [key, item] of value) {
+        entries.push([encodeHotValue(key, stack), encodeHotValue(item, stack)]);
+      }
+      return { $: "m", v: entries };
+    }
+    if (value instanceof Set) {
+      const items = [];
+      for (const item of value) {
+        items.push(encodeHotValue(item, stack));
+      }
+      return { $: "s", v: items };
+    }
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) {
+      throw new Error("unsupported object type");
+    }
+    const entries = {};
+    for (const key of Object.keys(value)) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (descriptor !== undefined && (descriptor.get !== undefined || descriptor.set !== undefined)) {
+        throw new Error('accessor property "' + key + '"');
+      }
+      defineHotKey(entries, key, encodeHotValue(value[key], stack));
+    }
+    return { $: "o", v: entries };
+  } finally {
+    stack.delete(value);
+  }
+}
+
+function decodeHotValue(encoded) {
+  if (encoded === null) {
+    return null;
+  }
+  const type = typeof encoded;
+  if (type === "boolean" || type === "string" || type === "number") {
+    return encoded;
+  }
+  if (type !== "object" || Array.isArray(encoded) || !hotHasOwn(encoded, "$") || typeof encoded.$ !== "string") {
+    throw new Error("malformed encoded value");
+  }
+  for (const key of Object.keys(encoded)) {
+    if (key !== "$" && key !== "v") {
+      throw new Error("malformed encoded value");
+    }
+  }
+  const tag = encoded.$;
+  if (tag === "u") {
+    if (hotHasOwn(encoded, "v")) {
+      throw new Error("malformed undefined value");
+    }
+    return undefined;
+  }
+  if (!hotHasOwn(encoded, "v")) {
+    throw new Error("malformed encoded value");
+  }
+  const data = encoded.v;
+  switch (tag) {
+    case "n":
+      if (data === "NaN") {
+        return NaN;
+      }
+      if (data === "Infinity") {
+        return Infinity;
+      }
+      if (data === "-Infinity") {
+        return -Infinity;
+      }
+      if (data === "-0") {
+        return -0;
+      }
+      throw new Error("malformed encoded number");
+    case "a":
+      if (!Array.isArray(data)) {
+        throw new Error("malformed encoded array");
+      }
+      return data.map((item) => decodeHotValue(item));
+    case "o": {
+      if (!isHotRecord(data)) {
+        throw new Error("malformed encoded object");
+      }
+      const object = {};
+      for (const key of Object.keys(data)) {
+        defineHotKey(object, key, decodeHotValue(data[key]));
+      }
+      return object;
+    }
+    case "d":
+      if (typeof data !== "number" || !Number.isFinite(data)) {
+        throw new Error("malformed encoded date");
+      }
+      return new Date(data);
+    case "m": {
+      if (!Array.isArray(data)) {
+        throw new Error("malformed encoded map");
+      }
+      const map = new Map();
+      for (const pair of data) {
+        if (!Array.isArray(pair) || pair.length !== 2) {
+          throw new Error("malformed encoded map entry");
+        }
+        map.set(decodeHotValue(pair[0]), decodeHotValue(pair[1]));
+      }
+      return map;
+    }
+    case "s": {
+      if (!Array.isArray(data)) {
+        throw new Error("malformed encoded set");
+      }
+      const set = new Set();
+      for (const item of data) {
+        set.add(decodeHotValue(item));
+      }
+      return set;
+    }
+    default:
+      throw new Error('unknown value tag "' + tag + '"');
+  }
+}
+
+function exportHotFrame(frameKey, frame) {
+  const hooks = [];
+  let hasState = false;
+  for (const slot of frame.hooks) {
+    let entry = null;
+    if (slot !== undefined) {
+      try {
+        if ((slot.kind === "state" || slot.kind === "reducer") && slot.ready === true) {
+          entry = { kind: slot.kind, value: encodeHotValue(slot.value, new Set()) };
+        } else if (slot.kind === "ref" && slot.ready === true) {
+          entry = { kind: "ref", value: encodeHotValue(slot.value.current, new Set()) };
+        }
+      } catch (error) {
+        hotWarn("skipped " + slot.kind + " state for " + frameKey + ": " + hotErrorMessage(error));
+        entry = null;
+      }
+    }
+    if (entry !== null) {
+      hasState = true;
+    }
+    hooks.push(entry);
+  }
+  if (!hasState) {
+    return null;
+  }
+  const exported = { hooks: hooks };
+  if (frame.item === true) {
+    exported.item = true;
+  }
+  return exported;
+}
+
+function hotExport() {
+  const exportedFrames = {};
+  for (const [frameKey, frame] of frames) {
+    const exported = exportHotFrame(frameKey, frame);
+    if (exported !== null) {
+      defineHotKey(exportedFrames, frameKey, exported);
+    }
+  }
+  const exportedEntities = {};
+  for (const [key, entry] of keyedEntities) {
+    try {
+      defineHotKey(exportedEntities, key, encodeHotValue(entry.value(), new Set()));
+    } catch (error) {
+      hotWarn('skipped entity "' + key + '": ' + hotErrorMessage(error));
+    }
+  }
+  return JSON.stringify({ version: HOT_SNAPSHOT_VERSION, frames: exportedFrames, entities: exportedEntities });
+}
+
+function decodeHotFrame(frameKey, raw) {
+  if (!isHotRecord(raw) || !Array.isArray(raw.hooks)) {
+    throw new Error('frame "' + frameKey + '" has invalid hooks');
+  }
+  const hooks = [];
+  for (const rawSlot of raw.hooks) {
+    if (rawSlot === null || rawSlot === undefined) {
+      hooks.push(null);
+      continue;
+    }
+    if (!isHotRecord(rawSlot)) {
+      throw new Error('frame "' + frameKey + '" has an invalid hook slot');
+    }
+    const kind = rawSlot.kind;
+    if (kind !== "state" && kind !== "reducer" && kind !== "ref") {
+      throw new Error('frame "' + frameKey + '" has an unsupported hook kind');
+    }
+    if (!hotHasOwn(rawSlot, "value")) {
+      throw new Error('frame "' + frameKey + '" has a hook slot without a value');
+    }
+    hooks.push({ kind: kind, value: decodeHotValue(rawSlot.value) });
+  }
+  return { item: raw.item === true, hooks: hooks };
+}
+
+function decodeHotSnapshot(snapshot) {
+  if (!isHotRecord(snapshot)) {
+    throw new Error("snapshot is not an object");
+  }
+  if (snapshot.version !== HOT_SNAPSHOT_VERSION) {
+    throw new Error("unsupported snapshot version " + String(snapshot.version));
+  }
+  if (!isHotRecord(snapshot.frames)) {
+    throw new Error("snapshot frames must be an object");
+  }
+  if (!isHotRecord(snapshot.entities)) {
+    throw new Error("snapshot entities must be an object");
+  }
+  const decodedFrames = new Map();
+  for (const frameKey of Object.keys(snapshot.frames)) {
+    decodedFrames.set(frameKey, decodeHotFrame(frameKey, snapshot.frames[frameKey]));
+  }
+  const decodedEntities = new Map();
+  for (const key of Object.keys(snapshot.entities)) {
+    if (key.length === 0) {
+      throw new Error("entity key must be non-empty");
+    }
+    decodedEntities.set(key, decodeHotValue(snapshot.entities[key]));
+  }
+  return { frames: decodedFrames, entities: decodedEntities };
+}
+
+function hotImport(json) {
+  pendingFrames = new Map();
+  pendingEntities = new Map();
+  if (typeof json !== "string" || json.length === 0) {
+    return;
+  }
+  let snapshot;
+  try {
+    snapshot = JSON.parse(json);
+  } catch (error) {
+    hotWarn("ignoring malformed snapshot: " + hotErrorMessage(error));
+    return;
+  }
+  try {
+    const decoded = decodeHotSnapshot(snapshot);
+    pendingFrames = decoded.frames;
+    pendingEntities = decoded.entities;
+  } catch (error) {
+    hotWarn("ignoring snapshot: " + hotErrorMessage(error));
+  }
+}
+
+function pendingFrameWindowId(frameKey) {
+  if (typeof frameKey !== "string" || frameKey[0] !== "w") {
+    return null;
+  }
+  const dot = frameKey.indexOf(".");
+  if (dot <= 1) {
+    return null;
+  }
+  const id = Number(frameKey.slice(1, dot));
+  return Number.isInteger(id) ? id : null;
+}
+
+function prunePendingWindowFrames(windowId, includeItems) {
+  for (const [frameKey, entry] of Array.from(pendingFrames)) {
+    if (pendingFrameWindowId(frameKey) !== windowId) {
+      continue;
+    }
+    if (entry.item === true && includeItems !== true) {
+      continue;
+    }
+    pendingFrames.delete(frameKey);
+  }
+}
+
+function hotTeardown() {
+  for (const windowId of Array.from(windows.keys())) {
+    try {
+      forgetWindow(windowId);
+    } catch (error) {
+      console.error("korvid: hot teardown failed for window " + windowId + ": " + errorText(error));
+    }
+  }
+  for (const [frameKey, frame] of Array.from(frames)) {
+    frames.delete(frameKey);
+    try {
+      unmountFrame(frame);
+    } catch (error) {
+      console.error("korvid: hot teardown failed for " + frameKey + ": " + errorText(error));
+    }
+  }
+  for (const handlerId of Array.from(handlers.keys())) {
+    handlers.delete(handlerId);
+  }
+  pendingEffectsByWindow.clear();
+  contextStacks.clear();
+  pendingFrames = new Map();
+  pendingEntities = new Map();
+}
+
+// ---------------------------------------------------------------------------
 // Host entry points (not part of the public module exports)
 // ---------------------------------------------------------------------------
 
@@ -4559,6 +5019,18 @@ globalThis.__korvid_dispatch = function (windowId, handlerId, eventJson) {
 
 globalThis.__korvid_flush_effects = function (windowId) {
   flushWindowEffects(windowId);
+};
+
+globalThis.__korvid_hot_export = function () {
+  return hotExport();
+};
+
+globalThis.__korvid_hot_import = function (json) {
+  hotImport(json);
+};
+
+globalThis.__korvid_hot_teardown = function () {
+  hotTeardown();
 };
 
 globalThis.__korvid_window_gone = function (windowId) {

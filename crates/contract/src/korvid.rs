@@ -1645,7 +1645,27 @@ Reading `entity.get()` while a component renders subscribes that component
 to the entity; `set`/`update` then schedules a re-render of every window
 that read it. Reading outside a render is an untracked snapshot."###,
                 ),
-                function("createEntity", "<T>", &[param("initial", "T")], "Entity<T>", ""),
+                interface(
+                    "EntityOptions",
+                    "",
+                    &[],
+                    &[opt_prop(
+                        "key",
+                        "string",
+                        r###"Stable key for state-preserving development reload. A keyed entity restores
+its value across realm reloads; an unkeyed entity resets. Keys must be unique
+within a realm and are intended for module-scope entities."###,
+                    )],
+                    "Options for `createEntity`.",
+                ),
+                function(
+                    "createEntity",
+                    "<T>",
+                    &[param("initial", "T"), opt_param("options", "EntityOptions")],
+                    "Entity<T>",
+                    r###"Create a shared entity. Pass `{ key }` to preserve its value across
+development reloads; the key must be unique in the realm."###,
+                ),
                 interface(
                     "Assets",
                     "",
