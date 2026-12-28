@@ -653,10 +653,18 @@ compile, and its test module.
 - **Stable ids**: synthetic ids must be unique across the tree and stable across
   updates; user-supplied ids can collide with synthetic ones. This also affects
   `window.focus(id)` and accessibility node ids.
-- **Snapshot size and startup**: a React app carries ~150 KB of JS source
-  (larger in Slag's compiled snapshot representation) plus VDOM work per
-  update. Measure startup and update cost against the prelude's direct
-  component walk before promising React as the default authoring layer.
+- **Snapshot size and startup (measured)**: a React app carries ~150 KB of JS
+  source (larger in Slag's compiled snapshot representation) plus VDOM work per
+  update. `cargo run -q -p cli -- check` reports a ~2.08 MB snapshot payload
+  for `examples/react` against ~676 KB for `examples/counter` (1 file each).
+  In release builds on Windows x64, averaged over 20 fresh headless apps
+  (`crates/korvid/tests/performance.rs`, 100 updates and 200 idle renders), the
+  React template app launches in 176 ms vs 105 ms (1.7x) and mounts in 33.8 ms
+  vs 25.4 ms (1.3x) compared with an equivalent prelude component; updates
+  cost 1.17 ms vs 0.38 ms (3.1x) and idle renders 0.71 ms vs 0.57 ms (1.3x).
+  The adapter stays within a small multiple of the prelude's direct component
+  walk, so React is acceptable as the authoring layer, while snapshot size
+  grows with the bundled React source and should stay in mind for `build`.
 - **Capability surface**: React's production build uses no `eval`, but dev
   builds or third-party libraries may; `check` will reject host calls during
   module evaluation per ADR 017, so the UX for third-party bundles needs
@@ -715,7 +723,11 @@ compile, and its test module.
    installed, without bundling a frontend. `uniformList` integration uses
    per-index React item roots with `renderItem(index) => element`, preserving
    item hook state and reporting item descriptors through the prelude's item
-   path. Remaining: performance validation against the prelude path and
+   path. Performance validation is measured against the prelude path in
+   `crates/korvid/tests/performance.rs` (run with `cargo test --release -p
+   korvid --test performance -- --ignored --nocapture`): launch ~1.7x, mount
+   ~1.3x, updates ~3.1x and idle renders ~1.3x of an equivalent prelude
+   component (see the risks section for the numbers). Remaining:
    state-preserving dev reload (a general runtime capability, not React only).
 
 ## Browser and Node API plan
