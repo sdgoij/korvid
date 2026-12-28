@@ -4017,7 +4017,23 @@ function renderItemDescriptors(windowId, handlerId, start, end) {
   try {
     for (let index = start; index < end; index++) {
       const itemPath = entry.itemPath + ".i" + index;
-      const result = entry.fn(index, { app: app, window: record.window });
+      const result = entry.fn(index, {
+        app: app,
+        window: record.window,
+        path: itemPath,
+        explicitIds: state.explicitIds,
+      });
+      if (
+        result !== null &&
+        typeof result === "object" &&
+        result.__korvidDescriptor === true
+      ) {
+        if (result.descriptor === null || typeof result.descriptor !== "object" || Array.isArray(result.descriptor)) {
+          throw new Error("korvid: uniformList item descriptor is malformed at " + itemPath);
+        }
+        items.push(result.descriptor);
+        continue;
+      }
       const output = [];
       renderChildList([result], itemPath, output);
       if (output.length === 1 && typeof output[0] === "object") {
@@ -4468,8 +4484,8 @@ globalThis.__korvid_notify_window = function (windowId) {
   notifyWindow(windowId);
 };
 
-globalThis.__korvid_register_handler = function (fn) {
-  return registerHandler(fn);
+globalThis.__korvid_register_handler = function (fn, itemPath) {
+  return registerHandler(fn, itemPath);
 };
 
 globalThis.__korvid_element_bounds = function (windowId, elementId) {

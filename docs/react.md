@@ -312,8 +312,13 @@ Disabled inputs emit no handlers and are not focusable. `aria-label`,
 to the descriptor `accessibility` table with string/number normalization.
 Unsupported props (`className`, unknown `on*`/`aria-*`, non-function event
 handlers, `disabled` outside `<input>`) fail with explicit errors naming the
-element path; `canvas` and `uniformList` remain explicit unsupported errors
-until later steps. Portals are supported through
+element path; `canvas` remains an explicit unsupported error until a later
+step. `uniformList` is supported with React props `count` and `renderItem`:
+`renderItem(index)` must return a React element so each visible index renders
+through its own React root; components inside the item may use hooks
+and keep per-index state for the lifetime of the list. The item roots are
+disposed when the list unmounts or the window closes, and item events bubble
+through the list element and its host ancestors. Portals are supported through
 `renderer.createPortal(children, container, key?)`, where `container` is a
 Korvid host element ref (`ReactHostNode`); the portal's host parent is the
 container, so events bubble through the container's host ancestors and the
@@ -470,13 +475,13 @@ safer first cut.
   `measure`, `measureInWindow`). There is no DOM rect/observer/ResizeObserver
   surface; newly mounted elements only have bounds after the next layout pass,
   and headless tests have no layout (bounds are `null`/zero).
-- **`canvas`/`uniformList` + React.** The adapter currently rejects both host
-  types with explicit unsupported errors. `canvas` needs a paint
-  callback-to-handler bridge; React's hooks cannot be called inside the
-  `renderItem` callback without a separate React root or a flush-based
-  workaround. Initially, React apps can render regular clipped/overflowing
-  `div` lists; true virtualization needs design work (a React-aware render item
-  bridge or a bridge-level item renderer).
+- **`canvas` + React.** The adapter currently rejects `canvas` with an
+  explicit unsupported error; it needs a paint callback-to-handler bridge.
+- **`uniformList` item lifetime.** `uniformList` renders each visible index
+  through a dedicated React root; item components keep hooks/state across
+  re-renders and scrolled-out indices keep their roots until the list unmounts
+  or the window closes. `renderItem` itself is called outside a React render
+  (return an element; components inside it own the hooks).
 - **Portal placement.** Portals target a mounted Korvid host element ref; there
   is no dedicated window overlay layer and no DOM `document.body` target. The
   target must be part of the same window's host tree, and portal events bubble
@@ -707,9 +712,11 @@ compile, and its test module.
    refs, with overlay presentation via normal `absolute`/`inset` style props
    (no separate overlay root yet). DevTools hook injection is wired through
    `renderer.injectIntoDevTools()` and attempted automatically when a hook is
-   installed, without bundling a frontend. Remaining: `uniformList` integration
-   (needs a React-aware item bridge or separate root), performance validation
-   against the prelude path, and state-preserving dev reload.
+   installed, without bundling a frontend. `uniformList` integration uses
+   per-index React item roots with `renderItem(index) => element`, preserving
+   item hook state and reporting item descriptors through the prelude's item
+   path. Remaining: performance validation against the prelude path and
+   state-preserving dev reload (a general runtime capability, not React only).
 
 ## Browser and Node API plan
 

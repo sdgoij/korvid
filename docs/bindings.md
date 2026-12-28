@@ -85,9 +85,10 @@ A window's component may carry a `__korvidWindowRenderer` hook (used by
 `"korvid/react"`). The prelude delegates that window's `__korvid_render`,
 `__korvid_flush_effects` and `__korvid_window_gone` to the renderer's
 `render`/`flush`/`dispose` methods, exposes `__korvid_notify_window` for its
-commit notifications, and exposes `__korvid_register_handler(fn)` so the
-adapter can register event handlers in the same per-window table (and under
-the same per-render pruning) as the prelude's own builders.
+commit notifications, and exposes `__korvid_register_handler(fn, itemPath?)` so
+the adapter can register event handlers (and, with `itemPath`, list item
+renderers) in the same per-window table (and under the same per-render pruning)
+as the prelude's own builders.
 
 ### 3. Entry contract
 

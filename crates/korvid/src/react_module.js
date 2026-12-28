@@ -25,6 +25,7 @@ const LEAF_PROPS = {
   img: new Set(["src", "objectFit"]),
   svg: new Set(["path", "externalPath", "data"]),
   input: new Set(["value", "defaultValue", "placeholder", "disabled"]),
+  uniformList: new Set(["count", "renderItem"]),
 };
 
 const EVENT_KIND_BY_PROP = new Map([
@@ -598,6 +599,9 @@ function unsupportedProp(key, type, path) {
 }
 
 function validateNodeProps(node, path) {
+  if (node.type === "uniformList" && node.children.length > 0) {
+    throw new Error("korvid/react: uniformList cannot have children at " + path);
+  }
   const allowedLeaf = LEAF_PROPS[node.type];
   for (const key of Object.keys(node.props)) {
     if (COMMON_PROPS.has(key)) {
@@ -636,6 +640,22 @@ function collectOwnEventKinds(node) {
     if (typeof handler === "function") {
       kinds.add(kind);
     }
+  }
+  return kinds;
+}
+
+function eventKindsFromNode(node) {
+  const kinds = new Set();
+  let current = node;
+  while (current !== null && current !== undefined) {
+    if (current.type !== "#root" && current.type !== "#text") {
+      for (const kind of collectOwnEventKinds(current)) {
+        if (kind !== "hover") {
+          kinds.add(kind);
+        }
+      }
+    }
+    current = current.parent;
   }
   return kinds;
 }
@@ -759,7 +779,7 @@ function buildAccessibility(props, path) {
   return out;
 }
 
-function descriptorPropsFor(node, path) {
+function descriptorPropsFor(node, path, environment) {
   switch (node.type) {
     case "img": {
       const props = {};
@@ -795,8 +815,17 @@ function descriptorPropsFor(node, path) {
       }
       return props;
     }
+    case "uniformList": {
+      const count = node.props.count;
+      if (!Number.isInteger(count) || count < 0) {
+        throw new TypeError("korvid/react: count at " + path + " must be a non-negative integer");
+      }
+      if (typeof node.props.renderItem !== "function") {
+        throw new TypeError("korvid/react: renderItem at " + path + " must be a function");
+      }
+      return { count: count, renderItem: environment.bindUniformList(node, path) };
+    }
     case "canvas":
-    case "uniformList":
       throw new Error("korvid/react: host type <" + node.type + "> is not supported yet at " + path);
     case "div":
     case "text":
@@ -1106,7 +1135,7 @@ function serializeNode(node, path, environment, inheritedKinds) {
     descriptor.accessibility = accessibility;
   }
 
-  const props = descriptorPropsFor(node, path);
+  const props = descriptorPropsFor(node, path, environment);
   if (props !== undefined) {
     descriptor.props = props;
   }
@@ -1145,6 +1174,7 @@ function serializeNode(node, path, environment, inheritedKinds) {
 function renderTree(container, windowId, environment) {
   const rootPath = "w" + windowId + ".0";
   environment.explicitIds = new Map();
+  environment.renderEpoch += 1;
   const children = [];
   for (let index = 0; index < container.children.length; index++) {
     children.push(
@@ -1156,6 +1186,7 @@ function renderTree(container, windowId, environment) {
       ),
     );
   }
+  environment.pruneLists(windowId, environment.renderEpoch);
   if (container.children.length === 1 && container.children[0].type !== "#text") {
     return children[0];
   }
@@ -1222,6 +1253,8 @@ export function createReactRenderer(reconcilerFactory) {
     hostConfig: hostConfig,
     reconciler: reconciler,
     explicitIds: new Map(),
+    listStates: new Map(),
+    renderEpoch: 0,
     dispatchEvent(node, kind, payload) {
       dispatchReactEvent(node, kind, payload, environment);
     },
@@ -1235,6 +1268,156 @@ export function createReactRenderer(reconcilerFactory) {
       });
     },
   };
+
+  function disposeListState(state) {
+    for (const entry of state.roots.values()) {
+      entry.container.suppressNotify = true;
+      try {
+        reconciler.flushSyncFromReconciler(() => {
+          reconciler.updateContainerSync(null, entry.root, null, null);
+        });
+      } catch (error) {
+        console.error("korvid/react: list item unmount failed: " + describeError(error));
+      }
+    }
+    state.roots.clear();
+  }
+
+  environment.bindUniformList = function (node, path) {
+    let state = environment.listStates.get(node.uid);
+    if (state === undefined) {
+      state = {
+        uid: node.uid,
+        node: node,
+        windowId: node.windowId,
+        roots: new Map(),
+        lastEpoch: environment.renderEpoch,
+      };
+      environment.listStates.set(node.uid, state);
+    } else {
+      state.node = node;
+      state.windowId = node.windowId;
+      state.lastEpoch = environment.renderEpoch;
+    }
+    const register = globalThis.__korvid_register_handler;
+    if (typeof register !== "function") {
+      throw new Error("korvid/react: the host handler table is not installed");
+    }
+    return register(function (index, context) {
+      return renderReactListItem(state, index, context);
+    }, path);
+  };
+
+  environment.pruneLists = function (windowId, epoch) {
+    for (const [uid, state] of Array.from(environment.listStates)) {
+      if (state.windowId === windowId && state.lastEpoch !== epoch) {
+        disposeListState(state);
+        environment.listStates.delete(uid);
+      }
+    }
+  };
+
+  environment.disposeWindowLists = function (windowId) {
+    for (const [uid, state] of Array.from(environment.listStates)) {
+      if (state.windowId === windowId) {
+        disposeListState(state);
+        environment.listStates.delete(uid);
+      }
+    }
+  };
+
+  function renderReactListItem(state, index, context) {
+    if (!Number.isInteger(index) || index < 0) {
+      throw new TypeError("korvid/react: uniformList item index must be a non-negative integer");
+    }
+    const renderItem = state.node.props.renderItem;
+    if (typeof renderItem !== "function") {
+      throw new TypeError("korvid/react: uniformList renderItem must be a function");
+    }
+    const element = renderItem(index);
+    let entry = state.roots.get(index);
+    if (entry === undefined) {
+      const container = {
+        uid: 0,
+        type: "#root",
+        windowId: state.windowId,
+        props: {},
+        children: [],
+        parent: state.node,
+        text: null,
+        hidden: false,
+        suppressNotify: true,
+      };
+      const root = reconciler.createContainer(
+        container,
+        CONCURRENT_ROOT,
+        null,
+        false,
+        null,
+        "",
+        onUncaughtError,
+        onCaughtError,
+        onRecoverableError,
+        null,
+      );
+      entry = { container: container, root: root };
+      state.roots.set(index, entry);
+      try {
+        reconciler.flushSyncFromReconciler(() => {
+          reconciler.updateContainerSync(element, root, null, null);
+        });
+      } catch (error) {
+        state.roots.delete(index);
+        throw error;
+      } finally {
+        container.suppressNotify = false;
+      }
+    } else {
+      entry.container.suppressNotify = true;
+      try {
+        reconciler.flushSyncFromReconciler(() => {
+          reconciler.updateContainerSync(element, entry.root, null, null);
+        });
+      } finally {
+        entry.container.suppressNotify = false;
+      }
+    }
+    const basePath =
+      context !== null && typeof context === "object" && typeof context.path === "string"
+        ? context.path
+        : "w" + state.windowId + ".list" + state.uid + ".i" + index;
+    const explicitIds =
+      context !== null && typeof context === "object" && context.explicitIds instanceof Map
+        ? context.explicitIds
+        : new Map();
+    const itemEnvironment = Object.assign({}, environment, { explicitIds: explicitIds });
+    const inheritedKinds = eventKindsFromNode(state.node);
+    const children = [];
+    for (let childIndex = 0; childIndex < entry.container.children.length; childIndex++) {
+      children.push(
+        serializeNode(
+          entry.container.children[childIndex],
+          basePath + ".r." + childIndex,
+          itemEnvironment,
+          inheritedKinds,
+        ),
+      );
+    }
+    if (children.length === 1 && children[0] !== null && typeof children[0] === "object") {
+      return { __korvidDescriptor: true, descriptor: children[0] };
+    }
+    return {
+      __korvidDescriptor: true,
+      descriptor: {
+        type: "div",
+        path: basePath + ".root",
+        id: basePath + ".root",
+        style: { flex: true, flexCol: true },
+        events: {},
+        children: children,
+      },
+    };
+  }
 
   function createWindowRenderer(element) {
     const roots = new Map();
@@ -1307,6 +1490,7 @@ export function createReactRenderer(reconcilerFactory) {
         } catch (error) {
           console.error("korvid/react: unmount failed: " + describeError(error));
         }
+        environment.disposeWindowLists(windowId);
         try {
           reconciler.flushPassiveEffects();
         } catch (error) {

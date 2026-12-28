@@ -30,6 +30,7 @@ import {
   portalElement,
   portalLog,
   react,
+  reactListElement,
   reorder,
   showPortal,
   resetInputLog,
@@ -274,6 +275,16 @@ test("react injects into an installed DevTools hook once", () => {
   expect(react.injectIntoDevTools()).toBe(true);
   expect(calls.length).toBe(1);
   delete globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__;
+});
+
+test("react exposes uniformList descriptors", () => {
+  const view = render(react.component(reactListElement));
+  const list = view.find("react-rows");
+  expect(list).not.toBeNull();
+  expect(list.type).toBe("uniformList");
+  expect(list.props.count).toBe(1000);
+  expect(typeof list.props.renderItem).toBe("number");
+  expect(list.style.h).toBe(100);
 });
 
 test("react rejects unsupported props with explicit errors", () => {

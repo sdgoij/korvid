@@ -398,7 +398,7 @@ fn example_tests_run_through_the_headless_test_runner() -> Result<(), String> {
         ("examples/counter", 3),
         ("examples/input", 2),
         ("examples/list", 2),
-        ("examples/react", 16),
+        ("examples/react", 17),
     ] {
         let root = repository().join(relative);
         let project = Project::load(&root).map_err(|error| error.to_string())?;

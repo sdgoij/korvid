@@ -1045,6 +1045,122 @@ export default async function main(app) {
         cx.run_until_parked();
     }
 
+    fn descriptor_text(value: &serde_json::Value) -> String {
+        if let Some(text) = value.as_str() {
+            return text.to_owned();
+        }
+        if let Some(array) = value.as_array() {
+            return array.iter().map(descriptor_text).collect();
+        }
+        if let Some(object) = value.as_object()
+            && let Some(children) = object.get("children")
+        {
+            return descriptor_text(children);
+        }
+        String::new()
+    }
+
+    #[gpui::test]
+    fn react_uniform_list_virtualizes_and_keeps_item_state(cx: &mut gpui::TestAppContext) {
+        let vendor = match std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("examples")
+                .join("react")
+                .join("src")
+                .join("vendor")
+                .join("react-app.js"),
+        ) {
+            Ok(source) => source,
+            Err(error) => panic!("read the react example bundle: {error}"),
+        };
+        let main = r#"
+import { react, reactListElement } from "./vendor/react-app.js";
+
+export default async function main(app) {
+  await app.openWindow({ title: "React list", width: 400, height: 300 }, react.component(reactListElement));
+}
+"#;
+        let bundle = Bundle::new("src/main.js")
+            .add_source("src/main.js", main)
+            .add_source("src/vendor/react-app.js", vendor);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+
+        let json = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed: {error}"),
+        };
+        let tree: serde_json::Value = match serde_json::from_str(&json) {
+            Ok(tree) => tree,
+            Err(error) => panic!("render json is not valid: {error}: {json}"),
+        };
+        let list = &tree["children"][0];
+        assert_eq!(list["type"], "uniformList");
+        assert_eq!(list["id"], "react-rows");
+        assert_eq!(list["props"]["count"], 1000);
+        let handler_id = match list["props"]["renderItem"].as_u64() {
+            Some(handler_id) => handler_id,
+            None => panic!("uniformList has no renderItem handler: {json}"),
+        };
+
+        let items = match shared.render_items(1, handler_id, 0, 2) {
+            Ok(items) => items,
+            Err(error) => panic!("rendering react list items failed: {error}"),
+        };
+        let items: serde_json::Value = match serde_json::from_str(&items) {
+            Ok(items) => items,
+            Err(error) => panic!("item json is not valid: {error}: {items}"),
+        };
+        assert_eq!(items[0]["id"], "react-row-0", "unexpected items: {items}");
+        assert_eq!(items[1]["id"], "react-row-1", "unexpected items: {items}");
+        assert_eq!(descriptor_text(&items[0]), "row 0 clicks 0");
+        assert_eq!(descriptor_text(&items[1]), "row 1 clicks 0");
+
+        visual.simulate_click(point(px(50.0), px(10.0)), Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        let after = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after click: {error}"),
+        };
+        assert!(after.contains("picked 0"), "row click did not reach the panel: {after}");
+        let after_tree: serde_json::Value = match serde_json::from_str(&after) {
+            Ok(tree) => tree,
+            Err(error) => panic!("render json after click is not valid: {error}: {after}"),
+        };
+        let handler_id = match after_tree["children"][0]["props"]["renderItem"].as_u64() {
+            Some(handler_id) => handler_id,
+            None => panic!("uniformList lost its renderItem handler after click: {after}"),
+        };
+
+        let items = match shared.render_items(1, handler_id, 0, 1) {
+            Ok(items) => items,
+            Err(error) => panic!("re-rendering item 0 failed: {error}"),
+        };
+        let items: serde_json::Value = match serde_json::from_str(&items) {
+            Ok(items) => items,
+            Err(error) => panic!("item json after click is not valid: {error}: {items}"),
+        };
+        assert_eq!(
+            descriptor_text(&items[0]),
+            "row 0 clicks 1",
+            "item state did not survive the click: {items}"
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
     const RELOAD_APP_V1: &str = r#"
 import { div } from "korvid";
 

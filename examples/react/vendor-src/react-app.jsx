@@ -1,5 +1,6 @@
 import React from "react";
 import Reconciler from "react-reconciler";
+import { uniformList } from "korvid";
 import { createReactRenderer } from "korvid/react";
 
 export const react = createReactRenderer(Reconciler);
@@ -400,6 +401,48 @@ export function showPortal() {
   }
 }
 
+export const reactListLog = [];
+
+export function clearReactListLog() {
+  reactListLog.length = 0;
+}
+
+function ReactListRow({ index, onPick }) {
+  const [clicks, setClicks] = React.useState(0);
+  return (
+    <div
+      id={"react-row-" + index}
+      style={{ h: 20, w: 200 }}
+      onClick={() => {
+        setClicks((n) => n + 1);
+        reactListLog.push(index + ":" + clicks);
+        onPick(index);
+      }}
+    >
+      <text>
+        row {index} clicks {clicks}
+      </text>
+    </div>
+  );
+}
+
+export function ReactListPanel() {
+  const [picked, setPicked] = React.useState("none");
+  return (
+    <div id="react-list-panel" style={{ flex: true, flexCol: true, w: 400, h: 300 }}>
+      <uniformList
+        id="react-rows"
+        style={{ w: 200, h: 100 }}
+        count={1000}
+        renderItem={(index) => (
+          <ReactListRow index={index} onPick={(p) => setPicked("picked " + p)} />
+        )}
+      />
+      <text id="react-list-pick">picked:{picked}</text>
+    </div>
+  );
+}
+
 export const titleElement = <Title />;
 export const counterElement = <Counter />;
 export const listElement = <KeyedList />;
@@ -415,6 +458,7 @@ export const a11yRangeElement = <A11yRange />;
 export const suspenseElement = <SuspensePanel />;
 export const measureElement = <MeasurePanel />;
 export const portalElement = <PortalPanel />;
+export const reactListElement = <ReactListPanel />;
 
 export const classNameElement = <div id="bad-class" className="x" />;
 export const unknownEventElement = <div id="bad-event" onFoo={() => {}} />;
