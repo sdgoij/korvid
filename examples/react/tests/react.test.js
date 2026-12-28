@@ -23,6 +23,8 @@ import {
   keyElement,
   keyLog,
   listElement,
+  measureElement,
+  measured,
   nonFunctionEventElement,
   react,
   reorder,
@@ -209,6 +211,17 @@ test("react suspense hides and restores the content tree", async () => {
   expect(view.text()).not.toContain("Loading...");
   expect(view.find("suspense-content")).not.toBeNull();
   expect(view.find("suspense-shell").style.hidden).toBeUndefined();
+});
+
+test("react refs expose measurement methods", () => {
+  measured.rect = null;
+  measured.measureArgs = null;
+  measured.inWindowArgs = null;
+  const view = render(react.component(measureElement));
+  expect(view.text()).toContain("measure");
+  expect(measured.rect).toEqual({ x: 0, y: 0, left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 });
+  expect(measured.measureArgs).toEqual([0, 0, 0, 0, 0, 0]);
+  expect(measured.inWindowArgs).toEqual([0, 0, 0, 0]);
 });
 
 test("react rejects unsupported props with explicit errors", () => {

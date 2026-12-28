@@ -207,19 +207,22 @@ fn build_node(
     }
 
     let (style, flags) = decode_style(&node.style, &node.path)?;
-    match node.kind.as_str() {
-        "div" | "text" => build_box(node, style, flags, shared, window_id, window, cx),
-        "img" => build_img(node, style, flags, shared, window_id, window, cx),
-        "svg" => build_svg(node, style, flags, shared, window_id, window, cx),
-        "canvas" => build_canvas(node, style, flags, shared),
-        "input" => build_input(node, style, flags, shared, window_id, window, cx),
-        "uniformList" => build_uniform_list(node, style, flags, shared, window_id, window, cx),
-        _ => Err(ConvertError::new(
-            &node.path,
-            "type",
-            format!("unknown element type `{}`", node.kind),
-        )),
-    }
+    let element = match node.kind.as_str() {
+        "div" | "text" => build_box(node, style, flags, shared, window_id, window, cx)?,
+        "img" => build_img(node, style, flags, shared, window_id, window, cx)?,
+        "svg" => build_svg(node, style, flags, shared, window_id, window, cx)?,
+        "canvas" => build_canvas(node, style, flags, shared)?,
+        "input" => build_input(node, style, flags, shared, window_id, window, cx)?,
+        "uniformList" => build_uniform_list(node, style, flags, shared, window_id, window, cx)?,
+        _ => {
+            return Err(ConvertError::new(
+                &node.path,
+                "type",
+                format!("unknown element type `{}`", node.kind),
+            ));
+        }
+    };
+    Ok(crate::measure::wrap(element, shared, window_id, node.id.clone()))
 }
 
 fn ensure_leaf(node: &NodeDesc) -> Result<(), ConvertError> {

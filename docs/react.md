@@ -1,6 +1,6 @@
 # React on Korvid: custom renderer research
 
-- Status: Design proposal; steps 0–4 implemented
+- Status: Design proposal; steps 0–4 implemented and Suspense/measurement from step 5
 - Date: 2026-12-28
 - Related: [ADR 004](adr/0004-state-model.md), [ADR 006](adr/0006-js-module-resolution.md),
   [ADR 009](adr/0009-runtime-stack.md), [ADR 011](adr/0011-headless-js-tests.md),
@@ -317,7 +317,13 @@ errors until later steps. Suspense hiding is wired through `hideInstance`/
 `unhideInstance` (`style.hidden` on the descriptor) and `hideTextInstance`/
 `unhideTextInstance` (hidden text serializes as empty); the `examples/react`
 test suspends mounted content, checks the hidden subtree and restores it after
-the promise resolves.
+the promise resolves. Host node refs expose `getBoundingClientRect()`,
+`measure(callback)` (`x, y, width, height, pageX, pageY`) and
+`measureInWindow(callback)` (`x, y, width, height`) on top of
+`window.elementBounds`/`window.measure`: bounds are recorded from GPUI prepaint
+in window coordinates; `window.measure` runs its callback after the next layout
+pass (headless tests run it immediately with `null`, so React ref helpers
+report zeros there).
 
 `examples/react` is the fixture: its `vendor-src/react-app.jsx` is bundled to
 `src/vendor/react-app.js` by `npm run build:vendor` (esbuild,
@@ -448,9 +454,12 @@ safer first cut.
   DOM targets, or layout measurement will not work. Libraries that only depend
   on `react` (hooks, context, reducers, state libraries, sync external stores)
   are candidates.
-- **No DOM measurement.** Korvid does not expose arbitrary element layout
-  bounds back to JS today; components/libraries that measure and position
-  elements need a future host measurement API.
+- **Measurement, not DOM layout APIs.** Korvid records element bounds from
+  GPUI prepaint and exposes them through `window.elementBounds`,
+  `window.measure` and the React ref helpers (`getBoundingClientRect`,
+  `measure`, `measureInWindow`). There is no DOM rect/observer/ResizeObserver
+  surface; newly mounted elements only have bounds after the next layout pass,
+  and headless tests have no layout (bounds are `null`/zero).
 - **`canvas`/`uniformList` + React.** The adapter currently rejects both host
   types (and portals) with explicit unsupported errors. `canvas` needs a paint
   callback-to-handler bridge; React's hooks cannot be called inside the
@@ -671,10 +680,15 @@ compile, and its test module.
 5. **Advanced (in progress)**: Suspense hide/unhide is implemented and covered
    by the `examples/react` suite (hidden host instances map to descriptor
    `style.hidden`, hidden text serializes as empty, and a resolved promise
-   restores the subtree). Remaining: portals/overlays (needs a host overlay
-   primitive), `uniformList` integration (needs a React-aware item bridge or
-   separate root), a measurement API for refs, the DevTools hook, performance
-   validation against the prelude path, and state-preserving dev reload.
+   restores the subtree). Ref measurement is implemented too: every converted
+   element records its GPUI prepaint bounds, `window.elementBounds` returns the
+   last laid-out bounds, `window.measure` invokes a callback after the next
+   layout pass, and React refs expose `getBoundingClientRect`/`measure`/
+   `measureInWindow` (see `docs/bindings.md`); covered by host, prelude, GPUI
+   layout and `examples/react` tests. Remaining: portals/overlays (needs a host
+   overlay primitive), `uniformList` integration (needs a React-aware item
+   bridge or separate root), the DevTools hook, performance validation against
+   the prelude path, and state-preserving dev reload.
 
 ## Browser and Node API plan
 

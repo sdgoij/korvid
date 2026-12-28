@@ -1105,6 +1105,22 @@ declare module "korvid" {
      * focusable with `.focusable()`.
      */
     focus(elementId: string): void;
+
+    /**
+     * The last laid-out bounds of an element in window coordinates, or `null`
+     * when the element has not been laid out yet (or is not in the current tree).
+     * Bounds come from the most recent GPUI prepaint, so a newly mounted element
+     * is visible after the next frame; use `measure()` for a callback after layout.
+     */
+    elementBounds(elementId: string): Bounds | null;
+
+    /**
+     * Invoke `callback` once after the next layout pass with the element's
+     * bounds in window coordinates, or `null` if the element is not laid out. In
+     * hosts without a layout pass (headless tests) the callback runs immediately
+     * with the last known bounds (usually `null`).
+     */
+    measure(elementId: string, callback: (bounds: Bounds | null) => void): void;
   }
 
   /**

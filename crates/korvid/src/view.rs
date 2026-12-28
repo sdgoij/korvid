@@ -52,7 +52,7 @@ impl Render for JsView {
         if shared.take_dirty(window_id) {
             cx.notify();
         }
-        shared.after_render(cx);
+        shared.after_render(window_id, cx);
         element
     }
 }
@@ -961,6 +961,85 @@ export default async function main(app) {
         assert!(
             report.ends_with(" row0=row 0 clicks 1"),
             "item hook state did not survive the parent re-render: {report}"
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    const MEASURE_APP: &str = r#"
+import { div, useEffect, useState, useWindow } from "korvid";
+
+function App() {
+  const win = useWindow();
+  const [text, setText] = useState("waiting");
+  useEffect(() => {
+    win.measure("box", (bounds) => {
+      if (bounds === null) {
+        setText("no-bounds");
+      } else {
+        setText(
+          "measured " + bounds.origin.x + "," + bounds.origin.y + " " + bounds.size.width + "x" + bounds.size.height,
+        );
+      }
+    });
+  }, []);
+  return div()
+    .flex()
+    .flexCol()
+    .p(10)
+    .size(400, 300)
+    .child(div().id("box").w(100).h(50))
+    .child(div().id("label").child(text));
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Measure", width: 400, height: 300 }, App);
+}
+"#;
+
+    #[gpui::test]
+    fn element_bounds_and_measure_callbacks_follow_layout(cx: &mut gpui::TestAppContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", MEASURE_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+
+        let box_json = match shared.element_bounds_json(1, "box") {
+            Some(json) => json,
+            None => panic!("the fixed-size box was not measured"),
+        };
+        let bounds: serde_json::Value = match serde_json::from_str(&box_json) {
+            Ok(value) => value,
+            Err(error) => panic!("invalid bounds JSON: {error}: {box_json}"),
+        };
+        assert_eq!(bounds["origin"]["x"], 10.0);
+        assert_eq!(bounds["origin"]["y"], 10.0);
+        assert_eq!(bounds["size"]["width"], 100.0);
+        assert_eq!(bounds["size"]["height"], 50.0);
+        assert!(
+            shared.element_bounds_json(1, "label").is_some(),
+            "auto-sized labels are measured too"
+        );
+
+        for _ in 0..4 {
+            visual.run_until_parked();
+            cx.run_until_parked();
+        }
+        let json = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed: {error}"),
+        };
+        assert!(
+            json.contains("measured 10,10 100x50"),
+            "the measure callback did not receive the layout bounds: {json}"
         );
         drop(visual);
         cx.run_until_parked();

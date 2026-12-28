@@ -197,6 +197,85 @@ function hostNodeId(props) {
   return props.id === undefined || props.id === null ? "" : String(props.id);
 }
 
+function descriptorIdFor(node) {
+  if (node.props.id !== undefined && node.props.id !== null) {
+    return String(node.props.id);
+  }
+  return "r" + node.uid;
+}
+
+function zeroBounds() {
+  return { origin: { x: 0, y: 0 }, size: { width: 0, height: 0 } };
+}
+
+function nodeBounds(node) {
+  const lookup = globalThis.__korvid_element_bounds;
+  if (typeof lookup !== "function" || typeof node.windowId !== "number") {
+    return null;
+  }
+  const bounds = lookup(node.windowId, descriptorIdFor(node));
+  if (bounds === null || bounds === undefined || typeof bounds !== "object") {
+    return null;
+  }
+  return bounds;
+}
+
+function measureNode(node, callback, includePage) {
+  if (typeof callback !== "function") {
+    throw new TypeError("korvid/react: measure expects a callback function");
+  }
+  const measure = globalThis.__korvid_measure;
+  if (typeof measure !== "function" || typeof node.windowId !== "number") {
+    if (includePage) {
+      callback(0, 0, 0, 0, 0, 0);
+    } else {
+      callback(0, 0, 0, 0);
+    }
+    return;
+  }
+  measure(node.windowId, descriptorIdFor(node), (raw) => {
+    const bounds =
+      raw !== null && raw !== undefined && typeof raw === "object" ? raw : zeroBounds();
+    const x = bounds.origin.x;
+    const y = bounds.origin.y;
+    const width = bounds.size.width;
+    const height = bounds.size.height;
+    if (includePage) {
+      callback(x, y, width, height, x, y);
+    } else {
+      callback(x, y, width, height);
+    }
+  });
+}
+
+function addRefMethods(node) {
+  node.getBoundingClientRect = function () {
+    const bounds = nodeBounds(node);
+    const point = bounds === null ? zeroBounds() : bounds;
+    const x = point.origin.x;
+    const y = point.origin.y;
+    const width = point.size.width;
+    const height = point.size.height;
+    return {
+      x: x,
+      y: y,
+      left: x,
+      top: y,
+      width: width,
+      height: height,
+      right: x + width,
+      bottom: y + height,
+    };
+  };
+  node.measure = function (callback) {
+    measureNode(node, callback, true);
+  };
+  node.measureInWindow = function (callback) {
+    measureNode(node, callback, false);
+  };
+  return node;
+}
+
 function normalizeProps(props) {
   const out = {};
   if (props === null || props === undefined) {
@@ -308,7 +387,7 @@ export function createHostConfig() {
     supportsSingletons: false,
     supportsTestSelectors: false,
 
-    createInstance(type, props) {
+    createInstance(type, props, rootContainer) {
       if (typeof type !== "string" || type.length === 0) {
         throw new TypeError("korvid/react: host element type must be a non-empty string");
       }
@@ -323,7 +402,14 @@ export function createHostConfig() {
           value = "";
         }
       }
-      return {
+      const windowId =
+        rootContainer !== null &&
+        rootContainer !== undefined &&
+        typeof rootContainer === "object" &&
+        typeof rootContainer.windowId === "number"
+          ? rootContainer.windowId
+          : null;
+      return addRefMethods({
         uid: nextNodeUid++,
         type: type,
         props: normalized,
@@ -333,7 +419,8 @@ export function createHostConfig() {
         hidden: false,
         value: value,
         id: hostNodeId(normalized),
-      };
+        windowId: windowId,
+      });
     },
     createTextInstance(text) {
       return {
@@ -915,7 +1002,7 @@ function serializeNode(node, path, environment, inheritedKinds) {
 
   let id;
   if (node.props.id !== undefined && node.props.id !== null) {
-    id = String(node.props.id);
+    id = descriptorIdFor(node);
     const previous = environment.explicitIds.get(id);
     if (previous !== undefined) {
       throw new Error(
@@ -926,6 +1013,8 @@ function serializeNode(node, path, environment, inheritedKinds) {
   } else {
     id = "r" + node.uid;
   }
+  // node.uid is stable across renders; descriptorIdFor() mirrors this id for
+  // ref measurement.
 
   const style = {};
   if (node.props.style !== undefined && node.props.style !== null) {

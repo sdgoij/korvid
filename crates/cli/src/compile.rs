@@ -41,6 +41,8 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     windowAction: "Window actions",
     appAction: "app actions",
     windowInfo: "Window info",
+    elementBounds: "window.elementBounds",
+    requestMeasure: "window.measure",
     clipboardRead: "clipboard.readText",
     clipboardWrite: "clipboard.writeText",
     activeWindow: "app.activeWindow",

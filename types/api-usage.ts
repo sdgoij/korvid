@@ -97,6 +97,12 @@ function Counter() {
           Count.set((n) => n + 1);
           const bounds = ctx.window.bounds;
           if (event.modifiers.shift && bounds.size.width > 0) ctx.window.refresh();
+          const box = ctx.window.elementBounds("inc");
+          ctx.window.measure("inc", (measured) => {
+            if (box !== null && measured !== null) {
+              ctx.window.setTitle(`${box.size.width}/${measured.size.height}`);
+            }
+          });
         }),
     )
     .child(

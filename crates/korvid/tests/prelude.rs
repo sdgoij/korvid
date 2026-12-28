@@ -20,6 +20,15 @@ globalThis.__calls = {
   windowActions: [],
   appActions: [],
   clipboardWrites: [],
+  measureRequests: [],
+};
+globalThis.__element_bounds = {
+  1: {
+    box: {
+      origin: { x: 12, y: 34 },
+      size: { width: 56, height: 78 },
+    },
+  },
 };
 globalThis.__window_info = {
   1: {
@@ -56,6 +65,16 @@ globalThis.__korvid = {
   windowInfo(windowId) {
     const info = globalThis.__window_info[windowId];
     return info === undefined ? null : JSON.stringify(info);
+  },
+  elementBounds(windowId, elementId) {
+    const bounds = globalThis.__element_bounds;
+    const window = bounds === undefined ? undefined : bounds[windowId];
+    const value = window === undefined ? undefined : window[elementId];
+    return value === undefined ? null : JSON.stringify(value);
+  },
+  requestMeasure(windowId) {
+    globalThis.__calls.measureRequests.push(windowId);
+    return globalThis.__measure_request_scheduled !== false;
   },
   clipboardRead() {
     return globalThis.__clipboard;
@@ -1703,6 +1722,106 @@ fn window_and_app_handles_match_the_contract() -> Result<(), Box<dyn Error>> {
             .as_str()
             .is_some_and(|text| text.contains("writeText expects a string"))
     );
+    Ok(())
+}
+
+const MEASURE_APP: &str = r#"
+import { div } from "korvid";
+
+export default async function main(app) {
+  const win = await app.openWindow({ title: "Measure" }, () => div().id("box"));
+  globalThis.__measure_window = win;
+  globalThis.__measure_sync = win.elementBounds("box");
+  globalThis.__measure_missing = win.elementBounds("missing");
+  globalThis.__measure_calls = [];
+  win.measure("box", (bounds) => globalThis.__measure_calls.push(bounds));
+  win.measure("missing", (bounds) => globalThis.__measure_calls.push(bounds));
+  const errors = [];
+  try {
+    win.elementBounds(123);
+  } catch (error) {
+    errors.push(error.message);
+  }
+  try {
+    win.measure("box", null);
+  } catch (error) {
+    errors.push(error.message);
+  }
+  try {
+    win.measure(123, () => {});
+  } catch (error) {
+    errors.push(error.message);
+  }
+  globalThis.__measure_errors = errors;
+}
+"#;
+
+#[test]
+fn window_measure_reports_element_bounds() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, MEASURE_APP)?;
+    resolve_open(&mut context, 1)?;
+    let sync = global_json(&mut context, "globalThis.__measure_sync")?;
+    assert_eq!(sync["origin"]["x"], 12.0);
+    assert_eq!(sync["origin"]["y"], 34.0);
+    assert_eq!(sync["size"]["width"], 56.0);
+    assert_eq!(sync["size"]["height"], 78.0);
+    assert!(global_json(&mut context, "globalThis.__measure_missing")?.is_null());
+    assert_eq!(
+        global_json(&mut context, "globalThis.__measure_calls")?,
+        serde_json::json!([])
+    );
+    assert_eq!(calls(&mut context, "measureRequests")?, serde_json::json!([1, 1]));
+
+    call_global(&mut context, "__korvid_measurements", &[JsValue::number(1.0)])?;
+    let measured = global_json(&mut context, "globalThis.__measure_calls")?;
+    let measured = measured.as_array().ok_or("measure calls array")?;
+    assert_eq!(measured.len(), 2);
+    assert_eq!(measured[0]["size"]["width"], 56.0);
+    assert!(measured[1].is_null());
+
+    let errors = global_json(&mut context, "globalThis.__measure_errors")?;
+    let errors = errors.as_array().ok_or("measure errors array")?;
+    assert_eq!(errors.len(), 3);
+    assert!(
+        errors[0]
+            .as_str()
+            .is_some_and(|text| text.contains("element id string"))
+    );
+    assert!(
+        errors[1]
+            .as_str()
+            .is_some_and(|text| text.contains("callback function"))
+    );
+    assert!(
+        errors[2]
+            .as_str()
+            .is_some_and(|text| text.contains("element id string"))
+    );
+    Ok(())
+}
+
+const MEASURE_IMMEDIATE_APP: &str = r#"
+import { div } from "korvid";
+
+export default async function main(app) {
+  const win = await app.openWindow({ title: "Measure" }, () => div().id("box"));
+  globalThis.__immediate = "not-called";
+  win.measure("box", (bounds) => {
+    globalThis.__immediate = bounds;
+  });
+}
+"#;
+
+#[test]
+fn window_measure_runs_immediately_without_a_live_frame_loop() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    context.eval("globalThis.__measure_request_scheduled = false")?;
+    start_app(&mut context, MEASURE_IMMEDIATE_APP)?;
+    resolve_open(&mut context, 1)?;
+    let immediate = global_json(&mut context, "globalThis.__immediate")?;
+    assert_eq!(immediate["origin"]["y"], 34.0);
+    assert_eq!(calls(&mut context, "measureRequests")?, serde_json::json!([1]));
     Ok(())
 }
 

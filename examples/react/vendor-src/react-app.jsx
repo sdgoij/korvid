@@ -334,6 +334,35 @@ export function retrySuspendedSuspense() {
   }
 }
 
+export const measured = {
+  rect: null,
+  measureArgs: null,
+  inWindowArgs: null,
+};
+
+export function MeasurePanel() {
+  const ref = React.useRef(null);
+  React.useEffect(() => {
+    const node = ref.current;
+    if (node === null) {
+      return;
+    }
+    measured.rect = node.getBoundingClientRect();
+    node.measure((x, y, width, height, pageX, pageY) => {
+      measured.measureArgs = [x, y, width, height, pageX, pageY];
+    });
+    node.measureInWindow((x, y, width, height) => {
+      measured.inWindowArgs = [x, y, width, height];
+    });
+  }, []);
+  return (
+    <div id="measure-root" style={{ flex: true, flexCol: true }}>
+      <div id="measure-target" ref={ref} style={{ w: 40, h: 20 }} />
+      <text>measure</text>
+    </div>
+  );
+}
+
 export const titleElement = <Title />;
 export const counterElement = <Counter />;
 export const listElement = <KeyedList />;
@@ -347,6 +376,7 @@ export const inputElement = <InputPanel />;
 export const a11yElement = <A11yPanel />;
 export const a11yRangeElement = <A11yRange />;
 export const suspenseElement = <SuspensePanel />;
+export const measureElement = <MeasurePanel />;
 
 export const classNameElement = <div id="bad-class" className="x" />;
 export const unknownEventElement = <div id="bad-event" onFoo={() => {}} />;

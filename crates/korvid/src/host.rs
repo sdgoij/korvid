@@ -9,8 +9,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Subscription, Window,
-    WindowHandle, WindowOptions,
+    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardItem, Context, Entity, FocusHandle, Pixels,
+    Subscription, Window, WindowHandle, WindowOptions,
 };
 use slag::api::ModuleStatus;
 use slag::{
@@ -92,6 +92,10 @@ struct HostState {
     frame_scheduled: bool,
     frame_epoch: u64,
     stop_propagation: bool,
+    element_bounds: HashMap<u64, HashMap<String, ElementBounds>>,
+    element_bounds_used: HashMap<u64, HashSet<String>>,
+    measure_pending: HashSet<u64>,
+    in_frame_window: Option<u64>,
     fatal: Option<String>,
     quitting: bool,
     entry_path: String,
@@ -110,6 +114,34 @@ struct HostState {
 struct WindowSlot {
     handle: Option<AnyWindowHandle>,
     info: WindowInfo,
+}
+
+/// Laid-out element bounds in window coordinates, recorded during prepaint.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ElementBounds {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+impl ElementBounds {
+    fn capture(bounds: Bounds<Pixels>) -> Self {
+        Self {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+        }
+    }
+
+    fn to_json(self) -> String {
+        serde_json::json!({
+            "origin": { "x": self.x, "y": self.y },
+            "size": { "width": self.width, "height": self.height },
+        })
+        .to_string()
+    }
 }
 
 /// Window state cached from the last look at the live `Window`, because the
@@ -738,7 +770,16 @@ impl Shared {
 
     /// Called at the end of `JsView::render`, where only `Context<JsView>` is
     /// available. Anything needing `&mut App` is deferred to a foreground task.
-    pub(crate) fn after_render<T: 'static>(&self, cx: &mut Context<T>) {
+    pub(crate) fn after_render<T: 'static>(&self, window_id: u64, cx: &mut Context<T>) {
+        self.state().borrow_mut().in_frame_window = None;
+        let has_measures = self.state().borrow().measure_pending.contains(&window_id);
+        if has_measures {
+            let shared = self.clone();
+            cx.spawn(async move |_weak, cx: &mut AsyncApp| {
+                cx.update(|cx| shared.process_measures_app(cx));
+            })
+            .detach();
+        }
         if self.has_pending_effects() {
             let shared = self.clone();
             cx.spawn(async move |_weak, cx: &mut AsyncApp| {
@@ -963,6 +1004,9 @@ impl Shared {
             state.windows.remove(&window_id);
             state.focus.remove(&window_id);
             state.inputs.remove(&window_id);
+            state.element_bounds.remove(&window_id);
+            state.element_bounds_used.remove(&window_id);
+            state.measure_pending.remove(&window_id);
         }
         self.sync_app_state(cx);
         if let Err(error) = self.call_global(
@@ -1065,6 +1109,9 @@ impl Shared {
             state.windows.remove(&window_id);
             state.focus.remove(&window_id);
             state.inputs.remove(&window_id);
+            state.element_bounds.remove(&window_id);
+            state.element_bounds_used.remove(&window_id);
+            state.measure_pending.remove(&window_id);
         }
         if let Err(error) = self.call_global("__korvid_window_gone", &[JsValue::number(window_id as f64)]) {
             eprintln!("korvid: window close notification failed: {error}");
@@ -1155,14 +1202,70 @@ impl Shared {
     pub(crate) fn begin_frame(&self, window_id: u64) {
         let state_rc = self.state();
         let mut state = state_rc.borrow_mut();
+        state.in_frame_window = Some(window_id);
         state.focus_used.clear();
         state.inputs_used.clear();
+        if let Some(used) = state.element_bounds_used.remove(&window_id) {
+            let mut remove_map = false;
+            if let Some(bounds) = state.element_bounds.get_mut(&window_id) {
+                bounds.retain(|element_id, _| used.contains(element_id));
+                remove_map = bounds.is_empty();
+            }
+            if remove_map {
+                state.element_bounds.remove(&window_id);
+            }
+        }
         if let Some(entries) = state.focus.get_mut(&window_id) {
             for entry in entries.values_mut() {
                 entry.focus_handler = None;
                 entry.blur_handler = None;
             }
         }
+    }
+
+    /// Record the laid-out bounds of one element (called during prepaint).
+    pub(crate) fn record_element_bounds(&self, window_id: u64, element_id: &str, bounds: Bounds<Pixels>) {
+        let record = ElementBounds::capture(bounds);
+        let state_rc = self.state();
+        let mut state = state_rc.borrow_mut();
+        state
+            .element_bounds
+            .entry(window_id)
+            .or_default()
+            .insert(element_id.to_owned(), record);
+        state
+            .element_bounds_used
+            .entry(window_id)
+            .or_default()
+            .insert(element_id.to_owned());
+    }
+
+    pub(crate) fn element_bounds_json(&self, window_id: u64, element_id: &str) -> Option<String> {
+        self.state()
+            .borrow()
+            .element_bounds
+            .get(&window_id)
+            .and_then(|bounds| bounds.get(element_id))
+            .map(|bounds| bounds.to_json())
+    }
+
+    /// Run the measure callbacks queued for the next layout pass. Called from a
+    /// foreground task spawned at the end of `JsView::render`, after prepaint
+    /// has recorded the frame's bounds.
+    fn process_measures_app(&self, cx: &mut App) {
+        self.sync_app_state(cx);
+        let mut windows: Vec<u64> = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            std::mem::take(&mut state.measure_pending).into_iter().collect()
+        };
+        windows.sort_unstable();
+        for window_id in windows {
+            if let Err(error) = self.call_global("__korvid_measurements", &[JsValue::number(window_id as f64)]) {
+                eprintln!("korvid: measure callback error: {error}");
+            }
+        }
+        self.process_effects_app(cx);
     }
 
     /// Drop focus handles and subscriptions for elements that left the tree.
@@ -1594,6 +1697,9 @@ impl Shared {
             let was_active = state.windows.remove(&window_id).is_some_and(|slot| slot.info.is_active);
             state.focus.remove(&window_id);
             state.inputs.remove(&window_id);
+            state.element_bounds.remove(&window_id);
+            state.element_bounds_used.remove(&window_id);
+            state.measure_pending.remove(&window_id);
             if was_active {
                 let next = state.windows.keys().min().copied();
                 if let Some(next) = next
@@ -1746,6 +1852,22 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
         Box::new(move |call| native_window_info(call, &info_shared)),
     )?;
     bridge.set("windowInfo", window_info)?;
+
+    let bounds_shared = shared.clone();
+    let element_bounds = context.create_function(
+        "elementBounds",
+        2,
+        Box::new(move |call| native_element_bounds(call, &bounds_shared)),
+    )?;
+    bridge.set("elementBounds", element_bounds)?;
+
+    let measure_shared = shared.clone();
+    let request_measure = context.create_function(
+        "requestMeasure",
+        1,
+        Box::new(move |call| native_request_measure(call, &measure_shared)),
+    )?;
+    bridge.set("requestMeasure", request_measure)?;
 
     let read_shared = shared.clone();
     let clipboard_read = context.create_function(
@@ -2036,6 +2158,34 @@ fn native_window_info(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValu
     }
 }
 
+fn native_element_bounds(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let window_id = arg_u64(call, 0, "elementBounds window id")?;
+    let element_id = call
+        .arg(1)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error("elementBounds: expected an element id string"))?;
+    match shared.element_bounds_json(window_id, &element_id) {
+        Some(json) => Ok(JsValue::string(json)),
+        None => Ok(JsValue::null()),
+    }
+}
+
+fn native_request_measure(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let window_id = arg_u64(call, 0, "requestMeasure window id")?;
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    let in_frame = state.in_frame_window == Some(window_id);
+    let live = in_frame || state.windows.get(&window_id).is_some_and(|slot| slot.handle.is_some());
+    if !live {
+        return Ok(JsValue::boolean(false));
+    }
+    state.measure_pending.insert(window_id);
+    if state.in_frame_window != Some(window_id) {
+        state.dirty.insert(window_id);
+    }
+    Ok(JsValue::boolean(true))
+}
+
 fn native_clipboard_read(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let state_rc = shared.state();
     let state = state_rc.borrow();
@@ -2209,6 +2359,37 @@ mod tests {
         let state = state_rc.borrow();
         assert_eq!(state.actions.len(), 1);
         assert!(matches!(state.actions[0], Action::App(AppAction::Activate(true))));
+        Ok(())
+    }
+
+    #[test]
+    fn element_bounds_bridge_serializes_last_layout() -> Result<(), RunnerError> {
+        let (shared, _entry) = prepared()?;
+        shared.record_element_bounds(
+            1,
+            "box",
+            Bounds {
+                origin: gpui::point(gpui::px(12.0), gpui::px(34.0)),
+                size: gpui::size(gpui::px(56.0), gpui::px(78.0)),
+            },
+        );
+        let text = eval_value(&shared, "__korvid.elementBounds(1, 'box')")?
+            .as_string()
+            .ok_or_else(|| RunnerError::Engine("elementBounds did not return a string".to_owned()))?;
+        let bounds: serde_json::Value =
+            serde_json::from_str(&text).map_err(|error| RunnerError::Engine(error.to_string()))?;
+        assert_eq!(bounds["origin"]["x"], 12.0);
+        assert_eq!(bounds["origin"]["y"], 34.0);
+        assert_eq!(bounds["size"]["width"], 56.0);
+        assert_eq!(bounds["size"]["height"], 78.0);
+        assert_eq!(
+            eval_value(&shared, "__korvid.elementBounds(1, 'missing') === null")?.as_boolean(),
+            Some(true)
+        );
+        assert_eq!(
+            eval_value(&shared, "__korvid.requestMeasure(1) === false")?.as_boolean(),
+            Some(true)
+        );
         Ok(())
     }
 

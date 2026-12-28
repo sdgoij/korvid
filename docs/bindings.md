@@ -228,6 +228,30 @@ than silently corrupting GPUI state.
   while the window is active; `window.focus(id)` moves focus, `window.activate()`
   brings the window to the front.
 
+### Element measurement
+
+Every converted element is wrapped in a transparent GPUI element that records
+its prepaint `Bounds` under `(window id, element id)` (window coordinates).
+The last completed frame's bounds are exposed to JS as:
+
+- `window.elementBounds(elementId)` / the bridge's
+  `elementBounds(windowId, elementId)`: synchronous bounds from the most recent
+  layout, or `null` when the element is not measured yet. Effects run before
+  the first frame's prepaint, so a newly mounted element is absent until the
+  next frame; event handlers and timers see the last laid-out frame.
+- `window.measure(elementId, callback)`: one-shot callback after the next
+  layout pass. `requestMeasure(windowId)` tells the host a frame is needed when
+  the caller is outside a render (the host marks the window dirty and flushes
+  `__korvid_measurements(windowId)` after prepaint); in hosts without a live
+  frame loop (headless tests) the callback runs immediately with the last known
+  bounds or `null`.
+
+Bounds are pruned when elements leave the tree or their window closes. The
+`"korvid/react"` adapter exposes `getBoundingClientRect()`, `measure(cb)`
+(`x, y, width, height, pageX, pageY`) and `measureInWindow(cb)`
+(`x, y, width, height`) on React host nodes so refs can measure without IDs;
+unmeasurable/headless hosts report zeros, matching DOM rect semantics.
+
 ### Text input
 
 `input()` is a single-line native text field. Its builder inherits the styling
@@ -347,6 +371,8 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `windowAction(windowId, action, value)` | `setTitle`, `close`, `refresh`, `activate`, `focus` (value is the element id). |
 | `appAction(action, value)` | `quit`, `activate`. |
 | `windowInfo(windowId)` | Cached window JSON (`title`, `bounds`, `viewportSize`, `isActive`) or `null`. |
+| `elementBounds(windowId, elementId)` | Last laid-out bounds JSON (`origin`, `size`) for the element, or `null`. |
+| `requestMeasure(windowId)` | Mark a measurement pending for the live window (returns `false` without a frame loop). |
 | `clipboardRead()` / `clipboardWrite(text)` | Snapshot read / queued write. |
 | `activeWindow()` | The id of the cached active window, or `null`. |
 | `monotonicNow()` | Milliseconds from the host's monotonic clock (`performance.now`). |

@@ -4060,11 +4060,13 @@ function renderItemDescriptors(windowId, handlerId, start, end) {
 // ---------------------------------------------------------------------------
 
 const windows = new Map();
+const pendingMeasurements = new Map();
 let nextWindowId = 1;
 
 function forgetWindow(windowId) {
   const record = windows.get(windowId);
   windows.delete(windowId);
+  pendingMeasurements.delete(windowId);
   pendingEffectsByWindow.delete(windowId);
   itemSeenByWindow.delete(windowId);
   itemRoundPending.delete(windowId);
@@ -4098,6 +4100,72 @@ function parseWindowInfo(windowId) {
     return null;
   }
   return JSON.parse(text);
+}
+
+function elementBoundsFor(windowId, elementId) {
+  const native = bridge();
+  if (typeof native.elementBounds !== "function") {
+    return null;
+  }
+  const text = native.elementBounds(windowId, elementId);
+  if (text === null || text === undefined) {
+    return null;
+  }
+  return JSON.parse(text);
+}
+
+function reportMeasureError(error) {
+  console.error("korvid: error in measure callback: " + errorText(error));
+}
+
+function requestWindowMeasurement(windowId, elementId, callback) {
+  let pending = pendingMeasurements.get(windowId);
+  if (pending === undefined) {
+    pending = [];
+    pendingMeasurements.set(windowId, pending);
+  }
+  const entry = { elementId: elementId, callback: callback };
+  pending.push(entry);
+  const native = bridge();
+  const scheduled =
+    typeof native.requestMeasure === "function" ? native.requestMeasure(windowId) === true : false;
+  if (scheduled) {
+    return;
+  }
+  const index = pending.indexOf(entry);
+  if (index !== -1) {
+    pending.splice(index, 1);
+  }
+  if (pending.length === 0) {
+    pendingMeasurements.delete(windowId);
+  }
+  try {
+    callback(elementBoundsFor(windowId, elementId));
+  } catch (error) {
+    reportMeasureError(error);
+  }
+}
+
+function flushWindowMeasurements(windowId) {
+  const pending = pendingMeasurements.get(windowId);
+  if (pending === undefined) {
+    return;
+  }
+  pendingMeasurements.delete(windowId);
+  for (const entry of pending) {
+    let bounds = null;
+    try {
+      bounds = elementBoundsFor(windowId, entry.elementId);
+    } catch (error) {
+      reportMeasureError(error);
+      continue;
+    }
+    try {
+      entry.callback(bounds);
+    } catch (error) {
+      reportMeasureError(error);
+    }
+  }
 }
 
 function createWindowHandle(windowId) {
@@ -4153,6 +4221,21 @@ function createWindowHandle(windowId) {
         throw new TypeError("korvid: window.focus expects an element id string");
       }
       bridge().windowAction(windowId, "focus", elementId);
+    },
+    elementBounds(elementId) {
+      if (typeof elementId !== "string") {
+        throw new TypeError("korvid: window.elementBounds expects an element id string");
+      }
+      return elementBoundsFor(windowId, elementId);
+    },
+    measure(elementId, callback) {
+      if (typeof elementId !== "string") {
+        throw new TypeError("korvid: window.measure expects an element id string");
+      }
+      if (typeof callback !== "function") {
+        throw new TypeError("korvid: window.measure expects a callback function");
+      }
+      requestWindowMeasurement(windowId, elementId, callback);
     },
   };
 }
@@ -4387,6 +4470,18 @@ globalThis.__korvid_notify_window = function (windowId) {
 
 globalThis.__korvid_register_handler = function (fn) {
   return registerHandler(fn);
+};
+
+globalThis.__korvid_element_bounds = function (windowId, elementId) {
+  return elementBoundsFor(windowId, elementId);
+};
+
+globalThis.__korvid_measure = function (windowId, elementId, callback) {
+  requestWindowMeasurement(windowId, elementId, callback);
+};
+
+globalThis.__korvid_measurements = function (windowId) {
+  flushWindowMeasurements(windowId);
 };
 
 globalThis.__korvid_render_item = function (windowId, handlerId, start, end) {

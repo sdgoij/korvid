@@ -1435,6 +1435,29 @@ dispatch; returns `null` when the clipboard holds no text."###,
                             r###"Focus an element by its explicit `id`. The element must have been marked
 focusable with `.focusable()`."###,
                         ),
+                        method(
+                            "elementBounds",
+                            "",
+                            &[param("elementId", "string")],
+                            "Bounds | null",
+                            r###"The last laid-out bounds of an element in window coordinates, or `null`
+when the element has not been laid out yet (or is not in the current tree).
+Bounds come from the most recent GPUI prepaint, so a newly mounted element
+is visible after the next frame; use `measure()` for a callback after layout."###,
+                        ),
+                        method(
+                            "measure",
+                            "",
+                            &[
+                                param("elementId", "string"),
+                                param("callback", "(bounds: Bounds | null) => void"),
+                            ],
+                            "void",
+                            r###"Invoke `callback` once after the next layout pass with the element's
+bounds in window coordinates, or `null` if the element is not laid out. In
+hosts without a layout pass (headless tests) the callback runs immediately
+with the last known bounds (usually `null`)."###,
+                        ),
                     ],
                     r###"A handle to a window, returned by `App.openWindow`. Methods talk to the
 GPUI window through its handle; they remain valid until the window closes.
