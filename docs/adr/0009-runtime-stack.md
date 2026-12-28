@@ -16,7 +16,7 @@ first implementation milestone.
 ### Dependencies
 
 - **Slag** is pinned to
-  `{ git = "https://github.com/sdgoij/slag", rev = "baa9810b9b38506038986a0ee5d946dfeb8ad0df" }`.
+  `{ git = "https://github.com/sdgoij/slag", rev = "d977d16ae209107af8a5986f1324f7c0c31f25d4" }`.
   Changing the rev is a deliberate dependency change with a reason in the
   commit (and a test run against the embedding API it touches).
 - **GPUI** is `0.3.0`. On Linux the `wayland` and `x11` features are named
@@ -93,3 +93,7 @@ first implementation milestone.
   runtime's disk source share one include-glob implementation (ADR 016).
 - 2026-12-28: The workspace gained `contract`, the Rust-owned JS API schema
   that generates `types/korvid.d.ts` (ADR 018); dependency pins are unchanged.
+- 2026-12-28: The Slag pin moved to `d977d16a` for the parser headroom retry
+  (`1a577d34`) and configurable classic/module JSX (`d977d16a`). Slag's snapshot
+  format moved to version 3, so compiled snapshots from the old pin are
+  refused and must be regenerated.

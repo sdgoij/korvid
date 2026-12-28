@@ -50,7 +50,7 @@ plugins (ADR 015); `glob` landed with the disk source (ADR 016); `contract`
 landed with the generated JS contract schema (ADR 018).
 
 Dependencies: Slag at
-`rev = "baa9810b9b38506038986a0ee5d946dfeb8ad0df"`, GPUI `0.3` through the
+`rev = "d977d16ae209107af8a5986f1324f7c0c31f25d4"`, GPUI `0.3` through the
 per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-runtime-stack.md),
 [ADR 010](adr/0010-direct-gpui-platform-backends.md)).
 

@@ -23,11 +23,12 @@ headless `korvid test` runner. Mounting a component, flushing a state update,
 keyed reordering, host refs and `useEffect` all worked. The production bundle
 also passed the `korvid check` snapshot compile step (ADR 017).
 
-Two Slag prerequisites have since landed upstream: the parser retries a
-native-stack headroom failure on a larger thread (`1a577d34`), and the JSX
-extension gained a configurable classic factory with module-source support
-(`d977d16a`). Korvid's dependency pin (`baa9810`) predates both, so the first
-implementation step is the pin bump.
+Two Slag prerequisites landed upstream: the parser retries a native-stack
+headroom failure on a larger thread (`1a577d34`), and the JSX extension gained
+a configurable classic factory with module-source support (`d977d16a`). Korvid
+now pins `d977d16a`, so the first implementation step is done: the spike was
+re-run on that pin, including the unminified development bundle and a module
+using classic `React.createElement` JSX.
 
 Two things this document is careful about:
 
@@ -107,9 +108,9 @@ Observed facts that matter for the design:
   refusal was the parser's native-stack headroom probe on the default 1 MiB
   Windows thread, not `MAX_PARSE_DEPTH` (96). Slag now reports the two causes
   distinctly and retries a headroom refusal on a scoped 16 MiB thread
-  (`1a577d34`), so the unminified development bundle parses once Korvid's pin
-  includes that fix. The minified development and production bundles already
-  compiled on the older pin.
+  (`1a577d34`), and Korvid's pin now includes it: the re-run spike confirms an
+  824 KB unminified development bundle passes `korvid check`. The minified
+  development and production bundles already compiled on the older pin.
 - **Headless tests do not advance timers.** An `async` test awaiting
   `setTimeout(30)` failed with `test did not settle after 100 rounds of pending
   jobs`: `run_jobs_headless` drains microtasks but does not wait for timer
@@ -434,10 +435,9 @@ modules, snapshots carry per-module config, and the CLI exposes
 `--jsx-factory React.createElement --jsx-fragment React.Fragment`. What remains
 upstream is the automatic runtime (synthetic `react/jsx-runtime` imports,
 `jsx`/`jsxs`/`Fragment`, dev mode and key/spread rules), so esbuild's
-`--jsx=automatic` is still required for that workflow. Korvid also has to bump
-its pinned Slag revision (`baa9810`, which predates both this and the parser
-headroom fix) and regenerate any compiled snapshots because Slag's snapshot
-`FORMAT_VERSION` moved from 2 to 3.
+`--jsx=automatic` is still required for that workflow. Korvid now pins
+`d977d16a`; compiled snapshots from the previous pin carry Slag snapshot format
+version 2 and are refused, so regenerate any cached compiled snapshots.
 
 ## Risks and open questions
 
@@ -447,12 +447,12 @@ headroom fix) and regenerate any compiled snapshots because Slag's snapshot
   conformance test that builds a small tree, updates it, reorders keys, and
   exercises input/focus/effects. Consider supporting an explicit tested range
   or mapping to a specific React version.
-- **Slag pin and snapshot compatibility**: Korvid's `Cargo.toml` still pins
-  `baa9810`, before the parser headroom fix (`1a577d34`) and configurable JSX
-  (`d977d16a`). Bumping the pin brings unminified dev bundle support and
-  module-level classic JSX, but Slag's snapshot records changed
-  (`FORMAT_VERSION` 2 -> 3), so any cached compiled snapshots must be
-  regenerated and the pin bump verified with `just gate`.
+- **Slag pin and snapshot compatibility**: Korvid pins `d977d16a`, which
+  includes the parser headroom fix (`1a577d34`) and configurable JSX
+  (`d977d16a`). That brings unminified dev bundle support and module-level
+  classic JSX, but Slag's snapshot records changed (`FORMAT_VERSION` 2 -> 3),
+  so cached compiled snapshots from the old pin must be regenerated
+  (`target/korvid` extracts and artifacts).
 - **Automatic JSX runtime gap**: Slag's configurable JSX is classic-only today.
   `jsx=automatic` output imports `react/jsx-runtime`, so until Slag's phase 2
   lands (synthetic runtime imports, `jsx`/`jsxs`/`jsxDEV`, key/spread rules)
@@ -488,10 +488,13 @@ headroom fix) and regenerate any compiled snapshots because Slag's snapshot
    Slag, headless test runner, snapshot compile, sizes, and host-config
    gotchas. Slag now carries the prerequisites upstream: the headroom retry
    (`1a577d34`) and configurable classic/module JSX (`d977d16a`).
-1. **Pin bump and smoke test**: move `Cargo.toml` off `baa9810` to a Slag
-   revision carrying both fixes, regenerate any compiled snapshots for
-   `FORMAT_VERSION` 3, and re-run the spike, including the unminified
-   development bundle and a module using classic `React.createElement` JSX.
+1. **Pin bump and smoke test (done)**: `Cargo.toml` moved to `d977d16a`,
+   which carries both fixes. Re-ran the spike: the unminified development bundle
+   passes `korvid check`, the production bundle passes the React tests
+   headlessly, and a classic `React.createElement` JSX module runs through
+   Slag's CLI with `--jsx-factory React.createElement --jsx-fragment
+   React.Fragment`. Snapshots from the old pin are refused (`FORMAT_VERSION`
+   2 -> 3); regenerate cached artifacts.
 2. **Adapter module and fixture**: add `"korvid/react"` (built-in adapter with
    no React dependency), a `renderTree`-style descriptor serializer, host
    config, window registration and notify; add a fixture app whose vendor JS is
