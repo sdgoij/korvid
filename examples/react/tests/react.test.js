@@ -26,6 +26,9 @@ import {
   listElement,
   measureElement,
   measured,
+  bumpPersistent,
+  persistentElement,
+  resetPersistent,
   nonFunctionEventElement,
   portalElement,
   portalLog,
@@ -275,6 +278,20 @@ test("react injects into an installed DevTools hook once", () => {
   expect(react.injectIntoDevTools()).toBe(true);
   expect(calls.length).toBe(1);
   delete globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__;
+});
+
+test("react app state lives in a keyed entity with useSyncExternalStore", () => {
+  resetPersistent();
+  const first = render(react.component(persistentElement));
+  expect(first.text()).toContain("persistent:0");
+  react.flushSync(() => {
+    bumpPersistent();
+  });
+  expect(first.text()).toContain("persistent:1");
+  const second = render(react.component(persistentElement));
+  expect(second.text()).toContain("persistent:1");
+  const snapshot = JSON.parse(globalThis.__korvid_hot_export());
+  expect(Object.prototype.hasOwnProperty.call(snapshot.entities, "react-example-counter")).toBe(true);
 });
 
 test("react exposes uniformList descriptors", () => {

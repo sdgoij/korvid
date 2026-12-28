@@ -449,6 +449,36 @@ React-facing event model:
   `absolute` + `inset: 0` for an overlay); there is no separate window overlay
   root yet. The target must be mounted in the same window tree.
 
+### State across dev reload
+
+`korvid dev` swaps the realm and recreates React roots, so React
+component-local `useState`/`useReducer`/`useRef` reset on reload. Korvid's
+reload snapshot (ADR 019) preserves data-only Korvid hook slots, keyed
+entities, input and focus, so React application state belongs in a
+module-scope keyed entity read with React's `useSyncExternalStore`:
+
+```jsx
+import React from "react";
+import { createEntity, text } from "korvid";
+
+const store = createEntity({ count: 0 }, { key: "app-store" });
+
+function Counter() {
+  const state = React.useSyncExternalStore(
+    (listener) => store.subscribe(listener),
+    () => store.get(),
+  );
+  return <text>Count: {state.count}</text>;
+}
+```
+
+A keyed entity restores across reload because it is part of the snapshot;
+unkeyed entities and React component hooks reset. `examples/react` exercises
+this pattern with `PersistentPanel` and
+`tests/react.test.js`'s keyed-entity test. Arbitrary React component-local
+hooks still need the separate Fast Refresh/module hot-replacement track
+(`docs/hot-reload.md`).
+
 ### Styling and web compatibility
 
 Korvid's style surface is GPUI flexbox with lengths, colours, gap, padding,
@@ -498,7 +528,9 @@ safer first cut.
 - **React DevTools / Fast Refresh**: the adapter can inject the reconciler into
   an installed `__REACT_DEVTOOLS_GLOBAL_HOOK__` (explicitly or automatically
   before rendering), but Korvid ships no DevTools frontend/panel and no Fast
-  Refresh; dev reload remains the realm swap (state reset).
+  Refresh. Dev reload remains the realm swap: Korvid hook slots, keyed
+  entities, input and focus are preserved (ADR 019), while React
+  component-local hooks reset unless backed by keyed entities.
 - **View transitions, resources, singletons, hydration, suspendy commits** are
   deliberately unimplemented stubs. Suspense fallbacks plus element/text
   `hide`/`unhide` are supported; automatic retries after a promise resolves use
@@ -733,8 +765,10 @@ compile, and its test module.
    reload is implemented in the general runtime (ADR 019): hook slots, keyed
    entities (`createEntity(initial, { key })`), input and focus cross the realm
    swap. React application state builds on keyed entities with
-   `useSyncExternalStore`; arbitrary React hook state remains the future Fast
-   Refresh/module hot-replacement track (`docs/hot-reload.md`).
+   `useSyncExternalStore`, demonstrated by `PersistentPanel` in
+   `examples/react` and documented above; arbitrary React hook state remains
+   the future Fast Refresh/module hot-replacement track
+   (`docs/hot-reload.md`).
 
 ## Browser and Node API plan
 

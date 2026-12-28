@@ -1,6 +1,6 @@
 import React from "react";
 import Reconciler from "react-reconciler";
-import { uniformList } from "korvid";
+import { createEntity, uniformList } from "korvid";
 import { createReactRenderer } from "korvid/react";
 
 export const react = createReactRenderer(Reconciler);
@@ -443,6 +443,31 @@ export function ReactListPanel() {
   );
 }
 
+export const persistentStore = createEntity({ count: 0 }, { key: "react-example-counter" });
+
+export function resetPersistent() {
+  persistentStore.set({ count: 0 });
+}
+
+export function bumpPersistent() {
+  persistentStore.set((current) => ({ count: current.count + 1 }));
+}
+
+export function PersistentPanel() {
+  const value = React.useSyncExternalStore(
+    (listener) => persistentStore.subscribe(listener),
+    () => persistentStore.get(),
+  );
+  return (
+    <div id="persistent-panel" style={{ flex: true, flexCol: true }}>
+      <text id="persistent-count">persistent:{value.count}</text>
+      <div id="persistent-inc" onClick={() => bumpPersistent()}>
+        <text>increment</text>
+      </div>
+    </div>
+  );
+}
+
 export const titleElement = <Title />;
 export const counterElement = <Counter />;
 export const listElement = <KeyedList />;
@@ -459,6 +484,7 @@ export const suspenseElement = <SuspensePanel />;
 export const measureElement = <MeasurePanel />;
 export const portalElement = <PortalPanel />;
 export const reactListElement = <ReactListPanel />;
+export const persistentElement = <PersistentPanel />;
 
 export const classNameElement = <div id="bad-class" className="x" />;
 export const unknownEventElement = <div id="bad-event" onFoo={() => {}} />;

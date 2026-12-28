@@ -121,3 +121,7 @@ only for Rust/manifest changes) stands.
   `__korvid_hot_prune_windows` with the window ids the new `main` opened so
   slots it did not reopen cannot resurrect stale state later. Stable open
   order remains the window identity rule.
+- 2026-12-28: Milestone 4 implemented. `examples/react` documents and tests the
+  keyed-entity + `useSyncExternalStore` pattern for React application state
+  (`PersistentPanel`); arbitrary React component hooks remain on the future
+  Fast Refresh/module hot-replacement track.

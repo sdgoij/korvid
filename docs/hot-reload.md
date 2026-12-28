@@ -1,6 +1,6 @@
 # State-preserving development reload
 
-- Status: Design proposal; milestones 1-3 (prelude snapshot core, Rust reload integration and list/window edge cases) implemented
+- Status: Implemented; all four milestones (prelude snapshot core, Rust reload integration, list/window edge cases and the React state layer) are in place
 - Date: 2026-12-28
 - Related: [ADR 004](adr/0004-state-model.md), [ADR 016](adr/0016-disk-execution-and-live-reload.md),
   [ADR 017](adr/0017-compiled-slag-snapshots.md),
@@ -372,9 +372,10 @@ data state can live in keyed entities.
   evaluation; keyed entities created lazily in a component still restore when
   first created, but unclaimed pending values live until the next reload.
   Document module scope as the intended pattern.
-- **React expectations.** Users may expect `useState` to survive too.
-  Documentation and diagnostics should point to keyed entities and explain
-  that arbitrary React hooks need Fast Refresh/module hot replacement.
+- **React expectations.** Users may expect `useState` to survive too. The
+  keyed-entity + `useSyncExternalStore` pattern is documented in `docs/react.md`
+  and exercised by `PersistentPanel` in `examples/react`; arbitrary React hooks
+  still need Fast Refresh/module hot replacement.
 - **Input transfer across changed layouts.** Reusing input text by element id
   assumes stable element ids; explicit ids or keyed paths are needed for
   dynamic forms.
@@ -395,6 +396,7 @@ data state can live in keyed entities.
    restore and deferred pruning, unopened-window pending pruning via
    `__korvid_hot_prune_windows`, stable open-order rule; prelude and GPUI
    reload tests.
-4. **React layer**: document and test the keyed-entity + `useSyncExternalStore`
-   pattern in `examples/react`; keep arbitrary React hook state behind the
-   future Fast Refresh/module hot replacement track.
+4. **React layer (done)**: document and test the keyed-entity +
+   `useSyncExternalStore` pattern in `examples/react` (`PersistentPanel` and
+   the keyed-entity test); arbitrary React hook state stays behind the future
+   Fast Refresh/module hot-replacement track.
