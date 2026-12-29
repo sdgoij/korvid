@@ -29,7 +29,7 @@ const TSCONFIG: &str = r#"{
     "noEmit": true,
     "strict": true
   },
-  "include": ["src/**/*.js", "korvid.d.ts"]
+  "include": ["src/**/*.js", "src/**/*.ts", "src/**/*.tsx", "korvid.d.ts"]
 }
 "#;
 const REACT_MAIN: &str = include_str!("../templates/react/src/main.js");

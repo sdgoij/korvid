@@ -649,7 +649,9 @@ tsconfig.json          # jsx: react-jsx and src/tests includes
 
 The template is Node-free: JSX stays in `src/` and Korvid compiles it with
 Slag's classic factory (`React.createElement`, `React.Fragment`; JSX modules
-import React). `[modules]` maps `react`/`react-reconciler` to
+import React). TypeScript `.tsx` modules are supported too: Korvid erases
+type syntax in process (ADR 025), preserves JSX for the same classic factory
+and instruments `.tsx` components for Fast Refresh under their source path. `[modules]` maps `react`/`react-reconciler` to
 `src/vendor/react.js`; `[dev.modules]` selects `src/vendor/react.dev.js` under
 `korvid dev`/`run`, which installs the refresh preamble and marks itself
 stable. Korvid's Rust `.jsx` instrumentation appends component registrations
@@ -678,7 +680,7 @@ other build-time host calls.
     "noEmit": true,
     "strict": true
   },
-  "include": ["src/**/*.js", "src/**/*.jsx", "tests/**/*.js", "korvid.d.ts"]
+  "include": ["src/**/*.js", "src/**/*.jsx", "src/**/*.ts", "src/**/*.tsx", "tests/**/*.js", "tests/**/*.ts", "tests/**/*.tsx", "korvid.d.ts"]
 }
 ```
 

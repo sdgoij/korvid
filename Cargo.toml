@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/korvid", "crates/glob", "crates/contract", "crates/macros", "crates/plugin", "crates/runner", "crates/cli"]
+members = ["crates/korvid", "crates/glob", "crates/contract", "crates/macros", "crates/plugin", "crates/runner", "crates/cli", "crates/ts"]
 exclude = ["examples/host"]
 # A plain `cargo build` or `cargo run` at the root targets the bindings crate.
 # Commands that must cover everything pass `--workspace`, as the Justfile does.
@@ -27,6 +27,19 @@ korvid-plugin = { path = "crates/plugin" }
 libloading = "0.8"
 glob = { path = "crates/glob" }
 contract = { path = "crates/contract" }
+# TypeScript erasure shared by the CLI and the runtime (ADR 025).
+ts = { path = "crates/ts" }
+
+# TypeScript parsing/erasure pipeline. The version is pinned exactly so the
+# fast-moving OXC APIs stay deliberate (ADR 025).
+oxc_allocator = "=0.165.1"
+oxc_codegen = "=0.165.1"
+oxc_diagnostics = "=0.165.1"
+oxc_parser = "=0.165.1"
+oxc_semantic = "=0.165.1"
+oxc_span = "=0.165.1"
+oxc_sourcemap = "=11.0.0"
+oxc_transformer = "=0.165.1"
 macros = { path = "crates/macros" }
 
 # Proc-macro dependencies for `macros` (`#[korvid::plugin]`).

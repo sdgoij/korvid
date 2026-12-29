@@ -8,6 +8,7 @@ use slag::api::ModuleStatus;
 use slag::{Context as JsContext, HostHooks, JsError, JsModule, JsString, JsValue, ModuleSourceKind};
 use thiserror::Error;
 
+use crate::module::{self, SourceError};
 use crate::paths;
 use crate::project::{FileKind, Project, ProjectError};
 
@@ -187,6 +188,7 @@ pub enum CompileError {
 #[derive(Debug)]
 struct CompileResolver {
     modules: BTreeMap<String, String>,
+    files: BTreeSet<String>,
 }
 
 impl HostHooks for CompileResolver {
@@ -202,8 +204,8 @@ impl HostHooks for CompileResolver {
         if let Some(target) = self.modules.get(&specifier) {
             return Some(JsString::from_utf8(target));
         }
-        let referrer = referrer.map(JsString::to_string_lossy);
-        let resolved = paths::resolve_relative(&specifier, referrer.as_deref()?)?;
+        let referrer = referrer.map(JsString::to_string_lossy)?;
+        let resolved = paths::resolve_existing(&specifier, &referrer, |candidate| self.files.contains(candidate))?;
         Some(JsString::from_utf8(&resolved))
     }
 }
@@ -215,37 +217,39 @@ impl HostHooks for CompileResolver {
 pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     let has_plugin = project.plugin()?.is_some();
     let aliases = project.manifest.module_aliases(false);
+    let files: BTreeSet<String> = project.files.iter().map(|file| file.path.clone()).collect();
     let mut context = JsContext::new().map_err(|error| CompileError::Context(error.message.clone()))?;
     context.set_host_hooks(Box::new(CompileResolver {
         modules: aliases.clone(),
+        files,
     }));
     context
         .eval(STRIP_HOST_GLOBALS)
-        .map_err(|error| CompileError::Context(describe_js_error(&mut context, &error, None)))?;
+        .map_err(|error| CompileError::Context(describe_js_error(&mut context, &error, None, None)))?;
     context
         .eval(BRIDGE_STUB_SOURCE)
-        .map_err(|error| CompileError::Context(describe_js_error(&mut context, &error, None)))?;
+        .map_err(|error| CompileError::Context(describe_js_error(&mut context, &error, None, None)))?;
     context
         .eval(BUILD_HOST_STUBS)
-        .map_err(|error| CompileError::Context(describe_js_error(&mut context, &error, None)))?;
+        .map_err(|error| CompileError::Context(describe_js_error(&mut context, &error, None, None)))?;
 
     let prelude = context
         .compile_module("korvid", Some("korvid"), PRELUDE_SOURCE)
         .map_err(|error| CompileError::Module {
             path: "korvid".to_owned(),
-            message: describe_js_error(&mut context, &error, Some(PRELUDE_SOURCE)),
+            message: describe_js_error(&mut context, &error, Some(PRELUDE_SOURCE), None),
         })?;
     context
         .register_module("korvid", &prelude)
         .map_err(|error| CompileError::Module {
             path: "korvid".to_owned(),
-            message: describe_js_error(&mut context, &error, Some(PRELUDE_SOURCE)),
+            message: describe_js_error(&mut context, &error, Some(PRELUDE_SOURCE), None),
         })?;
     context
         .instantiate_module(&prelude)
         .map_err(|error| CompileError::Module {
             path: "korvid".to_owned(),
-            message: describe_js_error(&mut context, &error, Some(PRELUDE_SOURCE)),
+            message: describe_js_error(&mut context, &error, Some(PRELUDE_SOURCE), None),
         })?;
     evaluate_module(&mut context, &prelude, "korvid")?;
     context.add_module_source("korvid/test", TEST_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
@@ -259,16 +263,29 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     for file in &project.files {
         match file.kind {
             FileKind::Js => {
-                let source = std::str::from_utf8(&file.bytes).map_err(|error| CompileError::Module {
-                    path: file.path.clone(),
-                    message: format!("not valid UTF-8: {error}"),
-                })?;
+                let loaded = match module::load(&file.path, &file.bytes) {
+                    Ok(loaded) => loaded,
+                    Err(SourceError::Utf8(message)) => {
+                        return Err(CompileError::Module {
+                            path: file.path.clone(),
+                            message: format!("not valid UTF-8: {message}"),
+                        });
+                    }
+                    Err(SourceError::Ts(error)) => {
+                        return Err(CompileError::Module {
+                            path: file.path.clone(),
+                            message: format!("{}:{}: {}", error.line, error.column, error.message),
+                        });
+                    }
+                };
+                let source = loaded.code.as_ref();
+                let map = loaded.map.as_ref();
                 context.set_jsx_config(crate::project::jsx_config_for_path(&file.path));
                 let module = context
                     .compile_module(&file.path, Some(&file.path), source)
                     .map_err(|error| CompileError::Module {
                         path: file.path.clone(),
-                        message: describe_js_error(&mut context, &error, Some(source)),
+                        message: describe_js_error(&mut context, &error, Some(source), map),
                     });
                 context.set_jsx_config(None);
                 let module = module?;
@@ -276,7 +293,7 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
                     .register_module(&file.path, &module)
                     .map_err(|error| CompileError::Module {
                         path: file.path.clone(),
-                        message: describe_js_error(&mut context, &error, Some(source)),
+                        message: describe_js_error(&mut context, &error, Some(source), map),
                     })?;
                 for index in 0..module.request_count() {
                     let Some(specifier) = module.request_specifier(index) else {
@@ -363,7 +380,7 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
         .instantiate_module(entry)
         .map_err(|error| CompileError::Module {
             path: project.entry().to_owned(),
-            message: describe_js_error(&mut context, &error, None),
+            message: describe_js_error(&mut context, &error, None, None),
         })?;
     evaluate_module(&mut context, entry, project.entry())?;
 
@@ -371,7 +388,7 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
         .eval(
             "delete globalThis.__korvid; delete globalThis.console; delete globalThis.__korvid_build_stubs_active; delete globalThis.setTimeout; delete globalThis.clearTimeout; delete globalThis.setInterval; delete globalThis.clearInterval;",
         )
-        .map_err(|error| CompileError::Snapshot(describe_js_error(&mut context, &error, None)))?;
+        .map_err(|error| CompileError::Snapshot(describe_js_error(&mut context, &error, None, None)))?;
     let loaded = context.loaded_modules().map_err(CompileError::Snapshot)?;
     context
         .write_snapshot_with_modules(&loaded)
@@ -382,7 +399,7 @@ fn evaluate_module(context: &mut JsContext, module: &JsModule, path: &str) -> Re
     if let Err(error) = context.evaluate_module(module) {
         return Err(CompileError::Evaluation {
             path: path.to_owned(),
-            message: describe_js_error(context, &error, None),
+            message: describe_js_error(context, &error, None, None),
         });
     }
     match module.status() {
@@ -413,7 +430,12 @@ fn module_source_kind(kind: FileKind) -> ModuleSourceKind {
     }
 }
 
-fn describe_js_error(context: &mut JsContext, error: &JsError, source: Option<&str>) -> String {
+fn describe_js_error(
+    context: &mut JsContext,
+    error: &JsError,
+    source: Option<&str>,
+    map: Option<&ts::SourceMap>,
+) -> String {
     if let Some(value) = error.value {
         let rendered = context.describe_thrown(&JsValue::from(value));
         if !rendered.is_empty() {
@@ -421,21 +443,8 @@ fn describe_js_error(context: &mut JsContext, error: &JsError, source: Option<&s
         }
     }
     if let (Some(span), Some(source)) = (error.span, source) {
-        let mut line = 1u32;
-        let mut column = 1u32;
-        let limit = usize::try_from(span.start).unwrap_or(usize::MAX);
-        for (seen, unit) in source.encode_utf16().enumerate() {
-            if seen >= limit {
-                break;
-            }
-            if unit == u16::from(b'\n') {
-                line += 1;
-                column = 1;
-            } else {
-                column += 1;
-            }
-        }
-        return format!("{line}:{column}: {}", error.message);
+        let position = module::map_position(source, span.start, map);
+        return format!("{}:{}: {}", position.line, position.column, error.message);
     }
     error.message.clone()
 }

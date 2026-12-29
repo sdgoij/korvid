@@ -17,9 +17,15 @@ use crate::runner::{Bundle, FileKind, RunnerError, SourceFile};
 /// The most microtask rounds a pending `async` test may take.
 const MAX_TEST_JOB_ROUNDS: usize = 100;
 
-/// Whether a bundle path is a test module (`*.test.js` or `*.test.mjs`).
+/// Whether a bundle path is a test module (`*.test.js`, `*.test.mjs`,
+/// `*.test.ts`, `*.test.tsx` or `*.test.mts`).
 pub fn is_test_module_path(path: &str) -> bool {
-    path.ends_with(".test.js") || path.ends_with(".test.mjs")
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".test.js")
+        || lower.ends_with(".test.mjs")
+        || lower.ends_with(".test.ts")
+        || lower.ends_with(".test.tsx")
+        || lower.ends_with(".test.mts")
 }
 
 /// One executed test: `file > name` plus its outcome.
@@ -220,8 +226,12 @@ mod tests {
     fn recognises_test_module_paths() {
         assert!(is_test_module_path("tests/counter.test.js"));
         assert!(is_test_module_path("src/ui/panel.test.mjs"));
+        assert!(is_test_module_path("tests/math.test.ts"));
+        assert!(is_test_module_path("tests/ui.test.tsx"));
+        assert!(is_test_module_path("tests/mod.test.mts"));
         assert!(!is_test_module_path("tests/helpers.js"));
         assert!(!is_test_module_path("src/test.js"));
         assert!(!is_test_module_path("src/main.js"));
+        assert!(!is_test_module_path("src/main.ts"));
     }
 }

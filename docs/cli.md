@@ -49,7 +49,7 @@ counter/
     Cargo.toml           # depends on `korvid`; library with `#[korvid::plugin]`
     src/lib.rs
   tests/
-    counter.test.js      # optional; `korvid test` headless test modules
+    counter.test.js      # optional; `korvid test` headless test modules (.js/.mjs/.ts/.tsx/.mts)
   korvid.d.ts           # copied by `korvid init`; type contract from the CLI
   tsconfig.json          # optional; created by init to point at korvid.d.ts
   target/                # build cache (generated)
@@ -59,10 +59,13 @@ counter/
 `korvid init` creates the manifest, `src/main.js` (the counter fixture),
 `assets/.gitkeep` (so the default `assets/**` include matches), `korvid.d.ts`,
 and a `tsconfig.json` that includes the declaration file so editors and `tsc`
-can check JS/TS against the API. TypeScript compilation is the user's choice;
-the runtime executes JavaScript modules (TypeScript may be pre-compiled into
-`src/` by any tool the user prefers). `init` refuses to overwrite any scaffold
-file that already exists.
+can check JS/TS against the API. Korvid accepts TypeScript modules
+(`.ts`, `.tsx`, `.mts`) and erases type syntax in process with OXC before the
+engine parses the result (ADR 025); type checking remains the editor's or
+`tsc`'s job and `tsconfig.json` is not read by Korvid. Declaration files
+(`.d.ts`, `.d.mts`, `.d.cts`) stay assets, and `.cts`/CommonJS interop is not
+supported because the module model is ESM-only. `init` refuses to overwrite
+any scaffold file that already exists.
 
 ### React template
 
@@ -84,8 +87,9 @@ korvid.d.ts
 tsconfig.json          # jsx: react-jsx and src/tests includes
 ```
 
-The template is Node-free: Korvid compiles `.jsx` with Slag's classic JSX
-factory (`React.createElement` / `React.Fragment`), and the generated manifest
+The template is Node-free: Korvid compiles `.jsx` (and `.tsx` after TypeScript
+erasure) with Slag's classic JSX factory (`React.createElement` /
+`React.Fragment`), and the generated manifest
 maps `react`/`react-reconciler` to `src/vendor/react.js` for production with
 `[dev.modules]` selecting `src/vendor/react.dev.js` under `korvid dev`. The
 committed vendor files let `korvid check`, `korvid test`, `korvid dev` and
@@ -133,8 +137,9 @@ Rules:
 - `name` must be a valid base filename; `build` derives `dist/<name>` (with
   `.exe` when the target is Windows).
 - `entry` must resolve to a file in the snapshot with module kind `js`
-  (`.js`, `.mjs` and `.jsx`; `.jsx` parses with Slag's classic React JSX
-  factory).
+  (`.js`, `.mjs`, `.jsx`, `.ts`, `.tsx`, `.mts`; `.jsx` and `.tsx` parse with
+  Slag's classic React JSX factory). TypeScript modules are transpiled in
+  process before compilation (ADR 025).
 - `[modules]` and `[dev.modules]` alias bare import specifiers to project
   module paths; both keys and targets are validated, and targets must be
   included JS modules.
@@ -226,7 +231,9 @@ Module kinds by extension:
 
 | Extension | Kind | Slag `ModuleSourceKind` |
 |---|---|---|
-| `.js`, `.mjs` | js | `Js` |
+| `.js`, `.mjs`, `.jsx` | js | `Js` |
+| `.ts`, `.tsx`, `.mts` | js | `Js` (TypeScript erased in process; ADR 025) |
+| `.d.ts`, `.d.mts`, `.d.cts` | bytes | `Bytes` (declaration assets, never modules) |
 | `.json` | json | `Json` |
 | `.wasm` | bytes | `Bytes` |
 | any other file | bytes | `Bytes` (used through `assets.read`; import attributes can request `Text` when needed) |
@@ -251,10 +258,14 @@ through the same path namespace.
   whole `src/**` tree is bundled by default, dynamic `import("./lazy.js")` also
   works for files under `src/`, resolved at runtime against the same table.
 - Specifiers are resolved relative to the importing module's snapshot path;
-  `..` is normalised and may not escape the snapshot root. `"korvid"`,
-  `"korvid/react"`, `"korvid/test"` and the accepted `node:` modules are
-  built-in modules supplied by the runner; the `node:` modules require the
-  explicit `node:` prefix.
+  `..` is normalised and may not escape the snapshot root. The module key stays
+  the original source path, including `.ts`/`.tsx`/`.mts`. Relative resolution
+  tries the exact path first, then TypeScript-style candidates
+  (`.js` → `.ts`/`.tsx`, `.jsx` → `.tsx`, `.mjs` → `.mts`, `.cjs` → `.cts`),
+  then extensionless `.ts`/`.tsx`/`.mts`/`.cts`/`.js`/`.jsx`/`.mjs`/`.cjs`
+  files and their `index.*` forms. `"korvid"`, `"korvid/react"`,
+  `"korvid/test"` and the accepted `node:` modules are built-in modules supplied
+  by the runner; the `node:` modules require the explicit `node:` prefix.
 - Import attributes (`with { type: "json" }`, `"text"`, `"bytes"`) follow
   Slag's module source-kind rules; the extension table is the default kind.
 - Third-party packages are out of scope for v1: bundle dependencies with your
@@ -623,11 +634,11 @@ that, not the only way to embed the bindings.
 | Command | Purpose |
 |---|---|
 | `korvid init [--template counter\|react] [dir]` | Scaffold a project: default counter fixture, or the React template (JSX sources, vendored production/dev React ESM modules, test and tsconfig), plus `korvid.toml`, `korvid.d.ts`, `tsconfig.json`. |
-| `korvid check` | Validate manifest, entry, static imports and specifiers, JS/JSON syntax, WebAssembly modules, asset globs, capabilities; report snapshot size. Optional TypeScript check when a `tsconfig.json` is present and `tsc` is available. |
+| `korvid check` | Validate manifest, entry, static imports and specifiers, JS/TS/JSON syntax, WebAssembly modules, asset globs, capabilities; report snapshot size. TypeScript syntax is erased in process (ADR 025); optional type check when a `tsconfig.json` is present and `tsc` is available. |
 | `korvid build` | Produce the single executable in `dist/<name>[.exe]`. Flags: `--target <triple>`, `--out <path>`, `--profile dev|release` (host plugins). |
 | `korvid run` | Run once from disk (alias for `dev --no-watch`), forwarding app arguments after `--`. Stock projects run in the CLI process; plugin projects use `host-dev` unless `--dynamic-plugin` is given. Flags: `--quiet`, `--dynamic-plugin`. |
 | `korvid dev` | Run from disk and reload the JS realm in process on JS/asset changes; stock manifest changes reload the live CLI session, and plugin manifest/Rust changes restart `host-dev` (or reload a dynamic plugin library with `--dynamic-plugin`). Flags: `--no-watch`, `--quiet`, `--dynamic-plugin`. |
-| `korvid test` | Run `*.test.js` / `*.test.mjs` modules headlessly on the real host and prelude (see Testing). Executes in process for stock projects and in `host-dev` for plugin projects. Flags: `--quiet`. |
+| `korvid test` | Run `*.test.js`, `*.test.mjs`, `*.test.ts`, `*.test.tsx` or `*.test.mts` modules headlessly on the real host and prelude (see Testing). Executes in process for stock projects and in `host-dev` for plugin projects. Flags: `--quiet`. |
 | `korvid doctor` | Show CLI version, compiled runner targets, available toolchain (for host plugins), and platform prerequisites. |
 | `korvid clean` | Remove `target/korvid` caches (no extracted dev runners). |
 
@@ -734,9 +745,10 @@ and on `korvid` to host stock dev/run/test in process (ADR 023).
   (launch, render, dispatch, click on the real host and prelude, no GPUI).
 - **Bindings headless tests**: component/hook tests against the vnode layer
   need no GPUI window and can run anywhere (`korvid::Headless`).
-- **App tests (`korvid test`)**: discover `*.test.js` / `*.test.mjs` modules
-  (plus `tests/**` helper files) into a test bundle, validate them with the
-  `check` rules, and run them from disk on the real host and prelude. Stock
+- **App tests (`korvid test`)**: discover `*.test.js`, `*.test.mjs`,
+  `*.test.ts`, `*.test.tsx` and `*.test.mts` modules (plus `tests/**` helper
+  files) into a test bundle, validate them with the `check` rules, and run them
+  from disk on the real host and prelude. Stock
   projects run headlessly in the CLI process; plugin projects run in the
   Cargo-built `host-dev` binary so tests see the host crate's globals and
   modules (ADR 023). The built-in `"korvid/test"` module exports `test(name, fn)`,
@@ -864,10 +876,10 @@ questions were resolved by ADRs 015–017; remaining:
    proposed) versus opt-in per project; storage (ADR 020) and network access
    (ADR 021) are implemented as additional capabilities, and the remaining
    capability questions are dialogs and clipboard surface design.
-2. **TypeScript template**: `korvid init` still scaffolds the `.js` counter
-   fixture (the React template ships `.jsx` with `jsx: react-jsx` setup);
-   decide whether the counter template should also offer a `.ts` variant with a
-   documented compile step.
+2. **TypeScript template**: TypeScript modules and tests are supported in
+   process (ADR 025), but `korvid init` still scaffolds the `.js` counter
+   fixture and `.jsx` React template; decide whether to offer `.ts`/`.tsx`
+   template variants.
 3. **Runner variants**: beyond the default embedded runner, are lighter
    variants (JIT off) or per-app feature selection worth prebuilding?
 4. **Signing/notarization** (deferred): define the macOS and Windows signing

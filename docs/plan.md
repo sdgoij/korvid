@@ -77,6 +77,12 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
 | [017](adr/0017-compiled-slag-snapshots.md) | Build compiles JavaScript to a Slag snapshot before embedding |
 | [018](adr/0018-rust-owned-js-contract-schema.md) | The Rust contract schema generates `types/korvid.d.ts` |
 | [019](adr/0019-state-preserving-dev-reload.md) | Development reload preserves data-only hook, keyed-entity, input and focus state across the realm swap |
+| [020](adr/0020-capability-backed-storage.md) | Web Storage is an app-scoped, manifest-capability-backed store (`localStorage` persisted, `sessionStorage` in memory) |
+| [021](adr/0021-network-capability-and-fetch.md) | Network access is a manifest capability (`[capabilities] net`, disabled by default) gating an async buffered `fetch` with host allowlists and per-hop redirect checks |
+| [022](adr/0022-module-hot-replacement-and-fast-refresh.md) | Module hot replacement is a development-only Slag module-graph operation with React Fast Refresh on top |
+| [023](adr/0023-two-runners-and-in-process-dev.md) | Packaged runner is compiled at CLI build time for host and cross targets; stock `run`/`dev`/`test` run in the CLI process; host plugins cross-compile |
+| [024](adr/0024-dynamic-plugin-loading-for-dev.md) | Dynamic plugin (`cdylib`) loading is an optional, dev-only path for host plugins |
+| [025](adr/0025-in-process-typescript-erasure.md) | TypeScript is erased in process by a shared OXC-based `ts` crate; no type checker, original `.ts` paths stay module keys |
 
 ## Remaining open questions
 
@@ -88,9 +94,9 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
   preferred.
 - **`fs` defaults and capabilities**: full fs access by default versus opt-in
   per project; the first additional capability beyond `fs`.
-- **TypeScript template**: `korvid init` ships the `.js` counter fixture and a
-  `tsconfig.json` for checking; decide whether a `.ts` template with a
-  compile step is worth adding.
+- **TypeScript template**: TypeScript modules and tests are supported in
+  process (ADR 025); `korvid init` still ships the `.js` counter fixture and
+  `.jsx` React template — decide whether to add `.ts`/`.tsx` template variants.
 - **Runner variants**: whether lighter embedded runners (JIT off) are worth
   prebuilding.
 - **Text input follow-ups**: multi-line (`textarea`), word navigation, undo/redo,
@@ -200,3 +206,12 @@ disk execution/hot replacement. `korvid dev` watches `src/**` itself; there is
 no external build or watcher process. The compile step also keeps plain
 console/timer probe stubs for development libraries during module evaluation
 while still refusing top-level console output and timer calls.
+
+TypeScript support is implemented per
+[ADR 025](adr/0025-in-process-typescript-erasure.md): `crates/ts` erases
+`.ts`/`.tsx`/`.mts` with OXC in process, shared by the CLI (`check`/`compile`)
+and the runtime disk source (`run`/`dev`/`test`); module keys stay the original
+source paths, `.d.ts` files remain assets, TypeScript-aware candidate
+resolution covers emitted-style and extensionless imports, source maps keep
+diagnostics in original coordinates, and `.tsx` reuses Slag's classic JSX
+factory plus Fast Refresh instrumentation. No snapshot format change.

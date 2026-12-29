@@ -1,4 +1,4 @@
-//! Snapshot paths and relative import specifiers (ADR 006).
+//! Snapshot paths and relative import specifiers (ADR 006, ADR 025).
 
 /// Whether `specifier` is one of Korvid's built-in `node:` modules.
 pub(crate) fn is_node_builtin(specifier: &str) -> bool {
@@ -26,40 +26,19 @@ pub fn is_canonical_bundle_path(path: &str) -> bool {
         .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
-/// Resolve a relative import specifier written in `importer` to a snapshot
-/// path. Returns `None` for bare or absolute specifiers and for paths that
-/// escape the snapshot root, or name a directory.
+/// Resolve a relative import specifier written in `importer` to the exact
+/// normalized snapshot path. Kept for diagnostics/tests; resolution against
+/// the project's module set uses [`resolve_existing`] (ADR 025).
 pub fn resolve_relative(specifier: &str, importer: &str) -> Option<String> {
-    if !(specifier.starts_with("./") || specifier.starts_with("../")) {
-        return None;
-    }
-    let last = specifier.rsplit('/').next().unwrap_or("");
-    if last.is_empty() || last == "." || last == ".." {
-        return None;
-    }
-    let directory = match importer.rsplit_once('/') {
-        Some((directory, _)) => directory,
-        None => "",
-    };
-    let mut parts: Vec<&str> = directory.split('/').filter(|segment| !segment.is_empty()).collect();
-    for segment in specifier.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            other => {
-                if other.contains('\\') {
-                    return None;
-                }
-                parts.push(other);
-            }
-        }
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    Some(parts.join("/"))
+    ts::resolution_candidates(specifier, importer).into_iter().next()
+}
+
+/// Resolve a relative specifier to the first TypeScript-aware candidate that
+/// exists in the project's module set.
+pub fn resolve_existing(specifier: &str, importer: &str, known: impl Fn(&str) -> bool) -> Option<String> {
+    ts::resolution_candidates(specifier, importer)
+        .into_iter()
+        .find(|candidate| known(candidate))
 }
 
 #[cfg(test)]

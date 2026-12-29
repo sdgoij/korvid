@@ -85,6 +85,9 @@ pub struct Bundle {
     argv: Vec<String>,
     modules: BTreeMap<String, String>,
     program: Option<Vec<u8>>,
+    /// TypeScript transpile maps for disk-loaded modules (ADR 025); never
+    /// serialized into a snapshot.
+    source_maps: BTreeMap<String, ts::SourceMap>,
 }
 
 impl Bundle {
@@ -98,6 +101,7 @@ impl Bundle {
             argv: Vec::new(),
             modules: BTreeMap::new(),
             program: None,
+            source_maps: BTreeMap::new(),
         }
     }
 
@@ -189,6 +193,20 @@ impl Bundle {
             bytes: bytes.into(),
         });
         self
+    }
+
+    /// Attach the TypeScript source map for a disk-loaded module (ADR 025).
+    pub fn with_source_map(mut self, path: impl Into<String>, map: ts::SourceMap) -> Self {
+        self.source_maps.insert(path.into(), map);
+        self
+    }
+
+    pub(crate) fn source_map(&self, path: &str) -> Option<&ts::SourceMap> {
+        self.source_maps.get(path)
+    }
+
+    pub(crate) fn source_maps(&self) -> &BTreeMap<String, ts::SourceMap> {
+        &self.source_maps
     }
 
     pub fn entry(&self) -> &str {

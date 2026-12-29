@@ -21,7 +21,14 @@ pub enum FileKind {
 
 impl FileKind {
     /// Map a file extension to the default snapshot kind (docs/cli.md table).
+    /// Declaration files stay assets; `.ts`/`.tsx`/`.mts` are modules.
     pub fn from_path(path: &str) -> Self {
+        if ts::is_dts_path(path) {
+            return FileKind::Bytes;
+        }
+        if ts::is_ts_path(path) {
+            return FileKind::Js;
+        }
         let extension = Path::new(path)
             .extension()
             .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
@@ -146,26 +153,41 @@ impl Project {
     }
 }
 
-/// `.jsx` modules are compiled with Slag's classic React JSX factory.
+/// `.jsx` and `.tsx` modules are compiled with Slag's classic React JSX factory.
 pub(crate) fn jsx_config_for_path(path: &str) -> Option<slag::JsxConfig> {
-    if path.ends_with(".jsx") {
+    if path.to_ascii_lowercase().ends_with(".jsx") || ts::is_tsx_path(path) {
         slag::JsxConfig::classic("React.createElement", "React.Fragment").ok()
     } else {
         None
     }
 }
 
-/// Whether a snapshot path is a test module (`*.test.js` or `*.test.mjs`).
+/// The test files that join a test snapshot besides the app's include globs
+/// (ADR 016, ADR 025): test modules plus the `tests/` helper tree.
+pub const TEST_INCLUDES: &[&str] = &[
+    "**/*.test.js",
+    "**/*.test.mjs",
+    "**/*.test.ts",
+    "**/*.test.tsx",
+    "**/*.test.mts",
+    "tests/**",
+];
+
+/// Whether a snapshot path is a test module.
 pub fn is_test_module(path: &str) -> bool {
-    path.ends_with(".test.js") || path.ends_with(".test.mjs")
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".test.js")
+        || lower.ends_with(".test.mjs")
+        || lower.ends_with(".test.ts")
+        || lower.ends_with(".test.tsx")
+        || lower.ends_with(".test.mts")
 }
 
 /// Collect the files that join a test snapshot besides the app's own include
-/// globs: every `*.test.js` / `*.test.mjs` module in the project and all files
-/// under `tests/` (so test helpers resolve). Skips `.git`, `target` and
-/// `dist`; a project without tests returns an empty list.
+/// globs. Skips `.git`, `target` and `dist`; a project without tests returns
+/// an empty list.
 pub fn discover_test_files(root: &Path) -> Result<Vec<FileEntry>, ProjectError> {
-    let patterns = ["**/*.test.js", "**/*.test.mjs", "tests/**"]
+    let patterns = TEST_INCLUDES
         .iter()
         .map(|source| Pattern::parse(source))
         .collect::<Result<Vec<_>, _>>()
@@ -429,6 +451,7 @@ mod tests {
                 ("tests/counter.test.js", b"export {};"),
                 ("tests/helpers/dom.js", b"export const x = 1;"),
                 ("src/unit.test.mjs", b"export {};"),
+                ("src/unit.test.ts", b"export {};"),
                 ("target/ignored.test.js", b"export {};"),
                 ("dist/ignored.test.js", b"export {};"),
             ],
@@ -444,11 +467,18 @@ mod tests {
         let paths: Vec<&str> = tests.iter().map(|file| file.path.as_str()).collect();
         assert_eq!(
             paths,
-            vec!["src/unit.test.mjs", "tests/counter.test.js", "tests/helpers/dom.js"]
+            vec![
+                "src/unit.test.mjs",
+                "src/unit.test.ts",
+                "tests/counter.test.js",
+                "tests/helpers/dom.js"
+            ]
         );
         assert!(tests.iter().all(|file| file.kind == FileKind::Js));
         assert!(is_test_module("tests/counter.test.js"));
         assert!(is_test_module("src/unit.test.mjs"));
+        assert!(is_test_module("src/unit.test.ts"));
+        assert!(is_test_module("src/ui.test.tsx"));
         assert!(!is_test_module("tests/helpers/dom.js"));
     }
 
@@ -456,6 +486,12 @@ mod tests {
     fn kind_mapping_follows_the_extension_table() {
         assert_eq!(FileKind::from_path("src/a.js"), FileKind::Js);
         assert_eq!(FileKind::from_path("src/a.mjs"), FileKind::Js);
+        assert_eq!(FileKind::from_path("src/a.ts"), FileKind::Js);
+        assert_eq!(FileKind::from_path("src/a.tsx"), FileKind::Js);
+        assert_eq!(FileKind::from_path("src/a.mts"), FileKind::Js);
+        assert_eq!(FileKind::from_path("src/a.d.ts"), FileKind::Bytes);
+        assert_eq!(FileKind::from_path("src/a.d.mts"), FileKind::Bytes);
+        assert_eq!(FileKind::from_path("src/a.cts"), FileKind::Bytes);
         assert_eq!(FileKind::from_path("src/a.JSON"), FileKind::Json);
         assert_eq!(FileKind::from_path("src/a.wasm"), FileKind::Bytes);
         assert_eq!(FileKind::from_path("src/a.txt"), FileKind::Bytes);

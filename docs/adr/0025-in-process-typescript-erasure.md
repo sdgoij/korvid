@@ -323,3 +323,9 @@ The implementation adds:
 5. Add the TS fixture project and parity tests (disk vs compiled snapshot).
 6. Update `docs/cli.md`, `docs/react.md`, `docs/plan.md` and the ADR index;
    run `just gate` and commit.
+
+## Amendment log
+
+- 2026-12-29: Test discovery also includes `**/*.test.mts` (matching `.mts`
+  module support); `korvid init`'s generated `tsconfig.json` include lists gain
+  `.ts`/`.tsx` globs for editors.

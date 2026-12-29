@@ -41,15 +41,15 @@ pub enum TestError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TestOutcome {
-    /// The project has no `*.test.js` / `*.test.mjs` modules.
+    /// The project has no JavaScript or TypeScript test modules.
     NoTests,
     /// The runner ran the tests; its exit code is 0 when every test passed.
     Ran(u8),
 }
 
 /// The extra include globs the runner scans for `korvid test`: discovered test
-/// modules and the `tests/` helper tree (ADR 016).
-const TEST_INCLUDES: &[&str] = &["**/*.test.js", "**/*.test.mjs", "tests/**"];
+/// modules and the `tests/` helper tree (ADR 016, ADR 025).
+const TEST_INCLUDES: &[&str] = project::TEST_INCLUDES;
 
 /// Validate the project and its tests, then run them headlessly. Stock
 /// projects run in process on the real host and prelude; host-plugin projects
@@ -124,7 +124,18 @@ mod tests {
             .iter()
             .filter_map(serde_json::Value::as_str)
             .collect();
-        assert_eq!(includes, ["src/**", "**/*.test.js", "**/*.test.mjs", "tests/**"]);
+        assert_eq!(
+            includes,
+            [
+                "src/**",
+                "**/*.test.js",
+                "**/*.test.mjs",
+                "**/*.test.ts",
+                "**/*.test.tsx",
+                "**/*.test.mts",
+                "tests/**"
+            ]
+        );
         assert_eq!(value["entry"], "src/main.js");
         assert_eq!(value["watch"], false);
         Ok(())

@@ -144,13 +144,26 @@ impl DiskConfig {
             let bytes = std::fs::read(&full)
                 .map_err(|error| RunnerError::Startup(format!("cannot read `{}`: {error}", full.display())))?;
             let kind = file_kind(&relative);
-            let bytes = if kind == FileKind::Js && relative.ends_with(".jsx") {
+            let mut bytes = bytes;
+            if kind == FileKind::Js {
                 let source = std::str::from_utf8(&bytes)
                     .map_err(|error| RunnerError::Startup(format!("`{relative}` is not UTF-8: {error}")))?;
-                crate::refresh::instrument_source(&relative, source).into_bytes()
-            } else {
-                bytes
-            };
+                if ts::is_ts_path(&relative) {
+                    let transpiled =
+                        ts::transpile(&relative, source).map_err(|error| RunnerError::Startup(error.to_string()))?;
+                    let code = if ts::is_tsx_path(&relative) {
+                        crate::refresh::instrument_source(&relative, &transpiled.code)
+                    } else {
+                        transpiled.code
+                    };
+                    if let Some(map) = transpiled.map {
+                        bundle = bundle.with_source_map(relative.clone(), map);
+                    }
+                    bytes = code.into_bytes();
+                } else if relative.to_ascii_lowercase().ends_with(".jsx") {
+                    bytes = crate::refresh::instrument_source(&relative, source).into_bytes();
+                }
+            }
             bundle = bundle.add_file(relative.clone(), kind, bytes);
         }
         Ok(bundle)
@@ -222,6 +235,12 @@ fn walk(
 }
 
 fn file_kind(path: &str) -> FileKind {
+    if ts::is_dts_path(path) {
+        return FileKind::Bytes;
+    }
+    if ts::is_ts_path(path) {
+        return FileKind::Js;
+    }
     let extension = Path::new(path)
         .extension()
         .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
@@ -467,6 +486,55 @@ mod tests {
         assert_eq!(bundle.files()[1].kind, FileKind::Js);
         assert_eq!(bundle.files()[0].kind, FileKind::Bytes);
         assert_eq!(bundle.argv(), ["demo", "--flag"]);
+        Ok(())
+    }
+
+    #[test]
+    fn transpiles_typescript_sources_and_keeps_maps() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write(
+            root,
+            "src/main.ts",
+            b"export default function main(_app: unknown): void {}\n",
+        );
+        write(
+            root,
+            "src/App.tsx",
+            b"export function App({ name }: { name: string }) {\n    return <div>{name}</div>;\n}\n",
+        );
+        write(root, "src/types.d.ts", b"export type Name = string;\n");
+        let mut config = config(root);
+        config.entry = "src/main.ts".to_owned();
+        let bundle = config.load_bundle(Vec::new()).map_err(|error| error.to_string())?;
+        let main = bundle
+            .files()
+            .iter()
+            .find(|file| file.path == "src/main.ts")
+            .ok_or_else(|| "main.ts missing from bundle".to_owned())?;
+        assert_eq!(main.kind, FileKind::Js);
+        let main_source = std::str::from_utf8(&main.bytes).map_err(|error| error.to_string())?;
+        assert!(!main_source.contains(": unknown"), "{main_source}");
+        assert!(main_source.contains("export default function main"), "{main_source}");
+        assert!(bundle.source_map("src/main.ts").is_some());
+
+        let app = bundle
+            .files()
+            .iter()
+            .find(|file| file.path == "src/App.tsx")
+            .ok_or_else(|| "App.tsx missing from bundle".to_owned())?;
+        assert_eq!(app.kind, FileKind::Js);
+        let app_source = std::str::from_utf8(&app.bytes).map_err(|error| error.to_string())?;
+        assert!(app_source.contains("<div>"), "{app_source}");
+        assert!(app_source.contains("__korvid_fast_refresh"), "{app_source}");
+        assert!(bundle.source_map("src/App.tsx").is_some());
+
+        let declaration = bundle
+            .files()
+            .iter()
+            .find(|file| file.path == "src/types.d.ts")
+            .ok_or_else(|| "types.d.ts missing from bundle".to_owned())?;
+        assert_eq!(declaration.kind, FileKind::Bytes);
         Ok(())
     }
 

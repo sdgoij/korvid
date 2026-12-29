@@ -9,6 +9,7 @@ pub mod dynamic;
 pub mod glob;
 pub mod host;
 pub mod manifest;
+mod module;
 pub mod paths;
 pub mod plugin;
 pub mod project;
@@ -69,7 +70,7 @@ Commands:
                         Run once from source (alias for `dev --no-watch`), forwarding app arguments
   dev [--no-watch] [--quiet] [--dynamic-plugin]
                         Run from source and reload on JS/asset changes
-  test [--quiet]        Run headless *.test.js tests on the host runner
+  test [--quiet]        Run headless *.test.js/*.test.ts tests on the host runner
   doctor                Show versions, host target, embedded runners and Cargo
   clean [--yes]         Remove the target/korvid cache
   help, version
@@ -298,7 +299,7 @@ fn command_test(args: &[String]) -> Result<u8, Error> {
     let dir = current_dir()?;
     match test::run_tests(&dir, quiet).map_err(Error::failure)? {
         test::TestOutcome::NoTests => {
-            println!("no test files found (`*.test.js` or `*.test.mjs`)");
+            println!("no test files found (`*.test.js`, `*.test.mjs`, `*.test.ts`, `*.test.tsx` or `*.test.mts`)");
             Ok(0)
         }
         test::TestOutcome::Ran(code) => Ok(code),

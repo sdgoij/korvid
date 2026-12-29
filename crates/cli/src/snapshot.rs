@@ -38,6 +38,8 @@ pub enum SnapshotError {
     EmptyProgram,
     #[error("cannot serialize the snapshot manifest: {0}")]
     Manifest(String),
+    #[error("cannot transpile `{path}` for the snapshot: {message}")]
+    Transpile { path: String, message: String },
 }
 
 #[derive(Serialize)]
@@ -100,6 +102,40 @@ pub fn encode_payload(project: &Project, target: &str, program: Option<&[u8]>) -
         Some([]) => return Err(SnapshotError::EmptyProgram),
         Some(bytes) => Some(bytes),
         None => None,
+    };
+    // A source payload carries module bytes; TypeScript is stored as its
+    // transpiled JavaScript under the original key (ADR 025). Compiled builds
+    // drop JS modules and carry only the program snapshot.
+    let transpiled_project;
+    let project = if program.is_none()
+        && project
+            .files
+            .iter()
+            .any(|file| file.kind == FileKind::Js && ts::is_ts_path(&file.path))
+    {
+        let mut clone = project.clone();
+        for file in &mut clone.files {
+            if file.kind != FileKind::Js || !ts::is_ts_path(&file.path) {
+                continue;
+            }
+            let loaded = crate::module::load(&file.path, &file.bytes).map_err(|error| {
+                let message = match error {
+                    crate::module::SourceError::Utf8(message) => message,
+                    crate::module::SourceError::Ts(error) => {
+                        format!("{}:{}: {}", error.line, error.column, error.message)
+                    }
+                };
+                SnapshotError::Transpile {
+                    path: file.path.clone(),
+                    message,
+                }
+            })?;
+            file.bytes = loaded.code.into_owned().into_bytes();
+        }
+        transpiled_project = clone;
+        &transpiled_project
+    } else {
+        project
     };
     let program_len = program.map_or(Ok(0u32), |bytes| {
         u32::try_from(bytes.len()).map_err(|_| SnapshotError::TooLarge)

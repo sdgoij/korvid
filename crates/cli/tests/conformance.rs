@@ -452,9 +452,9 @@ fn repository() -> PathBuf {
 
 fn disk_config(root: &Path, project: &Project) -> korvid::DiskConfig {
     let mut includes = project.manifest.build.include.clone();
-    for test in ["**/*.test.js", "**/*.test.mjs", "tests/**"] {
-        if !includes.iter().any(|include| include == test) {
-            includes.push(test.to_owned());
+    for test in cli::project::TEST_INCLUDES {
+        if !includes.iter().any(|include| include == *test) {
+            includes.push((*test).to_owned());
         }
     }
     korvid::DiskConfig {
@@ -511,6 +511,61 @@ fn example_tests_run_through_the_headless_test_runner() -> Result<(), String> {
             korvid::testing::format_report(&report)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn typescript_fixture_checks_compiles_and_runs_from_disk() -> Result<(), String> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join("typescript");
+    let project = Project::load(&root).map_err(|error| error.to_string())?;
+    let report = check::check(&root).map_err(|error| error.to_string())?;
+    assert_eq!(report.name, "typescript-fixture");
+    assert_eq!(report.tests, 1);
+    let declaration = project
+        .files
+        .iter()
+        .find(|file| file.path == "src/types.d.ts")
+        .ok_or_else(|| "the fixture carries its declaration asset".to_owned())?;
+    assert_eq!(declaration.kind, FileKind::Bytes);
+
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot = snapshot::encode_snapshot(&project, "t", Some(&program)).map_err(|error| error.to_string())?;
+    let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    assert!(
+        parsed.files.iter().all(|file| file.kind != korvid::FileKind::Js),
+        "compiled snapshots carry no JS/TS module entries"
+    );
+    assert!(
+        parsed.files.iter().any(|file| file.path == "src/types.d.ts"),
+        "declaration assets stay in the snapshot"
+    );
+    let compiled_bundle = parsed.into_bundle(&root, Vec::new());
+    Headless::launch(&compiled_bundle).map_err(|error| error.to_string())?;
+
+    // A source payload stores transpiled JavaScript under the original TS key.
+    let source_payload = snapshot::encode_payload(&project, "t", None).map_err(|error| error.to_string())?;
+    let source_snapshot = Snapshot::parse(&source_payload).map_err(|error| error.to_string())?;
+    let main = source_snapshot
+        .files
+        .iter()
+        .find(|file| file.path == "src/main.ts")
+        .ok_or_else(|| "the source payload carries src/main.ts".to_owned())?;
+    assert_eq!(main.kind, korvid::FileKind::Js);
+    let main_source = std::str::from_utf8(&main.bytes).map_err(|error| error.to_string())?;
+    assert!(!main_source.contains(": unknown"), "{main_source}");
+    assert!(main_source.contains("export default function main"), "{main_source}");
+
+    let disk_bundle = disk_config(&root, &project)
+        .load_bundle(Vec::new())
+        .map_err(|error| error.to_string())?;
+    Headless::launch(&disk_bundle).map_err(|error| error.to_string())?;
+    let report = korvid::testing::run_tests(&disk_bundle, HostBuilder::new()).map_err(|error| error.to_string())?;
+    assert_eq!(report.files, 1);
+    assert_eq!(report.failed(), 0, "{}", korvid::testing::format_report(&report));
+    assert_eq!(report.passed(), 1, "{}", korvid::testing::format_report(&report));
     Ok(())
 }
 

@@ -8,7 +8,7 @@ use slag::Context;
 use thiserror::Error;
 
 use crate::compile::{self, CompileError};
-use crate::paths::resolve_relative;
+use crate::module::{self, SourceError};
 use crate::project::{FileEntry, FileKind, Project, ProjectError, discover_test_files, is_test_module};
 use crate::runners;
 use crate::snapshot::{self, SnapshotError};
@@ -17,7 +17,7 @@ use crate::snapshot::{self, SnapshotError};
 pub struct CheckReport {
     pub name: String,
     pub files: usize,
-    /// Test modules (`*.test.js` / `*.test.mjs`) found in the project.
+    /// Test modules (`*.test.js`, `*.test.ts`, ...) found in the project.
     pub tests: usize,
     pub payload_len: usize,
 }
@@ -135,16 +135,29 @@ fn verify_js(
     allow_host_modules: bool,
     aliases: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), CheckError> {
-    let source = std::str::from_utf8(bytes).map_err(|error| CheckError::Utf8 {
-        path: path.to_owned(),
-        message: error.to_string(),
-    })?;
+    let loaded = match module::load(path, bytes) {
+        Ok(loaded) => loaded,
+        Err(SourceError::Utf8(message)) => {
+            return Err(CheckError::Utf8 {
+                path: path.to_owned(),
+                message,
+            });
+        }
+        Err(SourceError::Ts(error)) => {
+            return Err(CheckError::JsSyntax {
+                path: path.to_owned(),
+                message: format!("{}:{}: {}", error.line, error.column, error.message),
+            });
+        }
+    };
+    let source = loaded.code.as_ref();
+    let map = loaded.map.as_ref();
     context.set_jsx_config(crate::project::jsx_config_for_path(path));
     let module = context.compile_module(path, Some(path), source);
     context.set_jsx_config(None);
     let module = module.map_err(|error| CheckError::JsSyntax {
         path: path.to_owned(),
-        message: describe_syntax_error(source, &error),
+        message: describe_syntax_error(source, &error, map),
     })?;
     for index in 0..module.request_count() {
         let Some(request) = module.request_specifier(index) else {
@@ -160,8 +173,8 @@ fn verify_js(
         }
         let position = match module.request_offset(index) {
             Some(offset) => {
-                let (line, column) = line_column(source, offset);
-                format!("{line}:{column}: ")
+                let position = module::map_position(source, offset, map);
+                format!("{}:{}: ", position.line, position.column)
             }
             None => String::new(),
         };
@@ -187,52 +200,31 @@ fn verify_js(
                 ),
             });
         }
-        let Some(resolved) = resolve_relative(&specifier, path) else {
+        let candidates = ts::resolution_candidates(&specifier, path);
+        let Some(first) = candidates.first() else {
             return Err(CheckError::Import {
                 importer: path.to_owned(),
                 message: format!("{position}relative import `{specifier}` is invalid or escapes the snapshot root"),
             });
         };
-        if !known.contains(resolved.as_str()) {
+        if !candidates.iter().any(|candidate| known.contains(candidate.as_str())) {
             return Err(CheckError::Import {
                 importer: path.to_owned(),
-                message: format!(
-                    "{position}import `{specifier}` resolves to `{resolved}`, which is not in the snapshot"
-                ),
+                message: format!("{position}import `{specifier}` resolves to `{first}`, which is not in the snapshot"),
             });
         }
     }
     Ok(())
 }
 
-fn describe_syntax_error(source: &str, error: &slag::JsError) -> String {
+fn describe_syntax_error(source: &str, error: &slag::JsError, map: Option<&ts::SourceMap>) -> String {
     match error.span {
         Some(span) => {
-            let (line, column) = line_column(source, span.start);
-            format!("{line}:{column}: {}", error.message)
+            let position = module::map_position(source, span.start, map);
+            format!("{}:{}: {}", position.line, position.column, error.message)
         }
         None => error.message.clone(),
     }
-}
-
-/// Slag reports source offsets in UTF-16 code units; lines and columns are
-/// 1-based.
-fn line_column(source: &str, offset: u32) -> (u32, u32) {
-    let mut line = 1u32;
-    let mut column = 1u32;
-    let limit = usize::try_from(offset).unwrap_or(usize::MAX);
-    for (seen, unit) in source.encode_utf16().enumerate() {
-        if seen >= limit {
-            break;
-        }
-        if unit == u16::from(b'\n') {
-            line += 1;
-            column = 1;
-        } else {
-            column += 1;
-        }
-    }
-    (line, column)
 }
 
 #[cfg(test)]
@@ -415,13 +407,17 @@ mod tests {
 
     #[test]
     fn line_and_column_are_one_based_utf16_positions() {
-        assert_eq!(line_column("abc", 0), (1, 1));
-        assert_eq!(line_column("abc", 2), (1, 3));
-        assert_eq!(line_column("a\nb", 2), (2, 1));
-        assert_eq!(line_column("a\nbc", 3), (2, 2));
+        let position = |source: &str, offset: u32| {
+            let position = ts::position_at_utf16(source, offset);
+            (position.line, position.column)
+        };
+        assert_eq!(position("abc", 0), (1, 1));
+        assert_eq!(position("abc", 2), (1, 3));
+        assert_eq!(position("a\nb", 2), (2, 1));
+        assert_eq!(position("a\nbc", 3), (2, 2));
         // A non-BMP character is two UTF-16 code units.
-        assert_eq!(line_column("\u{1F600}x", 2), (1, 3));
-        assert_eq!(line_column("abc", 99), (1, 4));
+        assert_eq!(position("\u{1F600}x", 2), (1, 3));
+        assert_eq!(position("abc", 99), (1, 4));
     }
 
     #[test]
@@ -682,5 +678,71 @@ mod tests {
             Err(error) => panic!("{error}"),
         };
         assert!(check(dir.path()).is_ok());
+    }
+
+    const TS_MANIFEST: &str = "[package]\nname = \"demo\"\nentry = \"src/main.ts\"\n[build]\ninclude = [\"src/**\"]\n";
+
+    #[test]
+    fn accepts_typescript_entry_tsx_imports_and_declaration_assets() {
+        let dir = match project(
+            &[
+                (
+                    "src/main.ts",
+                    b"import { App } from \"./App.jsx\";\nimport { answer } from \"./util\";\nimport type { Answer } from \"./types\";\nexport default function main(_app: unknown): void {\n  const value: Answer = answer();\n  void App;\n  void value;\n}\n",
+                ),
+                (
+                    "src/App.tsx",
+                    b"export function App({ name }: { name: string }) {\n  return <div>Hello {name}</div>;\n}\n",
+                ),
+                ("src/util.ts", b"export function answer(): number { return 42; }\n"),
+                ("src/types.d.ts", b"export type Answer = number;\n"),
+            ],
+            TS_MANIFEST,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let report = match check(dir.path()) {
+            Ok(report) => report,
+            Err(error) => panic!("check failed: {error}"),
+        };
+        assert_eq!(report.name, "demo");
+        assert_eq!(report.files, 4);
+        assert_eq!(report.tests, 0);
+    }
+
+    #[test]
+    fn typescript_syntax_and_import_errors_keep_original_positions() {
+        let dir = match project(
+            &[("src/main.ts", b"const ok: number = 1;\nconst broken: = 2;\n")],
+            TS_MANIFEST,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let error = match check(dir.path()) {
+            Ok(_) => panic!("a TypeScript syntax error must fail check"),
+            Err(error) => error,
+        };
+        let text = error.to_string();
+        assert!(text.contains("src/main.ts: 2:"), "{text}");
+
+        let dir = match project(
+            &[(
+                "src/main.ts",
+                b"\nimport x from \"./missing.js\";\nexport default function main(): void { void x; }\n",
+            )],
+            TS_MANIFEST,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let error = match check(dir.path()) {
+            Ok(_) => panic!("a missing TypeScript import must fail check"),
+            Err(error) => error,
+        };
+        let text = error.to_string();
+        assert!(text.contains("in `src/main.ts`: 2:"), "{text}");
+        assert!(text.contains("./missing.js"), "{text}");
     }
 }

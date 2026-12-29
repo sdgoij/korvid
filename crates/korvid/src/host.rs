@@ -76,6 +76,7 @@ struct SharedInner {
     engine: Rc<RefCell<JsContext>>,
     state: Rc<RefCell<HostState>>,
     assets: Assets,
+    source_maps: BTreeMap<String, ts::SourceMap>,
 }
 
 /// The entry module a prepared host will run: source that must be evaluated,
@@ -140,6 +141,9 @@ struct HostState {
     /// Windows from the previous realm waiting to be claimed by the new
     /// `main`'s `openWindow` calls in open order (ADR 016).
     reusable: Vec<AnyWindowHandle>,
+    /// Host module specifiers, kept so hot updates can refresh the resolver
+    /// with the new bundle's file set.
+    host_modules: HashSet<String>,
 }
 
 struct WindowSlot {
@@ -240,6 +244,7 @@ enum Action {
 pub(crate) struct ModuleResolver {
     pub(crate) host_modules: HashSet<String>,
     pub(crate) modules: BTreeMap<String, String>,
+    pub(crate) files: HashSet<String>,
 }
 
 impl HostHooks for ModuleResolver {
@@ -252,14 +257,16 @@ impl HostHooks for ModuleResolver {
             return Some(JsString::from_utf8(target));
         }
         let referrer = referrer.map(JsString::to_string_lossy);
-        let resolved = paths::resolve_specifier(&specifier, referrer.as_deref())?;
+        let resolved = paths::resolve_specifier(&specifier, referrer.as_deref(), |candidate| {
+            self.files.contains(candidate)
+        })?;
         Some(JsString::from_utf8(&resolved))
     }
 }
 
-/// `.jsx` modules are parsed with Slag's classic React factory.
+/// `.jsx` and `.tsx` modules are parsed with Slag's classic React factory.
 fn jsx_config_for(path: &str) -> Option<JsxConfig> {
-    if path.ends_with(".jsx") {
+    if path.to_ascii_lowercase().ends_with(".jsx") || ts::is_tsx_path(path) {
         JsxConfig::classic("React.createElement", "React.Fragment").ok()
     } else {
         None
@@ -283,12 +290,15 @@ impl Shared {
     /// compiling the module graph (ADR 017).
     pub(crate) fn prepare(bundle: &Bundle, host: HostBuilder) -> Result<(Self, PreparedEntry), RunnerError> {
         let injected_transport = host.net_transport.clone();
+        let host_modules = host.module_specifiers();
+        let file_paths: HashSet<String> = bundle.files().iter().map(|file| file.path.clone()).collect();
         let mut context = JsContext::new()
             .map_err(|error| RunnerError::Engine(format!("Slag context creation failed: {}", error.message)))?;
         context.set_host_callbacks(host_callbacks());
         context.set_host_hooks(Box::new(ModuleResolver {
-            host_modules: host.module_specifiers(),
+            host_modules: host_modules.clone(),
             modules: bundle.modules().clone(),
+            files: file_paths,
         }));
         match bundle.fs() {
             FsCapability::Full => context
@@ -312,13 +322,16 @@ impl Shared {
             storage: StorageState::load(bundle.storage().clone()),
             net: net_capability,
             net_transport,
+            host_modules: host_modules.clone(),
             ..HostState::default()
         }));
+        let source_maps = bundle.source_maps().clone();
         let shared = Self {
             inner: Rc::new(RefCell::new(SharedInner {
                 engine: engine.clone(),
                 state,
                 assets: Assets::from_bundle(bundle),
+                source_maps,
             })),
         };
 
@@ -335,7 +348,7 @@ impl Shared {
         for (specifier, source) in NODE_MODULE_SOURCES {
             context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
         }
-        let registered_host_modules = host.module_specifiers();
+        let registered_host_modules = host_modules;
         let launch_hooks = install_host(&mut context, host)?;
         if let Some(program) = bundle.program() {
             let restored = context
@@ -428,6 +441,7 @@ impl Shared {
         let entry_source = std::str::from_utf8(&entry.bytes)
             .map_err(|error| RunnerError::Entry(format!("entry module `{}` is not UTF-8: {error}", bundle.entry())))?;
 
+        let entry_map = bundle.source_map(bundle.entry());
         let compiled = context.compile_module(bundle.entry(), Some(bundle.entry()), entry_source);
         let module = match compiled {
             Ok(module) => module,
@@ -435,7 +449,7 @@ impl Shared {
                 return Err(RunnerError::Entry(format!(
                     "entry module `{}`: {}",
                     bundle.entry(),
-                    describe_js_error(&mut context, &error)
+                    describe_module_error(&mut context, &error, Some(entry_source), entry_map)
                 )));
             }
         };
@@ -443,14 +457,14 @@ impl Shared {
             return Err(RunnerError::Entry(format!(
                 "entry module `{}`: {}",
                 bundle.entry(),
-                describe_js_error(&mut context, &error)
+                describe_module_error(&mut context, &error, Some(entry_source), entry_map)
             )));
         }
         if let Err(error) = context.instantiate_module(&module) {
             return Err(RunnerError::Entry(format!(
                 "entry module `{}` failed to link: {}",
                 bundle.entry(),
-                describe_js_error(&mut context, &error)
+                describe_module_error(&mut context, &error, Some(entry_source), entry_map)
             )));
         }
         Ok((shared, PreparedEntry::Source(module)))
@@ -460,6 +474,7 @@ impl Shared {
     /// headless test runner for `*.test.js` modules (the app entry's `main` is
     /// never called in test mode).
     pub(crate) fn evaluate_module_source(&self, path: &str, source: &str) -> Result<(), String> {
+        let map = self.inner.borrow().source_maps.get(path).cloned();
         let engine_rc = self.engine();
         let mut engine = engine_rc.borrow_mut();
         engine.set_jsx_config(jsx_config_for(path));
@@ -470,26 +485,26 @@ impl Shared {
             Err(error) => {
                 return Err(format!(
                     "test module `{path}`: {}",
-                    describe_js_error(&mut engine, &error)
+                    describe_module_error(&mut engine, &error, Some(source), map.as_ref())
                 ));
             }
         };
         if let Err(error) = engine.register_module(path, &module) {
             return Err(format!(
                 "test module `{path}`: {}",
-                describe_js_error(&mut engine, &error)
+                describe_module_error(&mut engine, &error, Some(source), map.as_ref())
             ));
         }
         if let Err(error) = engine.instantiate_module(&module) {
             return Err(format!(
                 "test module `{path}` failed to link: {}",
-                describe_js_error(&mut engine, &error)
+                describe_module_error(&mut engine, &error, Some(source), map.as_ref())
             ));
         }
         if let Err(error) = engine.evaluate_module(&module) {
             return Err(format!(
                 "test module `{path}` failed to evaluate: {}",
-                describe_js_error(&mut engine, &error)
+                describe_module_error(&mut engine, &error, Some(source), map.as_ref())
             ));
         }
         match module.status() {
@@ -613,6 +628,7 @@ impl Shared {
             }
         }
         let entry = config.entry.clone();
+        let host_modules = self.state().borrow().host_modules.clone();
         let staging = {
             let engine_rc = self.engine();
             let mut engine = engine_rc.borrow_mut();
@@ -653,6 +669,12 @@ impl Shared {
                     }
                 }
 
+                let file_paths: HashSet<String> = bundle.files().iter().map(|file| file.path.clone()).collect();
+                engine.set_host_hooks(Box::new(ModuleResolver {
+                    host_modules: host_modules.clone(),
+                    modules: bundle.modules().clone(),
+                    files: file_paths,
+                }));
                 for file in bundle.files() {
                     add_module_source(&mut engine, &file.path, &file.bytes, module_kind(file.kind));
                 }
@@ -660,7 +682,14 @@ impl Shared {
                 match engine.replace_modules(&updates) {
                     Ok(()) => Ok(()),
                     Err(ModuleReplaceError::Js { specifier, error }) => {
-                        let message = format!("{specifier}: {}", describe_js_error(&mut engine, &error));
+                        let source = files
+                            .get(specifier.as_str())
+                            .and_then(|file| std::str::from_utf8(&file.bytes).ok());
+                        let map = bundle.source_map(&specifier);
+                        let message = format!(
+                            "{specifier}: {}",
+                            describe_module_error(&mut engine, &error, source, map)
+                        );
                         for (name, source) in &old_sources {
                             add_module_source(&mut engine, name, source.as_bytes(), ModuleSourceKind::Js);
                         }
@@ -793,6 +822,7 @@ impl Shared {
             engine: new_inner.engine.clone(),
             state: new_inner.state.clone(),
             assets: old_assets,
+            source_maps: new_inner.source_maps.clone(),
         };
         {
             let engine_rc = new_inner.engine.clone();
@@ -2219,6 +2249,30 @@ pub(crate) fn describe_js_error(context: &mut JsContext, error: &JsError) -> Str
         if !rendered.is_empty() {
             return rendered;
         }
+    }
+    error.message.clone()
+}
+
+/// Like [`describe_js_error`], but positions a span in `source` and maps it
+/// back to the original TypeScript coordinates when a transpile map exists.
+fn describe_module_error(
+    context: &mut JsContext,
+    error: &JsError,
+    source: Option<&str>,
+    map: Option<&ts::SourceMap>,
+) -> String {
+    if let Some(value) = error.value {
+        let rendered = context.describe_thrown(&JsValue::from(value));
+        if !rendered.is_empty() {
+            return rendered;
+        }
+    }
+    if let (Some(span), Some(source)) = (error.span, source) {
+        let generated = ts::position_at_utf16(source, span.start);
+        let position = map
+            .and_then(|map| map.original_position(generated))
+            .unwrap_or(generated);
+        return format!("{}:{}: {}", position.line, position.column, error.message);
     }
     error.message.clone()
 }

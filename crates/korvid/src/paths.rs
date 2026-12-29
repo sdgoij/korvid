@@ -1,4 +1,4 @@
-//! Module specifiers and snapshot paths (ADR 006).
+//! Module specifiers and snapshot paths (ADR 006, ADR 025).
 //!
 //! Snapshot paths are project-relative, `/`-separated and cannot escape the
 //! snapshot root. Relative import specifiers normalise against the importing
@@ -15,128 +15,122 @@ pub(crate) fn is_canonical_bundle_path(path: &str) -> bool {
         .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
-/// Resolve an import specifier written in `referrer` to the snapshot key the
-/// module registry holds. Returns `None` for bare specifiers other than the
-/// built-ins, for paths that escape the root, and for anything that is not a
-/// relative specifier.
+/// Whether `specifier` is a built-in specifier.
 pub(crate) fn is_builtin_specifier(specifier: &str) -> bool {
     matches!(specifier, "korvid" | "korvid/react" | "korvid/test") || crate::node_modules::is_node_module(specifier)
 }
 
-pub(crate) fn resolve_specifier(specifier: &str, referrer: Option<&str>) -> Option<String> {
+/// Resolve an import specifier written in `referrer` to the snapshot key the
+/// module registry holds. Built-ins resolve first; relative specifiers use the
+/// shared TypeScript-aware candidate table against `known` (the bundle's files
+/// or host aliases). Returns `None` for bare specifiers other than the
+/// built-ins, for paths that escape the root, and when no candidate exists.
+pub(crate) fn resolve_specifier(
+    specifier: &str,
+    referrer: Option<&str>,
+    known: impl Fn(&str) -> bool,
+) -> Option<String> {
     if is_builtin_specifier(specifier) {
         return Some(specifier.to_owned());
     }
-    if !(specifier.starts_with("./") || specifier.starts_with("../")) {
-        return None;
-    }
-    // A specifier naming a directory (or ending in a dot segment) has no
-    // module file to resolve to.
-    let last = specifier.rsplit('/').next().unwrap_or("");
-    if last.is_empty() || last == "." || last == ".." {
-        return None;
-    }
     let referrer = referrer?;
-    let directory = match referrer.rsplit_once('/') {
-        Some((directory, _)) => directory,
-        None => "",
-    };
-    let mut parts: Vec<&str> = directory.split('/').filter(|segment| !segment.is_empty()).collect();
-    for segment in specifier.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            other => {
-                if other.contains('\\') {
-                    return None;
-                }
-                parts.push(other);
-            }
-        }
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    Some(parts.join("/"))
+    ts::resolution_candidates(specifier, referrer)
+        .into_iter()
+        .find(|candidate| known(candidate))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn resolved(specifier: &str, referrer: Option<&str>) -> Option<String> {
+        resolve_specifier(specifier, referrer, |_| true)
+    }
+
     #[test]
     fn resolves_sibling_and_child_specifiers() {
         assert_eq!(
-            resolve_specifier("./util.js", Some("src/main.js")).as_deref(),
+            resolved("./util.js", Some("src/main.js")).as_deref(),
             Some("src/util.js")
         );
         assert_eq!(
-            resolve_specifier("./lib/a.js", Some("src/main.js")).as_deref(),
+            resolved("./lib/a.js", Some("src/main.js")).as_deref(),
             Some("src/lib/a.js")
         );
         assert_eq!(
-            resolve_specifier("../shared.js", Some("src/lib/a.js")).as_deref(),
+            resolved("../shared.js", Some("src/lib/a.js")).as_deref(),
             Some("src/shared.js")
         );
         assert_eq!(
-            resolve_specifier("./main.js", Some("src/main.js")).as_deref(),
+            resolved("./main.js", Some("src/main.js")).as_deref(),
             Some("src/main.js")
         );
-        assert_eq!(resolve_specifier("./a.js", Some("main.js")).as_deref(), Some("a.js"));
+        assert_eq!(resolved("./a.js", Some("main.js")).as_deref(), Some("a.js"));
     }
 
     #[test]
     fn normalises_dot_segments_inside_a_specifier() {
         assert_eq!(
-            resolve_specifier("./lib/../util.js", Some("src/main.js")).as_deref(),
+            resolved("./lib/../util.js", Some("src/main.js")).as_deref(),
             Some("src/util.js")
         );
         assert_eq!(
-            resolve_specifier("././lib/./a.js", Some("src/main.js")).as_deref(),
+            resolved("././lib/./a.js", Some("src/main.js")).as_deref(),
             Some("src/lib/a.js")
         );
     }
 
     #[test]
+    fn resolves_typescript_candidates_against_bundle_files() {
+        let files = ["src/util.ts", "src/App.tsx", "src/lib/index.ts"];
+        let known = |candidate: &str| files.contains(&candidate);
+        assert_eq!(
+            resolve_specifier("./util.js", Some("src/main.ts"), known).as_deref(),
+            Some("src/util.ts")
+        );
+        assert_eq!(
+            resolve_specifier("./App.jsx", Some("src/main.tsx"), known).as_deref(),
+            Some("src/App.tsx")
+        );
+        assert_eq!(
+            resolve_specifier("./lib", Some("src/main.ts"), known).as_deref(),
+            Some("src/lib/index.ts")
+        );
+        assert_eq!(
+            resolve_specifier("./util", Some("src/main.ts"), known).as_deref(),
+            Some("src/util.ts")
+        );
+    }
+
+    #[test]
     fn rejects_specifiers_that_escape_the_snapshot_root() {
-        assert_eq!(resolve_specifier("../main.js", Some("main.js")), None);
-        assert_eq!(resolve_specifier("../../secret.js", Some("src/main.js")), None);
-        assert_eq!(resolve_specifier("./../../secret.js", Some("src/main.js")), None);
+        assert_eq!(resolved("../main.js", Some("main.js")), None);
+        assert_eq!(resolved("../../secret.js", Some("src/main.js")), None);
+        assert_eq!(resolved("./../../secret.js", Some("src/main.js")), None);
     }
 
     #[test]
     fn rejects_bare_and_absolute_specifiers_except_korvid() {
-        assert_eq!(resolve_specifier("../x.js", None), None);
-        assert_eq!(resolve_specifier("./x.js", None), None);
-        assert_eq!(resolve_specifier("lodash", Some("src/main.js")), None);
-        assert_eq!(resolve_specifier("/abs.js", Some("src/main.js")), None);
-        assert_eq!(resolve_specifier("./", Some("src/main.js")), None);
-        assert_eq!(resolve_specifier("./lib/", Some("src/main.js")), None);
-        assert_eq!(resolve_specifier("./..", Some("src/main.js")), None);
+        assert_eq!(resolved("../x.js", None), None);
+        assert_eq!(resolved("./x.js", None), None);
+        assert_eq!(resolved("lodash", Some("src/main.js")), None);
+        assert_eq!(resolved("/abs.js", Some("src/main.js")), None);
+        assert_eq!(resolved("./", Some("src/main.js")), None);
+        assert_eq!(resolved("./lib/", Some("src/main.js")), None);
+        assert_eq!(resolved("./..", Some("src/main.js")), None);
+        assert_eq!(resolved("korvid", Some("src/main.js")).as_deref(), Some("korvid"));
+        assert_eq!(resolved("korvid", None).as_deref(), Some("korvid"));
         assert_eq!(
-            resolve_specifier("korvid", Some("src/main.js")).as_deref(),
-            Some("korvid")
-        );
-        assert_eq!(resolve_specifier("korvid", None).as_deref(), Some("korvid"));
-        assert_eq!(
-            resolve_specifier("korvid/test", Some("tests/a.test.js")).as_deref(),
+            resolved("korvid/test", Some("tests/a.test.js")).as_deref(),
             Some("korvid/test")
         );
         assert_eq!(
-            resolve_specifier("korvid/react", Some("src/main.js")).as_deref(),
+            resolved("korvid/react", Some("src/main.js")).as_deref(),
             Some("korvid/react")
         );
-        assert_eq!(
-            resolve_specifier("node:path", Some("src/main.js")).as_deref(),
-            Some("node:path")
-        );
-        assert_eq!(
-            resolve_specifier("node:fs/promises", None).as_deref(),
-            Some("node:fs/promises")
-        );
-        assert_eq!(resolve_specifier("node:unknown", Some("src/main.js")), None);
+        assert_eq!(resolved("node:path", Some("src/main.js")).as_deref(), Some("node:path"));
+        assert_eq!(resolved("node:fs/promises", None).as_deref(), Some("node:fs/promises"));
+        assert_eq!(resolved("node:unknown", Some("src/main.js")), None);
     }
 
     #[test]

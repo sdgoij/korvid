@@ -27,9 +27,13 @@ The name is intentionally decoupled from Slag ([ADR 001](docs/adr/0001-name-korv
   CLI build time and needs no Rust toolchain. A project with a root `Cargo.toml`
   carrying a `#[korvid::plugin]` library crate builds its own host with Cargo
   and extends the app through `HostPlugin`/`HostBuilder`.
-- **Headless tests**: `korvid test` runs `*.test.js` modules on the real host
-  and prelude through the built-in `"korvid/test"` module, with no display
-  required.
+- **Headless tests**: `korvid test` runs `*.test.js` / `*.test.ts` modules on
+  the real host and prelude through the built-in `"korvid/test"` module, with
+  no display required.
+- **TypeScript in process**: `.ts`/`.tsx`/`.mts` modules are erased with OXC
+  inside Korvid (no Node or type checker); `.d.ts` files stay assets, module
+  keys keep their source paths and diagnostics map back to TypeScript
+  coordinates (ADR 025).
 - **React support**: the built-in `"korvid/react"` adapter runs React 19
   apps through `react-reconciler` against Korvid's descriptor tree, with
   synthetic events, controlled inputs, focus and ARIA mapping and no React
@@ -102,6 +106,7 @@ arguments to the app as `process.argv`.
 | `crates/contract` | Rust-owned JS API schema and generator for `types/korvid.d.ts` |
 | `crates/runner` | Thin packaged binary over `korvid::runner::run_packaged_with_plugin(NullPlugin)` used as the embedded runner |
 | `crates/cli` | The `korvid` binary: manifest, snapshot encode/decode, stock/plugin builds, dev and test workflows |
+| `crates/ts` | Shared in-process TypeScript erasure, source maps and TS-aware resolution (ADR 025) |
 | `crates/macros` | `#[korvid::plugin]` proc macro exporting the plugin symbol the generated host links |
 | `crates/plugin` | `korvid-plugin`: std-only C-ABI and trampolines for the dev-only dynamic plugin cdylib (ADR 024) |
 | `types/korvid.d.ts` | Generated JS API contract (source of truth: `crates/contract/src/korvid.rs`) |
