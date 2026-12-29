@@ -688,6 +688,42 @@ The template's headless test runs through `korvid test`; CLI unit,
 conformance and acceptance tests check the scaffold, its `korvid check`
 compile, and its test module.
 
+### Using React from npm (phase 3)
+
+The static CommonJS layer (ADR 026) allows an app to take React from the npm
+registry instead of committing vendor bundles:
+
+1. Declare the packages in `korvid.toml`:
+
+   ```toml
+   [dependencies]
+   react = "19.3.1"
+   react-reconciler = "0.34.0"
+   scheduler = "0.28.0"
+   ```
+
+2. Run `korvid install` to write `korvid.lock` and populate the global store.
+3. Remove `src/vendor/react.js` and `src/vendor/react.dev.js` and drop the
+   React entries from `[modules]` and `[dev.modules]`.
+4. Import the CommonJS packages with default imports: `import React from
+   "react"` in components and, in `src/renderer.js`, `import Reconciler from
+   "react-reconciler"`. CommonJS exposes only a default export, so named
+   imports such as `import { Reconciler }` are not synthesized.
+
+`"korvid/react"` stays as the adapter; only where React comes from changes.
+Both `require("./cjs/*.production.js")` and
+`require("./cjs/*.development.js")` branches are bundled; with
+`process.env.NODE_ENV` absent (the current empty `process.env`), the
+development branch is evaluated. An environment-probe policy is a follow-up.
+
+The checked-in React template and `examples/react` keep their vendored files as
+the offline-first default; dropping them is a possible follow-up. The npm path
+is covered end to end by
+`react_packages_from_npm_compile_and_pass_the_example_suite` in
+`crates/cli/tests/conformance.rs`, which extracts the checked-in tarballs in
+`crates/cli/fixtures/react-npm/`, compiles the example app and runs its React
+test suite headlessly.
+
 ## Risks and open questions
 
 - **Reconciler version churn**: host config signatures and required stubs

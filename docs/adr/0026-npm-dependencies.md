@@ -213,3 +213,16 @@ dependency model. The key decisions are:
   CJS-only packages. Phase 3's React-from-npm acceptance, circular
   initialization semantics and the `process.env.NODE_ENV` probe policy remain
   open.
+- 2026-12-29: The phase 3 React-from-npm acceptance target landed as the
+  network-free conformance test
+  `react_packages_from_npm_compile_and_pass_the_example_suite` in
+  `crates/cli/tests/conformance.rs`. It extracts checked-in `react@19.3.1`,
+  `react-reconciler@0.34.0` and `scheduler@0.28.0` tarballs from
+  `crates/cli/fixtures/react-npm/` into a temporary store, compiles the React
+  example source using default imports for the CJS packages, and passes the
+  example's 18 headless tests from a disk bundle. Both static `require`
+  branches are bundled; with `process.env` empty the development branch is
+  selected. The React template keeps its vendored files as the offline-first
+  default; named CJS export synthesis, `require` of ESM without a default
+  export, the Node environment probe policy and broader Node builtins/CJS
+  breadth remain open.

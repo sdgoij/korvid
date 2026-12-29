@@ -1429,3 +1429,184 @@ fn missing_and_outdated_lockfiles_and_missing_packages_ask_for_install() -> Resu
     assert!(message.contains("korvid install"), "{message}");
     Ok(())
 }
+
+const REACT_NPM_MANIFEST: &str = r#"[package]
+name = "react-npm-fixture"
+entry = "src/main.js"
+
+[build]
+include = ["src/**"]
+
+[capabilities]
+fs = false
+
+[dependencies]
+react = "19.3.1"
+react-reconciler = "0.34.0"
+scheduler = "0.28.0"
+"#;
+
+const REACT_RECONCILER_NAMED_IMPORT: &str = "import { Reconciler } from \"react-reconciler\";";
+const REACT_RECONCILER_DEFAULT_IMPORT: &str = "import Reconciler from \"react-reconciler\";";
+
+type ReactNpmPackageSpec<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+fn copy_react_example_sources(root: &Path) -> Result<(), String> {
+    let source_root = repository().join("examples").join("react").join("src");
+    let mut pending = vec![source_root.clone()];
+    let mut relative_paths = Vec::new();
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|error| format!("read {}: {error}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("read {}: {error}", dir.display()))?;
+            let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .map_err(|error| format!("file type {}: {error}", path.display()))?;
+            if file_type.is_dir() {
+                if path.file_name().and_then(|name| name.to_str()) == Some("vendor") {
+                    continue;
+                }
+                pending.push(path);
+            } else if file_type.is_file() {
+                let relative = path
+                    .strip_prefix(&source_root)
+                    .map_err(|error| format!("relative path {}: {error}", path.display()))?
+                    .to_path_buf();
+                relative_paths.push(relative);
+            }
+        }
+    }
+    relative_paths.sort();
+    for relative in relative_paths {
+        let source_path = source_root.join(&relative);
+        let mut bytes =
+            std::fs::read(&source_path).map_err(|error| format!("read {}: {error}", source_path.display()))?;
+        if relative == Path::new("renderer.js") {
+            let source = std::str::from_utf8(&bytes).map_err(|error| format!("{}: {error}", source_path.display()))?;
+            if !source.contains(REACT_RECONCILER_NAMED_IMPORT) {
+                return Err(format!(
+                    "{} no longer contains `{REACT_RECONCILER_NAMED_IMPORT}`; update the React-from-npm conformance test",
+                    source_path.display()
+                ));
+            }
+            let replaced = source.replace(REACT_RECONCILER_NAMED_IMPORT, REACT_RECONCILER_DEFAULT_IMPORT);
+            bytes = replaced.into_bytes();
+        }
+        let relative_text = relative
+            .to_str()
+            .ok_or_else(|| format!("non-UTF-8 path {}", relative.display()))?;
+        let project_relative = format!("src/{}", relative_text.replace('\\', "/"));
+        write(root, &project_relative, &bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn react_packages_from_npm_compile_and_pass_the_example_suite() -> Result<(), String> {
+    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join("react-npm");
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let store = deps::Store::open(cache.path());
+
+    write(dir.path(), "korvid.toml", REACT_NPM_MANIFEST.as_bytes());
+    copy_react_example_sources(dir.path())?;
+    let example_test = repository()
+        .join("examples")
+        .join("react")
+        .join("tests")
+        .join("react.test.js");
+    let test_bytes =
+        std::fs::read(&example_test).map_err(|error| format!("read {}: {error}", example_test.display()))?;
+    write(dir.path(), "tests/react.test.js", &test_bytes);
+
+    let packages: [ReactNpmPackageSpec<'_>; 3] = [
+        ("react", "19.3.1", &[]),
+        ("react-reconciler", "0.34.0", &[("scheduler", "0.28.0")]),
+        ("scheduler", "0.28.0", &[]),
+    ];
+    let mut locked = std::collections::BTreeMap::new();
+    for (name, version, dependencies) in packages {
+        let tarball_path = fixture_dir.join(format!("{name}-{version}.tgz"));
+        let bytes =
+            std::fs::read(&tarball_path).map_err(|error| format!("read {}: {error}", tarball_path.display()))?;
+        let integrity = deps::sri_sha512(&bytes);
+        let key = format!("{name}@{version}");
+        store
+            .extract_package(&key, &integrity, &bytes)
+            .map_err(|error| format!("extract {key}: {error}"))?;
+        locked.insert(
+            key,
+            deps::LockedPackage {
+                name: name.to_owned(),
+                version: version.to_owned(),
+                resolved: format!("https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"),
+                integrity,
+                dependencies: string_map(dependencies),
+                dev: false,
+                optional: false,
+            },
+        );
+    }
+    let lockfile = deps::Lockfile {
+        lockfile_version: deps::LOCKFILE_VERSION,
+        root: deps::LockRoot {
+            dependencies: string_map(&[
+                ("react", "19.3.1"),
+                ("react-reconciler", "0.34.0"),
+                ("scheduler", "0.28.0"),
+            ]),
+            dev_dependencies: Default::default(),
+        },
+        packages: locked,
+    };
+    std::fs::write(dir.path().join("korvid.lock"), lockfile.to_json_pretty())
+        .map_err(|error| format!("write korvid.lock: {error}"))?;
+
+    let project = Project::load_with_store(dir.path(), &store).map_err(|error| error.to_string())?;
+    let virtual_paths: Vec<&str> = project
+        .files
+        .iter()
+        .filter(|file| file.path.starts_with("node_modules/.korvid/"))
+        .map(|file| file.path.as_str())
+        .collect();
+    for expected in [
+        "node_modules/.korvid/react@19.3.1/node_modules/react/index.js",
+        "node_modules/.korvid/react@19.3.1/node_modules/react/cjs/react.development.js",
+        "node_modules/.korvid/react@19.3.1/node_modules/react/cjs/react.production.js",
+        "node_modules/.korvid/react-reconciler@0.34.0/node_modules/react-reconciler/index.js",
+        "node_modules/.korvid/react-reconciler@0.34.0/node_modules/react-reconciler/cjs/react-reconciler.development.js",
+        "node_modules/.korvid/scheduler@0.28.0/node_modules/scheduler/index.js",
+        "node_modules/.korvid/scheduler@0.28.0/node_modules/scheduler/cjs/scheduler.development.js",
+    ] {
+        assert!(
+            virtual_paths.contains(&expected),
+            "missing reachable package file {expected} in {virtual_paths:?}"
+        );
+    }
+
+    check::verify_project(&project).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot_bytes = snapshot::encode_snapshot(&project, "t", Some(&program)).map_err(|error| error.to_string())?;
+    let payload = &snapshot_bytes[..snapshot_bytes.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    assert_eq!(parsed.entry, "src/main.js");
+
+    let bundle = disk_config(dir.path(), &project)
+        .load_bundle(Vec::new())
+        .map_err(|error| error.to_string())?;
+    let report = korvid::testing::run_tests(&bundle, HostBuilder::new()).map_err(|error| error.to_string())?;
+    assert_eq!(report.files, 1, "{}", korvid::testing::format_report(&report));
+    assert_eq!(
+        report.failed(),
+        0,
+        "react npm fixture: {}",
+        korvid::testing::format_report(&report)
+    );
+    assert!(
+        report.passed() >= 18,
+        "react npm fixture: {}",
+        korvid::testing::format_report(&report)
+    );
+    Ok(())
+}

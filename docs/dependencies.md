@@ -20,12 +20,17 @@ read-only pnpm store importer (`v10` layout), and CLI `check`/`compile`/`build`
 plus disk `dev`/`run`/`test` wiring. The package graph classifies CommonJS
 package files by Node rules, resolves `require()` and literal `import()` edges
 through `ExportKind::Require`/`ExportKind::Import`, and records their
-resolved-import mappings. The static CommonJS layer is now wired into both
+resolved-import mappings. The static CommonJS layer is implemented in both
 the CLI module loader (`check`/`compile`) and runtime disk loading
 (`dev`/`run`/`test`): literal `require("...")` becomes default ESM imports,
 the `module`/`exports` wrapper becomes the default export, and unsupported
 `require` patterns fail at project load/`check` with package-file locations.
-Phase 3 (React-from-npm acceptance) and broader CJS conformance remain open.
+The phase 3 React-from-npm acceptance target is covered by a network-free
+conformance test using checked-in `react@19.3.1`, `react-reconciler@0.34.0`
+and `scheduler@0.28.0` tarballs. Named CJS export synthesis, `require` of an
+ESM module without a default export, the `process.env.NODE_ENV` probe policy,
+broader Node builtin/CJS breadth and the template vendor-file decision remain
+open.
 
 ## Summary
 
@@ -56,12 +61,17 @@ This proposal adds a **first-class dependency installer and package resolver**:
   (root and per-package-instance), which is fed to disk execution and the
   compiled-build resolver. Snapshot paths use a pnpm-like virtual layout so
   two versions of a package can coexist without symlinks or `node_modules`.
-- **ESM packages and a static CommonJS layer are implemented; React-from-npm
-  acceptance and deeper CJS conformance are phase 3.** The package graph
-  accepts CommonJS package files and `require()` edges, and `check`/`build` and
-  `dev`/`run`/`test` transform CJS package/app modules identically. The static
-  layer does not evaluate dynamic requires or synthesize named exports from
-  CJS; the vendor/bundle workflow remains an available escape hatch.
+- **ESM packages and a static CommonJS layer are implemented; the
+  React-from-npm acceptance target is covered by a network-free conformance
+  test.** The package graph accepts CommonJS package files and `require()`
+  edges, and `check`/`build` and `dev`/`run`/`test` transform CJS package/app
+  modules identically. `react@19.3.1`, `react-reconciler@0.34.0` and
+  `scheduler@0.28.0` build from checked-in npm tarballs and run the React
+  example suite. The static layer does not evaluate dynamic requires or
+  synthesize named exports from CJS; `require` of an ESM module without a
+  default export, the `process.env.NODE_ENV` probe policy, broader Node
+  builtin/CJS breadth and the template vendor-file decision remain open. The
+  vendor/bundle workflow remains an available escape hatch.
 
 ## Current model
 
@@ -576,7 +586,8 @@ CJS is the central compatibility risk: npm packages still ship CommonJS
 Korvid/Slag is ESM-only and ADR 025 deliberately rejects `.cts`/CommonJS
 interop.
 
-Phases (phase 1 and the static part of phase 2 are implemented):
+Phases (phase 1, the static part of phase 2 and the phase 3 React-from-npm
+acceptance target are covered):
 
 1. **ESM packages first (implemented).** ESM packages with
    `exports.import`/`default` and `.mjs` work directly, including Node builtins
@@ -601,12 +612,17 @@ Phases (phase 1 and the static part of phase 2 are implemented):
    and app `.cjs` files use the same transform while app `.js` stays ESM.
    Circular dependency semantics and conditional exports need broader
    conformance tests; Deno's npm/CJS compatibility implementation is the
-   reference for edge cases.
-3. **React from npm (acceptance target for the CJS phase, still open).** `react@19.3.1`,
-   `react-reconciler@0.34.0` and `scheduler@0.28.x` declared in `[dependencies]`,
-   resolve through the CJS layer, and run the existing
-   `"korvid/react"` adapter; the template can then drop committed vendor files
-   (or keep them behind a `--vendored` option) once parity tests pass.
+   reference for edge cases. `require()` of an ESM module without a default
+   export is also not supported by this mapping.
+3. **React from npm (acceptance target covered).** `react@19.3.1`,
+   `react-reconciler@0.34.0` and `scheduler@0.28.0` declared in
+   `[dependencies]` resolve through the CJS layer and run the existing
+   `"korvid/react"` adapter; a network-free conformance test extracts their
+   checked-in tarballs and runs the React example test suite. The template
+   keeps its committed vendor files as the offline-first default; dropping
+   them (or keeping them behind a `--vendored` option) is still open. The
+   `process.env.NODE_ENV` probe policy, broader Node builtins/CJS breadth and
+   named CJS export synthesis remain open.
 
 Other Node compatibility notes:
 
