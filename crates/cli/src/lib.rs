@@ -12,6 +12,7 @@ pub mod import;
 pub mod install;
 pub mod manifest;
 mod module;
+pub mod packages;
 pub mod paths;
 pub mod plugin;
 pub mod project;

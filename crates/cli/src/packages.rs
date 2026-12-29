@@ -1,0 +1,2186 @@
+//! npm package graph computation for a project (ADR 026, docs/dependencies.md).
+//!
+//! This module is layer 1 of the npm dependency support: given a validated
+//! `korvid.lock` and a populated dependency store, it computes the reachable
+//! package files, their deterministic virtual-store paths and the resolved
+//! import table that `check`/`build` and the runtime disk source share. It
+//! performs no network I/O and never reads a host `node_modules` tree.
+//!
+//! Package instances are keyed by their lockfile key (`name@version`) and live
+//! under
+//! `node_modules/.korvid/<package-key>/node_modules/<name>/<package-relative-path>`
+//! (ADR 026). Relative imports inside a package resolve within that prefix and
+//! cannot escape it. Bare imports are precomputed per package instance and for
+//! the app/test root; unknown root bare specifiers stay unresolved so the
+//! existing alias/host-module handling in `crates/cli` and `crates/korvid`
+//! continues to apply.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use deps::{LockRoot, LockedPackage, Lockfile, Store};
+use thiserror::Error;
+
+use crate::install::LOCKFILE_FILE;
+use crate::manifest::Manifest;
+use crate::project::{FileEntry, FileKind};
+
+/// Virtual-store root for all package files (ADR 026).
+pub const VIRTUAL_ROOT: &str = "node_modules/.korvid/";
+
+/// One package file selected into the build under its virtual-store path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualFile {
+    /// Full project-relative POSIX virtual path.
+    pub path: String,
+    pub kind: FileKind,
+    pub bytes: Vec<u8>,
+}
+
+/// One reached package instance and the package-relative files selected from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageRoot {
+    /// Virtual-store prefix ending in `/`, e.g.
+    /// `node_modules/.korvid/zustand@5.0.0/node_modules/zustand/`.
+    pub prefix: String,
+    /// Absolute extracted package directory in the global store.
+    pub dir: PathBuf,
+    /// Selected package-relative POSIX paths, sorted.
+    pub files: Vec<String>,
+}
+
+/// The computed package graph for one project mode.
+#[derive(Debug, Clone)]
+pub struct PackageGraph {
+    /// Root and per-package bare-specifier resolution table.
+    pub resolved_imports: korvid::ResolvedImports,
+    /// Selected package files, sorted by path.
+    pub files: Vec<VirtualFile>,
+    /// Reached package instances with at least one selected file, sorted by prefix.
+    pub roots: Vec<PackageRoot>,
+    /// Deterministic sorted diagnostics (whole-package inclusions).
+    pub warnings: Vec<String>,
+}
+
+/// Errors from loading the lockfile and computing the package graph.
+#[derive(Debug, Error)]
+pub enum PackageError {
+    #[error("cannot read `{path}`: {source}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("missing lockfile `{path}`: run `korvid install` to create it")]
+    MissingLockfile { path: PathBuf },
+    #[error("invalid lockfile `{path}`: {message}")]
+    InvalidLockfile { path: PathBuf, message: String },
+    #[error("lockfile `{path}` is out of date with `korvid.toml`: run `korvid install`")]
+    OutdatedLockfile { path: PathBuf },
+    #[error("package `{package}` is missing from `korvid.lock`: run `korvid install`")]
+    MissingLockedPackage { package: String },
+    #[error("package `{package}` is not in the dependency store: run `korvid install`")]
+    MissingPackage { package: String },
+    #[error("cannot access package `{package}` in the dependency store: {message}")]
+    Store { package: String, message: String },
+    #[error("invalid package.json for package `{package}`: {message}")]
+    InvalidPackageJson { package: String, message: String },
+    #[error("package `{package}` has an unsupported path: {message}")]
+    InvalidPackagePath { package: String, message: String },
+    #[error("cannot resolve `{specifier}` for package `{package}`: {message}")]
+    Resolution {
+        package: String,
+        specifier: String,
+        message: String,
+    },
+    #[error("{path}:{line}:{column}: {message}")]
+    Scan {
+        path: String,
+        line: u32,
+        column: u32,
+        message: String,
+    },
+    #[error(
+        "`{specifier}` imported by `{importer}` uses dev-only package `{package}`; dev dependencies are only available to tests and test helpers"
+    )]
+    DevDependencyFromApp {
+        importer: String,
+        specifier: String,
+        package: String,
+    },
+    #[error("package `{package}` imports unsupported Node builtin `{builtin}`")]
+    UnsupportedNodeBuiltin { package: String, builtin: String },
+    #[error("import `{specifier}` in package `{package}` escapes the package virtual root")]
+    RelativeEscape { package: String, specifier: String },
+    #[error(
+        "package `{package}` is CommonJS (`{path}`); CommonJS packages are not supported yet: use an ESM build or bundle the package into `src/`"
+    )]
+    CommonJs { package: String, path: String },
+    #[error("package `{package}` file `{path}` is not a canonical project path")]
+    InvalidVirtualPath { package: String, path: String },
+    #[error("invalid resolved import table: {message}")]
+    InvalidResolvedImports { message: String },
+}
+
+/// Load and validate `korvid.lock` against the manifest dependency sections.
+///
+/// A manifest with no dependency entries needs no lockfile and returns
+/// `Ok(None)` without reading anything. Otherwise the lockfile is required and
+/// its root dependency maps must match `[dependencies]` (name to range) and
+/// `[dev.dependencies]` exactly; a missing or out-of-date lockfile asks for
+/// `korvid install`.
+pub fn load_and_validate_lockfile(root: &Path, manifest: &Manifest) -> Result<Option<Lockfile>, PackageError> {
+    if manifest.dependencies.is_empty() && manifest.dev.dependencies.is_empty() {
+        return Ok(None);
+    }
+    let path = root.join(LOCKFILE_FILE);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(PackageError::MissingLockfile { path });
+        }
+        Err(source) => return Err(PackageError::Read { path, source }),
+    };
+    let lockfile = Lockfile::parse(&text).map_err(|error| PackageError::InvalidLockfile {
+        path: path.clone(),
+        message: lockfile_error_message(error),
+    })?;
+    let expected_dependencies: BTreeMap<String, String> = manifest
+        .dependencies
+        .iter()
+        .map(|(name, spec)| (name.clone(), spec.version.clone()))
+        .collect();
+    if lockfile.root.dependencies != expected_dependencies
+        || lockfile.root.dev_dependencies != manifest.dev.dependencies
+    {
+        return Err(PackageError::OutdatedLockfile { path });
+    }
+    Ok(Some(lockfile))
+}
+
+/// Compute the reachable npm package graph for a project.
+///
+/// `app_files` and `test_files` are scanned for root bare imports; when
+/// `test_files` is empty the caller is computing an app-only mode, so dev-only
+/// dependencies are rejected from every app file. Package files are read only
+/// from the extracted package directories in the global `store`.
+pub fn build_package_graph(
+    root: &Path,
+    manifest: &Manifest,
+    app_files: &[FileEntry],
+    test_files: &[FileEntry],
+    store: &Store,
+) -> Result<PackageGraph, PackageError> {
+    let lockfile = match load_and_validate_lockfile(root, manifest)? {
+        Some(lockfile) => lockfile,
+        None => Lockfile {
+            lockfile_version: deps::LOCKFILE_VERSION,
+            root: LockRoot::default(),
+            packages: BTreeMap::new(),
+        },
+    };
+    let mut builder = GraphBuilder::new(manifest, store, &lockfile);
+    let test_paths: BTreeSet<String> = test_files.iter().map(|file| file.path.clone()).collect();
+    let mut root_files: BTreeMap<String, (&FileEntry, bool)> = BTreeMap::new();
+    for entry in app_files {
+        let allow_dev = test_paths.contains(&entry.path);
+        root_files.insert(entry.path.clone(), (entry, allow_dev));
+    }
+    for entry in test_files {
+        root_files.insert(entry.path.clone(), (entry, true));
+    }
+    for (_, (entry, allow_dev)) in root_files {
+        builder.scan_root_file(entry, allow_dev)?;
+    }
+    builder.scan_package_queue()?;
+    builder.finish()
+}
+
+fn lockfile_error_message(error: deps::DepError) -> String {
+    match error {
+        deps::DepError::Lockfile(message) => message,
+        other => other.to_string(),
+    }
+}
+
+const SUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
+    "assert",
+    "buffer",
+    "events",
+    "fs",
+    "fs/promises",
+    "path",
+    "process",
+    "url",
+    "util",
+];
+
+// Unsupported Node builtins fail with a named diagnostic rather than falling
+// through to package lookup. `node:*` specifiers are rejected separately.
+const UNSUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
+    "async_hooks",
+    "child_process",
+    "cluster",
+    "constants",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "domain",
+    "http",
+    "https",
+    "inspector",
+    "module",
+    "net",
+    "os",
+    "perf_hooks",
+    "punycode",
+    "querystring",
+    "readline",
+    "repl",
+    "string_decoder",
+    "sys",
+    "test",
+    "timers",
+    "tls",
+    "trace_events",
+    "tty",
+    "v8",
+    "vm",
+    "wasi",
+    "worker_threads",
+    "zlib",
+];
+
+fn bare_node_builtin_target(specifier: &str) -> Option<String> {
+    if SUPPORTED_BARE_NODE_BUILTINS.contains(&specifier) {
+        Some(format!("node:{specifier}"))
+    } else {
+        None
+    }
+}
+
+fn is_unsupported_bare_node_builtin(specifier: &str) -> bool {
+    UNSUPPORTED_BARE_NODE_BUILTINS.contains(&specifier)
+}
+
+fn is_relative_specifier(specifier: &str) -> bool {
+    specifier == "." || specifier == ".." || specifier.starts_with("./") || specifier.starts_with("../")
+}
+
+fn package_file_exists(files: &BTreeSet<String>, path: &str) -> bool {
+    !ts::is_dts_path(path) && crate::paths::is_canonical_bundle_path(path) && files.contains(path)
+}
+
+fn package_file_kind(path: &str) -> FileKind {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    match name.rsplit_once('.').map(|(_, extension)| extension) {
+        Some("js" | "mjs" | "jsx") => FileKind::Js,
+        Some("json") => FileKind::Json,
+        _ => FileKind::Bytes,
+    }
+}
+
+fn is_whole_package_file(path: &str) -> bool {
+    if ts::is_dts_path(path) {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".cjs") {
+        return false;
+    }
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    matches!(
+        name.rsplit_once('.').map(|(_, extension)| extension),
+        Some("js" | "mjs" | "jsx" | "json" | "wasm")
+    )
+}
+
+fn locked_key_for(lockfile: &Lockfile, name: &str, version: &str) -> Option<String> {
+    let exact = format!("{name}@{version}");
+    if lockfile.packages.contains_key(&exact) {
+        return Some(exact);
+    }
+    lockfile
+        .packages
+        .iter()
+        .find(|(_, package)| package.name == name && package.version == version)
+        .map(|(key, _)| key.clone())
+}
+
+struct PackageInstance {
+    dir: PathBuf,
+    prefix: String,
+    package_json: deps::PackageJson,
+    file_set: BTreeSet<String>,
+    dependencies: BTreeMap<String, String>,
+}
+
+struct QueuedFile {
+    key: String,
+    virtual_path: String,
+}
+
+enum RelativeMatch {
+    File(String),
+    CommonJs(String),
+    Missing,
+}
+
+struct GraphBuilder<'a> {
+    manifest: &'a Manifest,
+    store: &'a Store,
+    lockfile: &'a Lockfile,
+    conditions: Vec<String>,
+    include_whole: BTreeSet<String>,
+    instances: BTreeMap<String, PackageInstance>,
+    files: BTreeMap<String, VirtualFile>,
+    selected_files: BTreeMap<String, BTreeSet<String>>,
+    queue: VecDeque<QueuedFile>,
+    queued: BTreeSet<String>,
+    root_imports: BTreeMap<String, String>,
+    package_imports: BTreeMap<String, BTreeMap<String, String>>,
+    warnings: BTreeSet<String>,
+    dynamic_expanded: BTreeSet<String>,
+    include_whole_expanded: BTreeSet<String>,
+}
+
+impl<'a> GraphBuilder<'a> {
+    fn new(manifest: &'a Manifest, store: &'a Store, lockfile: &'a Lockfile) -> Self {
+        let conditions = manifest
+            .npm
+            .as_ref()
+            .map(|npm| npm.conditions.clone())
+            .unwrap_or_default();
+        let include_whole = manifest
+            .npm
+            .as_ref()
+            .map(|npm| npm.include_whole.iter().cloned().collect())
+            .unwrap_or_default();
+        Self {
+            manifest,
+            store,
+            lockfile,
+            conditions,
+            include_whole,
+            instances: BTreeMap::new(),
+            files: BTreeMap::new(),
+            selected_files: BTreeMap::new(),
+            queue: VecDeque::new(),
+            queued: BTreeSet::new(),
+            root_imports: BTreeMap::new(),
+            package_imports: BTreeMap::new(),
+            warnings: BTreeSet::new(),
+            dynamic_expanded: BTreeSet::new(),
+            include_whole_expanded: BTreeSet::new(),
+        }
+    }
+
+    fn scan_root_file(&mut self, entry: &FileEntry, allow_dev: bool) -> Result<(), PackageError> {
+        if entry.kind != FileKind::Js {
+            return Ok(());
+        }
+        let source = std::str::from_utf8(&entry.bytes).map_err(|_| PackageError::Scan {
+            path: entry.path.clone(),
+            line: 1,
+            column: 1,
+            message: "source file is not valid UTF-8".to_owned(),
+        })?;
+        let scan = ts::scan_imports(&entry.path, source).map_err(|error| PackageError::Scan {
+            path: error.path,
+            line: error.line,
+            column: error.column,
+            message: error.message,
+        })?;
+        for import in &scan.imports {
+            if let Some(target) = self.resolve_root_import(&import.specifier, &entry.path, allow_dev)? {
+                self.root_imports.insert(import.specifier.clone(), target);
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_root_import(
+        &mut self,
+        specifier: &str,
+        importer: &str,
+        allow_dev: bool,
+    ) -> Result<Option<String>, PackageError> {
+        let Some((name, _)) = deps::split_package_specifier(specifier) else {
+            return Ok(None);
+        };
+        let range = if let Some(dependency) = self.manifest.dependencies.get(&name) {
+            dependency.version.clone()
+        } else if let Some(dev_range) = self.manifest.dev.dependencies.get(&name) {
+            if !allow_dev {
+                return Err(PackageError::DevDependencyFromApp {
+                    importer: importer.to_owned(),
+                    specifier: specifier.to_owned(),
+                    package: name,
+                });
+            }
+            dev_range.clone()
+        } else {
+            return Ok(None);
+        };
+        let key = self.root_locked_key(&name, &range, specifier)?;
+        self.ensure_instance(&key)?;
+        let resolved = {
+            let conditions = &self.conditions;
+            let instance = match self.instances.get(&key) {
+                Some(instance) => instance,
+                None => return Err(PackageError::MissingLockedPackage { package: key.clone() }),
+            };
+            let exists = |path: &str| package_file_exists(&instance.file_set, path);
+            deps::resolve_package_specifier(&instance.package_json, &name, specifier, conditions, &exists)
+        };
+        let relative = resolved.map_err(|error| PackageError::Resolution {
+            package: key.clone(),
+            specifier: specifier.to_owned(),
+            message: error.to_string(),
+        })?;
+        Ok(Some(self.include_entry_file(&key, &relative)?))
+    }
+
+    fn root_locked_key(&self, name: &str, range: &str, specifier: &str) -> Result<String, PackageError> {
+        let versions: Vec<&str> = self
+            .lockfile
+            .packages
+            .values()
+            .filter(|package| package.name == name)
+            .map(|package| package.version.as_str())
+            .collect();
+        if versions.is_empty() {
+            return Err(PackageError::Resolution {
+                package: name.to_owned(),
+                specifier: specifier.to_owned(),
+                message: format!("package `{name}` is not in `korvid.lock`; run `korvid install`"),
+            });
+        }
+        let version = deps::max_satisfying(versions, range)
+            .map_err(|error| PackageError::Resolution {
+                package: name.to_owned(),
+                specifier: specifier.to_owned(),
+                message: format!("invalid version range `{range}`: {error}"),
+            })?
+            .ok_or_else(|| PackageError::Resolution {
+                package: name.to_owned(),
+                specifier: specifier.to_owned(),
+                message: format!("no locked version of `{name}` satisfies `{range}`; run `korvid install`"),
+            })?;
+        locked_key_for(self.lockfile, name, &version).ok_or_else(|| PackageError::Resolution {
+            package: name.to_owned(),
+            specifier: specifier.to_owned(),
+            message: format!("locked package `{name}@{version}` is missing from `korvid.lock`; run `korvid install`"),
+        })
+    }
+
+    fn ensure_instance(&mut self, key: &str) -> Result<(), PackageError> {
+        if self.instances.contains_key(key) {
+            return Ok(());
+        }
+        let (name, integrity, dependencies) = match self.lockfile.packages.get(key) {
+            Some(locked) => (
+                locked.name.clone(),
+                locked.integrity.clone(),
+                locked.dependencies.clone(),
+            ),
+            None => {
+                return Err(PackageError::MissingLockedPackage {
+                    package: key.to_owned(),
+                });
+            }
+        };
+        let dir = self
+            .store
+            .package_dir(key, &integrity)
+            .map_err(|error| PackageError::Store {
+                package: key.to_owned(),
+                message: error.to_string(),
+            })?;
+        if !dir.is_dir() {
+            return Err(PackageError::MissingPackage {
+                package: key.to_owned(),
+            });
+        }
+        let manifest_path = dir.join("package.json");
+        let package_json = match fs::read_to_string(&manifest_path) {
+            Ok(text) => deps::PackageJson::parse(&text).map_err(|error| PackageError::InvalidPackageJson {
+                package: key.to_owned(),
+                message: error.to_string(),
+            })?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(PackageError::InvalidPackageJson {
+                    package: key.to_owned(),
+                    message: "package.json is missing".to_owned(),
+                });
+            }
+            Err(source) => {
+                return Err(PackageError::Read {
+                    path: manifest_path,
+                    source,
+                });
+            }
+        };
+        let prefix = format!("{VIRTUAL_ROOT}{key}/node_modules/{name}/");
+        let prefix_without_slash = prefix.trim_end_matches('/');
+        if !crate::paths::is_canonical_bundle_path(prefix_without_slash) {
+            return Err(PackageError::InvalidVirtualPath {
+                package: key.to_owned(),
+                path: prefix,
+            });
+        }
+        let file_set = collect_package_files(&dir, key)?;
+        let instance = PackageInstance {
+            dir,
+            prefix,
+            package_json,
+            file_set,
+            dependencies,
+        };
+        self.instances.insert(key.to_owned(), instance);
+        if self.include_whole.contains(&name) {
+            self.expand_include_whole(key)?;
+        }
+        Ok(())
+    }
+
+    fn expand_include_whole(&mut self, key: &str) -> Result<(), PackageError> {
+        let eligible = match self.instances.get(key) {
+            Some(instance) => instance
+                .file_set
+                .iter()
+                .filter(|path| is_whole_package_file(path))
+                .cloned()
+                .collect::<Vec<_>>(),
+            None => {
+                return Err(PackageError::MissingLockedPackage {
+                    package: key.to_owned(),
+                });
+            }
+        };
+        if !self.include_whole_expanded.insert(key.to_owned()) {
+            return Ok(());
+        }
+        let count = eligible.len();
+        self.warnings.insert(format!(
+            "package `{key}` is listed in `[npm].include_whole`; including {count} package files"
+        ));
+        for relative in eligible {
+            self.include_package_file(key, &relative)?;
+        }
+        Ok(())
+    }
+
+    fn expand_dynamic_import(&mut self, key: &str) -> Result<(), PackageError> {
+        let eligible = match self.instances.get(key) {
+            Some(instance) => instance
+                .file_set
+                .iter()
+                .filter(|path| is_whole_package_file(path))
+                .cloned()
+                .collect::<Vec<_>>(),
+            None => {
+                return Err(PackageError::MissingLockedPackage {
+                    package: key.to_owned(),
+                });
+            }
+        };
+        if !self.dynamic_expanded.insert(key.to_owned()) {
+            return Ok(());
+        }
+        self.warnings.insert(format!(
+            "package `{key}` has a non-literal dynamic import; including all JS, JSON and WASM package files"
+        ));
+        for relative in eligible {
+            self.include_package_file(key, &relative)?;
+        }
+        Ok(())
+    }
+
+    fn include_entry_file(&mut self, key: &str, relative: &str) -> Result<String, PackageError> {
+        if !crate::paths::is_canonical_bundle_path(relative) {
+            return Err(PackageError::Resolution {
+                package: key.to_owned(),
+                specifier: relative.to_owned(),
+                message: "resolved package entry is not a package-relative path".to_owned(),
+            });
+        }
+        let prefix = match self.instances.get(key) {
+            Some(instance) => instance.prefix.clone(),
+            None => {
+                return Err(PackageError::MissingLockedPackage {
+                    package: key.to_owned(),
+                });
+            }
+        };
+        let virtual_path = format!("{prefix}{relative}");
+        if !crate::paths::is_canonical_bundle_path(&virtual_path) {
+            return Err(PackageError::InvalidVirtualPath {
+                package: key.to_owned(),
+                path: virtual_path,
+            });
+        }
+        if relative.to_ascii_lowercase().ends_with(".cjs") {
+            return Err(PackageError::CommonJs {
+                package: key.to_owned(),
+                path: virtual_path,
+            });
+        }
+        self.include_package_file(key, relative)?;
+        Ok(virtual_path)
+    }
+
+    fn include_package_file(&mut self, key: &str, relative: &str) -> Result<(), PackageError> {
+        let (dir, prefix, known) = match self.instances.get(key) {
+            Some(instance) => (
+                instance.dir.clone(),
+                instance.prefix.clone(),
+                instance.file_set.contains(relative),
+            ),
+            None => {
+                return Err(PackageError::MissingLockedPackage {
+                    package: key.to_owned(),
+                });
+            }
+        };
+        if !crate::paths::is_canonical_bundle_path(relative) {
+            return Err(PackageError::InvalidPackagePath {
+                package: key.to_owned(),
+                message: format!("`{relative}` is not a package-relative path"),
+            });
+        }
+        if !known {
+            return Err(PackageError::Resolution {
+                package: key.to_owned(),
+                specifier: relative.to_owned(),
+                message: format!("package file `{relative}` does not exist"),
+            });
+        }
+        let virtual_path = format!("{prefix}{relative}");
+        if !crate::paths::is_canonical_bundle_path(&virtual_path) {
+            return Err(PackageError::InvalidVirtualPath {
+                package: key.to_owned(),
+                path: virtual_path,
+            });
+        }
+        if self.files.contains_key(&virtual_path) {
+            return Ok(());
+        }
+        let mut fs_path = dir;
+        for segment in relative.split('/') {
+            fs_path.push(segment);
+        }
+        let bytes = fs::read(&fs_path).map_err(|source| PackageError::Read { path: fs_path, source })?;
+        let kind = package_file_kind(relative);
+        self.files.insert(
+            virtual_path.clone(),
+            VirtualFile {
+                path: virtual_path.clone(),
+                kind,
+                bytes,
+            },
+        );
+        self.selected_files
+            .entry(key.to_owned())
+            .or_default()
+            .insert(relative.to_owned());
+        if kind == FileKind::Js && self.queued.insert(virtual_path.clone()) {
+            self.queue.push_back(QueuedFile {
+                key: key.to_owned(),
+                virtual_path,
+            });
+        }
+        Ok(())
+    }
+
+    fn scan_package_queue(&mut self) -> Result<(), PackageError> {
+        while let Some(item) = self.queue.pop_front() {
+            let bytes = match self.files.get(&item.virtual_path) {
+                Some(file) => file.bytes.clone(),
+                None => continue,
+            };
+            let source = std::str::from_utf8(&bytes).map_err(|_| PackageError::Scan {
+                path: item.virtual_path.clone(),
+                line: 1,
+                column: 1,
+                message: "package file is not valid UTF-8".to_owned(),
+            })?;
+            let scan = ts::scan_imports(&item.virtual_path, source).map_err(|error| PackageError::Scan {
+                path: error.path,
+                line: error.line,
+                column: error.column,
+                message: error.message,
+            })?;
+            for import in &scan.imports {
+                if is_relative_specifier(&import.specifier) {
+                    self.resolve_relative_import(&item.key, &item.virtual_path, &import.specifier)?;
+                } else {
+                    self.resolve_package_import(&item.key, &import.specifier)?;
+                }
+            }
+            if scan.has_non_literal_dynamic_import {
+                self.expand_dynamic_import(&item.key)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_package_import(&mut self, key: &str, specifier: &str) -> Result<(), PackageError> {
+        if specifier.starts_with("node:") {
+            if crate::paths::is_node_builtin(specifier) {
+                return self.record_package_import(key, specifier, specifier);
+            }
+            return Err(PackageError::UnsupportedNodeBuiltin {
+                package: key.to_owned(),
+                builtin: specifier.to_owned(),
+            });
+        }
+        if let Some(target) = bare_node_builtin_target(specifier) {
+            return self.record_package_import(key, specifier, &target);
+        }
+        if is_unsupported_bare_node_builtin(specifier) {
+            return Err(PackageError::UnsupportedNodeBuiltin {
+                package: key.to_owned(),
+                builtin: specifier.to_owned(),
+            });
+        }
+        let target = self.resolve_package_bare_import(key, specifier)?;
+        self.record_package_import(key, specifier, &target)
+    }
+
+    fn record_package_import(&mut self, key: &str, specifier: &str, target: &str) -> Result<(), PackageError> {
+        if !crate::paths::is_canonical_bundle_path(target) {
+            return Err(PackageError::InvalidVirtualPath {
+                package: key.to_owned(),
+                path: target.to_owned(),
+            });
+        }
+        let prefix = match self.instances.get(key) {
+            Some(instance) => instance.prefix.clone(),
+            None => {
+                return Err(PackageError::MissingLockedPackage {
+                    package: key.to_owned(),
+                });
+            }
+        };
+        self.package_imports
+            .entry(prefix)
+            .or_default()
+            .insert(specifier.to_owned(), target.to_owned());
+        Ok(())
+    }
+
+    fn resolve_package_bare_import(&mut self, key: &str, specifier: &str) -> Result<String, PackageError> {
+        let Some((name, _)) = deps::split_package_specifier(specifier) else {
+            return Err(PackageError::Resolution {
+                package: key.to_owned(),
+                specifier: specifier.to_owned(),
+                message: "not a valid package specifier".to_owned(),
+            });
+        };
+        let (dependency_version, peer_range) = match self.instances.get(key) {
+            Some(instance) => (
+                instance.dependencies.get(&name).cloned(),
+                instance.package_json.peer_dependencies.get(&name).cloned(),
+            ),
+            None => {
+                return Err(PackageError::MissingLockedPackage {
+                    package: key.to_owned(),
+                });
+            }
+        };
+        let target_key = if let Some(version) = dependency_version {
+            match locked_key_for(self.lockfile, &name, &version) {
+                Some(target) => target,
+                None => {
+                    return Err(PackageError::Resolution {
+                        package: key.to_owned(),
+                        specifier: specifier.to_owned(),
+                        message: format!("locked dependency `{name}@{version}` is missing; run `korvid install`"),
+                    });
+                }
+            }
+        } else if let Some(range) = peer_range {
+            self.select_peer_key(&name, &range, key, specifier)?
+        } else {
+            return Err(PackageError::Resolution {
+                package: key.to_owned(),
+                specifier: specifier.to_owned(),
+                message: format!("`{name}` is not declared in the package's dependencies or peerDependencies"),
+            });
+        };
+        self.ensure_instance(&target_key)?;
+        let resolved = {
+            let conditions = &self.conditions;
+            let target = match self.instances.get(&target_key) {
+                Some(instance) => instance,
+                None => {
+                    return Err(PackageError::MissingLockedPackage {
+                        package: target_key.clone(),
+                    });
+                }
+            };
+            let exists = |path: &str| package_file_exists(&target.file_set, path);
+            deps::resolve_package_specifier(&target.package_json, &name, specifier, conditions, &exists)
+        };
+        let relative = resolved.map_err(|error| PackageError::Resolution {
+            package: key.to_owned(),
+            specifier: specifier.to_owned(),
+            message: error.to_string(),
+        })?;
+        self.include_entry_file(&target_key, &relative)
+    }
+
+    fn select_peer_key(
+        &self,
+        name: &str,
+        range: &str,
+        parent_key: &str,
+        specifier: &str,
+    ) -> Result<String, PackageError> {
+        let matching: Vec<&LockedPackage> = self
+            .lockfile
+            .packages
+            .values()
+            .filter(|package| package.name == name)
+            .collect();
+        if matching.is_empty() {
+            return Err(PackageError::Resolution {
+                package: parent_key.to_owned(),
+                specifier: specifier.to_owned(),
+                message: format!("peer dependency `{name}` is not in `korvid.lock`; run `korvid install`"),
+            });
+        }
+        let versions: Vec<&str> = matching.iter().map(|package| package.version.as_str()).collect();
+        let version = deps::max_satisfying(versions, range)
+            .map_err(|error| PackageError::Resolution {
+                package: parent_key.to_owned(),
+                specifier: specifier.to_owned(),
+                message: format!("invalid peer dependency range `{range}` for `{name}`: {error}"),
+            })?
+            .ok_or_else(|| PackageError::Resolution {
+                package: parent_key.to_owned(),
+                specifier: specifier.to_owned(),
+                message: format!("no locked version of `{name}` satisfies peer range `{range}`; run `korvid install`"),
+            })?;
+        let keys: Vec<String> = self
+            .lockfile
+            .packages
+            .iter()
+            .filter(|(_, package)| package.name == name && package.version == version)
+            .map(|(key, _)| key.clone())
+            .collect();
+        match keys.len() {
+            0 => Err(PackageError::Resolution {
+                package: parent_key.to_owned(),
+                specifier: specifier.to_owned(),
+                message: format!("locked peer `{name}@{version}` is missing; run `korvid install`"),
+            }),
+            1 => keys.into_iter().next().ok_or_else(|| PackageError::Resolution {
+                package: parent_key.to_owned(),
+                specifier: specifier.to_owned(),
+                message: format!("locked peer `{name}@{version}` is missing; run `korvid install`"),
+            }),
+            _ => Err(PackageError::Resolution {
+                package: parent_key.to_owned(),
+                specifier: specifier.to_owned(),
+                message: format!(
+                    "peer dependency `{name}` is ambiguous: multiple locked package instances satisfy `{range}`"
+                ),
+            }),
+        }
+    }
+
+    fn resolve_relative_import(
+        &mut self,
+        key: &str,
+        importer_virtual: &str,
+        specifier: &str,
+    ) -> Result<(), PackageError> {
+        if specifier.contains('\\') || specifier.starts_with('/') {
+            return Err(PackageError::Resolution {
+                package: key.to_owned(),
+                specifier: specifier.to_owned(),
+                message: "relative import must use `/` separators and stay inside the package".to_owned(),
+            });
+        }
+        let prefix = match self.instances.get(key) {
+            Some(instance) => instance.prefix.clone(),
+            None => {
+                return Err(PackageError::MissingLockedPackage {
+                    package: key.to_owned(),
+                });
+            }
+        };
+        let mut segments: Vec<String> = importer_virtual
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if segments.pop().is_none() {
+            return Err(PackageError::RelativeEscape {
+                package: key.to_owned(),
+                specifier: specifier.to_owned(),
+            });
+        }
+        for segment in specifier.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    if segments.pop().is_none() {
+                        return Err(PackageError::RelativeEscape {
+                            package: key.to_owned(),
+                            specifier: specifier.to_owned(),
+                        });
+                    }
+                }
+                other => segments.push(other.to_owned()),
+            }
+        }
+        let normalized = segments.join("/");
+        let with_slash = format!("{normalized}/");
+        if !with_slash.starts_with(&prefix) {
+            return Err(PackageError::RelativeEscape {
+                package: key.to_owned(),
+                specifier: specifier.to_owned(),
+            });
+        }
+        let relative_base = with_slash[prefix.len()..].trim_end_matches('/').to_owned();
+        if relative_base.is_empty() {
+            return Err(PackageError::Resolution {
+                package: key.to_owned(),
+                specifier: specifier.to_owned(),
+                message: "relative import resolves to the package root directory".to_owned(),
+            });
+        }
+        let found = match self.instances.get(key) {
+            Some(instance) => find_relative_candidate(&instance.file_set, &relative_base),
+            None => {
+                return Err(PackageError::MissingLockedPackage {
+                    package: key.to_owned(),
+                });
+            }
+        };
+        match found {
+            RelativeMatch::File(relative) => {
+                self.include_entry_file(key, &relative)?;
+                Ok(())
+            }
+            RelativeMatch::CommonJs(relative) => Err(PackageError::CommonJs {
+                package: key.to_owned(),
+                path: format!("{prefix}{relative}"),
+            }),
+            RelativeMatch::Missing => Err(PackageError::Resolution {
+                package: key.to_owned(),
+                specifier: specifier.to_owned(),
+                message: format!("package file `{relative_base}` was not found"),
+            }),
+        }
+    }
+
+    fn finish(self) -> Result<PackageGraph, PackageError> {
+        let mut roots = Vec::new();
+        for (key, relative_files) in &self.selected_files {
+            if relative_files.is_empty() {
+                continue;
+            }
+            let Some(instance) = self.instances.get(key) else {
+                continue;
+            };
+            roots.push(PackageRoot {
+                prefix: instance.prefix.clone(),
+                dir: instance.dir.clone(),
+                files: relative_files.iter().cloned().collect(),
+            });
+        }
+        roots.sort_by(|left, right| left.prefix.cmp(&right.prefix));
+        let packages: Vec<korvid::ResolvedPackageImports> = self
+            .package_imports
+            .into_iter()
+            .filter(|(_, imports)| !imports.is_empty())
+            .map(|(prefix, imports)| korvid::ResolvedPackageImports { prefix, imports })
+            .collect();
+        let resolved_imports = korvid::ResolvedImports {
+            root: self.root_imports,
+            packages,
+        };
+        resolved_imports
+            .validate()
+            .map_err(|message| PackageError::InvalidResolvedImports { message })?;
+        let files: Vec<VirtualFile> = self.files.into_values().collect();
+        let warnings: Vec<String> = self.warnings.into_iter().collect();
+        Ok(PackageGraph {
+            resolved_imports,
+            files,
+            roots,
+            warnings,
+        })
+    }
+}
+
+fn find_relative_candidate(file_set: &BTreeSet<String>, base: &str) -> RelativeMatch {
+    let mut candidates = vec![base.to_owned()];
+    let last = base.rsplit('/').next().unwrap_or(base);
+    let extensionless = !last.contains('.');
+    if extensionless {
+        for extension in [".js", ".mjs", ".json"] {
+            candidates.push(format!("{base}{extension}"));
+        }
+    }
+    for index in ["index.js", "index.mjs", "index.json"] {
+        candidates.push(format!("{base}/{index}"));
+    }
+    for candidate in candidates {
+        if package_file_exists(file_set, &candidate) {
+            if candidate.to_ascii_lowercase().ends_with(".cjs") {
+                return RelativeMatch::CommonJs(candidate);
+            }
+            return RelativeMatch::File(candidate);
+        }
+    }
+    if extensionless {
+        let common_js = format!("{base}.cjs");
+        if package_file_exists(file_set, &common_js) {
+            return RelativeMatch::CommonJs(common_js);
+        }
+    }
+    let index_common_js = format!("{base}/index.cjs");
+    if package_file_exists(file_set, &index_common_js) {
+        return RelativeMatch::CommonJs(index_common_js);
+    }
+    RelativeMatch::Missing
+}
+
+fn collect_package_files(dir: &Path, package: &str) -> Result<BTreeSet<String>, PackageError> {
+    let mut files = BTreeSet::new();
+    let mut stack: Vec<(PathBuf, String)> = vec![(dir.to_path_buf(), String::new())];
+    while let Some((current, prefix)) = stack.pop() {
+        let entries = fs::read_dir(&current).map_err(|source| PackageError::Read {
+            path: current.clone(),
+            source,
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|source| PackageError::Read {
+                path: current.clone(),
+                source,
+            })?;
+            let file_type = entry.file_type().map_err(|source| PackageError::Read {
+                path: entry.path(),
+                source,
+            })?;
+            let name = match entry.file_name().into_string() {
+                Ok(name) => name,
+                Err(_) => {
+                    return Err(PackageError::InvalidPackagePath {
+                        package: package.to_owned(),
+                        message: "path is not valid UTF-8".to_owned(),
+                    });
+                }
+            };
+            let relative = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if file_type.is_dir() {
+                stack.push((entry.path(), relative));
+            } else if file_type.is_file() {
+                files.insert(relative);
+            }
+        }
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deps::Lockfile;
+    use std::fmt::Display;
+
+    fn must<T, E: Display>(result: Result<T, E>, context: &str) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("{context}: {error}"),
+        }
+    }
+
+    fn temp_dir() -> tempfile::TempDir {
+        must(tempfile::tempdir(), "create temp dir")
+    }
+
+    fn string_map(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    fn package_key(name: &str, version: &str) -> String {
+        format!("{name}@{version}")
+    }
+
+    fn package_integrity(name: &str, version: &str) -> String {
+        deps::sri_sha512(package_key(name, version).as_bytes())
+    }
+
+    fn locked_package(name: &str, version: &str, dependencies: &[(&str, &str)]) -> LockedPackage {
+        LockedPackage {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            resolved: format!("https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"),
+            integrity: package_integrity(name, version),
+            dependencies: string_map(dependencies),
+            dev: false,
+            optional: false,
+        }
+    }
+
+    fn write_package(store: &Store, name: &str, version: &str, files: &[(&str, &[u8])]) -> PathBuf {
+        let key = package_key(name, version);
+        let integrity = package_integrity(name, version);
+        let dir = must(store.package_dir(&key, &integrity), "package dir");
+        for (relative, bytes) in files {
+            let target = dir.join(relative);
+            if let Some(parent) = target.parent() {
+                must(fs::create_dir_all(parent), "create package directory");
+            }
+            must(fs::write(&target, bytes), "write package file");
+        }
+        dir
+    }
+
+    fn write_lockfile(
+        root: &Path,
+        dependencies: &[(&str, &str)],
+        dev_dependencies: &[(&str, &str)],
+        packages: Vec<LockedPackage>,
+    ) {
+        let lockfile = Lockfile {
+            lockfile_version: deps::LOCKFILE_VERSION,
+            root: LockRoot {
+                dependencies: string_map(dependencies),
+                dev_dependencies: string_map(dev_dependencies),
+            },
+            packages: packages
+                .into_iter()
+                .map(|package| (package_key(&package.name, &package.version), package))
+                .collect(),
+        };
+        must(
+            fs::write(root.join(LOCKFILE_FILE), lockfile.to_json_pretty()),
+            "write lockfile",
+        );
+    }
+
+    fn manifest(text: &str) -> Manifest {
+        must(Manifest::parse(text), "parse manifest")
+    }
+
+    fn file_entry(path: &str, source: &str) -> FileEntry {
+        FileEntry {
+            path: path.to_owned(),
+            kind: FileKind::Js,
+            bytes: source.as_bytes().to_vec(),
+        }
+    }
+
+    fn root_with_manifest(text: &str) -> (tempfile::TempDir, PathBuf, Store, Manifest) {
+        let dir = temp_dir();
+        let cache = dir.path().join("cache");
+        let store = Store::open(&cache);
+        let manifest = manifest(text);
+        let root = dir.path().to_path_buf();
+        (dir, root, store, manifest)
+    }
+
+    fn virtual_path(key: &str, name: &str, relative: &str) -> String {
+        format!("{VIRTUAL_ROOT}{key}/node_modules/{name}/{relative}")
+    }
+
+    fn package_prefix(key: &str, name: &str) -> String {
+        format!("{VIRTUAL_ROOT}{key}/node_modules/{name}/")
+    }
+
+    #[test]
+    fn resolves_root_and_transitive_packages_with_exports_conditions_subpaths_and_json() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+zustand = "^5.0.0"
+
+[npm]
+conditions = ["browser"]
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("zustand", "^5.0.0")],
+            &[],
+            vec![
+                locked_package("zustand", "5.0.0", &[("use-sync-external-store", "1.2.0")]),
+                locked_package("use-sync-external-store", "1.2.0", &[]),
+            ],
+        );
+        write_package(
+            &store,
+            "zustand",
+            "5.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{
+                        "name": "zustand",
+                        "version": "5.0.0",
+                        "exports": {
+                            ".": { "require": "./cjs/index.cjs", "import": "./esm/index.mjs" },
+                            "./sub": "./esm/sub.js",
+                            "./feature": { "browser": "./esm/feature-browser.js", "default": "./esm/feature-default.js" }
+                        }
+                    }"#,
+                ),
+                (
+                    "esm/index.mjs",
+                    b"import { dep } from 'use-sync-external-store/shim';\nimport { leaf } from './leaf.js';\nimport data from './data.json';\nexport const value = dep + leaf + data.answer;\n",
+                ),
+                ("esm/leaf.js", b"export const leaf = 'leaf';\n"),
+                ("esm/sub.js", b"import { leaf } from './leaf.js';\nexport const sub = leaf;\n"),
+                ("esm/feature-browser.js", b"export const feature = 'browser';\n"),
+                ("esm/feature-default.js", b"export const feature = 'default';\n"),
+                ("esm/data.json", b"{\"answer\":42}\n"),
+                ("cjs/index.cjs", b"module.exports = {};\n"),
+                ("types/index.d.ts", b"export declare const value: string;\n"),
+                ("unused/extra.js", b"export const unused = true;\n"),
+            ],
+        );
+        write_package(
+            &store,
+            "use-sync-external-store",
+            "1.2.0",
+            &[
+                (
+                    "package.json",
+                    br#"{
+                        "name": "use-sync-external-store",
+                        "version": "1.2.0",
+                        "exports": { ".": "./index.js", "./shim": "./shim/index.js" }
+                    }"#,
+                ),
+                ("shim/index.js", b"export const dep = 'dep';\n"),
+                ("index.js", b"export const other = true;\n"),
+            ],
+        );
+        let app_files = vec![file_entry(
+            "src/main.js",
+            "import { value } from 'zustand';\nimport { sub } from 'zustand/sub';\nimport { feature } from 'zustand/feature';\nimport 'host-only-module';\nconsole.log(value, sub, feature);\n",
+        )];
+        let graph = must(
+            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            "build graph",
+        );
+        let zustand_prefix = package_prefix("zustand@5.0.0", "zustand");
+        let use_sync_prefix = package_prefix("use-sync-external-store@1.2.0", "use-sync-external-store");
+        assert_eq!(
+            graph.resolved_imports.root,
+            BTreeMap::from([
+                (
+                    "zustand".to_owned(),
+                    virtual_path("zustand@5.0.0", "zustand", "esm/index.mjs")
+                ),
+                (
+                    "zustand/sub".to_owned(),
+                    virtual_path("zustand@5.0.0", "zustand", "esm/sub.js")
+                ),
+                (
+                    "zustand/feature".to_owned(),
+                    virtual_path("zustand@5.0.0", "zustand", "esm/feature-browser.js"),
+                ),
+            ])
+        );
+        assert_eq!(
+            graph.resolved_imports.packages,
+            vec![korvid::ResolvedPackageImports {
+                prefix: zustand_prefix.clone(),
+                imports: BTreeMap::from([(
+                    "use-sync-external-store/shim".to_owned(),
+                    virtual_path(
+                        "use-sync-external-store@1.2.0",
+                        "use-sync-external-store",
+                        "shim/index.js"
+                    ),
+                )]),
+            }]
+        );
+        assert!(graph.resolved_imports.validate().is_ok());
+        assert!(graph.warnings.is_empty());
+        let file_paths: Vec<String> = graph.files.iter().map(|file| file.path.clone()).collect();
+        assert_eq!(
+            file_paths,
+            vec![
+                virtual_path(
+                    "use-sync-external-store@1.2.0",
+                    "use-sync-external-store",
+                    "shim/index.js"
+                ),
+                virtual_path("zustand@5.0.0", "zustand", "esm/data.json"),
+                virtual_path("zustand@5.0.0", "zustand", "esm/feature-browser.js"),
+                virtual_path("zustand@5.0.0", "zustand", "esm/index.mjs"),
+                virtual_path("zustand@5.0.0", "zustand", "esm/leaf.js"),
+                virtual_path("zustand@5.0.0", "zustand", "esm/sub.js"),
+            ]
+        );
+        let kinds: Vec<FileKind> = graph.files.iter().map(|file| file.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                FileKind::Js,
+                FileKind::Json,
+                FileKind::Js,
+                FileKind::Js,
+                FileKind::Js,
+                FileKind::Js,
+            ]
+        );
+        let json_file = match graph.files.iter().find(|file| file.path.ends_with("esm/data.json")) {
+            Some(file) => file,
+            None => panic!("data.json should be included"),
+        };
+        assert_eq!(json_file.bytes, b"{\"answer\":42}\n");
+        assert_eq!(
+            graph.roots,
+            vec![
+                PackageRoot {
+                    prefix: use_sync_prefix,
+                    dir: must(
+                        store.package_dir(
+                            "use-sync-external-store@1.2.0",
+                            &package_integrity("use-sync-external-store", "1.2.0"),
+                        ),
+                        "use-sync package dir",
+                    ),
+                    files: vec!["shim/index.js".to_owned()],
+                },
+                PackageRoot {
+                    prefix: zustand_prefix,
+                    dir: must(
+                        store.package_dir("zustand@5.0.0", &package_integrity("zustand", "5.0.0")),
+                        "zustand package dir",
+                    ),
+                    files: vec![
+                        "esm/data.json".to_owned(),
+                        "esm/feature-browser.js".to_owned(),
+                        "esm/index.mjs".to_owned(),
+                        "esm/leaf.js".to_owned(),
+                        "esm/sub.js".to_owned(),
+                    ],
+                },
+            ]
+        );
+        assert!(
+            !graph.resolved_imports.root.contains_key("host-only-module"),
+            "unknown root specifiers stay unresolved"
+        );
+    }
+
+    #[test]
+    fn non_literal_dynamic_import_includes_remaining_supported_files_with_warning() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+dynamic-pkg = "^1.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("dynamic-pkg", "^1.0.0")],
+            &[],
+            vec![locked_package("dynamic-pkg", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "dynamic-pkg",
+            "1.0.0",
+            &[
+                ("package.json", br#"{"name":"dynamic-pkg","version":"1.0.0"}"#),
+                (
+                    "index.js",
+                    b"const target = './extra.js';\nexport const load = () => import(target);\n",
+                ),
+                (
+                    "extra.js",
+                    b"import { dep } from './dep.js';\nexport const extra = dep;\n",
+                ),
+                ("dep.js", b"export const dep = 1;\n"),
+                ("data.json", b"{\"kind\":\"json\"}\n"),
+                ("image.wasm", b"\0asm\x01\0\0\0"),
+                ("style.css", b"body {}\n"),
+                ("types.d.ts", b"export declare const x: number;\n"),
+                ("legacy.cjs", b"module.exports = 1;\n"),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import 'dynamic-pkg';\n")];
+        let graph = must(
+            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            "build graph",
+        );
+        let key = "dynamic-pkg@1.0.0";
+        let file_paths: Vec<&str> = graph.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(
+            file_paths,
+            vec![
+                virtual_path(key, "dynamic-pkg", "data.json"),
+                virtual_path(key, "dynamic-pkg", "dep.js"),
+                virtual_path(key, "dynamic-pkg", "extra.js"),
+                virtual_path(key, "dynamic-pkg", "image.wasm"),
+                virtual_path(key, "dynamic-pkg", "index.js"),
+                virtual_path(key, "dynamic-pkg", "package.json"),
+            ]
+        );
+        let kinds: Vec<FileKind> = graph.files.iter().map(|file| file.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                FileKind::Json,
+                FileKind::Js,
+                FileKind::Js,
+                FileKind::Bytes,
+                FileKind::Js,
+                FileKind::Json,
+            ]
+        );
+        assert_eq!(graph.warnings.len(), 1);
+        let warning = &graph.warnings[0];
+        assert!(warning.contains("dynamic-pkg@1.0.0"), "{warning}");
+        assert!(warning.contains("non-literal dynamic import"), "{warning}");
+    }
+
+    #[test]
+    fn include_whole_includes_all_supported_files_and_skips_declarations_and_commonjs() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+whole-pkg = "^1.0.0"
+
+[npm]
+include_whole = ["whole-pkg"]
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("whole-pkg", "^1.0.0")],
+            &[],
+            vec![locked_package("whole-pkg", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "whole-pkg",
+            "1.0.0",
+            &[
+                ("package.json", br#"{"name":"whole-pkg","version":"1.0.0"}"#),
+                ("index.js", b"export const main = 1;\n"),
+                ("src/extra.mjs", b"export const extra = 2;\n"),
+                (
+                    "ui/Component.jsx",
+                    b"export function Component() {\n    return <div />;\n}\n",
+                ),
+                ("data.json", b"{\"ok\":true}\n"),
+                ("image.wasm", b"\0asm\x01\0\0\0"),
+                ("types/index.d.ts", b"export declare const main: number;\n"),
+                ("legacy.cjs", b"module.exports = 1;\n"),
+                ("readme.txt", b"readme\n"),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import 'whole-pkg';\n")];
+        let graph = must(
+            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            "build graph",
+        );
+        let key = "whole-pkg@1.0.0";
+        let file_paths: Vec<&str> = graph.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(
+            file_paths,
+            vec![
+                virtual_path(key, "whole-pkg", "data.json"),
+                virtual_path(key, "whole-pkg", "image.wasm"),
+                virtual_path(key, "whole-pkg", "index.js"),
+                virtual_path(key, "whole-pkg", "package.json"),
+                virtual_path(key, "whole-pkg", "src/extra.mjs"),
+                virtual_path(key, "whole-pkg", "ui/Component.jsx"),
+            ]
+        );
+        let component = match graph.files.iter().find(|file| file.path.ends_with("Component.jsx")) {
+            Some(file) => file,
+            None => panic!("Component.jsx should be included"),
+        };
+        assert_eq!(component.kind, FileKind::Js);
+        assert!(
+            !file_paths
+                .iter()
+                .any(|path| path.ends_with(".d.ts") || path.ends_with(".cjs") || path.ends_with(".txt")),
+            "{file_paths:?}"
+        );
+        assert_eq!(graph.warnings.len(), 1);
+        let warning = &graph.warnings[0];
+        assert!(warning.contains("[npm].include_whole"), "{warning}");
+        assert!(warning.contains("whole-pkg@1.0.0"), "{warning}");
+        assert!(warning.contains('6'), "{warning}");
+    }
+
+    #[test]
+    fn maps_supported_bare_node_builtins_to_node_specifiers() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+builtin-pkg = "^1.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("builtin-pkg", "^1.0.0")],
+            &[],
+            vec![locked_package("builtin-pkg", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "builtin-pkg",
+            "1.0.0",
+            &[
+                ("package.json", br#"{"name":"builtin-pkg","version":"1.0.0"}"#),
+                (
+                    "index.js",
+                    b"import path from 'path';\nimport { promises } from 'fs/promises';\nimport url from 'node:url';\nexport const value = path + promises + url;\n",
+                ),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import 'builtin-pkg';\n")];
+        let graph = must(
+            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            "build graph",
+        );
+        assert_eq!(
+            graph.resolved_imports.packages,
+            vec![korvid::ResolvedPackageImports {
+                prefix: package_prefix("builtin-pkg@1.0.0", "builtin-pkg"),
+                imports: BTreeMap::from([
+                    ("path".to_owned(), "node:path".to_owned()),
+                    ("fs/promises".to_owned(), "node:fs/promises".to_owned()),
+                    ("node:url".to_owned(), "node:url".to_owned()),
+                ]),
+            }]
+        );
+        assert!(graph.resolved_imports.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_unsupported_node_builtins_naming_package_and_builtin() {
+        for (specifier, expected_builtin) in [("crypto", "crypto"), ("node:unknown", "node:unknown")] {
+            let (_dir, root, store, manifest) = root_with_manifest(
+                r#"[package]
+name = "demo"
+
+[dependencies]
+bad-builtin-pkg = "^1.0.0"
+"#,
+            );
+            write_lockfile(
+                &root,
+                &[("bad-builtin-pkg", "^1.0.0")],
+                &[],
+                vec![locked_package("bad-builtin-pkg", "1.0.0", &[])],
+            );
+            write_package(
+                &store,
+                "bad-builtin-pkg",
+                "1.0.0",
+                &[
+                    ("package.json", br#"{"name":"bad-builtin-pkg","version":"1.0.0"}"#),
+                    (
+                        "index.js",
+                        format!("import value from '{specifier}';\nexport default value;\n").as_bytes(),
+                    ),
+                ],
+            );
+            let app_files = vec![file_entry("src/main.js", "import 'bad-builtin-pkg';\n")];
+            let error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+                Ok(_) => panic!("unsupported builtin `{specifier}` should fail"),
+                Err(error) => error,
+            };
+            match error {
+                PackageError::UnsupportedNodeBuiltin { package, builtin } => {
+                    assert_eq!(package, "bad-builtin-pkg@1.0.0");
+                    assert_eq!(builtin, expected_builtin);
+                }
+                other => panic!("unexpected error variant: {other}"),
+            }
+            let message = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+                Ok(_) => panic!("unsupported builtin `{specifier}` should fail"),
+                Err(error) => error.to_string(),
+            };
+            assert!(message.contains("bad-builtin-pkg"), "{message}");
+            assert!(message.contains(expected_builtin), "{message}");
+        }
+    }
+
+    #[test]
+    fn allows_dev_dependencies_from_test_files_and_rejects_them_from_app_files() {
+        let manifest_text = r#"[package]
+name = "demo"
+
+[dev.dependencies]
+test-pkg = "^1.0.0"
+"#;
+        let (_dir, root, store, manifest) = root_with_manifest(manifest_text);
+        write_lockfile(
+            &root,
+            &[],
+            &[("test-pkg", "^1.0.0")],
+            vec![locked_package("test-pkg", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "test-pkg",
+            "1.0.0",
+            &[
+                ("package.json", br#"{"name":"test-pkg","version":"1.0.0"}"#),
+                ("index.js", b"export const helper = 1;\n"),
+            ],
+        );
+        let test_files = vec![file_entry("tests/app.test.js", "import 'test-pkg';\n")];
+        let graph = must(
+            build_package_graph(&root, &manifest, &[], &test_files, &store),
+            "test graph",
+        );
+        assert_eq!(
+            graph.resolved_imports.root.get("test-pkg").map(String::as_str),
+            Some(virtual_path("test-pkg@1.0.0", "test-pkg", "index.js").as_str())
+        );
+
+        let app_files = vec![file_entry("src/main.js", "import 'test-pkg';\n")];
+        let error = match build_package_graph(&root, &manifest, &app_files, &test_files, &store) {
+            Ok(_) => panic!("dev dependency imported from app code should fail"),
+            Err(error) => error,
+        };
+        match &error {
+            PackageError::DevDependencyFromApp {
+                importer,
+                specifier,
+                package,
+            } => {
+                assert_eq!(importer, "src/main.js");
+                assert_eq!(specifier, "test-pkg");
+                assert_eq!(package, "test-pkg");
+            }
+            other => panic!("unexpected error variant: {other}"),
+        }
+        let message = error.to_string();
+        assert!(message.contains("src/main.js"), "{message}");
+        assert!(message.contains("test-pkg"), "{message}");
+    }
+
+    #[test]
+    fn runtime_dependency_wins_over_dev_entry_with_the_same_name() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+shared = "^1.0.0"
+
+[dev.dependencies]
+shared = "^2.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("shared", "^1.0.0")],
+            &[("shared", "^2.0.0")],
+            vec![
+                locked_package("shared", "1.0.0", &[]),
+                locked_package("shared", "2.0.0", &[]),
+            ],
+        );
+        write_package(
+            &store,
+            "shared",
+            "1.0.0",
+            &[
+                ("package.json", br#"{"name":"shared","version":"1.0.0"}"#),
+                ("index.js", b"export const value = 1;\n"),
+            ],
+        );
+        write_package(
+            &store,
+            "shared",
+            "2.0.0",
+            &[
+                ("package.json", br#"{"name":"shared","version":"2.0.0"}"#),
+                ("index.js", b"export const value = 2;\n"),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import 'shared';\n")];
+        let graph = must(
+            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            "build graph",
+        );
+        assert_eq!(
+            graph.resolved_imports.root.get("shared").map(String::as_str),
+            Some(virtual_path("shared@1.0.0", "shared", "index.js").as_str())
+        );
+    }
+
+    #[test]
+    fn missing_outdated_and_invalid_lockfiles_error_with_install_hint() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+zustand = "^5.0.0"
+"#,
+        );
+        match load_and_validate_lockfile(&root, &manifest) {
+            Err(PackageError::MissingLockfile { .. }) => {}
+            Err(other) => panic!("unexpected error variant: {other}"),
+            Ok(_) => panic!("missing lockfile should fail"),
+        }
+        let missing = match build_package_graph(&root, &manifest, &[], &[], &store) {
+            Ok(_) => panic!("missing lockfile should fail"),
+            Err(error) => error.to_string(),
+        };
+        assert!(missing.contains("korvid install"), "{missing}");
+
+        write_lockfile(
+            &root,
+            &[("zustand", "^4.0.0")],
+            &[],
+            vec![locked_package("zustand", "4.0.0", &[])],
+        );
+        match load_and_validate_lockfile(&root, &manifest) {
+            Err(PackageError::OutdatedLockfile { .. }) => {}
+            Err(other) => panic!("unexpected error variant: {other}"),
+            Ok(_) => panic!("outdated lockfile should fail"),
+        }
+        let outdated = match build_package_graph(&root, &manifest, &[], &[], &store) {
+            Ok(_) => panic!("outdated lockfile should fail"),
+            Err(error) => error.to_string(),
+        };
+        assert!(outdated.contains("korvid install"), "{outdated}");
+        assert!(outdated.contains("out of date"), "{outdated}");
+
+        must(fs::write(root.join(LOCKFILE_FILE), "{"), "write invalid lockfile");
+        match load_and_validate_lockfile(&root, &manifest) {
+            Err(PackageError::InvalidLockfile { .. }) => {}
+            Err(other) => panic!("unexpected error variant: {other}"),
+            Ok(_) => panic!("malformed lockfile should fail"),
+        }
+    }
+
+    #[test]
+    fn missing_package_in_store_errors_naming_package_and_install_hint() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+zustand = "^5.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("zustand", "^5.0.0")],
+            &[],
+            vec![locked_package("zustand", "5.0.0", &[])],
+        );
+        let app_files = vec![file_entry("src/main.js", "import 'zustand';\n")];
+        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+            Ok(_) => panic!("missing store package should fail"),
+            Err(error) => error,
+        };
+        match &error {
+            PackageError::MissingPackage { package } => assert_eq!(package, "zustand@5.0.0"),
+            other => panic!("unexpected error variant: {other}"),
+        }
+        let message = error.to_string();
+        assert!(message.contains("zustand@5.0.0"), "{message}");
+        assert!(message.contains("korvid install"), "{message}");
+    }
+
+    #[test]
+    fn root_missing_locked_version_and_invalid_package_json_are_named_errors() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+zustand = "^5.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("zustand", "^5.0.0")],
+            &[],
+            vec![locked_package("zustand", "4.0.0", &[])],
+        );
+        let app_files = vec![file_entry("src/main.js", "import 'zustand';\n")];
+        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+            Ok(_) => panic!("unsatisfied locked version should fail"),
+            Err(error) => error,
+        };
+        match &error {
+            PackageError::Resolution { package, specifier, .. } => {
+                assert_eq!(package, "zustand");
+                assert_eq!(specifier, "zustand");
+            }
+            other => panic!("unexpected error variant: {other}"),
+        }
+        assert!(error.to_string().contains("korvid install"), "{error}");
+
+        write_lockfile(
+            &root,
+            &[("zustand", "^5.0.0")],
+            &[],
+            vec![locked_package("zustand", "5.0.0", &[])],
+        );
+        write_package(&store, "zustand", "5.0.0", &[("package.json", b"{ not json")]);
+        let invalid = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+            Ok(_) => panic!("invalid package.json should fail"),
+            Err(error) => error,
+        };
+        match &invalid {
+            PackageError::InvalidPackageJson { package, .. } => assert_eq!(package, "zustand@5.0.0"),
+            other => panic!("unexpected error variant: {other}"),
+        }
+        assert!(invalid.to_string().contains("zustand@5.0.0"), "{invalid}");
+
+        write_package(
+            &store,
+            "zustand",
+            "5.0.0",
+            &[("package.json", br#"{"name":"zustand","version":"5.0.0"}"#)],
+        );
+        let missing_json = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+            Ok(_) => panic!("entry resolution should fail without an entry"),
+            Err(error) => error,
+        };
+        assert!(missing_json.to_string().contains("zustand@5.0.0"), "{missing_json}");
+    }
+
+    #[test]
+    fn relative_import_escaping_package_root_is_an_error() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+escape-pkg = "^1.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("escape-pkg", "^1.0.0")],
+            &[],
+            vec![locked_package("escape-pkg", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "escape-pkg",
+            "1.0.0",
+            &[
+                ("package.json", br#"{"name":"escape-pkg","version":"1.0.0"}"#),
+                ("index.js", b"import '../outside.js';\nexport default 1;\n"),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import 'escape-pkg';\n")];
+        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+            Ok(_) => panic!("escaping relative import should fail"),
+            Err(error) => error,
+        };
+        match &error {
+            PackageError::RelativeEscape { package, specifier } => {
+                assert_eq!(package, "escape-pkg@1.0.0");
+                assert_eq!(specifier, "../outside.js");
+            }
+            other => panic!("unexpected error variant: {other}"),
+        }
+        let message = error.to_string();
+        assert!(message.contains("escape-pkg"), "{message}");
+        assert!(message.contains("../outside.js"), "{message}");
+    }
+
+    #[test]
+    fn commonjs_entries_and_targets_fail_with_a_clear_diagnostic() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+cjs-pkg = "^1.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("cjs-pkg", "^1.0.0")],
+            &[],
+            vec![locked_package("cjs-pkg", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "cjs-pkg",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"cjs-pkg","version":"1.0.0","main":"index.cjs"}"#,
+                ),
+                ("index.cjs", b"module.exports = 1;\n"),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import 'cjs-pkg';\n")];
+        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+            Ok(_) => panic!("CommonJS entry should fail"),
+            Err(error) => error,
+        };
+        match &error {
+            PackageError::CommonJs { package, path } => {
+                assert_eq!(package, "cjs-pkg@1.0.0");
+                assert!(path.ends_with("index.cjs"), "{path}");
+            }
+            other => panic!("unexpected error variant: {other}"),
+        }
+        let message = error.to_string();
+        assert!(message.contains("CommonJS"), "{message}");
+        assert!(message.contains("cjs-pkg@1.0.0"), "{message}");
+
+        write_package(
+            &store,
+            "cjs-pkg",
+            "1.0.0",
+            &[
+                ("package.json", br#"{"name":"cjs-pkg","version":"1.0.0"}"#),
+                ("index.js", b"import './legacy.cjs';\nexport default 1;\n"),
+                ("legacy.cjs", b"module.exports = 1;\n"),
+            ],
+        );
+        let relative_error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+            Ok(_) => panic!("relative CommonJS target should fail"),
+            Err(error) => error,
+        };
+        match &relative_error {
+            PackageError::CommonJs { package, path } => {
+                assert_eq!(package, "cjs-pkg@1.0.0");
+                assert!(path.ends_with("legacy.cjs"), "{path}");
+            }
+            other => panic!("unexpected error variant: {other}"),
+        }
+    }
+
+    #[test]
+    fn resolves_peer_dependencies_from_locked_packages() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+parent-pkg = "^1.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("parent-pkg", "^1.0.0")],
+            &[],
+            vec![
+                locked_package("parent-pkg", "1.0.0", &[]),
+                locked_package("peer-pkg", "1.0.0", &[]),
+                locked_package("peer-pkg", "2.0.0", &[]),
+            ],
+        );
+        write_package(
+            &store,
+            "parent-pkg",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"parent-pkg","version":"1.0.0","peerDependencies":{"peer-pkg":"^2.0.0"}}"#,
+                ),
+                (
+                    "index.js",
+                    b"import { peer } from 'peer-pkg';\nexport const value = peer;\n",
+                ),
+            ],
+        );
+        write_package(
+            &store,
+            "peer-pkg",
+            "1.0.0",
+            &[
+                ("package.json", br#"{"name":"peer-pkg","version":"1.0.0"}"#),
+                ("index.js", b"export const peer = 1;\n"),
+            ],
+        );
+        write_package(
+            &store,
+            "peer-pkg",
+            "2.0.0",
+            &[
+                ("package.json", br#"{"name":"peer-pkg","version":"2.0.0"}"#),
+                ("index.js", b"export const peer = 2;\n"),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import 'parent-pkg';\n")];
+        let graph = must(
+            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            "build graph",
+        );
+        assert_eq!(
+            graph.resolved_imports.packages,
+            vec![korvid::ResolvedPackageImports {
+                prefix: package_prefix("parent-pkg@1.0.0", "parent-pkg"),
+                imports: BTreeMap::from([(
+                    "peer-pkg".to_owned(),
+                    virtual_path("peer-pkg@2.0.0", "peer-pkg", "index.js"),
+                )]),
+            }]
+        );
+        let paths: Vec<&str> = graph.files.iter().map(|file| file.path.as_str()).collect();
+        assert!(paths.contains(&virtual_path("peer-pkg@2.0.0", "peer-pkg", "index.js").as_str()));
+        assert!(!paths.iter().any(|path| path.contains("peer-pkg@1.0.0")), "{paths:?}");
+    }
+
+    #[test]
+    fn unresolved_bare_import_inside_package_names_package_and_specifier() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+lonely-pkg = "^1.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("lonely-pkg", "^1.0.0")],
+            &[],
+            vec![locked_package("lonely-pkg", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "lonely-pkg",
+            "1.0.0",
+            &[
+                ("package.json", br#"{"name":"lonely-pkg","version":"1.0.0"}"#),
+                (
+                    "index.js",
+                    b"import { missing } from 'not-declared';\nexport default missing;\n",
+                ),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import 'lonely-pkg';\n")];
+        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+            Ok(_) => panic!("unresolved package import should fail"),
+            Err(error) => error,
+        };
+        match &error {
+            PackageError::Resolution { package, specifier, .. } => {
+                assert_eq!(package, "lonely-pkg@1.0.0");
+                assert_eq!(specifier, "not-declared");
+            }
+            other => panic!("unexpected error variant: {other}"),
+        }
+    }
+
+    #[test]
+    fn manifest_without_dependencies_returns_an_empty_graph_without_a_lockfile() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+"#,
+        );
+        assert!(manifest.dependencies.is_empty());
+        assert!(manifest.dev.dependencies.is_empty());
+        let loaded = match load_and_validate_lockfile(&root, &manifest) {
+            Ok(loaded) => loaded,
+            Err(error) => panic!("lockfile validation should skip an empty manifest: {error}"),
+        };
+        assert!(loaded.is_none());
+        let app_files = vec![file_entry(
+            "src/main.js",
+            "import 'lodash';\nimport path from 'node:path';\nconsole.log(path);\n",
+        )];
+        let graph = must(
+            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            "build graph",
+        );
+        assert!(graph.resolved_imports.is_empty());
+        assert!(graph.resolved_imports.validate().is_ok());
+        assert!(graph.files.is_empty());
+        assert!(graph.roots.is_empty());
+        assert!(graph.warnings.is_empty());
+    }
+
+    #[test]
+    fn app_and_package_scan_errors_report_path_line_and_column() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+broken-pkg = "^1.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("broken-pkg", "^1.0.0")],
+            &[],
+            vec![locked_package("broken-pkg", "1.0.0", &[])],
+        );
+        let app_files = vec![file_entry("src/main.js", "const ok = 1;\nconst broken = ;\n")];
+        let app_error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+            Ok(_) => panic!("broken app module should fail"),
+            Err(error) => error,
+        };
+        match &app_error {
+            PackageError::Scan { path, line, column, .. } => {
+                assert_eq!(path, "src/main.js");
+                assert_eq!(*line, 2);
+                assert!(*column > 1);
+            }
+            other => panic!("unexpected error variant: {other}"),
+        }
+
+        write_package(
+            &store,
+            "broken-pkg",
+            "1.0.0",
+            &[
+                ("package.json", br#"{"name":"broken-pkg","version":"1.0.0"}"#),
+                ("index.js", b"export const ok = 1;\nexport const broken = ;\n"),
+            ],
+        );
+        let valid_app = vec![file_entry("src/main.js", "import 'broken-pkg';\n")];
+        let package_error = match build_package_graph(&root, &manifest, &valid_app, &[], &store) {
+            Ok(_) => panic!("broken package module should fail"),
+            Err(error) => error,
+        };
+        match &package_error {
+            PackageError::Scan { path, line, column, .. } => {
+                assert_eq!(path, &virtual_path("broken-pkg@1.0.0", "broken-pkg", "index.js"));
+                assert_eq!(*line, 2);
+                assert!(*column > 1);
+            }
+            other => panic!("unexpected error variant: {other}"),
+        }
+    }
+}
