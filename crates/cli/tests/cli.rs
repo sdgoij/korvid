@@ -98,6 +98,7 @@ fn init_react_template_scaffolds_a_checkable_project() {
     for (name, version) in [
         ("react", "19.3.1"),
         ("react-reconciler", "0.34.0"),
+        ("react-refresh", "0.17.0"),
         ("scheduler", "0.28.0"),
     ] {
         let tarball = fixture_dir.join(format!("{name}-{version}.tgz"));
@@ -112,7 +113,7 @@ fn init_react_template_scaffolds_a_checkable_project() {
     let check = korvid_with_home(&project, cache.path(), &["check"]);
     assert_eq!(code(&check), 0, "check failed: {}", stderr(&check));
     let result = stdout(&check);
-    assert!(result.contains("ok: react-app (11 files"), "{result}");
+    assert!(result.contains("ok: react-app (13 files"), "{result}");
     assert!(result.contains("1 test file"), "{result}");
 }
 

@@ -273,3 +273,9 @@ change.
   runtime, so component hot updates fall back to realm reload until one is
   wired; `examples/react` keeps the vendored production/development modules
   and aliases for the Fast Refresh demo.
+- 2026-12-29: The React template now depends on `react-refresh@0.17.0` from
+  npm and wires Fast Refresh through `react-refresh/runtime` in
+  `src/renderer.js`. CommonJS analysis prunes statically dead
+  `process.env.NODE_ENV` branches under the development policy, so the
+  throwing production runtime is not bundled. `examples/react` keeps its
+  vendored production/development modules and aliases.

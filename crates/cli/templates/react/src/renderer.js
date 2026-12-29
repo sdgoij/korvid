@@ -1,9 +1,19 @@
+import RefreshRuntime from "react-refresh/runtime";
 import Reconciler from "react-reconciler";
 import { createReactRenderer } from "korvid/react";
 
-// Fast Refresh is used when a runtime installs itself on globalThis; the npm
-// React packages do not ship one, so component hot updates fall back to a
-// realm reload until a react-refresh runtime is wired.
+if (typeof globalThis.__korvid_hot_stable === "function") {
+  globalThis.__korvid_hot_stable("src/renderer.js");
+}
+if (typeof RefreshRuntime.injectIntoGlobalHook === "function") {
+  RefreshRuntime.injectIntoGlobalHook(globalThis);
+  globalThis.__korvid_fast_refresh_injected = RefreshRuntime;
+}
+globalThis.__korvid_fast_refresh = RefreshRuntime;
+if (typeof RefreshRuntime.createSignatureFunctionForTransform === "function") {
+  globalThis.$RefreshSig$ = RefreshRuntime.createSignatureFunctionForTransform;
+}
+
 export const react = createReactRenderer(Reconciler, {
-  fastRefresh: globalThis.__korvid_fast_refresh,
+  fastRefresh: RefreshRuntime,
 });

@@ -638,12 +638,14 @@ fn react_template_scaffolds_and_runs_its_test() -> Result<(), String> {
         vec![
             ("react", "19.3.1"),
             ("react-reconciler", "0.34.0"),
+            ("react-refresh", "0.17.0"),
             ("scheduler", "0.28.0")
         ]
     );
     let renderer = std::fs::read_to_string(root.join("src/renderer.js")).map_err(|error| error.to_string())?;
     assert!(renderer.contains(REACT_RECONCILER_DEFAULT_IMPORT), "{renderer}");
     assert!(!renderer.contains(REACT_RECONCILER_NAMED_IMPORT), "{renderer}");
+    assert!(renderer.contains("react-refresh/runtime"), "{renderer}");
 
     let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
     let store = deps::Store::open(cache.path());
@@ -652,14 +654,36 @@ fn react_template_scaffolds_and_runs_its_test() -> Result<(), String> {
     check::verify_project(&project).map_err(|error| error.to_string())?;
     compile::compile_project(&project).map_err(|error| error.to_string())?;
     let report = check::check_with_store(&root, &store).map_err(|error| error.to_string())?;
-    // Five app/asset files plus six reachable React package files (entry and
+    // Five app/asset files plus eight reachable React package files (entry and
     // development CJS branch each; dead production branches are pruned).
-    assert_eq!(report.files, 11);
+    assert_eq!(report.files, 13);
     assert_eq!(report.tests, 1);
+    let virtual_paths: Vec<&str> = project
+        .files
+        .iter()
+        .filter(|file| file.path.starts_with("node_modules/.korvid/"))
+        .map(|file| file.path.as_str())
+        .collect();
+    for expected in [
+        "node_modules/.korvid/react-refresh@0.17.0/node_modules/react-refresh/runtime.js",
+        "node_modules/.korvid/react-refresh@0.17.0/node_modules/react-refresh/cjs/react-refresh-runtime.development.js",
+    ] {
+        assert!(
+            virtual_paths.contains(&expected),
+            "missing reachable package file {expected} in {virtual_paths:?}"
+        );
+    }
+    assert!(
+        !virtual_paths.contains(
+            &"node_modules/.korvid/react-refresh@0.17.0/node_modules/react-refresh/cjs/react-refresh-runtime.production.js"
+        ),
+        "statically dead react-refresh production runtime must not be bundled: {virtual_paths:?}"
+    );
     let bundle = disk_config(&root, &project)
         .load_bundle(Vec::new())
         .map_err(|error| error.to_string())?;
     let ran = korvid::testing::run_tests(&bundle, HostBuilder::new()).map_err(|error| error.to_string())?;
+    assert_eq!(ran.files, 1, "react template: {}", korvid::testing::format_report(&ran));
     assert_eq!(
         ran.failed(),
         0,
@@ -668,7 +692,7 @@ fn react_template_scaffolds_and_runs_its_test() -> Result<(), String> {
     );
     assert_eq!(
         ran.passed(),
-        1,
+        2,
         "react template: {}",
         korvid::testing::format_report(&ran)
     );
@@ -1489,6 +1513,7 @@ fn extract_react_npm_fixture(store: &deps::Store) -> Result<std::collections::BT
     for (name, version) in [
         ("react", "19.3.1"),
         ("react-reconciler", "0.34.0"),
+        ("react-refresh", "0.17.0"),
         ("scheduler", "0.28.0"),
     ] {
         let tarball_path = fixture_dir.join(format!("{name}-{version}.tgz"));

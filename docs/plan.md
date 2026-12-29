@@ -207,10 +207,11 @@ an optional `{ fastRefresh }` refresh-runtime object. The React example
 select committed production/development React vendor ESM modules, and Korvid's
 Rust `.jsx` instrumentation appends refresh registrations and boundary markers
 before disk execution/hot replacement. The `korvid init --template react`
-template instead declares `react`/`react-reconciler`/`scheduler` as npm
-`[dependencies]` with a pinned `korvid.lock` (`korvid install` populates the
-store; no vendor files) and ships no react-refresh runtime, so its component
-hot updates fall back to realm reload until one is wired. `korvid dev` watches
+template instead declares `react`/`react-reconciler`/`react-refresh`/`scheduler`
+as npm `[dependencies]` with a pinned `korvid.lock` (`korvid install` populates
+the store; no vendor files) and wires Fast Refresh through the npm
+`react-refresh/runtime` in `src/renderer.js`; dead production CJS branches are
+pruned under the development policy. `korvid dev` watches
 `src/**` itself; there is no external build or watcher process. The compile step also keeps plain
 console/timer probe stubs for development libraries during module evaluation
 while still refusing top-level console output and timer calls.

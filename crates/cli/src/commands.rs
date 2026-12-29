@@ -153,7 +153,7 @@ pub fn init_with_template(target: &Path, template: InitTemplate) -> Result<Vec<P
         manifest::DEFAULT_VERSION
     );
     let react_manifest = format!(
-        "[package]\nname = \"{name}\"\nversion = \"{}\"\nentry = \"{}\"\n\n[build]\ninclude = [\"src/**\", \"assets/**\"]\n\n[capabilities]\nfs = true\n\n[dependencies]\nreact = \"19.3.1\"\nreact-reconciler = \"0.34.0\"\nscheduler = \"0.28.0\"\n",
+        "[package]\nname = \"{name}\"\nversion = \"{}\"\nentry = \"{}\"\n\n[build]\ninclude = [\"src/**\", \"assets/**\"]\n\n[capabilities]\nfs = true\n\n[dependencies]\nreact = \"19.3.1\"\nreact-reconciler = \"0.34.0\"\nreact-refresh = \"0.17.0\"\nscheduler = \"0.28.0\"\n",
         manifest::DEFAULT_VERSION,
         manifest::DEFAULT_ENTRY
     );
@@ -817,6 +817,7 @@ mod tests {
         for (name, version) in [
             ("react", "19.3.1"),
             ("react-reconciler", "0.34.0"),
+            ("react-refresh", "0.17.0"),
             ("scheduler", "0.28.0"),
         ] {
             let tarball = fixture_dir.join(format!("{name}-{version}.tgz"));
@@ -868,6 +869,7 @@ mod tests {
             vec![
                 ("react", "19.3.1"),
                 ("react-reconciler", "0.34.0"),
+                ("react-refresh", "0.17.0"),
                 ("scheduler", "0.28.0")
             ]
         );
@@ -877,6 +879,7 @@ mod tests {
         assert_eq!(renderer, REACT_RENDERER_JS);
         assert!(renderer.contains("import Reconciler from \"react-reconciler\";"));
         assert!(!renderer.contains("import { Reconciler }"));
+        assert!(renderer.contains("react-refresh/runtime"));
         let lock = std::fs::read_to_string(target.join("korvid.lock")).map_err(|error| error.to_string())?;
         assert_eq!(lock, REACT_LOCKFILE);
         let parsed_lock = deps::Lockfile::parse(&lock).map_err(|error| error.to_string())?;
@@ -904,10 +907,10 @@ mod tests {
         let store = deps::Store::open(cache.path());
         extract_react_npm_fixture(&store)?;
         let report = check::check_with_store(&target, &store).map_err(|error| error.to_string())?;
-        // Five app/asset files plus six reachable package files: each package's
+        // Five app/asset files plus eight reachable package files: each package's
         // entry plus its development CJS branch (the statically dead production
         // branches are pruned).
-        assert_eq!(report.files, 11);
+        assert_eq!(report.files, 13);
         assert_eq!(report.tests, 1);
         Ok(())
     }

@@ -93,13 +93,13 @@ against `korvid.d.ts` through the generated tsconfig.
 `"korvid/react"` adapter rather than the counter fixture. It writes:
 
 ```text
-korvid.toml            # declares [dependencies] react/react-reconciler/scheduler
+korvid.toml            # declares [dependencies] react/react-reconciler/react-refresh/scheduler
 korvid.lock            # pinned resolved versions and integrities for the template
 src/main.js            # opens a window with the React app
 src/app.jsx            # app entry re-exporting renderer + components
-src/renderer.js        # createReactRenderer wiring (fastRefresh when present)
+src/renderer.js        # createReactRenderer + react-refresh/runtime wiring
 src/components.jsx     # editable JSX components
-tests/app.test.js      # one headless test via korvid test
+tests/app.test.js      # two headless tests via korvid test
 assets/.gitkeep
 .gitignore             # target/, dist/
 korvid.d.ts
@@ -109,19 +109,21 @@ tsconfig.json          # jsx: react-jsx and src/tests includes
 The template is Node-free: Korvid compiles `.jsx` (and `.tsx` after TypeScript
 erasure) with Slag's classic JSX factory (`React.createElement` /
 `React.Fragment`). Its manifest declares `[dependencies]` pinned to
-`react = "19.3.1"`, `react-reconciler = "0.34.0"` and
-`scheduler = "0.28.0"` and ships a matching `korvid.lock`; run `korvid install`
-once (the one network step) to fetch and verify those tarballs into the global
-store. Afterwards `korvid check`, `korvid test`, `korvid dev` and
-`korvid build` work offline from the store and lockfile. The template imports
-the CommonJS packages with default imports (`import React from "react"`,
-`import Reconciler from "react-reconciler"`) and uses `"korvid/react"` as the
-adapter; it does not map `[modules]`/`[dev.modules]` to vendor files. The
-template does not ship a react-refresh runtime, so Fast Refresh is inactive and
-component hot updates fall back to a realm reload until a runtime is wired;
-`examples/react` still uses vendored modules for its Fast Refresh demo. No
-npm/esbuild/Babel/Node process is run at check, test, dev or build time. See
-[`docs/react.md`](react.md) for the layout and TypeScript setup.
+`react = "19.3.1"`, `react-reconciler = "0.34.0"`,
+`react-refresh = "0.17.0"` and `scheduler = "0.28.0"` and ships a matching
+`korvid.lock`; run `korvid install` once (the one network step) to fetch and
+verify those tarballs into the global store. Afterwards `korvid check`,
+`korvid test`, `korvid dev` and `korvid build` work offline from the store and
+lockfile. The template imports the CommonJS packages with default imports
+(`import React from "react"`, `import Reconciler from "react-reconciler"`) and
+uses `"korvid/react"` as the adapter; `src/renderer.js` wires Fast Refresh
+through the npm `react-refresh/runtime`. Under the development policy
+`process.env.NODE_ENV` is treated as unset, so statically dead production CJS
+branches (including react-refresh's throwing production runtime) are not
+bundled. The template does not map `[modules]`/`[dev.modules]` to vendor files
+and ships no vendor files; `examples/react` still uses vendored modules for its
+demo. No npm/esbuild/Babel/Node process is run at check, test, dev or build
+time. See [`docs/react.md`](react.md) for the layout and TypeScript setup.
 
 ### Manifest (`korvid.toml`)
 

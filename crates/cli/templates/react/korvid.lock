@@ -4,6 +4,7 @@
     "dependencies": {
       "react": "19.3.1",
       "react-reconciler": "0.34.0",
+      "react-refresh": "0.17.0",
       "scheduler": "0.28.0"
     },
     "devDependencies": {}
@@ -17,6 +18,15 @@
       "dependencies": {
         "scheduler": "0.28.0"
       },
+      "dev": false,
+      "optional": false
+    },
+    "react-refresh@0.17.0": {
+      "name": "react-refresh",
+      "version": "0.17.0",
+      "resolved": "https://registry.npmjs.org/react-refresh/-/react-refresh-0.17.0.tgz",
+      "integrity": "sha512-z6F7K9bV85EfseRCp2bzrpyQ0Gkw1uLoCel9XBVWPg/TjRj94SkJzUTGfOa4bs7iJvBWtQG0Wq7wnI0syw3EBQ==",
+      "dependencies": {},
       "dev": false,
       "optional": false
     },

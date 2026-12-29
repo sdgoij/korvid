@@ -239,3 +239,16 @@ dependency model. The key decisions are:
   realm reload until one is wired; wiring `react-refresh` from npm remains a
   follow-up. `examples/react` keeps its vendored files and the fixture
   tarballs are unchanged.
+- 2026-12-29: CommonJS analysis now prunes statically dead
+  `process.env.NODE_ENV` branches under the development policy (`NODE_ENV` is
+  treated as unset because Korvid's runtime `process.env` is an empty object).
+  Excluded from the import graph and `require` rewriting while remaining
+  verbatim in the emitted wrapper body, production-only CJS files — including
+  `react-refresh`'s throwing production runtime — are not bundled. This is
+  compile-time reachability reasoning, not a runtime environment policy, which
+  remains a follow-up. The React template now depends on
+  `react-refresh@0.17.0` (checked-in fixture tarball and `korvid.lock`) and
+  wires Fast Refresh through the npm `react-refresh/runtime` in
+  `src/renderer.js`; the previous amendment's "ships no react-refresh runtime"
+  follow-up is resolved. `examples/react` keeps its vendored dev bundle and
+  alias setup.
