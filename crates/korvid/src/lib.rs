@@ -9,6 +9,8 @@ mod base64;
 mod convert;
 pub mod dev;
 pub mod disk;
+#[cfg(feature = "dynamic-plugin")]
+pub mod dynamic;
 mod host;
 mod hot;
 mod input;

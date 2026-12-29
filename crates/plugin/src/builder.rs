@@ -1,0 +1,299 @@
+//! The safe plugin-side registration builder and the C-ABI trampolines.
+//!
+//! Audited FFI boundary (ADR 024): the trampoline pointer conversions carry
+//! `SAFETY:` notes.
+#![allow(unsafe_code)]
+
+use std::any::Any;
+use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use crate::call::{PluginCall, PluginContext, PluginValue, launch_parts, raw_call_parts};
+use crate::ffi::{
+    ABI_VERSION, AbiStatus, AbiString, Callback, LaunchCallback, RawCall, RawLaunchContext, RawResult, RegisterTable,
+};
+
+/// What a dynamic plugin implements; mirrors `korvid::HostPlugin` without
+/// linking the host crate or its runtime dependencies.
+pub trait Plugin {
+    fn register(&self, host: &mut PluginHost) -> Result<(), String>;
+}
+
+fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    match payload.downcast::<String>() {
+        Ok(message) => *message,
+        Err(payload) => match payload.downcast::<&'static str>() {
+            Ok(message) => (*message).to_owned(),
+            Err(_) => "plugin panicked".to_owned(),
+        },
+    }
+}
+
+fn error_string(message: String) -> AbiString {
+    AbiString::from_text(&if message.is_empty() {
+        "plugin error".to_owned()
+    } else {
+        message
+    })
+}
+
+/// The plugin-side registration handle passed into [`Plugin::register`].
+pub struct PluginHost {
+    table: *const RegisterTable,
+    host: *mut c_void,
+}
+
+impl PluginHost {
+    pub(crate) fn from_raw(table: *const RegisterTable, host: *mut c_void) -> Result<Self, String> {
+        if table.is_null() {
+            return Err("plugin registration table is null".to_owned());
+        }
+        if host.is_null() {
+            return Err("plugin registration host handle is null".to_owned());
+        }
+        // SAFETY: the host passes a valid table for the duration of the
+        // registration call.
+        let table_ref = unsafe { &*table };
+        if table_ref.version != ABI_VERSION {
+            return Err(format!(
+                "plugin ABI mismatch: host table version {}, plugin version {ABI_VERSION}",
+                table_ref.version
+            ));
+        }
+        Ok(Self { table, host })
+    }
+
+    fn table(&self) -> &RegisterTable {
+        // SAFETY: `from_raw` validated the pointer and it is valid for the
+        // whole registration call.
+        unsafe { &*self.table }
+    }
+
+    /// Register a global function on `globalThis`.
+    pub fn register_fn<F>(&mut self, name: &str, arity: u32, callback: F) -> Result<(), String>
+    where
+        F: Fn(&PluginCall<'_>) -> Result<PluginValue, String> + 'static,
+    {
+        let boxed = Box::into_raw(Box::new(callback));
+        let raw_callback = Callback {
+            function: call_trampoline::<F>,
+            userdata: boxed.cast::<c_void>(),
+            drop_userdata: Some(drop_box::<F>),
+        };
+        (self.table().register_fn)(self.host, name.as_ptr(), name.len(), arity, raw_callback).into_result()
+    }
+
+    /// Register a built-in ES module importable as `specifier`.
+    pub fn register_module(
+        &mut self,
+        specifier: &str,
+        build: impl FnOnce(&mut PluginModule) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let begin = (self.table().module_begin)(self.host, specifier.as_ptr(), specifier.len());
+        begin.status.into_result()?;
+        let mut module = PluginModule {
+            table: self.table,
+            host: self.host,
+            module_id: begin.module_id,
+            active: true,
+        };
+        match build(&mut module) {
+            Ok(()) => module.commit(),
+            Err(error) => {
+                module.abort();
+                Err(error)
+            }
+        }
+    }
+
+    /// Install a hook that runs once with the Slag context after the prelude.
+    pub fn on_launch<F>(&mut self, hook: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut PluginContext<'_>) -> Result<(), String> + 'static,
+    {
+        let boxed = Box::into_raw(Box::new(Some(hook)));
+        let raw_callback = LaunchCallback {
+            function: launch_trampoline::<F>,
+            userdata: boxed.cast::<c_void>(),
+            drop_userdata: Some(drop_box::<Option<F>>),
+        };
+        (self.table().on_launch)(self.host, raw_callback).into_result()
+    }
+}
+
+/// A module registration in progress; dropping without committing aborts it.
+pub struct PluginModule {
+    table: *const RegisterTable,
+    host: *mut c_void,
+    module_id: u64,
+    active: bool,
+}
+
+impl PluginModule {
+    fn table(&self) -> &RegisterTable {
+        // SAFETY: the table is valid for the registration call that owns this
+        // builder.
+        unsafe { &*self.table }
+    }
+
+    /// Export a native function from this module.
+    pub fn export_fn<F>(&mut self, name: &str, arity: u32, callback: F) -> Result<(), String>
+    where
+        F: Fn(&PluginCall<'_>) -> Result<PluginValue, String> + 'static,
+    {
+        let boxed = Box::into_raw(Box::new(callback));
+        let raw_callback = Callback {
+            function: call_trampoline::<F>,
+            userdata: boxed.cast::<c_void>(),
+            drop_userdata: Some(drop_box::<F>),
+        };
+        (self.table().module_export_fn)(
+            self.host,
+            self.module_id,
+            name.as_ptr(),
+            name.len(),
+            arity,
+            raw_callback,
+        )
+        .into_result()
+    }
+
+    fn commit(mut self) -> Result<(), String> {
+        self.active = false;
+        (self.table().module_commit)(self.host, self.module_id).into_result()
+    }
+
+    fn abort(&mut self) {
+        if self.active {
+            self.active = false;
+            (self.table().module_abort)(self.host, self.module_id);
+        }
+    }
+}
+
+impl Drop for PluginModule {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+unsafe extern "C" fn drop_box<T>(ptr: *mut c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ptr` came from `Box::into_raw(Box::new(T))` in this crate.
+    unsafe { drop(Box::from_raw(ptr as *mut T)) };
+}
+
+unsafe extern "C" fn call_trampoline<F>(userdata: *mut c_void, call: *const RawCall) -> RawResult
+where
+    F: Fn(&PluginCall<'_>) -> Result<PluginValue, String> + 'static,
+{
+    if userdata.is_null() {
+        return RawResult {
+            value: 0,
+            error: error_string("plugin callback userdata is null".to_owned()),
+        };
+    }
+    // SAFETY: `userdata` is the Box<F> created by `PluginHost::register_fn` or
+    // `PluginModule::export_fn`, live for the callback duration.
+    let callback = unsafe { &*(userdata as *const F) };
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let Some((ops, this, args)) = raw_call_parts(call) else {
+            return Err("plugin callback received an invalid call frame".to_owned());
+        };
+        callback(&PluginCall::new(ops, this, args))
+    }));
+    match outcome {
+        Ok(Ok(value)) => RawResult {
+            value: value.bits(),
+            error: AbiString::EMPTY,
+        },
+        Ok(Err(message)) => RawResult {
+            value: 0,
+            error: error_string(message),
+        },
+        Err(payload) => RawResult {
+            value: 0,
+            error: error_string(panic_message(payload)),
+        },
+    }
+}
+
+unsafe extern "C" fn launch_trampoline<F>(userdata: *mut c_void, raw: *const RawLaunchContext) -> AbiStatus
+where
+    F: FnOnce(&mut PluginContext<'_>) -> Result<(), String> + 'static,
+{
+    if userdata.is_null() {
+        return AbiStatus::from_result(Err("plugin launch hook userdata is null".to_owned()));
+    }
+    // SAFETY: `userdata` is the Box<Option<F>> created by `PluginHost::on_launch`.
+    let slot = unsafe { &mut *(userdata as *mut Option<F>) };
+    let Some(hook) = slot.take() else {
+        return AbiStatus::from_result(Err("plugin launch hook was called twice".to_owned()));
+    };
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let Some((ops, launch_ops, host)) = launch_parts(raw) else {
+            return Err("plugin launch hook received an invalid context".to_owned());
+        };
+        let mut context = PluginContext::new(ops, launch_ops, host);
+        hook(&mut context)
+    }));
+    match outcome {
+        Ok(result) => AbiStatus::from_result(result),
+        Err(payload) => AbiStatus::from_result(Err(panic_message(payload))),
+    }
+}
+
+/// Called by the generated `__korvid_plugin_register` function.
+pub fn register_plugin<T: Plugin>(plugin: T, table: *const RegisterTable, host: *mut c_void) -> AbiStatus {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let mut host = PluginHost::from_raw(table, host)?;
+        plugin.register(&mut host)
+    }));
+    match outcome {
+        Ok(result) => AbiStatus::from_result(result),
+        Err(payload) => AbiStatus::from_result(Err(panic_message(payload))),
+    }
+}
+
+/// Export the dynamic-plugin entry points for `$ty`.
+///
+/// The generated `korvid_host_dylib` wrapper crate calls
+/// `__korvid_plugin_register` and exports the C-ABI symbols for the host.
+#[macro_export]
+macro_rules! export_plugin {
+    ($ty:ty) => {
+        $crate::export_plugin!($ty, <$ty as ::core::default::Default>::default());
+    };
+    ($ty:ty, $value:expr) => {
+        #[doc(hidden)]
+        pub fn __korvid_plugin_register(
+            table: *const $crate::RegisterTable,
+            host: *mut ::std::ffi::c_void,
+        ) -> $crate::AbiStatus {
+            let plugin: $ty = $value;
+            $crate::register_plugin::<$ty>(plugin, table, host)
+        }
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct EmptyPlugin;
+
+    impl Plugin for EmptyPlugin {
+        fn register(&self, _host: &mut PluginHost) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn rejection_of_a_null_table_is_an_error_status() {
+        let status = register_plugin(EmptyPlugin, std::ptr::null(), std::ptr::null_mut());
+        assert!(!status.is_ok());
+        assert!(status.into_result().is_err());
+    }
+}

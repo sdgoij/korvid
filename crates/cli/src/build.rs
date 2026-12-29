@@ -54,6 +54,12 @@ pub enum BuildError {
     #[error("cargo did not produce the host binary at `{path}`")]
     MissingHostBinary { path: PathBuf },
     #[error(
+        "plugin `{package}` has no `korvid-plugin` dependency; add `korvid-plugin` and `korvid_plugin::export_plugin!` to use `--dynamic-plugin`"
+    )]
+    MissingDynamicAbi { package: String },
+    #[error("cargo did not produce the dynamic plugin library at `{path}`")]
+    MissingDynamicLibrary { path: PathBuf },
+    #[error(
         "no embedded runner for target `{target}`; embedded runners: {embedded}; build the CLI with that target's cross toolchain or add a host plugin (root Cargo.toml)"
     )]
     MissingRunner { target: String, embedded: String },
@@ -209,6 +215,12 @@ pub fn summary(built: &BuiltApp) -> String {
 /// process in the CLI and never touch a runner binary.
 pub(crate) fn plugin_dev_host(project: &Project, quiet: bool) -> Result<PathBuf, BuildError> {
     host::build_plugin_host(project, Profile::Dev, quiet)
+}
+
+/// The dev-only dynamic plugin cdylib (ADR 024), copied to a fresh loaded
+/// path before it is handed to the in-process host.
+pub(crate) fn plugin_dynamic_dylib(project: &Project, quiet: bool) -> Result<PathBuf, BuildError> {
+    crate::dynamic::build_dynamic_plugin(project, quiet)
 }
 
 #[cfg(unix)]

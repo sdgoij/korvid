@@ -22,6 +22,9 @@ pub struct PluginCrate {
     /// The `korvid` dependency value mirrored into the generated host, as an
     /// inline TOML value (a string or a table).
     pub korvid_dependency: String,
+    /// The optional `korvid-plugin` dependency (ADR 024) enabling a dynamic
+    /// dev cdylib, mirrored into the generated dynamic wrapper.
+    pub dynamic_dependency: Option<String>,
 }
 
 impl PluginCrate {
@@ -125,17 +128,37 @@ pub fn discover(project_root: &Path) -> Result<Option<PluginCrate>, String> {
             crate_manifest_path.display()
         )
     })?;
-    let korvid_dependency = resolve_dependency(dependency, &crate_dir, &root, &root_value, &crate_manifest_path)?;
+    let korvid_dependency = resolve_dependency_named(
+        "korvid",
+        dependency,
+        &crate_dir,
+        &root,
+        &root_value,
+        &crate_manifest_path,
+    )?;
+    let dynamic_dependency = match dependencies.get("korvid-plugin") {
+        Some(dependency) => Some(resolve_dependency_named(
+            "korvid-plugin",
+            dependency,
+            &crate_dir,
+            &root,
+            &root_value,
+            &crate_manifest_path,
+        )?),
+        None => None,
+    };
     Ok(Some(PluginCrate {
         dir: crate_dir,
         relative_dir,
         package_name,
         extern_name,
         korvid_dependency,
+        dynamic_dependency,
     }))
 }
 
-fn resolve_dependency(
+fn resolve_dependency_named(
+    name: &str,
     dependency: &Value,
     crate_dir: &Path,
     workspace_root: &Path,
@@ -149,16 +172,16 @@ fn resolve_dependency(
         if inherits_workspace {
             let workspace = workspace_value.get("workspace").ok_or_else(|| {
                 format!(
-                    "`{}`: `korvid` uses `workspace = true` but the project root Cargo.toml is not a workspace",
+                    "`{}`: `{name}` uses `workspace = true` but the project root Cargo.toml is not a workspace",
                     crate_manifest_path.display()
                 )
             })?;
             let base = workspace
                 .get("dependencies")
-                .and_then(|dependencies| dependencies.get("korvid"))
+                .and_then(|dependencies| dependencies.get(name))
                 .ok_or_else(|| {
                     format!(
-                        "`{}`: `korvid` uses `workspace = true` but [workspace.dependencies] has no `korvid` entry",
+                        "`{}`: `{name}` uses `workspace = true` but [workspace.dependencies] has no `{name}` entry",
                         crate_manifest_path.display()
                     )
                 })?;
@@ -171,7 +194,7 @@ fn resolve_dependency(
                 Value::Table(table) => Value::Table(table.clone()),
                 other => {
                     return Err(format!(
-                        "`{}`: [workspace.dependencies].korvid must be a version string or a table, got {other}",
+                        "`{}`: [workspace.dependencies].{name} must be a version string or a table, got {other}",
                         crate_manifest_path.display()
                     ));
                 }
@@ -200,7 +223,7 @@ fn resolve_dependency(
             }
             *table = match resolved {
                 Value::Table(map) => map,
-                other => return Err(format!("`korvid` dependency resolved to {other}, expected a table")),
+                other => return Err(format!("`{name}` dependency resolved to {other}, expected a table")),
             };
             base_dir = workspace_root.to_path_buf();
         }
@@ -210,32 +233,32 @@ fn resolve_dependency(
         if let Some(path) = table.get_mut("path") {
             let Some(path_text) = path.as_str() else {
                 return Err(format!(
-                    "`{}`: `korvid` dependency `path` must be a string",
+                    "`{}`: `{name}` dependency `path` must be a string",
                     crate_manifest_path.display()
                 ));
             };
             if path_text.trim().is_empty() {
                 return Err(format!(
-                    "`{}`: `korvid` dependency `path` must not be empty",
+                    "`{}`: `{name}` dependency `path` must not be empty",
                     crate_manifest_path.display()
                 ));
             }
             let resolved = normalize_path(&base_dir.join(path_text));
             let manifest = resolved.join("Cargo.toml");
-            let korvid_value = read_toml(&manifest)?.ok_or_else(|| {
+            let dependency_value = read_toml(&manifest)?.ok_or_else(|| {
                 format!(
-                    "`{}`: `korvid` path dependency `{}` has no Cargo.toml",
+                    "`{}`: `{name}` path dependency `{}` has no Cargo.toml",
                     crate_manifest_path.display(),
                     resolved.display()
                 )
             })?;
-            let package = korvid_value
+            let package = dependency_value
                 .get("package")
                 .and_then(|package| package.get("name"))
                 .and_then(Value::as_str);
-            if package != Some("korvid") {
+            if package != Some(name) {
                 return Err(format!(
-                    "`{}`: `korvid` path dependency `{}` is package `{}`, expected `korvid`",
+                    "`{}`: `{name}` path dependency `{}` is package `{}`, expected `{name}`",
                     crate_manifest_path.display(),
                     resolved.display(),
                     package.unwrap_or("<missing>")
@@ -247,13 +270,13 @@ fn resolve_dependency(
             if let Some(value) = table.get(key) {
                 let Some(text) = value.as_str() else {
                     return Err(format!(
-                        "`{}`: `korvid` dependency `{key}` must be a string",
+                        "`{}`: `{name}` dependency `{key}` must be a string",
                         crate_manifest_path.display()
                     ));
                 };
                 if text.trim().is_empty() {
                     return Err(format!(
-                        "`{}`: `korvid` dependency `{key}` must not be empty",
+                        "`{}`: `{name}` dependency `{key}` must not be empty",
                         crate_manifest_path.display()
                     ));
                 }
@@ -527,6 +550,31 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("not a workspace"), "{error}");
+    }
+
+    #[test]
+    fn discovers_the_optional_dynamic_dependency() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        seed_korvid(root);
+        write(
+            &root.join("korvid-plugin").join("Cargo.toml"),
+            "[package]\nname = \"korvid-plugin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write(
+            &root.join("Cargo.toml"),
+            "[package]\nname = \"demo-plugin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nkorvid = { path = \"korvid\" }\nkorvid-plugin = { path = \"korvid-plugin\" }\n",
+        );
+        let plugin = discover(root)?.ok_or("expected a plugin")?;
+        let dynamic = plugin.dynamic_dependency.ok_or("expected a dynamic dependency")?;
+        assert_eq!(
+            dynamic,
+            format!(
+                "{{ path = {} }}",
+                toml_literal(&path_string(&normalize_path(&root.join("korvid-plugin"))))
+            )
+        );
+        Ok(())
     }
 
     #[test]

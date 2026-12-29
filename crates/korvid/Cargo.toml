@@ -6,8 +6,20 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[lints]
-workspace = true
+# The `dynamic-plugin` module is the audited dylib-loader boundary (ADR 024):
+# the crate is `deny` rather than `forbid` so that module can carry a scoped
+# `allow(unsafe_code)`. Every other workspace crate keeps `forbid`.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+
+[features]
+# Dev-only dynamic plugin loading (ADR 024). Enabled by the CLI; never enabled
+# by the generated packaged host or the stock runner.
+dynamic-plugin = ["dep:korvid-plugin", "dep:libloading"]
 
 [dependencies]
 gpui.workspace = true
@@ -20,6 +32,9 @@ slag.workspace = true
 thiserror.workspace = true
 ureq.workspace = true
 url.workspace = true
+
+korvid-plugin = { workspace = true, optional = true }
+libloading = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 gpui_platform_windows.workspace = true

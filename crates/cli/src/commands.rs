@@ -345,10 +345,19 @@ pub(crate) fn app_argv(app_args: &[String]) -> Vec<String> {
 /// The runtime watches JS/assets and reloads its JS realm in process (ADR 016);
 /// stock manifest changes reload the live session, while plugin manifest/Rust
 /// changes restart the child process.
-pub fn dev(root: &Path, no_watch: bool, quiet: bool, app_args: &[String]) -> Result<u8, CommandError> {
+pub fn dev(
+    root: &Path,
+    no_watch: bool,
+    quiet: bool,
+    dynamic_plugin: bool,
+    app_args: &[String],
+) -> Result<u8, CommandError> {
     let project = Project::load(root)?;
     check::verify_project(&project)?;
     if project.plugin()?.is_some() {
+        if dynamic_plugin {
+            return dev_plugin_dynamic(project, no_watch, quiet, app_args);
+        }
         return dev_plugin(project, no_watch, quiet, app_args);
     }
     dev_stock(project, no_watch, quiet, app_args)
@@ -422,6 +431,128 @@ fn watch_manifest_config(root: PathBuf, sender: korvid::dev::DevControlSender, s
         last_failure = None;
         if !quiet {
             eprintln!("dev: manifest change detected, reloading");
+        }
+    }
+}
+
+fn dev_plugin_dynamic(project: Project, no_watch: bool, quiet: bool, app_args: &[String]) -> Result<u8, CommandError> {
+    let plugin = match project.plugin()? {
+        Some(plugin) => plugin,
+        None => return dev_plugin(project, no_watch, quiet, app_args),
+    };
+    if plugin.dynamic_dependency.is_none() {
+        if !quiet {
+            eprintln!(
+                "dev: plugin `{}` has no `korvid-plugin` dynamic ABI; falling back to host-dev",
+                plugin.package_name
+            );
+        }
+        return dev_plugin(project, no_watch, quiet, app_args);
+    }
+    let initial = match crate::build::plugin_dynamic_dylib(&project, quiet) {
+        Ok(path) => path,
+        Err(error) => {
+            if !quiet {
+                eprintln!("dev: dynamic plugin build failed: {error}; falling back to host-dev");
+            }
+            return dev_plugin(project, no_watch, quiet, app_args);
+        }
+    };
+    // Verify the library and its fingerprint before starting a UI session; a
+    // mismatched or unloadable library falls back to the static child
+    // baseline (ADR 024).
+    let dynamic = korvid::dynamic::DynamicPlugin::new(initial);
+    let factory = dynamic.factory();
+    match factory() {
+        Ok(host) => drop(host),
+        Err(message) => {
+            if !quiet {
+                eprintln!("dev: dynamic plugin load failed: {message}; falling back to host-dev");
+            }
+            return dev_plugin(project, no_watch, quiet, app_args);
+        }
+    }
+    if !quiet {
+        eprintln!("dev: in-process dynamic host");
+    }
+    let watch = !no_watch;
+    let config = disk_config_value(&project, watch, &[], true);
+    let session = korvid::dev::DevSession {
+        disk: config,
+        watch,
+        argv: app_argv(app_args),
+    };
+    if !watch {
+        korvid::dev::run_app_with_factory(session, factory, None)?;
+        return Ok(0);
+    }
+    let (sender, receiver) = korvid::dev::control_channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop.clone();
+    let root = project.root.clone();
+    let plugin_dir = plugin.dir.clone();
+    let dynamic_for_thread = dynamic.clone();
+    let watcher_thread = std::thread::spawn(move || {
+        watch_dynamic_plugin(root, plugin_dir, dynamic_for_thread, sender, thread_stop, quiet);
+    });
+    let outcome = korvid::dev::run_app_with_factory(session, factory, Some(receiver));
+    stop.store(true, Ordering::Relaxed);
+    let _ = watcher_thread.join();
+    outcome?;
+    Ok(0)
+}
+
+fn watch_dynamic_plugin(
+    root: PathBuf,
+    plugin_dir: PathBuf,
+    dynamic: korvid::dynamic::DynamicPlugin,
+    sender: korvid::dev::DevControlSender,
+    stop: Arc<AtomicBool>,
+    quiet: bool,
+) {
+    let watcher = match crate::watch::restart_watcher(&root, Some(&plugin_dir)) {
+        Ok(watcher) => watcher,
+        Err(message) => {
+            eprintln!("korvid: cannot watch plugin changes: {message}");
+            return;
+        }
+    };
+    let mut last_failure: Option<String> = None;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        match watcher.recv_timeout(Duration::from_millis(250)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        let next = match Project::load(&root) {
+            Ok(next) => next,
+            Err(error) => {
+                report_once(&mut last_failure, &error.to_string());
+                continue;
+            }
+        };
+        if let Err(error) = check::verify_project(&next) {
+            report_once(&mut last_failure, &error.to_string());
+            continue;
+        }
+        let library = match crate::build::plugin_dynamic_dylib(&next, quiet) {
+            Ok(path) => path,
+            Err(error) => {
+                report_once(&mut last_failure, &error.to_string());
+                continue;
+            }
+        };
+        dynamic.set_path(library);
+        let config = disk_config_value(&next, true, &[], true);
+        if !sender.reload(config) {
+            return;
+        }
+        last_failure = None;
+        if !quiet {
+            eprintln!("dev: plugin change detected, reloading");
         }
     }
 }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/korvid", "crates/glob", "crates/contract", "crates/macros", "crates/runner", "crates/cli"]
+members = ["crates/korvid", "crates/glob", "crates/contract", "crates/macros", "crates/plugin", "crates/runner", "crates/cli"]
 exclude = ["examples/host"]
 # A plain `cargo build` or `cargo run` at the root targets the bindings crate.
 # Commands that must cover everything pass `--workspace`, as the Justfile does.
@@ -20,6 +20,11 @@ slag = { git = "https://github.com/sdgoij/slag", rev = "5e4949a6a8fcb9b792305510
 
 # Workspace crates, consumed by the runner and the CLI tests.
 korvid = { path = "crates/korvid" }
+# The lightweight C-ABI shared by a dev plugin cdylib and the host loader
+# (ADR 024). It has no GPUI/Slag dependency by design.
+korvid-plugin = { path = "crates/plugin" }
+# Audited dylib loader used only by the CLI-enabled `korvid` dev feature.
+libloading = "0.8"
 glob = { path = "crates/glob" }
 contract = { path = "crates/contract" }
 macros = { path = "crates/macros" }

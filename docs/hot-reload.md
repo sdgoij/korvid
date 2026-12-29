@@ -91,8 +91,12 @@ previous realm fully intact.
   entity, or React reconciler fiber state.
 - Persisting state across process restarts or to disk; the snapshot is an
   in-memory handoff between two realms in one process.
-- Preserving state across host/plugin rebuilds; the CLI still restarts the
-  process when Rust or the manifest changes (ADR 016).
+- Preserving state across host/plugin rebuilds in the static
+  `host-dev` baseline; the CLI restarts the process when Rust or the manifest
+  changes (ADR 016). With `korvid dev --dynamic-plugin`, a plugin that opts in
+  to the dev-only `korvid-plugin` ABI (ADR 024) is rebuilt as a `cdylib` and
+  reloaded through the same realm swap without restarting the window; a
+  failed build/load keeps the old realm and reports the diagnostic.
 
 ## What survives
 
@@ -320,7 +324,7 @@ data state can live in keyed entities.
 - Add `EntityOptions` with an optional `key` to the `"korvid"` contract:
   `createEntity<T>(initial: T, options?: { key?: string }): Entity<T>`.
   This is additive (API minor bump) and leaves existing callers unchanged.
-- No public reload API is added; dev reload remains a dev-session/runtime behavior (in the CLI process for stock projects, inside `host-dev` for plugin projects; ADR 023).
+- No public reload API is added; dev reload remains a dev-session/runtime behavior (in the CLI process for stock projects, inside `host-dev` for plugin projects, or in the CLI process with a dynamic plugin library under `--dynamic-plugin`; ADR 023/024).
 - Update `crates/contract/src/korvid.rs`, regenerate `types/korvid.d.ts`,
   update `types/api-usage.ts`, and record the semantics in `docs/bindings.md`
   and `docs/cli.md`.

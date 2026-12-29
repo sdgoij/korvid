@@ -3083,6 +3083,8 @@ dependencies = [
  "gpui_platform_linux",
  "gpui_platform_macos",
  "gpui_platform_windows",
+ "korvid-plugin",
+ "libloading",
  "macros",
  "notify",
  "serde",
@@ -3093,6 +3095,10 @@ dependencies = [
  "ureq",
  "url",
 ]
+
+[[package]]
+name = "korvid-plugin"
+version = "0.1.0"
 
 [[package]]
 name = "kqueue"

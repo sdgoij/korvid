@@ -1,6 +1,6 @@
 # ADR 024 — Dynamic plugin loading is a dev-only option for host plugins
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-29
 - Related: ADR 015 (host plugins, rejects dylib loading for builds),
   ADR 023 (two runners; generated `host-dev` child), ADR 009 (runtime stack),
@@ -115,6 +115,46 @@ flowchart LR
 5. Confirm the loader is unreachable from `korvid build` output and that
    `korvid test` can stay on the child baseline.
 
+## Prototype resolution (2026-12-29)
+
+- **Opt-in surface:** `korvid dev --dynamic-plugin` and
+  `korvid run --dynamic-plugin` select the dynamic path when the plugin opts
+  in; `korvid` exposes the loader behind the `dynamic-plugin` Cargo feature,
+  which only the CLI enables. The generated packaged `host` and `host-dev`,
+  the stock runner and `korvid test` never enable it.
+- **ABI crate:** a new lightweight crate `crates/plugin` (`korvid-plugin`)
+  defines the versioned C-ABI tables and safe plugin-side builder. It depends
+  on `std` only; a plugin opts in by depending on it and calling
+  `korvid_plugin::export_plugin!`. Values cross as opaque `u64` Slag value
+  words built/inspected through host-owned `HostOps`; callbacks and launch
+  hooks cross as C-ABI trampolines over plugin-owned userdata with a drop
+  function. Globals, built-in modules and launch hooks are covered;
+  `net_transport` and direct Slag context manipulation are not in the
+  prototype (a plugin needing them falls back to `host-dev`).
+- **Build and loading:** the CLI generates a small `cdylib` wrapper under
+  `target/korvid/host-dylib/` that exports `korvid_plugin_metadata` and
+  `korvid_plugin_register`, builds it into `target/korvid/plugin/`, and copies
+  each build to a unique path under `target/korvid/plugin-dylib/loaded/`
+  before loading so a rebuild never overwrites a mapped library on Windows.
+  The loader lives in `crates/korvid/src/dynamic.rs` behind the feature.
+- **Fingerprint:** metadata carries the ABI version, target triple, `rustc -V`
+  string and `korvid-plugin` version. Slag/GPUI pins are intentionally absent:
+  the plugin dylib links neither (the `korvid-plugin` crate is the ABI
+  identity), so there is no second runtime copy to mismatch. A mismatch is
+  reported with expected versus actual before registration is called.
+- **Reload and lifetime:** the CLI watcher rebuilds the library, calls
+  `DynamicPlugin::set_path`, and sends `DevCommand::Reload` to the live
+  session; `korvid::dev::run_app_with_factory` creates a fresh `HostBuilder`
+  from the new path inside `Shared::reload`. A failed load keeps the old
+  realm and shows the overlay; an initial build/load failure or a plugin
+  without `korvid-plugin` falls back to the `host-dev` child. Old libraries
+  stay mapped for the session in the factory's loaded list so callbacks from
+  an older realm never lose their code.
+- **Panics:** plugin registration, callbacks and launch hooks use
+  `catch_unwind` at the trampoline boundary and return an error status/throw.
+  A `panic = "abort"` plugin build still aborts; the child baseline remains
+  the crash-isolated option for that case.
+
 ## Consequences
 
 - Host-plugin dev can potentially keep the GPUI window and carried UI state
@@ -157,3 +197,13 @@ flowchart LR
 ## Amendment log
 
 - 2026-12-29: Proposed. No implementation yet.
+- 2026-12-29: Prototype implemented: `crates/plugin` (`korvid-plugin` C-ABI +
+  trampolines, `export_plugin!`), `crates/korvid/src/dynamic.rs` behind the
+  `dynamic-plugin` feature (fingerprint check, `libloading` loader, host value
+  ops, registration table, `DynamicPlugin` factory), `dev::run_app_with_factory`,
+  `crates/cli/src/dynamic.rs` (generated `host-dylib` wrapper + versioned
+  loaded copies), `--dynamic-plugin` on `dev`/`run` with `host-dev` fallback,
+  and `examples/host` exercising both static and dynamic registration.
+  Integration tests build real cdylibs and cover globals, modules, launch
+  hooks, reload while the old library stays mapped, wrapper symbol export and
+  fingerprint rejection.

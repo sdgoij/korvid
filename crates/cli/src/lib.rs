@@ -5,6 +5,7 @@ pub mod build;
 pub mod check;
 pub mod commands;
 pub mod compile;
+pub mod dynamic;
 pub mod glob;
 pub mod host;
 pub mod manifest;
@@ -64,9 +65,10 @@ Commands:
                         Scaffold a project (templates: counter, react)
   check                 Validate the project and report the snapshot size
   build [options]       Build the app into dist/<name>[.exe]
-  run [options] [-- app-args...]
+  run [--quiet] [--dynamic-plugin] [-- app-args...]
                         Run once from source (alias for `dev --no-watch`), forwarding app arguments
-  dev [--no-watch]      Run from source and reload on JS/asset changes
+  dev [--no-watch] [--quiet] [--dynamic-plugin]
+                        Run from source and reload on JS/asset changes
   test [--quiet]        Run headless *.test.js tests on the host runner
   doctor                Show versions, host target, embedded runners and Cargo
   clean [--yes]         Remove the target/korvid cache
@@ -240,12 +242,14 @@ fn command_build(args: &[String]) -> Result<u8, Error> {
 
 fn command_run(args: &[String]) -> Result<u8, Error> {
     let mut quiet = false;
+    let mut dynamic_plugin = false;
     let mut app_args = Vec::new();
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
         match arg.as_str() {
             "--quiet" => quiet = true,
+            "--dynamic-plugin" => dynamic_plugin = true,
             "--" => {
                 app_args.extend_from_slice(&args[index + 1..]);
                 break;
@@ -260,23 +264,25 @@ fn command_run(args: &[String]) -> Result<u8, Error> {
         index += 1;
     }
     let dir = current_dir()?;
-    commands::dev(&dir, true, quiet, &app_args).map_err(Error::failure)
+    commands::dev(&dir, true, quiet, dynamic_plugin, &app_args).map_err(Error::failure)
 }
 
 fn command_dev(args: &[String]) -> Result<u8, Error> {
     let mut no_watch = false;
     let mut quiet = false;
+    let mut dynamic_plugin = false;
     for arg in args {
         match arg.as_str() {
             "--no-watch" => no_watch = true,
             "--quiet" => quiet = true,
+            "--dynamic-plugin" => dynamic_plugin = true,
             other => {
                 return Err(Error::Usage(format!("unknown option or argument `{other}` for `dev`")));
             }
         }
     }
     let dir = current_dir()?;
-    commands::dev(&dir, no_watch, quiet, &[]).map_err(Error::failure)
+    commands::dev(&dir, no_watch, quiet, dynamic_plugin, &[]).map_err(Error::failure)
 }
 
 fn command_test(args: &[String]) -> Result<u8, Error> {

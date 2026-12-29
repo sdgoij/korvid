@@ -18,7 +18,7 @@ workspace = true
 # validator, so the CLI matches what the runner accepts (docs/cli.md).
 slag.workspace = true
 # The CLI hosts stock dev/run/test sessions in process (ADR 023).
-korvid.workspace = true
+korvid = { workspace = true, features = ["dynamic-plugin"] }
 glob.workspace = true
 notify.workspace = true
 serde.workspace = true

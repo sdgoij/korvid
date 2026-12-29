@@ -81,7 +81,17 @@ pub fn run_app<P: HostPlugin + 'static>(
     plugin: P,
     control: Option<DevControlReceiver>,
 ) -> Result<(), RunnerError> {
-    let factory = plugin_factory(plugin);
+    run_app_with_factory(session, plugin_factory(plugin), control)
+}
+
+/// Like [`run_app`], but with a prepared [`HostFactory`] instead of a linked
+/// plugin (ADR 024: the CLI's dynamic-plugin dev path reloads a dylib-backed
+/// factory).
+pub fn run_app_with_factory(
+    session: DevSession,
+    factory: HostFactory,
+    control: Option<DevControlReceiver>,
+) -> Result<(), RunnerError> {
     let mut config = session.disk;
     config.watch = session.watch;
     let bundle = config.load_bundle(session.argv)?;

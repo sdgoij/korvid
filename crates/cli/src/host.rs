@@ -137,7 +137,7 @@ pub fn generate(project: &Project, profile: Profile, target: &str) -> Result<Hos
     })
 }
 
-fn write_if_changed(path: &Path, content: &str) -> Result<bool, BuildError> {
+pub(crate) fn write_if_changed(path: &Path, content: &str) -> Result<bool, BuildError> {
     if let Ok(existing) = std::fs::read_to_string(path)
         && existing == content
     {

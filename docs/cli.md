@@ -274,6 +274,9 @@ There are two runtime roles (ADR 023):
   called directly in the CLI process for stock projects. The generated
   `host-dev` binary calls the same session for host-plugin projects, with
   `KORVID_DISK_CONFIG` (and `KORVID_TEST`) crossing only that process boundary.
+  With `--dynamic-plugin`, plugin dev runs also use the in-process session via
+  `korvid::dev::run_app_with_factory` and a factory that loads the rebuilt
+  plugin `cdylib` (ADR 024; see “Dynamic plugin loading for dev”).
   Dev runs read included files from the project root and never touch the
   executable tail (ADR 016).
 
@@ -517,6 +520,73 @@ with the dev profile and restarts it when either the snapshot files or the
 plugin crate's sources change; stock projects host their dev session in the
 CLI process instead (ADR 023).
 
+### Dynamic plugin loading for dev (`--dynamic-plugin`)
+
+Dynamic plugin loading is an opt-in dev-only prototype (ADR 024); packaged
+builds and `korvid test` stay on the static generated hosts. A plugin opts in
+by depending on the lightweight `korvid-plugin` crate (which does not link GPUI
+or Slag) and implementing its `Plugin` trait:
+
+```toml
+# rust/Cargo.toml
+[dependencies]
+korvid = { path = "..." }
+korvid-plugin = { path = "..." }
+```
+
+```rust
+// rust/src/lib.rs
+use korvid_plugin::{Plugin, PluginHost};
+
+struct HostDemo;
+
+impl Plugin for HostDemo {
+    fn register(&self, host: &mut PluginHost) -> Result<(), String> {
+        host.register_fn("host_platform", 0, |call| {
+            Ok(call.value_string(std::env::consts::OS))
+        })?;
+        host.register_module("host_info", |module| {
+            module.export_fn("host_pid", 0, |call| {
+                Ok(call.value_number(f64::from(std::process::id())))
+            })?;
+            Ok(())
+        })?;
+        host.on_launch(|context| {
+            let value = context.value_string("ready");
+            context.set_global("host_note", value)
+        })?;
+        Ok(())
+    }
+}
+
+korvid_plugin::export_plugin!(HostDemo, HostDemo);
+```
+
+The plugin can keep its `#[korvid::plugin]`/`HostPlugin` implementation for
+static builds; `examples/host` does both. Dynamic values are opaque host-owned
+`u64` words built and inspected through `PluginCall`/`PluginContext` helpers
+(`value_string`, `value_number`, `number_of`, `string_of`, ...), never Slag
+types across the boundary. Launch hooks in the prototype can set globals;
+`net_transport` and direct Slag context control are not part of the dynamic
+ABI.
+
+`korvid dev --dynamic-plugin` / `korvid run --dynamic-plugin` generates a small
+`cdylib` wrapper under `target/korvid/host-dylib/`, builds it into
+`target/korvid/plugin/`, and copies the library to
+`target/korvid/plugin-dylib/loaded/<stamp>/` before loading so a rebuild never
+overwrites a mapped library. The loader (`crates/korvid/src/dynamic.rs`, behind
+the CLI-only `korvid` `dynamic-plugin` feature) checks the library's exported
+metadata (ABI version, target triple, `rustc -V` and `korvid-plugin` version)
+before calling registration; a mismatch names expected versus actual and
+never calls into the library. Old libraries stay mapped for the session.
+
+Reload goes through the existing realm swap (`Shared::reload`): the CLI watcher
+rebuilds the cdylib, updates the `DynamicPlugin` path and sends a reload; the
+session creates a new host builder from the new library and keeps the old realm
+if the load or fingerprint fails. A failed initial build/load, or a plugin
+without the `korvid-plugin` dependency, falls back to the `host-dev` child
+baseline with a diagnostic. `korvid test` remains on `host-dev`.
+
 For power users who need to change the runner's own main, the realistic path is
 to skip the CLI: depend on the `korvid` crate directly in their own binary and
 use the library's runner/payload APIs. Host plugins are a convenience around
@@ -529,8 +599,8 @@ that, not the only way to embed the bindings.
 | `korvid init [--template counter\|react] [dir]` | Scaffold a project: default counter fixture, or the React template (JSX sources, vendored production/dev React ESM modules, test and tsconfig), plus `korvid.toml`, `korvid.d.ts`, `tsconfig.json`. |
 | `korvid check` | Validate manifest, entry, static imports and specifiers, JS/JSON syntax, WebAssembly modules, asset globs, capabilities; report snapshot size. Optional TypeScript check when a `tsconfig.json` is present and `tsc` is available. |
 | `korvid build` | Produce the single executable in `dist/<name>[.exe]`. Flags: `--target <triple>`, `--out <path>`, `--profile dev|release` (host plugins). |
-| `korvid run` | Run once from disk (alias for `dev --no-watch`), forwarding app arguments after `--`. Stock projects run in the CLI process; plugin projects use `host-dev`. |
-| `korvid dev` | Run from disk and reload the JS realm in process on JS/asset changes; stock manifest changes reload the live CLI session, and plugin manifest/Rust changes restart `host-dev`. `--no-watch` disables watching. |
+| `korvid run` | Run once from disk (alias for `dev --no-watch`), forwarding app arguments after `--`. Stock projects run in the CLI process; plugin projects use `host-dev` unless `--dynamic-plugin` is given. Flags: `--quiet`, `--dynamic-plugin`. |
+| `korvid dev` | Run from disk and reload the JS realm in process on JS/asset changes; stock manifest changes reload the live CLI session, and plugin manifest/Rust changes restart `host-dev` (or reload a dynamic plugin library with `--dynamic-plugin`). Flags: `--no-watch`, `--quiet`, `--dynamic-plugin`. |
 | `korvid test` | Run `*.test.js` / `*.test.mjs` modules headlessly on the real host and prelude (see Testing). Executes in process for stock projects and in `host-dev` for plugin projects. Flags: `--quiet`. |
 | `korvid doctor` | Show CLI version, compiled runner targets, available toolchain (for host plugins), and platform prerequisites. |
 | `korvid clean` | Remove `target/korvid` caches (no extracted dev runners). |
@@ -565,7 +635,9 @@ Conventions:
 1. Load the project and run `check`. Stock projects call
    `korvid::dev::run_app` directly in the `korvid` process with the disk
    configuration in memory; host-plugin projects build and spawn the generated
-   `host-dev` binary with `KORVID_DISK_CONFIG`. Nothing is packaged on an edit.
+   `host-dev` binary with `KORVID_DISK_CONFIG`, unless `--dynamic-plugin` is
+   given and the plugin opts in to the dynamic ABI (then the CLI hosts the
+   session in process with a dynamic factory). Nothing is packaged on an edit.
 2. The runtime watches the included JS/assets with debounced filesystem
    notifications, hot-updates or reloads its Slag realm when they settle, and
    keeps the GPUI window by reusing window slots in open order. Data-only hook
@@ -576,7 +648,10 @@ Conventions:
    sends a new `DiskConfig` into the live GPUI session; the session reloads the
    realm and restarts its file watcher with the new include globs. For plugin
    projects the CLI watches the manifest, root `Cargo.toml` and plugin sources
-   and restarts `host-dev` when those change.
+   and restarts `host-dev` when those change. With `--dynamic-plugin` the
+   watcher rebuilds the plugin cdylib, copies it to a fresh loaded path,
+   updates the dynamic factory's path and sends a reload into the live
+   session; a failed build or load keeps the old realm running.
 4. Stdio stays attached to the terminal so `console.log` and JS errors appear
    with project-relative source paths.
 

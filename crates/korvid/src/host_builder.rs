@@ -51,24 +51,37 @@ pub struct HostModule {
 }
 
 impl HostModule {
+    /// A module being assembled; the caller validates the specifier first.
+    pub(crate) fn new(specifier: String) -> Self {
+        Self {
+            specifier,
+            exports: Vec::new(),
+        }
+    }
+
     /// Export a native function under `name` (an ASCII JavaScript identifier).
     pub fn export_fn<F>(&mut self, name: impl Into<String>, arity: u32, callback: F) -> HostResult
     where
         F: Fn(&FunctionCall<'_>) -> Result<JsValue, JsError> + 'static,
     {
         let name = name.into();
-        if !is_valid_identifier(&name) {
+        self.validate_export_name(&name)?;
+        self.push_export(name, arity, Box::new(callback));
+        Ok(())
+    }
+
+    pub(crate) fn validate_export_name(&self, name: &str) -> HostResult {
+        if !is_valid_identifier(name) {
             return Err(format!("export name `{name}` is not a valid JavaScript identifier"));
         }
         if self.exports.iter().any(|export| export.name == name) {
             return Err(format!("host module `{}` already exports `{name}`", self.specifier));
         }
-        self.exports.push(HostFnDef {
-            name,
-            arity,
-            callback: Box::new(callback),
-        });
         Ok(())
+    }
+
+    pub(crate) fn push_export(&mut self, name: String, arity: u32, callback: HostFn) {
+        self.exports.push(HostFnDef { name, arity, callback });
     }
 }
 
@@ -96,7 +109,13 @@ impl HostBuilder {
         F: Fn(&FunctionCall<'_>) -> Result<JsValue, JsError> + 'static,
     {
         let name = name.into();
-        if !is_valid_identifier(&name) {
+        self.validate_global_name(&name)?;
+        self.push_global(name, arity, Box::new(callback));
+        Ok(())
+    }
+
+    pub(crate) fn validate_global_name(&self, name: &str) -> HostResult {
+        if !is_valid_identifier(name) {
             return Err(format!("global `{name}` is not a valid JavaScript identifier"));
         }
         if name.starts_with("__korvid") {
@@ -105,12 +124,11 @@ impl HostBuilder {
         if self.globals.iter().any(|global| global.name == name) {
             return Err(format!("global `{name}` is already registered"));
         }
-        self.globals.push(HostFnDef {
-            name,
-            arity,
-            callback: Box::new(callback),
-        });
         Ok(())
+    }
+
+    pub(crate) fn push_global(&mut self, name: String, arity: u32, callback: HostFn) {
+        self.globals.push(HostFnDef { name, arity, callback });
     }
 
     /// Register a built-in ES module importable as `specifier`. A project that
@@ -122,19 +140,25 @@ impl HostBuilder {
         build: impl FnOnce(&mut HostModule) -> HostResult,
     ) -> HostResult {
         let specifier = specifier.into();
-        if !is_valid_module_specifier(&specifier) {
+        self.validate_module_specifier(&specifier)?;
+        let mut module = HostModule::new(specifier);
+        build(&mut module)?;
+        self.push_module(module);
+        Ok(())
+    }
+
+    pub(crate) fn validate_module_specifier(&self, specifier: &str) -> HostResult {
+        if !is_valid_module_specifier(specifier) {
             return Err(format!("`{specifier}` is not a valid host module specifier"));
         }
         if self.modules.iter().any(|module| module.specifier == specifier) {
             return Err(format!("host module `{specifier}` is already registered"));
         }
-        let mut module = HostModule {
-            specifier: specifier.clone(),
-            exports: Vec::new(),
-        };
-        build(&mut module)?;
-        self.modules.push(module);
         Ok(())
+    }
+
+    pub(crate) fn push_module(&mut self, module: HostModule) {
+        self.modules.push(module);
     }
 
     /// Install a custom network transport (ADR 021). Tests use a deterministic

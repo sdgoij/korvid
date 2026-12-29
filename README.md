@@ -84,7 +84,9 @@ editing JSX with `npm install` (once) and `npm run build:vendor`; see
 
 `korvid dev` reloads JS and assets on save without restarting the window;
 data-only hook slots, keyed entities, input text/selection and focus survive
-the reload; manifest or host-plugin Rust changes restart the process.
+the reload; manifest or host-plugin Rust changes restart the process (plugin
+projects that depend on `korvid-plugin` can opt in to `korvid dev
+--dynamic-plugin` to reload the plugin cdylib in process, ADR 024).
 `korvid build` writes the executable to `dist/<name>`: a project without Rust
 uses the embedded stock runner; a project with a host plugin builds its host
 crate with Cargo. `korvid build --profile dev` selects the debug profile for
@@ -101,6 +103,7 @@ arguments to the app as `process.argv`.
 | `crates/runner` | Thin packaged binary over `korvid::runner::run_packaged_with_plugin(NullPlugin)` used as the embedded runner |
 | `crates/cli` | The `korvid` binary: manifest, snapshot encode/decode, stock/plugin builds, dev and test workflows |
 | `crates/macros` | `#[korvid::plugin]` proc macro exporting the plugin symbol the generated host links |
+| `crates/plugin` | `korvid-plugin`: std-only C-ABI and trampolines for the dev-only dynamic plugin cdylib (ADR 024) |
 | `types/korvid.d.ts` | Generated JS API contract (source of truth: `crates/contract/src/korvid.rs`) |
 | `docs/` | Plan, design docs and the accepted [ADRs](docs/adr/README.md) |
 | `examples/` | Fixture apps: `counter`, `assets`, `input`, `list`, `host`, `react` |
