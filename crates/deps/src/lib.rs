@@ -2,14 +2,15 @@
 //!
 //! This crate owns the small, dependency-light core: dependency `package.json`
 //! parsing, the root `package.json` import helper, the `korvid.lock` schema,
-//! npm semver range helpers, SRI integrity verification and the Cargo-like
-//! global dependency store. Registry and install orchestration stay in later
-//! layers.
+//! npm semver range helpers, SRI integrity verification, the Cargo-like
+//! global dependency store and the registry metadata client and cache. Install
+//! orchestration stays in later layers.
 
 pub mod dependency_spec;
 pub mod integrity;
 pub mod lockfile;
 pub mod package_json;
+pub mod registry;
 pub mod semver;
 pub mod store;
 
@@ -22,6 +23,10 @@ pub use crate::integrity::{
 };
 pub use crate::lockfile::{LOCKFILE_VERSION, LockRoot, LockedPackage, Lockfile};
 pub use crate::package_json::{PackageJson, RootPackageDependencies, parse_root_dependencies};
+pub use crate::registry::{
+    DistMetadata, PackageVersion, Packument, Registry, RegistryRequest, RegistryResponse, RegistryTransport,
+    UreqTransport,
+};
 pub use crate::semver::{max_satisfying, validate_range};
 pub use crate::store::{Platform, Store, StoredBlob, default_cache_root, escape_package_key, resolve_cache_root};
 
@@ -55,4 +60,8 @@ pub enum DepError {
     Store(String),
     #[error("invalid package archive: {0}")]
     Archive(String),
+    #[error("package `{0}` was not found in the registry")]
+    PackageNotFound(String),
+    #[error("registry error: {0}")]
+    Registry(String),
 }

@@ -1515,6 +1515,8 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.24",
+ "ureq",
+ "url",
 ]
 
 [[package]]
