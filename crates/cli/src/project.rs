@@ -35,7 +35,7 @@ impl FileKind {
             .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
         match extension.as_str() {
-            "js" | "mjs" | "jsx" => FileKind::Js,
+            "js" | "mjs" | "jsx" | "cjs" => FileKind::Js,
             "json" => FileKind::Json,
             _ => FileKind::Bytes,
         }
@@ -228,6 +228,26 @@ impl Project {
     /// The manifest's `fs` capability setting.
     pub fn fs(&self) -> &FsSetting {
         &self.manifest.capabilities.fs
+    }
+
+    /// Whether `path` is a CommonJS module in this project.
+    ///
+    /// Package files follow Node rules from the owning package's `package.json`
+    /// `type` (`ts::is_common_js_file`); app files are ESM unless they use the
+    /// explicit `.cjs` extension.
+    pub fn file_is_common_js(&self, path: &str) -> bool {
+        if path.starts_with(packages::VIRTUAL_ROOT) {
+            let root = self
+                .package_roots
+                .iter()
+                .filter(|root| path.starts_with(&root.prefix))
+                .max_by_key(|root| root.prefix.len());
+            return match root {
+                Some(root) => ts::is_common_js_file(path, root.package_type.as_deref()),
+                None => false,
+            };
+        }
+        ts::is_cjs_path(path)
     }
 
     /// The host plugin crate the project carries (a root `Cargo.toml`; ADR 015),
@@ -592,6 +612,7 @@ mod tests {
         assert_eq!(FileKind::from_path("src/a.ts"), FileKind::Js);
         assert_eq!(FileKind::from_path("src/a.tsx"), FileKind::Js);
         assert_eq!(FileKind::from_path("src/a.mts"), FileKind::Js);
+        assert_eq!(FileKind::from_path("src/a.cjs"), FileKind::Js);
         assert_eq!(FileKind::from_path("src/a.d.ts"), FileKind::Bytes);
         assert_eq!(FileKind::from_path("src/a.d.mts"), FileKind::Bytes);
         assert_eq!(FileKind::from_path("src/a.cts"), FileKind::Bytes);

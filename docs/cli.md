@@ -63,9 +63,11 @@ can check JS/TS against the API. Korvid accepts TypeScript modules
 (`.ts`, `.tsx`, `.mts`) and erases type syntax in process with OXC before the
 engine parses the result (ADR 025); type checking remains the editor's or
 `tsc`'s job and `tsconfig.json` is not read by Korvid. Declaration files
-(`.d.ts`, `.d.mts`, `.d.cts`) stay assets, and `.cts`/CommonJS interop is not
-supported because the module model is ESM-only. `init` refuses to overwrite
-any scaffold file that already exists.
+(`.d.ts`, `.d.mts`, `.d.cts`) stay assets. `.cjs` app modules (and `.js` files
+in packages without `"type": "module"`) run through the static CommonJS
+layer and expose only a default export; TypeScript `.cts`/CommonJS interop
+remains unsupported because the module model is ESM-only. `init` refuses to
+overwrite any scaffold file that already exists.
 
 ### TypeScript template
 
@@ -239,9 +241,22 @@ Rules:
   Packages are pre-scanned for static imports and string-literal dynamic
   imports; a non-literal dynamic import includes the remaining JS/JSON/WASM
   package files with a diagnostic, and `[npm].include_whole` is the explicit
-  per-package opt-in. CommonJS targets are rejected in phase 1 with guidance
-  to use an ESM build or the vendor/bundle workflow, and `korvid.lock` changes
-  trigger the same reload/restart path as `korvid.toml`.
+  per-package opt-in. CommonJS package files are classified by Node rules
+  (`.cjs` always, `.js` unless the owning `package.json` has
+  `"type": "module"`, and `require`-condition entries) and transformed
+  statically into ESM identically in `check`/`build` and `dev`/`run`/`test`:
+  literal `require("...")` calls become default module imports linked through
+  the same resolver (so `require` export conditions and `node:*` builtin
+  mappings apply), the Node wrapper is emulated (`module.exports`/`exports`
+  become the default export, `__filename`/`__dirname` are virtual paths, and
+  top-level `this` is the exports object), and CommonJS modules expose only a
+  default export—named exports are never synthesized. Non-literal or
+  otherwise unsupported `require` patterns (including `require.resolve`) fail
+  at `check` with the package virtual-file path and line/column. The
+  vendor/bundle escape hatch remains available and is no longer required for
+  CJS-only packages; full React-from-npm acceptance (phase 3) is still
+  pending. `korvid.lock` changes trigger the same reload/restart path as
+  `korvid.toml`.
 - The manifest is strict: unknown keys and capabilities are errors.
 
 ## Snapshot artifact
@@ -320,7 +335,7 @@ Module kinds by extension:
 
 | Extension | Kind | Slag `ModuleSourceKind` |
 |---|---|---|
-| `.js`, `.mjs`, `.jsx` | js | `Js` |
+| `.js`, `.mjs`, `.jsx`, `.cjs` | js | `Js` (`.cjs`, and package `.js` without `"type": "module"`, transformed from CommonJS) |
 | `.ts`, `.tsx`, `.mts` | js | `Js` (TypeScript erased in process; ADR 025) |
 | `.d.ts`, `.d.mts`, `.d.cts` | bytes | `Bytes` (declaration assets, never modules) |
 | `.json` | json | `Json` |
@@ -361,10 +376,16 @@ through the same path namespace.
   runtime: the reachable package file graph is merged under
   `node_modules/.korvid/<package-key>/node_modules/<name>/...` (see the
   Manifest section for lockfile/store requirements, Node builtin mapping,
-  dynamic-import inclusion and `[npm].include_whole`). The CommonJS layer is
-  still planned (phase 2); until it lands, CJS-only packages are rejected and
-  must be bundled into `src/` with your own tool (esbuild, rollup, ...) or
-  vendored there.
+  dynamic-import inclusion and `[npm].include_whole`). CommonJS package files
+  (`.cjs`, or `.js` in a package without `"type": "module"`) are transformed
+  statically to ESM by the same shared loader in compiled builds and disk
+  execution: literal `require("...")` edges become default imports resolved
+  through the precomputed table (using the `require` export condition and
+  mapping Node builtins to `node:*`), the CommonJS wrapper (`module`,
+  `exports`, `__filename`, `__dirname`, top-level `this`) is emulated, and the
+  module exports only a default value. Bundling or vendoring into `src/`
+  remains an escape hatch but is no longer required for CJS-only packages;
+  phase 3 React-from-npm acceptance is still pending.
 
 ## Runtime loader (`runner` and `dev`)
 

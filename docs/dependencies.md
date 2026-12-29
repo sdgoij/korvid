@@ -17,11 +17,15 @@ Implemented so far: the `korvid.toml` dependency sections (`[dependencies]`,
 with `korvid.lock` and the global dependency store, package `exports`/entry
 resolution, the resolved import table, the reachable package-file graph, the
 read-only pnpm store importer (`v10` layout), and CLI `check`/`compile`/`build`
-plus disk `dev`/`run`/`test` wiring. The package graph now classifies
-CommonJS package files by Node rules, resolves `require()` and literal
-`import()` edges through `ExportKind::Require`/`ExportKind::Import`, records
-their resolved-import mappings, and scans literal `require("...")` calls; the
-runtime/compile CJS transform wiring remains planned.
+plus disk `dev`/`run`/`test` wiring. The package graph classifies CommonJS
+package files by Node rules, resolves `require()` and literal `import()` edges
+through `ExportKind::Require`/`ExportKind::Import`, and records their
+resolved-import mappings. The static CommonJS layer is now wired into both
+the CLI module loader (`check`/`compile`) and runtime disk loading
+(`dev`/`run`/`test`): literal `require("...")` becomes default ESM imports,
+the `module`/`exports` wrapper becomes the default export, and unsupported
+`require` patterns fail at project load/`check` with package-file locations.
+Phase 3 (React-from-npm acceptance) and broader CJS conformance remain open.
 
 ## Summary
 
@@ -52,11 +56,12 @@ This proposal adds a **first-class dependency installer and package resolver**:
   (root and per-package-instance), which is fed to disk execution and the
   compiled-build resolver. Snapshot paths use a pnpm-like virtual layout so
   two versions of a package can coexist without symlinks or `node_modules`.
-- **ESM packages are phase 1; CommonJS packages are phase 2.** The package
-  graph accepts CommonJS package files and `require()` edges, while the runtime
-  and compile CJS transform wiring remains a follow-up; until it lands the
-  existing vendor/bundle workflow remains the supported path for CJS-only
-  packages.
+- **ESM packages and a static CommonJS layer are implemented; React-from-npm
+  acceptance and deeper CJS conformance are phase 3.** The package graph
+  accepts CommonJS package files and `require()` edges, and `check`/`build` and
+  `dev`/`run`/`test` transform CJS package/app modules identically. The static
+  layer does not evaluate dynamic requires or synthesize named exports from
+  CJS; the vendor/bundle workflow remains an available escape hatch.
 
 ## Current model
 
@@ -571,28 +576,33 @@ CJS is the central compatibility risk: npm packages still ship CommonJS
 Korvid/Slag is ESM-only and ADR 025 deliberately rejects `.cts`/CommonJS
 interop.
 
-Proposed phases:
+Phases (phase 1 and the static part of phase 2 are implemented):
 
-1. **ESM packages first.** ESM packages with `exports.import`/`default` and
-   `.mjs` work directly, including Node builtins through the shim table.
-   Package files are classified by Node rules: `.cjs` is always CommonJS,
-   `.mjs` is always ESM, and `.js` is CommonJS unless the owning
-   `package.json` has `"type": "module"`.
-2. **Static CJS compatibility layer (implemented in the package graph).** Using
-   OXC (already in `crates/ts`), the package graph scans CommonJS package files:
-   literal `require("x")` edges resolve through the same package resolver with
-   the `require` export condition (relative requires resolve within the package
+1. **ESM packages first (implemented).** ESM packages with
+   `exports.import`/`default` and `.mjs` work directly, including Node builtins
+   through the shim table. Package files are classified by Node rules: `.cjs`
+   is always CommonJS, `.mjs` is always ESM, and `.js` is CommonJS unless the
+   owning `package.json` has `"type": "module"`.
+2. **Static CJS compatibility layer (implemented).** Using OXC (already in
+   `crates/ts`), the package graph scans CommonJS package files: literal
+   `require("x")` edges resolve through the same package resolver with the
+   `require` export condition (relative requires resolve within the package
    virtual root; Node builtins map to `node:*` shims), and their resolved
    specifiers are recorded in the resolved import table. Literal `import()`
    edges use the ESM `import` condition; a non-literal `import(expr)` still
    includes the package's remaining supported files with a warning. Dynamic
    `require(expr)`, `require.resolve` and other unsupported `require` patterns
-   fail at `check` with the package virtual-file location. The OXC-to-ESM
-   transform (`module.exports`/`exports`, `__filename`/`__dirname`, top-level
-   `this`) and runtime/compile wiring follow; circular dependency semantics
-   and conditional exports need conformance tests; Deno's npm/CJS compatibility
-   implementation is the reference for edge cases.
-3. **React from npm (acceptance target for the CJS phase).** `react@19.3.1`,
+   fail at project load/`check` with the package virtual-file location. The
+   OXC-to-ESM transform (`module.exports`/`exports`, `__filename`/`__dirname`,
+   top-level `this`) is wired through the shared CLI module loader
+   (`check`/`compile`) and runtime disk loading (`dev`/`run`/`test`): literal
+   `require("...")` becomes default ESM imports linked through the same table,
+   `module.exports` becomes the default export (no named-export synthesis),
+   and app `.cjs` files use the same transform while app `.js` stays ESM.
+   Circular dependency semantics and conditional exports need broader
+   conformance tests; Deno's npm/CJS compatibility implementation is the
+   reference for edge cases.
+3. **React from npm (acceptance target for the CJS phase, still open).** `react@19.3.1`,
    `react-reconciler@0.34.0` and `scheduler@0.28.x` declared in `[dependencies]`,
    resolve through the CJS layer, and run the existing
    `"korvid/react"` adapter; the template can then drop committed vendor files
@@ -606,8 +616,9 @@ Other Node compatibility notes:
 - `process.env.NODE_ENV` and package environment probes should be handled
   explicitly by the prelude (likely `"production"` in builds, `"development"`
   under `korvid dev`), with a documented way for packages that branch on it.
-  The exact policy belongs in an ADR amendment or follow-up; it is currently
-  a risk for React/development libraries.
+  The exact policy belongs in an ADR amendment or follow-up; `process.env` is
+  currently an empty object, which remains a risk for React/development
+  libraries.
 - `import.meta.resolve`, `import.meta.env`, `createRequire` and Node ESM
   loader hooks are out of scope and should fail with named diagnostics.
 
@@ -694,11 +705,13 @@ Implementation should land with tests before feature wiring:
   diagnostics from out-of-date locks point at `korvid.toml`, and the docs must
   show `korvid import package.json` as the migration step. Never auto-read the
   root `package.json` to avoid drift and two manifests.
-- **CJS breadth:** React and much of the ecosystem are CJS; phase 1 will
-  reject them. The CJS layer's static analysis limits (dynamic `require`,
-  circular initialization order, `exports` interop) must be validated against
-  real packages before claiming compatibility. Existing bundling remains the
-  escape hatch.
+- **CJS breadth:** the static CJS layer covers literal `require`, the
+  `module`/`exports` wrapper and Node builtin mapping, but not dynamic
+  `require`, `require.resolve`, `createRequire` or named-export synthesis;
+  circular initialization order and `exports` interop still need validation
+  against real packages, with React 19
+  (`react`/`react-reconciler`/`scheduler`) as the phase 3 acceptance target.
+  Existing bundling remains the escape hatch.
 - **Semver/registry edge cases:** npm range semantics, prerelease selection,
   dist-tags and peer dependency resolution are subtle; using Deno-derived
   crates or a well-tested range implementation is important.
@@ -745,9 +758,9 @@ Implementation should land with tests before feature wiring:
    offline/store diagnostics, read-only pnpm adapter with version-gated
    fixtures, `--node-modules` follow-up decision.
 4. **CJS compatibility layer:** OXC-based static CJS-to-ESM wrapping and its
-   resolver rules; conformance suite; React `react`/`react-reconciler` from
-   npm as the acceptance target, then decide whether the React template drops
-   its committed vendor files.
+   resolver rules (static layer implemented); conformance suite; React
+   `react`/`react-reconciler` from npm as the acceptance target, then decide
+   whether the React template drops its committed vendor files.
 5. **Broader Node compatibility:** additional builtins/polyfills as real
    packages require them, package fields (`imports`, `browser`), workspace
    packages, private registry/auth, and editor link-farm support.

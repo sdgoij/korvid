@@ -118,7 +118,7 @@ pub fn encode_payload(project: &Project, target: &str, program: Option<&[u8]>) -
             if file.kind != FileKind::Js || !ts::is_ts_path(&file.path) {
                 continue;
             }
-            let loaded = crate::module::load(&file.path, &file.bytes).map_err(|error| {
+            let loaded = crate::module::load(&file.path, &file.bytes, false).map_err(|error| {
                 let message = match error {
                     crate::module::SourceError::Utf8(message) => message,
                     crate::module::SourceError::Ts(error) => {

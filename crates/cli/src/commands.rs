@@ -356,6 +356,7 @@ pub(crate) fn disk_config_value(
                 prefix: root.prefix.clone(),
                 dir: root.dir.clone(),
                 files: root.files.clone(),
+                package_type: root.package_type.clone(),
             })
             .collect(),
         watch,

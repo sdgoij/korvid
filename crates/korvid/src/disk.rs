@@ -53,6 +53,9 @@ pub struct DiskPackageRoot {
     /// Selected package-relative POSIX paths.
     #[serde(default)]
     pub files: Vec<String>,
+    /// The package's `package.json` `type` field, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_type: Option<String>,
 }
 
 /// Where a development run reads the project from, supplied by the CLI.
@@ -163,8 +166,9 @@ impl DiskConfig {
             let bytes = std::fs::read(&full)
                 .map_err(|error| RunnerError::Startup(format!("cannot read `{}`: {error}", full.display())))?;
             let kind = file_kind(&relative);
+            let common_js = ts::is_cjs_path(&relative);
             loaded.insert(relative.clone());
-            bundle = add_preprocessed_file(bundle, &relative, kind, bytes)?;
+            bundle = add_preprocessed_file(bundle, &relative, kind, bytes, common_js)?;
         }
         for root in &self.package_roots {
             bundle = load_package_root(bundle, root, &mut loaded)?;
@@ -242,6 +246,7 @@ fn add_preprocessed_file(
     path: &str,
     kind: FileKind,
     bytes: Vec<u8>,
+    common_js: bool,
 ) -> Result<Bundle, RunnerError> {
     let mut bytes = bytes;
     if kind == FileKind::Js {
@@ -260,6 +265,10 @@ fn add_preprocessed_file(
             bytes = code.into_bytes();
         } else if path.to_ascii_lowercase().ends_with(".jsx") {
             bytes = crate::refresh::instrument_source(path, source).into_bytes();
+        } else if common_js {
+            let transformed =
+                ts::transform_common_js(path, source).map_err(|error| RunnerError::Startup(error.to_string()))?;
+            bytes = transformed.code.into_bytes();
         }
     }
     Ok(bundle.add_file(path.to_owned(), kind, bytes))
@@ -308,7 +317,8 @@ fn load_package_root(
             ))
         })?;
         let kind = file_kind(&virtual_path);
-        bundle = add_preprocessed_file(bundle, &virtual_path, kind, bytes)?;
+        let common_js = ts::is_common_js_file(&virtual_path, root.package_type.as_deref());
+        bundle = add_preprocessed_file(bundle, &virtual_path, kind, bytes, common_js)?;
     }
     Ok(bundle)
 }
@@ -325,7 +335,7 @@ fn file_kind(path: &str) -> FileKind {
         .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     match extension.as_str() {
-        "js" | "mjs" | "jsx" => FileKind::Js,
+        "js" | "mjs" | "jsx" | "cjs" => FileKind::Js,
         "json" => FileKind::Json,
         _ => FileKind::Bytes,
     }
@@ -845,6 +855,7 @@ mod tests {
             prefix: prefix.to_owned(),
             dir: package_dir,
             files: vec!["index.js".to_owned(), "package.json".to_owned()],
+            package_type: Some("module".to_owned()),
         }];
         let bundle = config.load_bundle(Vec::new()).map_err(|error| error.to_string())?;
         let paths: Vec<&str> = bundle.files().iter().map(|file| file.path.as_str()).collect();
@@ -897,6 +908,7 @@ mod tests {
             prefix: prefix.to_owned(),
             dir: package_dir,
             files: vec!["App.jsx".to_owned(), "index.ts".to_owned()],
+            package_type: None,
         }];
         let bundle = config.load_bundle(Vec::new()).map_err(|error| error.to_string())?;
         let index_path = format!("{prefix}index.ts");
@@ -921,6 +933,126 @@ mod tests {
     }
 
     #[test]
+    fn transforms_commonjs_package_files_and_project_cjs() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write(root, "src/main.js", b"export default function main() {}");
+        write(root, "src/legacy.cjs", b"exports.value = 1;\n");
+
+        let package_dir = root.join("store").join("pkg");
+        write(
+            &package_dir,
+            "index.js",
+            b"'use strict';\nmodule.exports = require(\"./cjs/branch.cjs\");\n",
+        );
+        write(
+            &package_dir,
+            "cjs/branch.cjs",
+            b"exports.add = function (a, b) { return a + b; };\n",
+        );
+        let typed_dir = root.join("store").join("typed");
+        write(&typed_dir, "index.js", b"export default \"typed\";\n");
+        write(&typed_dir, "extra.cjs", b"module.exports = { value: 2 };\n");
+
+        let prefix = "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/";
+        let typed_prefix = "node_modules/.korvid/typed@1.0.0/node_modules/typed/";
+        let mut config = config(root);
+        config.package_roots = vec![
+            DiskPackageRoot {
+                prefix: prefix.to_owned(),
+                dir: package_dir,
+                files: vec!["index.js".to_owned(), "cjs/branch.cjs".to_owned()],
+                package_type: None,
+            },
+            DiskPackageRoot {
+                prefix: typed_prefix.to_owned(),
+                dir: typed_dir,
+                files: vec!["index.js".to_owned(), "extra.cjs".to_owned()],
+                package_type: Some("module".to_owned()),
+            },
+        ];
+        let bundle = config.load_bundle(Vec::new()).map_err(|error| error.to_string())?;
+
+        let legacy = bundle
+            .files()
+            .iter()
+            .find(|file| file.path == "src/legacy.cjs")
+            .ok_or_else(|| "src/legacy.cjs missing from bundle".to_owned())?;
+        assert_eq!(legacy.kind, FileKind::Js);
+        let legacy_source = std::str::from_utf8(&legacy.bytes).map_err(|error| error.to_string())?;
+        assert!(legacy_source.contains("export default"), "{legacy_source}");
+        assert!(legacy_source.contains("__korvid_cjs_"), "{legacy_source}");
+
+        let index_path = format!("{prefix}index.js");
+        let index = bundle
+            .files()
+            .iter()
+            .find(|file| file.path == index_path)
+            .ok_or_else(|| "package index.js missing from bundle".to_owned())?;
+        assert_eq!(index.kind, FileKind::Js);
+        let index_source = std::str::from_utf8(&index.bytes).map_err(|error| error.to_string())?;
+        assert!(index_source.contains("import "), "{index_source}");
+        assert!(index_source.contains("export default"), "{index_source}");
+        assert!(index_source.contains("from \"./cjs/branch.cjs\""), "{index_source}");
+
+        let branch_path = format!("{prefix}cjs/branch.cjs");
+        let branch = bundle
+            .files()
+            .iter()
+            .find(|file| file.path == branch_path)
+            .ok_or_else(|| "package branch.cjs missing from bundle".to_owned())?;
+        assert_eq!(branch.kind, FileKind::Js);
+        let branch_source = std::str::from_utf8(&branch.bytes).map_err(|error| error.to_string())?;
+        assert!(branch_source.contains("export default"), "{branch_source}");
+
+        let typed_index_path = format!("{typed_prefix}index.js");
+        let typed_index = bundle
+            .files()
+            .iter()
+            .find(|file| file.path == typed_index_path)
+            .ok_or_else(|| "typed package index.js missing from bundle".to_owned())?;
+        assert_eq!(typed_index.bytes, b"export default \"typed\";\n");
+
+        let extra_path = format!("{typed_prefix}extra.cjs");
+        let extra = bundle
+            .files()
+            .iter()
+            .find(|file| file.path == extra_path)
+            .ok_or_else(|| "typed package extra.cjs missing from bundle".to_owned())?;
+        let extra_source = std::str::from_utf8(&extra.bytes).map_err(|error| error.to_string())?;
+        assert!(extra_source.contains("export default"), "{extra_source}");
+        Ok(())
+    }
+
+    #[test]
+    fn package_type_round_trips_and_is_omitted_when_none() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let mut config = config(dir.path());
+        config.package_roots = vec![DiskPackageRoot {
+            prefix: "node_modules/.korvid/plain@1.0.0/node_modules/plain/".to_owned(),
+            dir: dir.path().join("plain"),
+            files: vec!["index.js".to_owned()],
+            package_type: None,
+        }];
+        let plain_json = serde_json::to_string(&config).map_err(|error| error.to_string())?;
+        assert!(!plain_json.contains("package_type"), "{plain_json}");
+        let parsed: DiskConfig = serde_json::from_str(&plain_json).map_err(|error| error.to_string())?;
+        assert_eq!(parsed, config);
+
+        config.package_roots = vec![DiskPackageRoot {
+            prefix: "node_modules/.korvid/typed@1.0.0/node_modules/typed/".to_owned(),
+            dir: dir.path().join("typed"),
+            files: vec!["index.js".to_owned()],
+            package_type: Some("module".to_owned()),
+        }];
+        let typed_json = serde_json::to_string(&config).map_err(|error| error.to_string())?;
+        assert!(typed_json.contains("\"package_type\":\"module\""), "{typed_json}");
+        let parsed: DiskConfig = serde_json::from_str(&typed_json).map_err(|error| error.to_string())?;
+        assert_eq!(parsed, config);
+        Ok(())
+    }
+
+    #[test]
     fn rejects_invalid_package_prefixes_and_relative_files() -> Result<(), String> {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let root = dir.path();
@@ -933,6 +1065,7 @@ mod tests {
             prefix: "node_modules/.korvid/pkg@1.0.0/node_modules/pkg".to_owned(),
             dir: package_dir.clone(),
             files: vec!["index.js".to_owned()],
+            package_type: None,
         }];
         let error = startup_error(config.load_bundle(Vec::new()));
         assert!(error.contains("must end with `/`"), "{error}");
@@ -945,6 +1078,7 @@ mod tests {
             prefix: "node_modules/.korvid/../pkg/".to_owned(),
             dir: package_dir.clone(),
             files: vec!["index.js".to_owned()],
+            package_type: None,
         }];
         let error = startup_error(config.load_bundle(Vec::new()));
         assert!(error.contains("canonical path"), "{error}");
@@ -954,6 +1088,7 @@ mod tests {
             prefix: prefix.to_owned(),
             dir: package_dir,
             files: vec!["../escape.js".to_owned()],
+            package_type: None,
         }];
         let error = startup_error(config.load_bundle(Vec::new()));
         assert!(error.contains("non-canonical"), "{error}");
@@ -976,11 +1111,13 @@ mod tests {
                 prefix: prefix.to_owned(),
                 dir: package_dir.clone(),
                 files: vec!["index.js".to_owned()],
+                package_type: Some("module".to_owned()),
             },
             DiskPackageRoot {
                 prefix: prefix.to_owned(),
                 dir: package_dir,
                 files: vec!["index.js".to_owned()],
+                package_type: Some("module".to_owned()),
             },
         ];
         let error = startup_error(config.load_bundle(Vec::new()));
@@ -1004,6 +1141,7 @@ mod tests {
             prefix: "src/".to_owned(),
             dir: package_dir,
             files: vec!["main.js".to_owned()],
+            package_type: None,
         }];
         let error = startup_error(config.load_bundle(Vec::new()));
         assert!(error.contains("collides"), "{error}");
@@ -1023,6 +1161,7 @@ mod tests {
             prefix: prefix.to_owned(),
             dir: package_dir.clone(),
             files: vec!["missing.js".to_owned()],
+            package_type: None,
         }];
         let error = startup_error(config.load_bundle(Vec::new()));
         assert!(error.contains(prefix), "{error}");
@@ -1033,6 +1172,7 @@ mod tests {
             prefix: prefix.to_owned(),
             dir: root.join("store").join("absent"),
             files: vec!["index.js".to_owned()],
+            package_type: None,
         }];
         let error = startup_error(config.load_bundle(Vec::new()));
         assert!(error.contains(prefix), "{error}");
@@ -1055,6 +1195,7 @@ mod tests {
             prefix: "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/".to_owned(),
             dir: dir.path().join("store").join("pkg"),
             files: vec!["index.js".to_owned()],
+            package_type: None,
         }];
         let json = serde_json::to_string(&config).map_err(|error| error.to_string())?;
         assert!(json.contains("package_roots"), "{json}");

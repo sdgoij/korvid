@@ -475,6 +475,7 @@ fn disk_config(root: &Path, project: &Project) -> korvid::DiskConfig {
                 prefix: root.prefix.clone(),
                 dir: root.dir.clone(),
                 files: root.files.clone(),
+                package_type: root.package_type.clone(),
             })
             .collect(),
         watch: false,
@@ -825,6 +826,100 @@ fn write_main_package(store: &deps::Store) -> Result<(), String> {
     )
 }
 
+const CJS_APP_MAIN: &str = r#"import { div } from "korvid";
+import pkg from "pkg";
+
+export default async function main(app) {
+  await app.openWindow({}, () => div().child(pkg.add(2, 3) + "|" + pkg.version + "|" + pkg.depTag + "|" + pkg.fromPath()));
+}
+"#;
+
+const CJS_PROJECT_MANIFEST: &str = r#"[package]
+name = "cjs-demo"
+entry = "src/main.js"
+
+[build]
+include = ["src/**"]
+
+[capabilities]
+fs = false
+
+[dependencies]
+pkg = "^1.0.0"
+"#;
+
+const CJS_RENDERED: &str = "5|1.0.0-dev|cjs-require|file.txt";
+
+fn write_cjs_package(store: &deps::Store) -> Result<(), String> {
+    write_package(
+        store,
+        "pkg",
+        "1.0.0",
+        &[
+            (
+                "package.json",
+                br#"{
+    "name": "pkg",
+    "version": "1.0.0",
+    "main": "index.js"
+}"#,
+            ),
+            (
+                "index.js",
+                br#"'use strict';
+if (process.env.NODE_ENV === 'production') {
+  module.exports = require('./cjs/branch.production.js');
+} else {
+  module.exports = require('./cjs/branch.development.js');
+}
+"#,
+            ),
+            (
+                "cjs/branch.development.js",
+                br#"'use strict';
+const path = require("path");
+const dep = require("dep");
+exports.version = "1.0.0-dev";
+exports.depTag = dep.tag;
+exports.fromPath = function fromPath() { return path.basename("dir/file.txt"); };
+exports.add = function add(a, b) { return a + b; };
+module.exports.default = module.exports;
+"#,
+            ),
+            (
+                "cjs/branch.production.js",
+                br#"'use strict';
+"production" === process.env.NODE_ENV && (function () {
+  const path = require("path");
+  const dep = require("dep");
+  exports.version = "1.0.0-prod";
+  exports.depTag = dep.tag;
+  exports.fromPath = function fromPath() { return path.basename("dir/file.txt"); };
+  exports.add = function add(a, b) { return a + b; };
+})();
+"#,
+            ),
+        ],
+    )?;
+    write_package(
+        store,
+        "dep",
+        "1.0.0",
+        &[
+            (
+                "package.json",
+                br#"{
+    "name": "dep",
+    "version": "1.0.0",
+    "exports": { ".": { "import": "./esm.mjs", "require": "./cjs.cjs" } }
+}"#,
+            ),
+            ("esm.mjs", b"export default { tag: \"esm-import\" };\n"),
+            ("cjs.cjs", b"'use strict';\nexports.tag = \"cjs-require\";\n"),
+        ],
+    )
+}
+
 #[test]
 fn package_dependencies_resolve_in_check_compile_and_disk_dev() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
@@ -902,6 +997,274 @@ fn package_dependencies_resolve_in_check_compile_and_disk_dev() -> Result<(), St
     let disk_tree = disk_app.render(window).map_err(|error| error.to_string())?;
     assert!(
         disk_tree.contains(PACKAGE_RENDERED),
+        "unexpected disk tree: {disk_tree}"
+    );
+    assert_eq!(disk_tree, compiled_tree, "disk and compiled trees must match");
+    Ok(())
+}
+
+#[test]
+fn commonjs_packages_transform_in_check_compile_and_disk_dev() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let store = deps::Store::open(cache.path());
+    write(dir.path(), "korvid.toml", CJS_PROJECT_MANIFEST.as_bytes());
+    write(dir.path(), "src/main.js", CJS_APP_MAIN.as_bytes());
+    write_cjs_package(&store)?;
+    write_lockfile(
+        dir.path(),
+        &[("pkg", "^1.0.0")],
+        &[],
+        vec![
+            locked_package("pkg", "1.0.0", &[("dep", "1.0.0")], false),
+            locked_package("dep", "1.0.0", &[], false),
+        ],
+    )?;
+    let project = Project::load_with_store(dir.path(), &store).map_err(|error| error.to_string())?;
+    let pkg_prefix = "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/";
+    let dep_target = "node_modules/.korvid/dep@1.0.0/node_modules/dep/cjs.cjs";
+    let pkg_imports = project
+        .resolved_imports
+        .packages
+        .iter()
+        .find(|package| package.prefix == pkg_prefix)
+        .ok_or_else(|| format!("missing resolved imports for {pkg_prefix}"))?;
+    assert_eq!(pkg_imports.imports.get("dep").map(String::as_str), Some(dep_target));
+    assert_eq!(pkg_imports.imports.get("path").map(String::as_str), Some("node:path"));
+    let paths: Vec<&str> = project.files.iter().map(|file| file.path.as_str()).collect();
+    assert!(
+        paths.contains(&"node_modules/.korvid/pkg@1.0.0/node_modules/pkg/index.js"),
+        "{paths:?}"
+    );
+    assert!(
+        paths.contains(&"node_modules/.korvid/pkg@1.0.0/node_modules/pkg/cjs/branch.development.js"),
+        "{paths:?}"
+    );
+    assert!(
+        paths.contains(&"node_modules/.korvid/pkg@1.0.0/node_modules/pkg/cjs/branch.production.js"),
+        "{paths:?}"
+    );
+    assert!(paths.contains(&dep_target), "{paths:?}");
+    assert!(
+        !paths.iter().any(|path| path.ends_with("dep/esm.mjs")),
+        "the require condition must select the CJS target, not the import target: {paths:?}"
+    );
+
+    check::verify_project(&project).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot_bytes = snapshot::encode_snapshot(&project, "t", Some(&program)).map_err(|error| error.to_string())?;
+    let payload = &snapshot_bytes[..snapshot_bytes.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    let compiled_bundle = parsed.into_bundle(dir.path(), Vec::new());
+    let compiled_app = Headless::launch(&compiled_bundle).map_err(|error| error.to_string())?;
+    let window = compiled_app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the compiled CJS app must open a window".to_owned())?;
+    let compiled_tree = compiled_app.render(window).map_err(|error| error.to_string())?;
+    assert!(
+        compiled_tree.contains(CJS_RENDERED),
+        "unexpected compiled tree: {compiled_tree}"
+    );
+
+    let disk_bundle = disk_config(dir.path(), &project)
+        .load_bundle(Vec::new())
+        .map_err(|error| error.to_string())?;
+    let disk_app = Headless::launch(&disk_bundle).map_err(|error| error.to_string())?;
+    let window = disk_app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the disk CJS app must open a window".to_owned())?;
+    let disk_tree = disk_app.render(window).map_err(|error| error.to_string())?;
+    assert!(disk_tree.contains(CJS_RENDERED), "unexpected disk tree: {disk_tree}");
+    assert_eq!(disk_tree, compiled_tree, "disk and compiled trees must match");
+    Ok(())
+}
+
+#[test]
+fn unsupported_commonjs_require_patterns_fail_with_package_file_location() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let store = deps::Store::open(cache.path());
+    write(
+        dir.path(),
+        "korvid.toml",
+        br#"[package]
+name = "cjs-error-demo"
+entry = "src/main.js"
+
+[build]
+include = ["src/**"]
+
+[capabilities]
+fs = false
+
+[dependencies]
+broken = "^1.0.0"
+"#,
+    );
+    write(
+        dir.path(),
+        "src/main.js",
+        b"import pkg from \"broken\";\nexport default function main() { return pkg; }\n",
+    );
+    write_lockfile(
+        dir.path(),
+        &[("broken", "^1.0.0")],
+        &[],
+        vec![locked_package("broken", "1.0.0", &[], false)],
+    )?;
+    let virtual_path = "node_modules/.korvid/broken@1.0.0/node_modules/broken/index.js";
+    for (source, expected, line) in [
+        ("const name = \"./x.js\";\nrequire(name);\n", "non-literal", 2u32),
+        ("require.resolve(\"x\");\n", "require", 1u32),
+    ] {
+        write_package(
+            &store,
+            "broken",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{ "name": "broken", "version": "1.0.0", "main": "index.js" }"#,
+                ),
+                ("index.js", source.as_bytes()),
+            ],
+        )?;
+        let error = match Project::load_with_store(dir.path(), &store) {
+            Ok(_) => return Err(format!("unsupported require must fail: {source:?}")),
+            Err(error) => error,
+        };
+        match &error {
+            cli::project::ProjectError::Packages(cli::packages::PackageError::Scan {
+                path,
+                line: error_line,
+                column,
+                message,
+            }) => {
+                assert_eq!(path, virtual_path);
+                assert_eq!(*error_line, line);
+                assert!(*column > 0, "{source:?}");
+                assert!(message.contains(expected), "{message}");
+            }
+            other => return Err(format!("unexpected error: {other}")),
+        }
+        let rendered = error.to_string();
+        assert!(rendered.contains(virtual_path), "{rendered}");
+        assert!(rendered.contains(&format!(":{line}:")), "{rendered}");
+    }
+    Ok(())
+}
+
+#[test]
+fn commonjs_classification_follows_package_type_module_and_cjs_extension() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let store = deps::Store::open(cache.path());
+    write(
+        dir.path(),
+        "korvid.toml",
+        br#"[package]
+name = "mixed-demo"
+entry = "src/main.js"
+
+[build]
+include = ["src/**"]
+
+[capabilities]
+fs = false
+
+[dependencies]
+mixed = "^1.0.0"
+"#,
+    );
+    write(
+        dir.path(),
+        "src/main.js",
+        b"import { div } from \"korvid\";\nimport esm from \"mixed\";\nimport cjs from \"mixed/cjs\";\nexport default async function main(app) {\n  await app.openWindow({}, () => div().child(esm + \"|\" + cjs.value));\n}\n",
+    );
+    write_package(
+        &store,
+        "mixed",
+        "1.0.0",
+        &[
+            (
+                "package.json",
+                br#"{
+    "name": "mixed",
+    "version": "1.0.0",
+    "type": "module",
+    "exports": { ".": "./index.js", "./cjs": "./extra.cjs" }
+}"#,
+            ),
+            ("index.js", b"export default \"esm-value\";\n"),
+            (
+                "extra.cjs",
+                b"'use strict';\nmodule.exports = { value: \"cjs-value\" };\n",
+            ),
+        ],
+    )?;
+    write_lockfile(
+        dir.path(),
+        &[("mixed", "^1.0.0")],
+        &[],
+        vec![locked_package("mixed", "1.0.0", &[], false)],
+    )?;
+    let project = Project::load_with_store(dir.path(), &store).map_err(|error| error.to_string())?;
+    let prefix = "node_modules/.korvid/mixed@1.0.0/node_modules/mixed/";
+    let index = project
+        .files
+        .iter()
+        .find(|file| file.path == format!("{prefix}index.js"))
+        .ok_or_else(|| "mixed index.js missing".to_owned())?;
+    assert_eq!(index.bytes, b"export default \"esm-value\";\n");
+
+    check::verify_project(&project).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot_bytes = snapshot::encode_snapshot(&project, "t", Some(&program)).map_err(|error| error.to_string())?;
+    let payload = &snapshot_bytes[..snapshot_bytes.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    let compiled_bundle = parsed.into_bundle(dir.path(), Vec::new());
+    let compiled_app = Headless::launch(&compiled_bundle).map_err(|error| error.to_string())?;
+    let window = compiled_app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the compiled mixed app must open a window".to_owned())?;
+    let compiled_tree = compiled_app.render(window).map_err(|error| error.to_string())?;
+    assert!(
+        compiled_tree.contains("esm-value|cjs-value"),
+        "unexpected compiled tree: {compiled_tree}"
+    );
+
+    let disk_bundle = disk_config(dir.path(), &project)
+        .load_bundle(Vec::new())
+        .map_err(|error| error.to_string())?;
+    let disk_index = disk_bundle
+        .files()
+        .iter()
+        .find(|file| file.path == format!("{prefix}index.js"))
+        .ok_or_else(|| "disk mixed index.js missing".to_owned())?;
+    assert_eq!(disk_index.bytes, b"export default \"esm-value\";\n");
+    let disk_extra = disk_bundle
+        .files()
+        .iter()
+        .find(|file| file.path == format!("{prefix}extra.cjs"))
+        .ok_or_else(|| "disk mixed extra.cjs missing".to_owned())?;
+    let disk_extra_source = std::str::from_utf8(&disk_extra.bytes).map_err(|error| error.to_string())?;
+    assert!(disk_extra_source.contains("export default"), "{disk_extra_source}");
+    assert!(disk_extra_source.contains("__korvid_cjs_"), "{disk_extra_source}");
+    let disk_app = Headless::launch(&disk_bundle).map_err(|error| error.to_string())?;
+    let window = disk_app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the disk mixed app must open a window".to_owned())?;
+    let disk_tree = disk_app.render(window).map_err(|error| error.to_string())?;
+    assert!(
+        disk_tree.contains("esm-value|cjs-value"),
         "unexpected disk tree: {disk_tree}"
     );
     assert_eq!(disk_tree, compiled_tree, "disk and compiled trees must match");

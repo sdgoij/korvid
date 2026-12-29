@@ -272,7 +272,7 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     for file in &project.files {
         match file.kind {
             FileKind::Js => {
-                let loaded = match module::load(&file.path, &file.bytes) {
+                let loaded = match module::load(&file.path, &file.bytes, project.file_is_common_js(&file.path)) {
                     Ok(loaded) => loaded,
                     Err(SourceError::Utf8(message)) => {
                         return Err(CompileError::Module {
@@ -320,7 +320,7 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
                         continue;
                     }
                     if let Some(target) = project.resolved_imports.resolve(Some(&file.path), &specifier) {
-                        if !files.contains(target) {
+                        if !paths::is_builtin_specifier(target) && !files.contains(target) {
                             return Err(CompileError::Import {
                                 importer: file.path.clone(),
                                 message: format!(

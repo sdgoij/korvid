@@ -1,5 +1,10 @@
 //! Snapshot paths and relative import specifiers (ADR 006, ADR 025).
 
+/// Whether `specifier` is a built-in module supplied by the runner.
+pub(crate) fn is_builtin_specifier(specifier: &str) -> bool {
+    matches!(specifier, "korvid" | "korvid/react" | "korvid/test") || is_node_builtin(specifier)
+}
+
 /// Whether `specifier` is one of Korvid's built-in `node:` modules.
 pub(crate) fn is_node_builtin(specifier: &str) -> bool {
     matches!(

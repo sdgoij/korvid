@@ -69,13 +69,7 @@ pub fn check(root: &Path) -> Result<CheckReport, CheckError> {
 pub fn verify_project(project: &Project) -> Result<(), CheckError> {
     let known: HashSet<&str> = project.files.iter().map(|file| file.path.as_str()).collect();
     let allow_host_modules = project.plugin()?.is_some();
-    verify_files(
-        project,
-        &project.files,
-        &known,
-        allow_host_modules,
-        &project.resolved_imports,
-    )
+    verify_files(project, &project.files, &known, allow_host_modules)
 }
 
 /// Validate the files that join the test snapshot (test modules and `tests/`
@@ -89,7 +83,7 @@ pub fn verify_test_files(project: &Project, tests: &[FileEntry]) -> Result<(), C
         known.insert(test.path.as_str());
     }
     let allow_host_modules = combined.plugin()?.is_some();
-    verify_files(&combined, tests, &known, allow_host_modules, &combined.resolved_imports)
+    verify_files(&combined, tests, &known, allow_host_modules)
 }
 
 fn verify_files(
@@ -97,7 +91,6 @@ fn verify_files(
     files: &[FileEntry],
     known: &HashSet<&str>,
     allow_host_modules: bool,
-    resolved_imports: &korvid::ResolvedImports,
 ) -> Result<(), CheckError> {
     let aliases = project.manifest.module_aliases(false);
     let mut context = Context::new().map_err(|error| CheckError::Context(error.message.clone()))?;
@@ -105,12 +98,12 @@ fn verify_files(
         match file.kind {
             FileKind::Js => verify_js(
                 &mut context,
+                project,
                 &file.path,
                 &file.bytes,
                 known,
                 allow_host_modules,
                 &aliases,
-                resolved_imports,
             )?,
             FileKind::Json => {
                 if let Err(error) = serde_json::from_slice::<serde_json::Value>(&file.bytes) {
@@ -138,14 +131,14 @@ fn verify_files(
 
 fn verify_js(
     context: &mut Context,
+    project: &Project,
     path: &str,
     bytes: &[u8],
     known: &HashSet<&str>,
     allow_host_modules: bool,
     aliases: &std::collections::BTreeMap<String, String>,
-    resolved_imports: &korvid::ResolvedImports,
 ) -> Result<(), CheckError> {
-    let loaded = match module::load(path, bytes) {
+    let loaded = match module::load(path, bytes, project.file_is_common_js(path)) {
         Ok(loaded) => loaded,
         Err(SourceError::Utf8(message)) => {
             return Err(CheckError::Utf8 {
@@ -200,8 +193,8 @@ fn verify_js(
             continue;
         }
         if !(specifier.starts_with("./") || specifier.starts_with("../")) {
-            if let Some(target) = resolved_imports.resolve(Some(path), &specifier) {
-                if !known.contains(target) {
+            if let Some(target) = project.resolved_imports.resolve(Some(path), &specifier) {
+                if !crate::paths::is_builtin_specifier(target) && !known.contains(target) {
                     return Err(CheckError::Import {
                         importer: path.to_owned(),
                         message: format!(

@@ -200,4 +200,16 @@ dependency model. The key decisions are:
 
 ## Amendment log
 
-None.
+- 2026-12-29: The phase 2 static CommonJS layer is implemented and wired into
+  `check`/`compile` and disk `dev`/`run`/`test`. App `.cjs` files and package
+  `.cjs`/`.js` files without `"type": "module"` are classified by Node rules
+  and transformed by the shared `ts::transform_common_js` loader into ESM:
+  literal `require("...")` calls become default imports linked through the
+  resolved import table (with the `require` export condition and `node:*`
+  builtin targets), the Node wrapper (`module`/`exports`,
+  `__filename`/`__dirname`, top-level `this`) is emulated, and the transformed
+  module exposes only a default export. This supersedes the phase-1-only
+  consequence bullet: the vendor/bundle workflow is no longer required for
+  CJS-only packages. Phase 3's React-from-npm acceptance, circular
+  initialization semantics and the `process.env.NODE_ENV` probe policy remain
+  open.
