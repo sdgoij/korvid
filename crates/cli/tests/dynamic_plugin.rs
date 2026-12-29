@@ -51,14 +51,18 @@ fn render_texts(app: &Headless) -> Result<Vec<String>, String> {
     Ok(texts(&tree))
 }
 
-fn plugin_library_name() -> String {
+fn library_name(crate_name: &str) -> String {
     if cfg!(windows) {
-        "test_dyn_plugin.dll".to_owned()
+        format!("{crate_name}.dll")
     } else if cfg!(target_os = "macos") {
-        "libtest_dyn_plugin.dylib".to_owned()
+        format!("lib{crate_name}.dylib")
     } else {
-        "libtest_dyn_plugin.so".to_owned()
+        format!("lib{crate_name}.so")
     }
+}
+
+fn plugin_library_name() -> String {
+    library_name("test_dyn_plugin")
 }
 
 fn plugin_source(marker: &str) -> String {
@@ -309,7 +313,7 @@ korvid_plugin::export_plugin!(OptionalDemo, OptionalDemo);
 fn a_fingerprint_mismatch_is_rejected_before_registration() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
     let root = dir.path();
-    let source = root.join("fake.rs");
+    let source = root.join("src").join("lib.rs");
     write(
         &source,
         r#"use std::ffi::c_void;
@@ -352,27 +356,32 @@ pub extern "C" fn korvid_plugin_register(_table: *const c_void, _host: *mut c_vo
 }
 "#,
     )?;
-    let library = root.join(if cfg!(windows) {
-        "fake.dll"
-    } else if cfg!(target_os = "macos") {
-        "libfake.dylib"
-    } else {
-        "libfake.so"
-    });
-    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
-    let output = Command::new(rustc)
-        .args(["--edition", "2024", "--crate-type", "cdylib"])
-        .arg(&source)
-        .arg("-o")
-        .arg(&library)
+    // Build through cargo rather than rustc directly: cargo carries the
+    // configured target linker (for example CARGO_TARGET_*_LINKER on MSVC,
+    // where a Git `link.exe` earlier on PATH would otherwise win).
+    write(
+        &root.join("Cargo.toml"),
+        "[workspace]\n\n[package]\nname = \"fake-plugin\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[lib]\ncrate-type = [\"cdylib\"]\n",
+    )?;
+    let target_dir = root.join("target");
+    let output = Command::new(cargo())
+        .args(["build", "--offline", "--quiet", "--manifest-path"])
+        .arg(root.join("Cargo.toml"))
+        .arg("--lib")
+        .arg("--target-dir")
+        .arg(&target_dir)
         .output()
-        .map_err(|error| format!("cannot run rustc: {error}"))?;
+        .map_err(|error| format!("cannot run cargo: {error}"))?;
     if !output.status.success() {
         return Err(format!(
-            "rustc failed:\n{}\n{}",
+            "cargo build failed:\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         ));
+    }
+    let library = target_dir.join("debug").join(library_name("fake_plugin"));
+    if !library.is_file() {
+        return Err(format!("cargo did not produce `{}`", library.display()));
     }
     let error = match verify_library(&library) {
         Ok(()) => return Err("a mismatched plugin fingerprint must be rejected".to_owned()),
