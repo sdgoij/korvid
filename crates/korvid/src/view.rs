@@ -540,7 +540,7 @@ export default async function main(app) {
         });
         visual.run_until_parked();
 
-        visual.simulate_keystrokes("ctrl-a ctrl-c");
+        visual.simulate_keystrokes("secondary-a secondary-c");
         cx.run_until_parked();
         let clipboard = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
         assert_eq!(clipboard.as_deref(), Some("a😀b"), "ctrl-c copied the selection");
@@ -556,7 +556,7 @@ export default async function main(app) {
         });
         visual.run_until_parked();
 
-        visual.simulate_keystrokes("ctrl-v");
+        visual.simulate_keystrokes("secondary-v");
         cx.run_until_parked();
         let pasted = match shared.render_json(1) {
             Ok(json) => json,
@@ -571,7 +571,7 @@ export default async function main(app) {
         });
         visual.run_until_parked();
 
-        visual.simulate_keystrokes("ctrl-a backspace");
+        visual.simulate_keystrokes("secondary-a backspace");
         cx.run_until_parked();
         let cleared = match shared.render_json(1) {
             Ok(json) => json,
