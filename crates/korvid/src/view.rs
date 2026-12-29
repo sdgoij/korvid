@@ -10,16 +10,25 @@ use crate::host::Shared;
 pub(crate) struct JsView {
     shared: Shared,
     window_id: u64,
+    opaque_background: bool,
 }
 
 impl JsView {
-    pub(crate) fn new(shared: Shared, window_id: u64) -> Self {
-        Self { shared, window_id }
+    pub(crate) fn new(shared: Shared, window_id: u64, opaque_background: bool) -> Self {
+        Self {
+            shared,
+            window_id,
+            opaque_background,
+        }
     }
 
     /// Rebind a reused window to the window id allocated by a reloaded realm.
     pub(crate) fn set_window_id(&mut self, window_id: u64) {
         self.window_id = window_id;
+    }
+
+    pub(crate) fn set_opaque_background(&mut self, opaque_background: bool) {
+        self.opaque_background = opaque_background;
     }
 }
 
@@ -33,9 +42,10 @@ impl Render for JsView {
         // update made by a job drained during the render sets it again.
         shared.clear_dirty(window_id);
         shared.begin_frame(window_id);
-        let built = shared
-            .render_json(window_id)
-            .and_then(|json| convert::build(&json, &shared, window_id, window, cx).map_err(|error| error.to_string()));
+        let opaque_background = self.opaque_background;
+        let built = shared.render_json(window_id).and_then(|json| {
+            convert::build(&json, &shared, window_id, window, cx, opaque_background).map_err(|error| error.to_string())
+        });
         shared.end_frame(window_id);
         let (element, rendered) = match built {
             Ok(element) => {
@@ -163,6 +173,63 @@ export default async function main(app) {
         assert!(after.contains("Count: 1"), "click did not reach JS: {after}");
         drop(visual);
         cx.run_until_parked();
+    }
+
+    fn painted_backgrounds(cx: &mut gpui::TestAppContext, options: &str) -> Vec<gpui::Background> {
+        let source = format!(
+            r#"
+import {{ div }} from "korvid";
+
+function App() {{
+  return div().flex().flexCol();
+}}
+
+export default async function main(app) {{
+  await app.openWindow({{ {options} }}, App);
+}}
+"#
+        );
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", &source);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+        let backgrounds =
+            visual.update(|window, _cx| window.painted_quads().into_iter().map(|quad| quad.background).collect());
+        drop(visual);
+        cx.run_until_parked();
+        backgrounds
+    }
+
+    #[gpui::test]
+    fn opaque_window_roots_paint_a_white_default_background(cx: &mut gpui::TestAppContext) {
+        let backgrounds = painted_backgrounds(cx, r#"title: "Opaque", width: 400, height: 300"#);
+        assert!(
+            backgrounds.contains(&gpui::Background::from(gpui::white())),
+            "expected the default white root background, got {backgrounds:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn transparent_window_roots_keep_their_background_clear(cx: &mut gpui::TestAppContext) {
+        let backgrounds = painted_backgrounds(
+            cx,
+            r#"title: "Clear", width: 400, height: 300, background: "transparent""#,
+        );
+        assert!(
+            !backgrounds.contains(&gpui::Background::from(gpui::white())),
+            "a transparent window must not paint the opaque default: {backgrounds:?}"
+        );
     }
 
     const EFFECTS_APP: &str = r#"

@@ -167,10 +167,23 @@ pub(crate) fn build(
     window_id: u64,
     window: &mut Window,
     cx: &mut App,
+    opaque_background: bool,
 ) -> Result<AnyElement, ConvertError> {
     let node: NodeDesc = serde_json::from_str(json)
         .map_err(|error| ConvertError::new("<root>", "tree", format!("malformed element description: {error}")))?;
-    build_node(&node, shared, window_id, window, cx)
+    build_node(&node, shared, window_id, window, cx, Some(opaque_background))
+}
+
+/// Give the root a platform-independent default canvas and text colour.
+/// Opaque windows otherwise show GPUI's platform clear colour (white on
+/// Windows, black on macOS) while text defaults to black on both.
+fn apply_root_defaults(style: &mut StyleRefinement, opaque_background: bool) {
+    if opaque_background && style.background.is_none() {
+        style.background = Some(gpui::white().into());
+    }
+    if style.text.color.is_none() {
+        style.text.color = Some(gpui::black());
+    }
 }
 
 fn build_node(
@@ -179,6 +192,7 @@ fn build_node(
     window_id: u64,
     window: &mut Window,
     cx: &mut App,
+    root_opaque: Option<bool>,
 ) -> Result<AnyElement, ConvertError> {
     if !matches!(
         node.kind.as_str(),
@@ -209,7 +223,10 @@ fn build_node(
         ));
     }
 
-    let (style, flags) = decode_style(&node.style, &node.path)?;
+    let (mut style, flags) = decode_style(&node.style, &node.path)?;
+    if let Some(opaque) = root_opaque {
+        apply_root_defaults(&mut style, opaque);
+    }
     let element = match node.kind.as_str() {
         "div" | "text" => build_box(node, style, flags, shared, window_id, window, cx)?,
         "img" => build_img(node, style, flags, shared, window_id, window, cx)?,
@@ -253,7 +270,7 @@ fn build_box(
     for child in &node.children {
         element = match child {
             ChildDesc::Text(text) => element.child(text.clone()),
-            ChildDesc::Element(child) => element.child(build_node(child, shared, window_id, window, cx)?),
+            ChildDesc::Element(child) => element.child(build_node(child, shared, window_id, window, cx, None)?),
         };
     }
     decorate_interactive(element, node, &flags, shared, window_id, window, cx)
@@ -780,7 +797,7 @@ fn render_list_items(
     };
     let mut items = Vec::with_capacity(nodes.len());
     for node in &nodes {
-        match build_node(node, shared, window_id, window, cx) {
+        match build_node(node, shared, window_id, window, cx, None) {
             Ok(element) => items.push(element),
             Err(error) => {
                 eprintln!("korvid: render error: {error}");
@@ -867,7 +884,7 @@ fn decode_list_decoration(
             return crate::view::error_element(&message);
         }
     };
-    match build_node(&node, shared, window_id, window, cx) {
+    match build_node(&node, shared, window_id, window, cx, None) {
         Ok(element) => element,
         Err(error) => {
             eprintln!("korvid: render error: {error}");
@@ -2258,6 +2275,27 @@ mod tests {
             Ok(_) => panic!("expected an error"),
             Err(error) => error,
         }
+    }
+
+    #[test]
+    fn root_defaults_fill_opaque_windows_and_keep_explicit_colours() {
+        let mut opaque = StyleRefinement::default();
+        apply_root_defaults(&mut opaque, true);
+        assert_eq!(opaque.background, Some(gpui::white().into()));
+        assert_eq!(opaque.text.color, Some(gpui::black()));
+
+        let mut transparent = StyleRefinement::default();
+        apply_root_defaults(&mut transparent, false);
+        assert!(transparent.background.is_none());
+        assert_eq!(transparent.text.color, Some(gpui::black()));
+
+        let (mut explicit, _) = ok(style(
+            r#"{"bg":{"r":1.0,"g":0.0,"b":0.0,"a":1.0},"textColor":{"r":0.0,"g":0.0,"b":1.0,"a":1.0}}"#,
+            "root",
+        ));
+        apply_root_defaults(&mut explicit, true);
+        assert_ne!(explicit.background, Some(gpui::white().into()));
+        assert_ne!(explicit.text.color, Some(gpui::black()));
     }
 
     #[test]

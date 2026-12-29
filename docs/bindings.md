@@ -570,6 +570,11 @@ components and handlers without exposing GPUI's executor to JS in v1.
   converter turns that record into GPUI's `StyleRefinement` closure. `group`
   names a hover group (`div().group("card")`) that descendants reference with
   `.groupHover("card", s => ...)`.
+- The root element supplies a theme-less default: an opaque window paints a
+  white background behind the app when the root sets no `bg`, and text defaults
+  to black. This keeps apps identical across platforms (GPUI clears opaque
+  windows white on Windows and black on macOS); transparent and blurred
+  windows leave the default background clear.
 - v1 covers the subset in the d.ts: flex layout, spacing/sizing, borders,
   radii, shadows, text, opacity, overflow, scroll containers, cursor, and
   custom painting. Grid templates, gradients, transforms and animations are

@@ -27,7 +27,8 @@ use crate::input::{InputSpec, TextInputState};
 use crate::net::{self, FetchJob, FetchOutcome, NetTransport};
 use crate::node_modules::NODE_MODULE_SOURCES;
 use crate::options::{
-    AppAction, DEFAULT_HEIGHT, DEFAULT_WIDTH, ListScrollSpec, ListScrollStrategy, WindowAction, WindowOptionsSpec,
+    AppAction, BackgroundSpec, DEFAULT_HEIGHT, DEFAULT_WIDTH, ListScrollSpec, ListScrollStrategy, WindowAction,
+    WindowOptionsSpec,
 };
 use crate::paths;
 use crate::resolved::ResolvedImports;
@@ -1408,10 +1409,11 @@ impl Shared {
                 },
             );
         }
+        let opaque_background = options.background.unwrap_or_default() == BackgroundSpec::Opaque;
         let window_options: WindowOptions = options.to_gpui(cx);
         let view_shared = self.clone();
         let task = cx.open_window(window_options, move |_window, cx| {
-            cx.new(|_cx| JsView::new(view_shared.clone(), window_id))
+            cx.new(|_cx| JsView::new(view_shared.clone(), window_id, opaque_background))
         });
         let shared = self.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
@@ -1442,9 +1444,11 @@ impl Shared {
                 continue;
             };
             let title = options.title.clone().unwrap_or_default();
+            let opaque_background = options.background.unwrap_or_default() == BackgroundSpec::Opaque;
             let mut captured = None;
             let updated = view.update(cx, |view, window, cx| {
                 view.set_window_id(window_id);
+                view.set_opaque_background(opaque_background);
                 window.set_window_title(&title);
                 captured = Some(WindowInfo::capture(window));
                 cx.notify();
