@@ -904,10 +904,10 @@ mod tests {
         let store = deps::Store::open(cache.path());
         extract_react_npm_fixture(&store)?;
         let report = check::check_with_store(&target, &store).map_err(|error| error.to_string())?;
-        // Five app/asset files (the four src modules plus assets/.gitkeep) plus
-        // the nine reachable package files: each package's entry plus its
-        // development and production CJS branches.
-        assert_eq!(report.files, 14);
+        // Five app/asset files plus six reachable package files: each package's
+        // entry plus its development CJS branch (the statically dead production
+        // branches are pruned).
+        assert_eq!(report.files, 11);
         assert_eq!(report.tests, 1);
         Ok(())
     }

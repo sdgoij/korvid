@@ -652,8 +652,9 @@ fn react_template_scaffolds_and_runs_its_test() -> Result<(), String> {
     check::verify_project(&project).map_err(|error| error.to_string())?;
     compile::compile_project(&project).map_err(|error| error.to_string())?;
     let report = check::check_with_store(&root, &store).map_err(|error| error.to_string())?;
-    // Five app/asset files plus nine reachable React package files.
-    assert_eq!(report.files, 14);
+    // Five app/asset files plus six reachable React package files (entry and
+    // development CJS branch each; dead production branches are pruned).
+    assert_eq!(report.files, 11);
     assert_eq!(report.tests, 1);
     let bundle = disk_config(&root, &project)
         .load_bundle(Vec::new())
@@ -1072,8 +1073,8 @@ fn commonjs_packages_transform_in_check_compile_and_disk_dev() -> Result<(), Str
         "{paths:?}"
     );
     assert!(
-        paths.contains(&"node_modules/.korvid/pkg@1.0.0/node_modules/pkg/cjs/branch.production.js"),
-        "{paths:?}"
+        !paths.contains(&"node_modules/.korvid/pkg@1.0.0/node_modules/pkg/cjs/branch.production.js"),
+        "the statically dead production require branch must not be bundled: {paths:?}"
     );
     assert!(paths.contains(&dep_target), "{paths:?}");
     assert!(
@@ -1622,7 +1623,6 @@ fn react_packages_from_npm_compile_and_pass_the_example_suite() -> Result<(), St
     for expected in [
         "node_modules/.korvid/react@19.3.1/node_modules/react/index.js",
         "node_modules/.korvid/react@19.3.1/node_modules/react/cjs/react.development.js",
-        "node_modules/.korvid/react@19.3.1/node_modules/react/cjs/react.production.js",
         "node_modules/.korvid/react-reconciler@0.34.0/node_modules/react-reconciler/index.js",
         "node_modules/.korvid/react-reconciler@0.34.0/node_modules/react-reconciler/cjs/react-reconciler.development.js",
         "node_modules/.korvid/scheduler@0.28.0/node_modules/scheduler/index.js",
@@ -1631,6 +1631,16 @@ fn react_packages_from_npm_compile_and_pass_the_example_suite() -> Result<(), St
         assert!(
             virtual_paths.contains(&expected),
             "missing reachable package file {expected} in {virtual_paths:?}"
+        );
+    }
+    for pruned in [
+        "node_modules/.korvid/react@19.3.1/node_modules/react/cjs/react.production.js",
+        "node_modules/.korvid/react-reconciler@0.34.0/node_modules/react-reconciler/cjs/react-reconciler.production.js",
+        "node_modules/.korvid/scheduler@0.28.0/node_modules/scheduler/cjs/scheduler.production.js",
+    ] {
+        assert!(
+            !virtual_paths.contains(&pruned),
+            "statically dead production branch {pruned} must not be bundled: {virtual_paths:?}"
         );
     }
 
