@@ -6,11 +6,14 @@
 //! answers whether a normalized package-relative path is present in the
 //! package. Every resolved path is normalized before it reaches `exists`.
 //!
-//! Conditions:
-//! - `korvid` and `import` are always active, followed by caller-supplied
-//!   extras such as `browser`.
-//! - `require` and `types` are ignored even when a caller passes them, so
-//!   phase 1 stays ESM-only; CJS entry selection belongs to the later CJS layer.
+//! Conditions (ADR 026):
+//! - [`ExportKind::Import`] (ESM `import` lookups) has the base conditions
+//!   `korvid` and `import`; [`ExportKind::Require`] (CommonJS `require`
+//!   lookups) has `korvid` and `require`. Caller-supplied extras such as
+//!   `browser` are appended after the base conditions.
+//! - `types` is never active. In `Import` mode an extra `require` is ignored,
+//!   and in `Require` mode an extra `import` is ignored, so the opposite
+//!   module kind cannot be selected through manifest configuration.
 //! - `default` always matches as a fallback. Condition object keys are checked
 //!   in JSON property order (`serde_json` uses `preserve_order`), so the first
 //!   active key in the object wins, not the first active base condition.
@@ -29,8 +32,11 @@
 //!   fallback still applies.
 //!
 //! Without `exports`:
-//! - Root `"."` tries `module`, then `main` (the documented bundler convention
-//!   before `main`), then `index.js`/`index.mjs`/`index.json`.
+//! - Root `"."` in `Import` mode tries `module`, then `main` (the documented
+//!   bundler convention before `main`), then `index.js`/`index.mjs`/
+//!   `index.json`. In `Require` mode it follows Node's CommonJS entry rule:
+//!   `main` first and never the non-standard `module` field, then the same
+//!   index fallback.
 //! - Each field candidate tries the exact path, `.js`, `.mjs`, `.json`, then
 //!   `/index.js`, `/index.mjs`, `/index.json`.
 //! - A non-root subpath resolves directly under the package root with the same
@@ -41,10 +47,38 @@ use serde_json::{Map, Value};
 use crate::DepError;
 use crate::package_json::PackageJson;
 
-const BASE_CONDITIONS: [&str; 2] = ["korvid", "import"];
-const IGNORED_CONDITIONS: [&str; 2] = ["require", "types"];
+const IMPORT_BASE_CONDITIONS: [&str; 2] = ["korvid", "import"];
+const REQUIRE_BASE_CONDITIONS: [&str; 2] = ["korvid", "require"];
+const IMPORT_IGNORED_CONDITIONS: [&str; 2] = ["require", "types"];
+const REQUIRE_IGNORED_CONDITIONS: [&str; 2] = ["import", "types"];
 const FALLBACK_EXTENSIONS: [&str; 4] = ["", ".js", ".mjs", ".json"];
 const INDEX_EXTENSIONS: [&str; 3] = [".js", ".mjs", ".json"];
+
+/// Which Node package-resolution condition set applies to a lookup (ADR 026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportKind {
+    /// ESM import: active base conditions `korvid`, `import`.
+    Import,
+    /// CommonJS require: active base conditions `korvid`, `require`.
+    Require,
+}
+
+impl ExportKind {
+    fn base_conditions(self) -> &'static [&'static str] {
+        match self {
+            Self::Import => &IMPORT_BASE_CONDITIONS,
+            Self::Require => &REQUIRE_BASE_CONDITIONS,
+        }
+    }
+
+    fn ignores_extra(self, condition: &str) -> bool {
+        let ignored: &[&str] = match self {
+            Self::Import => &IMPORT_IGNORED_CONDITIONS,
+            Self::Require => &REQUIRE_IGNORED_CONDITIONS,
+        };
+        ignored.contains(&condition)
+    }
+}
 
 /// Split a bare package specifier into `(package_name, subpath)`.
 ///
@@ -120,12 +154,26 @@ pub fn resolve_package_subpath(
     conditions: &[String],
     exists: &dyn Fn(&str) -> bool,
 ) -> Result<String, DepError> {
+    resolve_package_subpath_for(ExportKind::Import, package, package_name, subpath, conditions, exists)
+}
+
+/// Resolve a package subpath through `exports`, or the `main`/`module`/`index`
+/// fallback when `exports` is absent (or `null`), using the condition set for
+/// `kind`.
+pub fn resolve_package_subpath_for(
+    kind: ExportKind,
+    package: &PackageJson,
+    package_name: &str,
+    subpath: &str,
+    conditions: &[String],
+    exists: &dyn Fn(&str) -> bool,
+) -> Result<String, DepError> {
     validate_subpath(subpath).map_err(|reason| DepError::InvalidPackageSubpath {
         package: package_name.to_owned(),
         subpath: subpath.to_owned(),
         reason,
     })?;
-    let resolver = Resolver::new(package, package_name, conditions, exists);
+    let resolver = Resolver::new(kind, package, package_name, conditions, exists);
     match package.exports.as_ref() {
         None | Some(Value::Null) => resolver.resolve_without_exports(subpath),
         Some(exports) => resolver.resolve_exports(exports, subpath),
@@ -136,6 +184,20 @@ pub fn resolve_package_subpath(
 /// parsed package, verifying that the specifier's package part matches
 /// `package_name`.
 pub fn resolve_package_specifier(
+    package: &PackageJson,
+    package_name: &str,
+    specifier: &str,
+    conditions: &[String],
+    exists: &dyn Fn(&str) -> bool,
+) -> Result<String, DepError> {
+    resolve_package_specifier_for(ExportKind::Import, package, package_name, specifier, conditions, exists)
+}
+
+/// Resolve a bare package specifier against a parsed package using the
+/// condition set for `kind`, verifying that the specifier's package part
+/// matches `package_name`.
+pub fn resolve_package_specifier_for(
+    kind: ExportKind,
     package: &PackageJson,
     package_name: &str,
     specifier: &str,
@@ -153,7 +215,7 @@ pub fn resolve_package_specifier(
             reason: format!("specifier targets package `{name}`, expected `{package_name}`"),
         });
     }
-    resolve_package_subpath(package, package_name, &subpath, conditions, exists)
+    resolve_package_subpath_for(kind, package, package_name, &subpath, conditions, exists)
 }
 
 fn validate_name_segment(segment: &str) -> Result<(), String> {
@@ -227,11 +289,11 @@ fn validate_exports_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn active_conditions(conditions: &[String]) -> Vec<String> {
-    let mut active: Vec<String> = BASE_CONDITIONS.iter().map(|name| (*name).to_owned()).collect();
+fn active_conditions(kind: ExportKind, conditions: &[String]) -> Vec<String> {
+    let mut active: Vec<String> = kind.base_conditions().iter().map(|name| (*name).to_owned()).collect();
     for condition in conditions {
         let condition = condition.trim();
-        if condition.is_empty() || IGNORED_CONDITIONS.contains(&condition) {
+        if condition.is_empty() || kind.ignores_extra(condition) {
             continue;
         }
         if !active.iter().any(|existing| existing == condition) {
@@ -274,6 +336,7 @@ enum Outcome {
 }
 
 struct Resolver<'a> {
+    kind: ExportKind,
     package: &'a PackageJson,
     package_name: &'a str,
     conditions: Vec<String>,
@@ -282,15 +345,17 @@ struct Resolver<'a> {
 
 impl<'a> Resolver<'a> {
     fn new(
+        kind: ExportKind,
         package: &'a PackageJson,
         package_name: &'a str,
         conditions: &[String],
         exists: &'a dyn Fn(&str) -> bool,
     ) -> Self {
         Self {
+            kind,
             package,
             package_name,
-            conditions: active_conditions(conditions),
+            conditions: active_conditions(kind, conditions),
             exists,
         }
     }
@@ -470,7 +535,11 @@ impl<'a> Resolver<'a> {
 
     fn resolve_without_exports(&self, subpath: &str) -> Result<String, DepError> {
         if subpath == "." {
-            for raw in [self.package.module.as_deref(), self.package.main.as_deref()] {
+            let fields = match self.kind {
+                ExportKind::Import => [self.package.module.as_deref(), self.package.main.as_deref()],
+                ExportKind::Require => [self.package.main.as_deref(), None],
+            };
+            for raw in fields {
                 let Some(raw) = raw else {
                     continue;
                 };
@@ -614,6 +683,34 @@ mod tests {
         let files = file_set(files);
         let exists = |path: &str| files.contains(path);
         resolve_package_subpath(&package, package_name, subpath, &conditions, &exists)
+    }
+
+    fn resolve_for(
+        kind: ExportKind,
+        json: &str,
+        package_name: &str,
+        subpath: &str,
+        extra_conditions: &[&str],
+        files: &[&str],
+    ) -> Result<String, DepError> {
+        let package = package_from(json);
+        let conditions = condition_list(extra_conditions);
+        let files = file_set(files);
+        let exists = |path: &str| files.contains(path);
+        resolve_package_subpath_for(kind, &package, package_name, subpath, &conditions, &exists)
+    }
+
+    fn resolve_for_ok(
+        kind: ExportKind,
+        json: &str,
+        subpath: &str,
+        extra_conditions: &[&str],
+        files: &[&str],
+    ) -> String {
+        match resolve_for(kind, json, "pkg", subpath, extra_conditions, files) {
+            Ok(path) => path,
+            Err(error) => panic!("resolution should succeed for `{subpath}`: {error}"),
+        }
     }
 
     fn resolve_ok(json: &str, subpath: &str, extra_conditions: &[&str], files: &[&str]) -> String {
@@ -1227,6 +1324,233 @@ mod tests {
                 Err(error) => panic!("unexpected error variant for `{specifier}`: {error}"),
                 Ok(path) => panic!("specifier `{specifier}` should fail, resolved `{path}`"),
             }
+        }
+    }
+
+    #[test]
+    fn require_kind_selects_the_require_condition_target() {
+        let files = ["esm.mjs", "cjs.cjs", "default.js"];
+        let json = r#"{"exports": {"import": "./esm.mjs", "require": "./cjs.cjs", "default": "./default.js"}}"#;
+        assert_eq!(resolve_for_ok(ExportKind::Import, json, ".", &[], &files), "esm.mjs");
+        assert_eq!(resolve_for_ok(ExportKind::Require, json, ".", &[], &files), "cjs.cjs");
+
+        let json = r#"{"exports": {"require": "./cjs.cjs", "import": "./esm.mjs", "default": "./default.js"}}"#;
+        assert_eq!(resolve_for_ok(ExportKind::Import, json, ".", &[], &files), "esm.mjs");
+        assert_eq!(resolve_for_ok(ExportKind::Require, json, ".", &[], &files), "cjs.cjs");
+
+        let json = r#"{"exports": {"require": "./cjs.cjs"}}"#;
+        assert_eq!(
+            resolve_for_ok(ExportKind::Require, json, ".", &[], &["cjs.cjs"]),
+            "cjs.cjs"
+        );
+        match resolve_for(ExportKind::Import, json, "pkg", ".", &[], &["cjs.cjs"]) {
+            Err(DepError::PackageNotExported { package, subpath }) => {
+                assert_eq!(package, "pkg");
+                assert_eq!(subpath, ".");
+            }
+            Err(error) => panic!("unexpected error variant: {error}"),
+            Ok(path) => panic!("require-only exports should not match import, resolved `{path}`"),
+        }
+
+        let json = r#"{"exports": {"import": "./esm.mjs"}}"#;
+        assert_eq!(
+            resolve_for_ok(ExportKind::Import, json, ".", &[], &["esm.mjs"]),
+            "esm.mjs"
+        );
+        match resolve_for(ExportKind::Require, json, "pkg", ".", &[], &["esm.mjs"]) {
+            Err(DepError::PackageNotExported { .. }) => {}
+            Err(error) => panic!("unexpected error variant: {error}"),
+            Ok(path) => panic!("import-only exports should not match require, resolved `{path}`"),
+        }
+    }
+
+    #[test]
+    fn require_kind_follows_json_key_order_for_first_active_condition() {
+        let files = ["d.js", "r.js", "i.mjs"];
+        let json = r#"{"exports": {"default": "./d.js", "require": "./r.js"}}"#;
+        assert_eq!(
+            resolve_for_ok(ExportKind::Require, json, ".", &[], &files),
+            "d.js",
+            "an earlier default key wins in Require mode"
+        );
+
+        let json = r#"{"exports": {"require": "./r.js", "default": "./d.js"}}"#;
+        assert_eq!(
+            resolve_for_ok(ExportKind::Require, json, ".", &[], &files),
+            "r.js",
+            "a require key before default wins in Require mode"
+        );
+
+        let json = r#"{"exports": {"default": "./d.js", "import": "./i.mjs"}}"#;
+        assert_eq!(
+            resolve_for_ok(ExportKind::Import, json, ".", &[], &files),
+            "d.js",
+            "an earlier default key wins in Import mode"
+        );
+    }
+
+    #[test]
+    fn extra_conditions_cannot_activate_the_opposite_module_condition() {
+        let json = r#"{"exports": {"require": "./r.js", "default": "./d.js"}}"#;
+        assert_eq!(
+            resolve_for_ok(ExportKind::Import, json, ".", &["require"], &["r.js", "d.js"]),
+            "d.js",
+            "an extra require stays ignored in Import mode"
+        );
+
+        let json = r#"{"exports": {"import": "./i.mjs", "default": "./d.js"}}"#;
+        assert_eq!(
+            resolve_for_ok(ExportKind::Require, json, ".", &["import"], &["i.mjs", "d.js"]),
+            "d.js",
+            "an extra import stays ignored in Require mode"
+        );
+
+        let json = r#"{"exports": {"types": "./t.d.ts", "require": "./r.js", "default": "./d.js"}}"#;
+        assert_eq!(
+            resolve_for_ok(ExportKind::Require, json, ".", &["types"], &["t.d.ts", "r.js", "d.js"]),
+            "r.js",
+            "types stays ignored in Require mode"
+        );
+
+        let json = r#"{"exports": {"types": "./t.d.ts", "import": "./i.mjs", "default": "./d.js"}}"#;
+        assert_eq!(
+            resolve_for_ok(ExportKind::Import, json, ".", &["types"], &["t.d.ts", "i.mjs", "d.js"]),
+            "i.mjs",
+            "types stays ignored in Import mode"
+        );
+
+        let json =
+            r#"{"exports": {"browser": "./b.js", "require": "./r.js", "import": "./i.mjs", "default": "./d.js"}}"#;
+        let files = ["b.js", "r.js", "i.mjs", "d.js"];
+        assert_eq!(
+            resolve_for_ok(ExportKind::Import, json, ".", &["browser"], &files),
+            "b.js",
+            "custom extras still activate in Import mode"
+        );
+        assert_eq!(
+            resolve_for_ok(ExportKind::Require, json, ".", &["browser"], &files),
+            "b.js",
+            "custom extras still activate in Require mode"
+        );
+    }
+
+    #[test]
+    fn without_exports_kind_selects_main_or_module() {
+        let json = r#"{"main": "./main.js", "module": "./module.mjs"}"#;
+        let files = ["main.js", "module.mjs", "index.js"];
+        assert_eq!(resolve_for_ok(ExportKind::Import, json, ".", &[], &files), "module.mjs");
+        assert_eq!(resolve_for_ok(ExportKind::Require, json, ".", &[], &files), "main.js");
+
+        let json = r#"{"module": "./module.mjs"}"#;
+        assert_eq!(
+            resolve_for_ok(ExportKind::Require, json, ".", &[], &["module.mjs", "index.js"]),
+            "index.js",
+            "Require mode ignores the module field and falls back to index"
+        );
+
+        let json = r#"{"main": "./missing.js"}"#;
+        assert_eq!(
+            resolve_for_ok(ExportKind::Require, json, ".", &[], &["index.js"]),
+            "index.js",
+            "a missing main target falls back to index in Require mode"
+        );
+
+        let json = r#"{"exports": null, "main": "./main.js"}"#;
+        assert_eq!(
+            resolve_for_ok(ExportKind::Require, json, ".", &[], &["main.js"]),
+            "main.js",
+            "null exports still falls back to main in Require mode"
+        );
+
+        let json = r#"{"main": "./main.js"}"#;
+        assert_eq!(
+            resolve_for_ok(ExportKind::Require, json, "./lib", &[], &["lib/index.js"]),
+            "lib/index.js",
+            "non-root subpaths keep the direct candidate search in Require mode"
+        );
+    }
+
+    #[test]
+    fn resolves_specifiers_for_both_kinds() {
+        let json = r#"{
+            "exports": {
+                ".": {"import": "./esm/index.mjs", "require": "./cjs/index.cjs"},
+                "./esm": {"import": "./esm/sub.mjs", "require": "./cjs/sub.cjs"}
+            }
+        }"#;
+        let package = package_from(json);
+        let files = file_set(&["esm/index.mjs", "cjs/index.cjs", "esm/sub.mjs", "cjs/sub.cjs"]);
+        let exists = |path: &str| files.contains(path);
+        let conditions = Vec::new();
+
+        let cases = [
+            (ExportKind::Import, "pkg", "esm/index.mjs"),
+            (ExportKind::Import, "pkg/esm", "esm/sub.mjs"),
+            (ExportKind::Require, "pkg", "cjs/index.cjs"),
+            (ExportKind::Require, "pkg/esm", "cjs/sub.cjs"),
+        ];
+        for (kind, specifier, expected) in cases {
+            assert_eq!(
+                resolve_package_specifier_for(kind, &package, "pkg", specifier, &conditions, &exists),
+                Ok(expected.to_owned()),
+                "{kind:?} specifier `{specifier}`"
+            );
+        }
+
+        for kind in [ExportKind::Import, ExportKind::Require] {
+            match resolve_package_specifier_for(kind, &package, "pkg", "other/esm", &conditions, &exists) {
+                Err(DepError::InvalidPackageSpecifier { specifier, reason }) => {
+                    assert_eq!(specifier, "other/esm");
+                    assert!(reason.contains("other"), "{reason}");
+                    assert!(reason.contains("pkg"), "{reason}");
+                }
+                Err(error) => panic!("unexpected error variant for {kind:?}: {error}"),
+                Ok(path) => panic!("mismatched package should fail for {kind:?}, resolved `{path}`"),
+            }
+        }
+    }
+
+    #[test]
+    fn require_kind_supports_patterns_arrays_and_null() {
+        let json = r#"{"exports": {"./*": {"import": "./esm/*.mjs", "require": "./cjs/*.cjs"}}}"#;
+        let files = ["cjs/feature.cjs", "esm/feature.mjs"];
+        assert_eq!(
+            resolve_for_ok(ExportKind::Require, json, "./feature", &[], &files),
+            "cjs/feature.cjs"
+        );
+        assert_eq!(
+            resolve_for_ok(ExportKind::Import, json, "./feature", &[], &files),
+            "esm/feature.mjs"
+        );
+
+        let json = r#"{"exports": {".": [{"require": "./missing.cjs"}, "./fallback.js"]}}"#;
+        assert_eq!(
+            resolve_for_ok(ExportKind::Require, json, ".", &[], &["fallback.js"]),
+            "fallback.js"
+        );
+
+        let json = r#"{"exports": {".": {"require": null, "default": "./default.js"}}}"#;
+        match resolve_for(ExportKind::Require, json, "pkg", ".", &[], &["default.js"]) {
+            Err(DepError::PackageNotExported { package, subpath }) => {
+                assert_eq!(package, "pkg");
+                assert_eq!(subpath, ".");
+            }
+            Err(error) => panic!("unexpected error variant: {error}"),
+            Ok(path) => panic!("null require target should block, resolved `{path}`"),
+        }
+
+        let json = r#"{"exports": {".": "./index.js", "./internal/*": null}}"#;
+        match resolve_for(
+            ExportKind::Require,
+            json,
+            "pkg",
+            "./internal/secret",
+            &[],
+            &["index.js"],
+        ) {
+            Err(DepError::PackageNotExported { subpath, .. }) => assert_eq!(subpath, "./internal/secret"),
+            Err(error) => panic!("unexpected error variant: {error}"),
+            Ok(path) => panic!("blocked wildcard subpath should fail, resolved `{path}`"),
         }
     }
 }
