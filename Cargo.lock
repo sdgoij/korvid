@@ -6569,6 +6569,7 @@ name = "ts"
 version = "0.1.0"
 dependencies = [
  "oxc_allocator",
+ "oxc_ast",
  "oxc_codegen",
  "oxc_diagnostics",
  "oxc_parser",

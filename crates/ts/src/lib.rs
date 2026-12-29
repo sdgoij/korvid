@@ -8,6 +8,7 @@
 //! it, and the module key remains the original source path.
 
 mod resolve;
+mod scan;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,7 @@ use oxc_transformer::{EnvOptions, JsxOptions, Module, TransformOptions, Transfor
 use thiserror::Error;
 
 pub use crate::resolve::resolution_candidates;
+pub use crate::scan::{ImportScan, ImportSpecifier, scan_imports};
 
 /// A 1-based line and 1-based UTF-16 column, matching Slag's source offsets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -35,6 +35,7 @@ deps = { path = "crates/deps" }
 # TypeScript parsing/erasure pipeline. The version is pinned exactly so the
 # fast-moving OXC APIs stay deliberate (ADR 025).
 oxc_allocator = "=0.165.1"
+oxc_ast = "=0.165.1"
 oxc_codegen = "=0.165.1"
 oxc_diagnostics = "=0.165.1"
 oxc_parser = "=0.165.1"
