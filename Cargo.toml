@@ -29,6 +29,8 @@ glob = { path = "crates/glob" }
 contract = { path = "crates/contract" }
 # TypeScript erasure shared by the CLI and the runtime (ADR 025).
 ts = { path = "crates/ts" }
+# npm dependency types shared by the CLI manifest and dependency layers (ADR 026).
+deps = { path = "crates/deps" }
 
 # TypeScript parsing/erasure pipeline. The version is pinned exactly so the
 # fast-moving OXC APIs stay deliberate (ADR 025).

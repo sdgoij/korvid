@@ -16,6 +16,7 @@ use crate::paths::is_canonical_bundle_path;
 pub const MANIFEST_FILE: &str = "korvid.toml";
 pub const DEFAULT_VERSION: &str = "0.1.0";
 pub const DEFAULT_ENTRY: &str = "src/main.js";
+pub const DEFAULT_NPM_REGISTRY: &str = "https://registry.npmjs.org/";
 
 #[derive(Debug, Error)]
 pub enum ManifestError {
@@ -43,6 +44,12 @@ pub struct Manifest {
     pub dev: DevSection,
     #[serde(default)]
     pub capabilities: CapabilitiesSection,
+    /// Runtime npm dependencies (ADR 026).
+    #[serde(default)]
+    pub dependencies: BTreeMap<String, deps::DependencySpec>,
+    /// Optional `[npm]` resolution policy; absent means defaults.
+    #[serde(default)]
+    pub npm: Option<NpmSection>,
 }
 
 /// Development-only overrides and settings.
@@ -51,6 +58,64 @@ pub struct Manifest {
 pub struct DevSection {
     #[serde(default)]
     pub modules: BTreeMap<String, String>,
+    /// Test-only npm dependencies; range/tag strings only (ADR 026).
+    #[serde(default)]
+    pub dependencies: BTreeMap<String, String>,
+}
+
+/// Optional `[npm]` resolution policy (docs/dependencies.md).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NpmSection {
+    #[serde(default)]
+    pub registry: Option<String>,
+    #[serde(default)]
+    pub conditions: Vec<String>,
+    #[serde(default)]
+    pub pnpm_store: PnpmStoreSetting,
+    #[serde(default)]
+    pub include_whole: Vec<String>,
+}
+
+impl NpmSection {
+    /// The effective registry base URL, defaulting to the public npm registry.
+    pub fn registry(&self) -> &str {
+        self.registry.as_deref().unwrap_or(DEFAULT_NPM_REGISTRY)
+    }
+}
+
+/// `pnpm_store = "off"` (default), `"auto"`, or an explicit directory path.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PnpmStoreSetting {
+    #[default]
+    Off,
+    Auto,
+    Path(String),
+}
+
+impl<'de> Deserialize<'de> for PnpmStoreSetting {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PnpmStoreVisitor;
+
+        impl Visitor<'_> for PnpmStoreVisitor {
+            type Value = PnpmStoreSetting;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("`off`, `auto` or a directory path")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "off" => Ok(PnpmStoreSetting::Off),
+                    "auto" => Ok(PnpmStoreSetting::Auto),
+                    "" => Err(E::invalid_value(de::Unexpected::Str(value), &self)),
+                    path => Ok(PnpmStoreSetting::Path(path.to_owned())),
+                }
+            }
+        }
+
+        deserializer.deserialize_str(PnpmStoreVisitor)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -229,6 +294,11 @@ impl<'de> Deserialize<'de> for NetSetting {
 }
 
 impl Manifest {
+    /// The effective npm registry base URL for this manifest.
+    pub fn npm_registry(&self) -> &str {
+        self.npm.as_ref().map_or(DEFAULT_NPM_REGISTRY, NpmSection::registry)
+    }
+
     /// Bare-specifier aliases for module imports. `dev` applies the
     /// `[dev.modules]` overrides on top of `[modules]`.
     pub fn module_aliases(&self, dev: bool) -> BTreeMap<String, String> {
@@ -324,6 +394,78 @@ impl Manifest {
                 )));
             }
         }
+        for (name, spec) in &self.dependencies {
+            if !is_valid_npm_package_name(name) {
+                return Err(ManifestError::Invalid(format!(
+                    "dependencies `{name}` is not a valid npm package name"
+                )));
+            }
+            deps::validate_range(&spec.version).map_err(|error| {
+                ManifestError::Invalid(format!("dependencies `{name}` has an invalid range: {error}"))
+            })?;
+        }
+        for (name, range) in &self.dev.dependencies {
+            if !is_valid_npm_package_name(name) {
+                return Err(ManifestError::Invalid(format!(
+                    "dev.dependencies `{name}` is not a valid npm package name"
+                )));
+            }
+            if self.dependencies.contains_key(name) {
+                return Err(ManifestError::Invalid(format!(
+                    "dependency `{name}` is declared in both `[dependencies]` and `[dev.dependencies]`"
+                )));
+            }
+            deps::validate_range(range).map_err(|error| {
+                ManifestError::Invalid(format!("dev.dependencies `{name}` has an invalid range: {error}"))
+            })?;
+        }
+        if let Some(npm) = &self.npm {
+            if self.dependencies.is_empty() && self.dev.dependencies.is_empty() {
+                return Err(ManifestError::Invalid(
+                    "`[npm]` requires at least one entry in `[dependencies]` or `[dev.dependencies]` to resolve"
+                        .to_owned(),
+                ));
+            }
+            if let Some(registry) = &npm.registry
+                && !is_valid_registry_url(registry)
+            {
+                return Err(ManifestError::Invalid(format!(
+                    "npm.registry `{registry}` must be a non-empty http:// or https:// URL"
+                )));
+            }
+            for condition in &npm.conditions {
+                if condition.trim().is_empty() {
+                    return Err(ManifestError::Invalid(
+                        "npm.conditions entries must not be empty".to_owned(),
+                    ));
+                }
+                if condition == "default" {
+                    return Err(ManifestError::Invalid(
+                        "npm.conditions must not list `default`: it is always tried last".to_owned(),
+                    ));
+                }
+                if condition == "types" {
+                    return Err(ManifestError::Invalid(
+                        "npm.conditions must not list `types`: it is not a runtime condition".to_owned(),
+                    ));
+                }
+            }
+            if let PnpmStoreSetting::Path(path) = &npm.pnpm_store
+                && path.trim().is_empty()
+            {
+                return Err(ManifestError::Invalid(
+                    "npm.pnpm_store path must not be empty; use \"off\" to disable or \"auto\" to discover a pnpm store"
+                        .to_owned(),
+                ));
+            }
+            for package in &npm.include_whole {
+                if !is_valid_npm_package_name(package) {
+                    return Err(ManifestError::Invalid(format!(
+                        "npm.include_whole `{package}` is not a valid npm package name"
+                    )));
+                }
+            }
+        }
         if let FsSetting::Rooted(root) = &self.capabilities.fs
             && root.trim().is_empty()
         {
@@ -354,6 +496,62 @@ impl Manifest {
         }
         Ok(())
     }
+}
+
+/// Whether `name` follows npm package naming (`name` or `@scope/name`; ADR 026).
+pub fn is_valid_npm_package_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.chars().count() > 214
+        || name.starts_with('.')
+        || name.starts_with('_')
+        || name
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control() || character == '\\')
+    {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix('@') {
+        let mut parts = rest.split('/');
+        let Some(scope) = parts.next() else {
+            return false;
+        };
+        let Some(package) = parts.next() else {
+            return false;
+        };
+        if parts.next().is_some() {
+            return false;
+        }
+        is_valid_npm_name_segment(scope) && is_valid_npm_name_segment(package)
+    } else {
+        !name.contains('/') && is_valid_npm_name_segment(name)
+    }
+}
+
+fn is_valid_npm_name_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && !segment.starts_with('.')
+        && !segment.starts_with('_')
+        && segment.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || matches!(character, '-' | '.' | '_' | '~')
+        })
+}
+
+fn is_valid_registry_url(registry: &str) -> bool {
+    if registry.is_empty() || registry.trim() != registry {
+        return false;
+    }
+    let Some(rest) = registry
+        .strip_prefix("https://")
+        .or_else(|| registry.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with(['/', '?', '#']) {
+        return false;
+    }
+    !rest
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control() || character == '\\')
 }
 
 pub fn is_valid_package_name(name: &str) -> bool {
@@ -656,5 +854,243 @@ net = ["api.example.com", "*.cdn.example.com"]
         assert_eq!(manifest.package.name, "demo");
         let missing = Manifest::load(&dir.path().join("missing"));
         assert!(missing.is_err());
+    }
+
+    fn valid(text: &str) -> Manifest {
+        let manifest = match Manifest::parse(text) {
+            Ok(manifest) => manifest,
+            Err(error) => panic!("`{text}` should parse: {error}"),
+        };
+        if let Err(error) = manifest.validate() {
+            panic!("`{text}` should validate: {error}");
+        }
+        manifest
+    }
+
+    fn invalid(text: &str) -> String {
+        let manifest = match Manifest::parse(text) {
+            Ok(manifest) => manifest,
+            Err(error) => panic!("`{text}` should parse so validation can run: {error}"),
+        };
+        match manifest.validate() {
+            Ok(()) => panic!("`{text}` should be rejected"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn parses_dependency_sections_and_npm_policy() {
+        let manifest = valid(
+            r#"
+[package]
+name = "demo"
+
+[dependencies]
+zustand = "^5.0.0"
+sharp = { version = "^0.33", optional = true }
+"@scope/lib" = "~1.2.0"
+
+[dev.dependencies]
+vitest = "^2.0.0"
+
+[npm]
+registry = "https://registry.example.test/"
+conditions = ["browser", "worker"]
+pnpm_store = "auto"
+include_whole = ["some-package", "@scope/other"]
+"#,
+        );
+        assert_eq!(manifest.dependencies.len(), 3);
+        let zustand = match manifest.dependencies.get("zustand") {
+            Some(spec) => spec,
+            None => panic!("zustand should be present"),
+        };
+        assert_eq!(zustand.version, "^5.0.0");
+        assert!(!zustand.optional);
+        let sharp = match manifest.dependencies.get("sharp") {
+            Some(spec) => spec,
+            None => panic!("sharp should be present"),
+        };
+        assert_eq!(sharp.version, "^0.33");
+        assert!(sharp.optional);
+        assert_eq!(
+            manifest
+                .dependencies
+                .get("@scope/lib")
+                .map(|spec| spec.version.as_str()),
+            Some("~1.2.0")
+        );
+        assert_eq!(
+            manifest.dev.dependencies.get("vitest").map(String::as_str),
+            Some("^2.0.0")
+        );
+        let npm = match &manifest.npm {
+            Some(npm) => npm,
+            None => panic!("[npm] should be present"),
+        };
+        assert_eq!(npm.registry(), "https://registry.example.test/");
+        assert_eq!(manifest.npm_registry(), "https://registry.example.test/");
+        assert_eq!(npm.conditions, ["browser", "worker"]);
+        assert_eq!(npm.pnpm_store, PnpmStoreSetting::Auto);
+        assert_eq!(npm.include_whole, ["some-package", "@scope/other"]);
+    }
+
+    #[test]
+    fn dependency_sections_default_when_omitted() {
+        let manifest = valid("[package]\nname = \"demo\"\n");
+        assert!(manifest.dependencies.is_empty());
+        assert!(manifest.dev.dependencies.is_empty());
+        assert!(manifest.npm.is_none());
+        assert_eq!(manifest.npm_registry(), DEFAULT_NPM_REGISTRY);
+    }
+
+    #[test]
+    fn npm_policy_defaults_and_pnpm_store_variants() {
+        let manifest = valid("[package]\nname = \"demo\"\n[dependencies]\nfoo = \"^1.0.0\"\n[npm]\n");
+        let npm = match &manifest.npm {
+            Some(npm) => npm,
+            None => panic!("[npm] should be present"),
+        };
+        assert_eq!(npm.registry(), DEFAULT_NPM_REGISTRY);
+        assert!(npm.conditions.is_empty());
+        assert_eq!(npm.pnpm_store, PnpmStoreSetting::Off);
+        assert!(npm.include_whole.is_empty());
+        for (value, expected) in [
+            ("\"off\"", PnpmStoreSetting::Off),
+            ("\"auto\"", PnpmStoreSetting::Auto),
+            ("\"store/pnpm\"", PnpmStoreSetting::Path("store/pnpm".to_owned())),
+        ] {
+            let text =
+                format!("[package]\nname = \"demo\"\n[dependencies]\nfoo = \"^1.0.0\"\n[npm]\npnpm_store = {value}\n");
+            let parsed = valid(&text);
+            assert_eq!(parsed.npm.map(|npm| npm.pnpm_store), Some(expected));
+        }
+        let empty =
+            Manifest::parse("[package]\nname = \"demo\"\n[dependencies]\nfoo = \"^1.0.0\"\n[npm]\npnpm_store = \"\"\n");
+        assert!(empty.is_err(), "an empty pnpm_store path must be rejected");
+    }
+
+    #[test]
+    fn rejects_bad_dependency_entries_and_npm_policy() {
+        let cases = [
+            (
+                "[package]\nname = \"demo\"\n[dependencies]\n\".hidden\" = \"^1.0.0\"\n",
+                "dependencies",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[dependencies]\n'bad\\name' = \"^1.0.0\"\n",
+                "dependencies",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[dependencies]\n\"@scope\" = \"^1.0.0\"\n",
+                "dependencies",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[dependencies]\nfoo = \">=\"\n",
+                "invalid range",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[dev.dependencies]\n\"_private\" = \"^1.0.0\"\n",
+                "dev.dependencies",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[dev.dependencies]\nfoo = \"^^1.0.0\"\n",
+                "invalid range",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[dependencies]\nfoo = \"^1.0.0\"\n[dev.dependencies]\nfoo = \"^1.0.0\"\n",
+                "both",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[npm]\nregistry = \"https://r.test/\"\n",
+                "[npm]",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[dependencies]\nfoo = \"^1\"\n[npm]\nregistry = \"\"\n",
+                "npm.registry",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[dependencies]\nfoo = \"^1\"\n[npm]\nregistry = \"ftp://r.test/\"\n",
+                "npm.registry",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[dependencies]\nfoo = \"^1\"\n[npm]\nregistry = \"registry.test\"\n",
+                "npm.registry",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[dependencies]\nfoo = \"^1\"\n[npm]\nconditions = [\"\"]\n",
+                "npm.conditions",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[dependencies]\nfoo = \"^1\"\n[npm]\nconditions = [\"default\"]\n",
+                "npm.conditions",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[dependencies]\nfoo = \"^1\"\n[npm]\nconditions = [\"types\"]\n",
+                "npm.conditions",
+            ),
+            (
+                "[package]\nname = \"demo\"\n[dependencies]\nfoo = \"^1\"\n[npm]\ninclude_whole = [\".bad\"]\n",
+                "npm.include_whole",
+            ),
+        ];
+        for (text, expected) in cases {
+            let error = invalid(text);
+            assert!(error.contains(expected), "`{text}`: {error}");
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_dependency_and_npm_keys() {
+        for text in [
+            "[package]\nname = \"demo\"\n[dependencies]\nfoo = { version = \"^1\", extra = true }\n",
+            "[package]\nname = \"demo\"\n[dependencies]\nfoo = { optional = true }\n",
+            "[package]\nname = \"demo\"\n[dev.dependencies]\nfoo = { version = \"^1\", optional = true }\n",
+            "[package]\nname = \"demo\"\n[dev]\ndependencies = 3\n",
+            "[package]\nname = \"demo\"\n[dependencies]\nfoo = \"^1\"\n[npm]\nextra = true\n",
+            "[package]\nname = \"demo\"\n[dependencies]\nfoo = \"^1\"\n[npm]\npnpm_store = 3\n",
+        ] {
+            assert!(Manifest::parse(text).is_err(), "`{text}` should be rejected");
+        }
+    }
+
+    #[test]
+    fn npm_package_name_rules() {
+        for valid_name in [
+            "zustand",
+            "use-sync-external-store",
+            "some_pkg.v2",
+            "pkg~name-1.2_3",
+            "@scope/name",
+            "@scope.name/name-two",
+            &"a".repeat(214),
+        ] {
+            assert!(is_valid_npm_package_name(valid_name), "`{valid_name}` should be valid");
+        }
+        for invalid_name in [
+            "",
+            ".hidden",
+            "_private",
+            "bad name",
+            "bad\\name",
+            "bad/name",
+            "@scope",
+            "@scope/",
+            "@/name",
+            "@scope/a/b",
+            "a@b",
+            "@scope/a b",
+            "UPPER",
+            "@Scope/name",
+            "bad#name",
+            "foo%2fbar",
+            "bad!name",
+            &"a".repeat(215),
+        ] {
+            assert!(
+                !is_valid_npm_package_name(invalid_name),
+                "`{invalid_name}` should be invalid"
+            );
+        }
     }
 }

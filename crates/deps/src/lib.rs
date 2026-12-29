@@ -5,12 +5,14 @@
 //! npm semver range helpers. Registry, store and install logic stay in later
 //! layers.
 
+pub mod dependency_spec;
 pub mod lockfile;
 pub mod package_json;
 pub mod semver;
 
 use thiserror::Error;
 
+pub use crate::dependency_spec::DependencySpec;
 pub use crate::lockfile::{LOCKFILE_VERSION, LockRoot, LockedPackage, Lockfile};
 pub use crate::package_json::{PackageJson, RootPackageDependencies, parse_root_dependencies};
 pub use crate::semver::{max_satisfying, validate_range};

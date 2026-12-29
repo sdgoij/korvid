@@ -21,6 +21,8 @@ slag.workspace = true
 korvid = { workspace = true, features = ["dynamic-plugin"] }
 glob.workspace = true
 ts.workspace = true
+# Manifest dependency specs and npm range validation (ADR 026).
+deps.workspace = true
 notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true

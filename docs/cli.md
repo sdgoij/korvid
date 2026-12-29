@@ -148,6 +148,20 @@ storage = false
 # a string or array lists allowed host patterns (for example "api.example.com"
 # or "*.example.com").
 net = false
+
+# npm dependencies (ADR 026; parsed and validated only — see the rules below).
+[dependencies]
+zustand = "^5.0.0"
+sharp = { version = "^0.33", optional = true }
+
+[dev.dependencies]
+vitest = "^2.0.0"
+
+[npm]
+registry = "https://registry.npmjs.org/"
+conditions = ["browser"]
+pnpm_store = "auto"
+include_whole = ["some-package"]
 ```
 
 Rules:
@@ -171,6 +185,22 @@ Rules:
   a host plugin is present (other than the built-in `korvid`/`korvid/react`/
   `korvid/test` and `node:` modules); the plugin decides which modules exist. `[full]`
   and `[build].mode` are rejected with plugin-discovery guidance.
+- `[dependencies]` declares runtime npm packages as a range/tag string or an
+  inline table `{ version = "...", optional = true }`; other keys are
+  rejected. `[dev.dependencies]` declares test-only packages as range/tag
+  strings; a table value (including `optional`) is a type error. Names follow
+  npm naming (`name` or `@scope/name`), ranges must be valid npm ranges, and a
+  package cannot appear in both sections.
+- `[npm]` is optional resolution policy: `registry` (http/https URL, default
+  `https://registry.npmjs.org/`), `conditions` (extra export conditions;
+  non-empty, excluding the implicit `default` and non-runtime `types`),
+  `pnpm_store` (`"off"` default, `"auto"` or a directory path) and
+  `include_whole` (package names). `[npm]` requires at least one dependency
+  entry. Without dependency sections the existing behavior is unchanged.
+- Dependency sections are manifest support only right now: `korvid import
+  package.json` and `korvid install` are planned in
+  [ADR 026](adr/0026-npm-dependencies.md) and
+  [`docs/dependencies.md`](dependencies.md) and are not yet available.
 - The manifest is strict: unknown keys and capabilities are errors.
 
 ## Snapshot artifact
