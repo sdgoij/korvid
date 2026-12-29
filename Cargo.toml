@@ -52,6 +52,8 @@ notify = "8"
 
 # Blocking HTTP client for the network capability (MIT OR Apache-2.0; ADR 021).
 ureq = "3"
+# Accessibility action types shared with GPUI's AccessKit integration (MIT OR Apache-2.0).
+accesskit = "0.24"
 # URL parsing for network capability checks (MIT OR Apache-2.0).
 url = "2"
 

@@ -101,9 +101,8 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
   prebuilding.
 - **Text input follow-ups**: multi-line (`textarea`), word navigation, undo/redo,
   composition underlines and controlled selection.
-- **Accessibility actions and list follow-ups**: `on_a11y_action`, programmatic
-  list scrolling, list decorations and materializing list items in
-  `korvid test`.
+- **List follow-ups**: programmatic list scrolling, list decorations and
+  materializing list items in `korvid test`.
 - **Signing/notarization**: deferred (ADR 005); define before a release needs
   it.
 - **Test runner conveniences**: `korvid test --filter <text>` is implemented;
@@ -168,8 +167,10 @@ Accessibility properties are in place as well: `role`, `accessibilityId`,
 `ariaLabel`/`ariaDescription`/`ariaKeyshortcuts`, the state/value/numeric/set
 ARIA setters and `ariaOrientation`/`ariaLevel`, mapped to AccessKit through
 GPUI's `StatefulInteractiveElement`, with `input()` defaulting to the `textbox`
-role and live value/placeholder; covered by prelude contract tests, converter
-unit tests and an AccessKit tree test. Virtualization is in place via
+role and live value/placeholder; accessibility actions via `onA11yAction` are
+wired to `accesskit::Action` with an `{ action, data }` event payload; covered
+by prelude contract tests, converter unit tests and an AccessKit tree test.
+Virtualization is in place via
 `uniformList()`: GPUI's `uniform_list` renders only the visible range through
 `__korvid_render_item`, keeping item component hooks and entity dependencies
 while rows are visible, with `examples/list` as the fixture. The remaining M3
@@ -213,5 +214,11 @@ TypeScript support is implemented per
 and the runtime disk source (`run`/`dev`/`test`); module keys stay the original
 source paths, `.d.ts` files remain assets, TypeScript-aware candidate
 resolution covers emitted-style and extensionless imports, source maps keep
-diagnostics in original coordinates, and `.tsx` reuses Slag's classic JSX
+research, diagnostics in original coordinates, and `.tsx` reuses Slag's classic JSX
 factory plus Fast Refresh instrumentation. No snapshot format change.
+
+Accessibility actions landed after the above status: `InteractiveElement`
+gained `onA11yAction(action, handler)` over the 22-name `A11yAction` union,
+converted to `accesskit::Action` and delivered as `{ action, data }` payloads
+(`A11yActionEvent`/`A11yActionData`), with `input()` still defaulting to the
+`textbox` role and an element needing a role to expose actions in the tree.

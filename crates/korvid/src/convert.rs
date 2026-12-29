@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use accesskit::{Action as A11yAction, ActionData, ScrollHint, ScrollUnit};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Background, Bounds, BoxShadow, ClickEvent, Corners, CursorStyle, Edges, FontWeight, Hsla,
@@ -90,6 +91,8 @@ struct NodeDesc {
     group: Option<String>,
     #[serde(default)]
     accessibility: Option<Map<String, Value>>,
+    #[serde(default, rename = "a11yActions")]
+    a11y_actions: BTreeMap<String, u64>,
     #[serde(default)]
     props: Map<String, Value>,
 }
@@ -399,6 +402,7 @@ fn build_canvas(
         || node.focusable.is_some()
         || node.group.is_some()
         || node.accessibility.is_some()
+        || !node.a11y_actions.is_empty()
     {
         return Err(ConvertError::new(
             &node.path,
@@ -957,6 +961,7 @@ fn has_interactivity(node: &NodeDesc, flags: &StyleFlags) -> bool {
         || node.focusable.is_some()
         || node.group.is_some()
         || node.accessibility.is_some()
+        || !node.a11y_actions.is_empty()
         || flags.occlude
         || flags.block_mouse_except_scroll
         || flags.overflow_x_scroll
@@ -1139,7 +1144,118 @@ where
             cx,
         );
     }
+    let mut a11y_actions = Vec::with_capacity(node.a11y_actions.len());
+    for (name, &handler_id) in &node.a11y_actions {
+        let action = decode_a11y_action(name, &node.path)?;
+        a11y_actions.push((action, name.clone(), handler_id));
+    }
+    for (action, action_name, handler_id) in a11y_actions {
+        let shared = shared.clone();
+        stateful = stateful.on_a11y_action(action, move |data, _window, cx| {
+            let payload = a11y_action_event_json(&action_name, data);
+            shared.dispatch(window_id, handler_id, &payload, cx);
+        });
+    }
     Ok(stateful)
+}
+
+/// Accessibility action names mapped to AccessKit actions. The same list is
+/// the `A11yAction` string union in `crates/contract/src/korvid.rs` (generated
+/// into `types/korvid.d.ts`).
+const A11Y_ACTION_TABLE: &[(&str, A11yAction)] = &[
+    ("click", A11yAction::Click),
+    ("focus", A11yAction::Focus),
+    ("blur", A11yAction::Blur),
+    ("collapse", A11yAction::Collapse),
+    ("expand", A11yAction::Expand),
+    ("customAction", A11yAction::CustomAction),
+    ("decrement", A11yAction::Decrement),
+    ("increment", A11yAction::Increment),
+    ("hideTooltip", A11yAction::HideTooltip),
+    ("showTooltip", A11yAction::ShowTooltip),
+    ("replaceSelectedText", A11yAction::ReplaceSelectedText),
+    ("scrollDown", A11yAction::ScrollDown),
+    ("scrollLeft", A11yAction::ScrollLeft),
+    ("scrollRight", A11yAction::ScrollRight),
+    ("scrollUp", A11yAction::ScrollUp),
+    ("scrollIntoView", A11yAction::ScrollIntoView),
+    ("scrollToPoint", A11yAction::ScrollToPoint),
+    ("setScrollOffset", A11yAction::SetScrollOffset),
+    ("setTextSelection", A11yAction::SetTextSelection),
+    (
+        "setSequentialFocusNavigationStartingPoint",
+        A11yAction::SetSequentialFocusNavigationStartingPoint,
+    ),
+    ("setValue", A11yAction::SetValue),
+    ("showContextMenu", A11yAction::ShowContextMenu),
+];
+
+fn decode_a11y_action(name: &str, path: &str) -> Result<A11yAction, ConvertError> {
+    A11Y_ACTION_TABLE
+        .iter()
+        .find(|(action_name, _)| *action_name == name)
+        .map(|(_, action)| *action)
+        .ok_or_else(|| {
+            ConvertError::new(
+                path,
+                "a11yActions",
+                format!("unsupported accessibility action `{name}`"),
+            )
+        })
+}
+
+fn a11y_action_event_json(action: &str, data: Option<&ActionData>) -> String {
+    let data = match data {
+        Some(data) => a11y_action_data_json(data),
+        None => Value::Null,
+    };
+    serde_json::json!({
+        "action": action,
+        "data": data,
+    })
+    .to_string()
+}
+
+fn a11y_action_data_json(data: &ActionData) -> Value {
+    match data {
+        ActionData::CustomAction(value) => serde_json::json!({ "customAction": value }),
+        ActionData::Value(value) => serde_json::json!({ "value": value.as_ref() }),
+        ActionData::NumericValue(value) => serde_json::json!({ "numericValue": value }),
+        ActionData::ScrollUnit(unit) => serde_json::json!({
+            "scrollUnit": match unit {
+                ScrollUnit::Item => "item",
+                ScrollUnit::Page => "page",
+            }
+        }),
+        ActionData::ScrollHint(hint) => serde_json::json!({
+            "scrollHint": match hint {
+                ScrollHint::TopLeft => "topLeft",
+                ScrollHint::BottomRight => "bottomRight",
+                ScrollHint::TopEdge => "topEdge",
+                ScrollHint::BottomEdge => "bottomEdge",
+                ScrollHint::LeftEdge => "leftEdge",
+                ScrollHint::RightEdge => "rightEdge",
+            }
+        }),
+        ActionData::ScrollToPoint(point) => serde_json::json!({
+            "scrollToPoint": { "x": point.x, "y": point.y },
+        }),
+        ActionData::SetScrollOffset(point) => serde_json::json!({
+            "setScrollOffset": { "x": point.x, "y": point.y },
+        }),
+        ActionData::SetTextSelection(selection) => serde_json::json!({
+            "setTextSelection": {
+                "anchor": {
+                    "node": selection.anchor.node.0,
+                    "characterIndex": selection.anchor.character_index,
+                },
+                "focus": {
+                    "node": selection.focus.node.0,
+                    "characterIndex": selection.focus.character_index,
+                },
+            },
+        }),
+    }
 }
 
 fn decode_object_fit(value: &Value, path: &str) -> Result<ObjectFit, ConvertError> {
@@ -2614,6 +2730,116 @@ mod tests {
         let error = err(decode_role(&serde_json::json!(3), "el"));
         assert_eq!(error.property, "accessibility.role");
         assert!(error.message.contains("expected a string"), "{}", error.message);
+    }
+
+    #[test]
+    fn decodes_the_supported_accessibility_actions() {
+        for (name, action) in A11Y_ACTION_TABLE {
+            let decoded = ok(decode_a11y_action(name, "el"));
+            assert_eq!(decoded, *action, "action `{name}`");
+        }
+        let error = err(decode_a11y_action("activate", "el"));
+        assert_eq!(error.property, "a11yActions");
+        assert!(
+            error.message.contains("unsupported accessibility action `activate`"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn a11y_action_event_payloads_match_the_contract() {
+        let payload = parse_payload(&a11y_action_event_json("expand", None));
+        assert_eq!(payload["action"], "expand");
+        assert!(payload["data"].is_null());
+
+        let cases = [
+            (ActionData::CustomAction(7), serde_json::json!({ "customAction": 7 })),
+            (ActionData::Value("text".into()), serde_json::json!({ "value": "text" })),
+            (
+                ActionData::NumericValue(1.5),
+                serde_json::json!({ "numericValue": 1.5 }),
+            ),
+            (
+                ActionData::ScrollUnit(ScrollUnit::Item),
+                serde_json::json!({ "scrollUnit": "item" }),
+            ),
+            (
+                ActionData::ScrollUnit(ScrollUnit::Page),
+                serde_json::json!({ "scrollUnit": "page" }),
+            ),
+            (
+                ActionData::ScrollHint(ScrollHint::TopLeft),
+                serde_json::json!({ "scrollHint": "topLeft" }),
+            ),
+            (
+                ActionData::ScrollHint(ScrollHint::BottomRight),
+                serde_json::json!({ "scrollHint": "bottomRight" }),
+            ),
+            (
+                ActionData::ScrollHint(ScrollHint::TopEdge),
+                serde_json::json!({ "scrollHint": "topEdge" }),
+            ),
+            (
+                ActionData::ScrollHint(ScrollHint::BottomEdge),
+                serde_json::json!({ "scrollHint": "bottomEdge" }),
+            ),
+            (
+                ActionData::ScrollHint(ScrollHint::LeftEdge),
+                serde_json::json!({ "scrollHint": "leftEdge" }),
+            ),
+            (
+                ActionData::ScrollHint(ScrollHint::RightEdge),
+                serde_json::json!({ "scrollHint": "rightEdge" }),
+            ),
+            (
+                ActionData::ScrollToPoint(accesskit::Point { x: 3.0, y: 4.0 }),
+                serde_json::json!({ "scrollToPoint": { "x": 3.0, "y": 4.0 } }),
+            ),
+            (
+                ActionData::SetScrollOffset(accesskit::Point { x: 5.0, y: 6.0 }),
+                serde_json::json!({ "setScrollOffset": { "x": 5.0, "y": 6.0 } }),
+            ),
+            (
+                ActionData::SetTextSelection(accesskit::TextSelection {
+                    anchor: accesskit::TextPosition {
+                        node: accesskit::NodeId(1),
+                        character_index: 2,
+                    },
+                    focus: accesskit::TextPosition {
+                        node: accesskit::NodeId(3),
+                        character_index: 4,
+                    },
+                }),
+                serde_json::json!({
+                    "setTextSelection": {
+                        "anchor": { "node": 1, "characterIndex": 2 },
+                        "focus": { "node": 3, "characterIndex": 4 },
+                    },
+                }),
+            ),
+        ];
+        for (data, expected) in cases {
+            let payload = parse_payload(&a11y_action_event_json("action", Some(&data)));
+            assert_eq!(payload["data"], expected);
+        }
+    }
+
+    #[test]
+    fn node_descriptors_accept_a11y_actions() {
+        let node: NodeDesc =
+            match serde_json::from_str(r#"{"type":"div","path":"w1.0.0","id":"w1.0.0","a11yActions":{"expand":7}}"#) {
+                Ok(node) => node,
+                Err(error) => panic!("fixture: {error}"),
+            };
+        assert_eq!(node.a11y_actions.get("expand"), Some(&7));
+        let flags = StyleFlags::default();
+        assert!(has_interactivity(&node, &flags));
+        let plain: NodeDesc = match serde_json::from_str(r#"{"type":"div","path":"w1.0.0","id":"w1.0.0"}"#) {
+            Ok(node) => node,
+            Err(error) => panic!("fixture: {error}"),
+        };
+        assert!(!has_interactivity(&plain, &flags));
     }
 
     #[test]

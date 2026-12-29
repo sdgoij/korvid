@@ -3531,6 +3531,7 @@ class InteractiveBase extends ElementBase {
   constructor(type) {
     super(type);
     this._accessibility = {};
+    this._a11yActions = {};
   }
 
   _accessible(key, value) {
@@ -3765,6 +3766,15 @@ class InteractiveBase extends ElementBase {
 
   onBlur(handler) {
     return this._onContextEvent("blur", handler, "onBlur");
+  }
+
+  onA11yAction(action, handler) {
+    requireString(action, "onA11yAction");
+    if (typeof handler !== "function") {
+      throw new TypeError("korvid: onA11yAction expects a function");
+    }
+    this._a11yActions[action] = registerHandler(handler);
+    return this;
   }
 }
 
@@ -4574,6 +4584,9 @@ function renderElement(element, path) {
   }
   if (element._accessibility !== undefined && Object.keys(element._accessibility).length > 0) {
     descriptor.accessibility = element._accessibility;
+  }
+  if (element._a11yActions !== undefined && Object.keys(element._a11yActions).length > 0) {
+    descriptor.a11yActions = element._a11yActions;
   }
   if (element._focusable !== null) {
     descriptor.focusable = element._focusable;

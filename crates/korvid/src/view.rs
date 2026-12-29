@@ -749,6 +749,8 @@ function App() {
         .ariaColumnIndex(1)
         .ariaRowCount(2)
         .ariaColumnCount(3)
+        .onA11yAction("increment", () => {})
+        .onA11yAction("expand", () => {})
         .size(200, 40)
         .child("Save"),
     );
@@ -822,6 +824,12 @@ export default async function main(app) {
         assert_eq!(save["aria"]["column_index"], 1);
         assert_eq!(save["aria"]["row_count"], 2);
         assert_eq!(save["aria"]["column_count"], 3);
+        let actions = match save["aria"]["on_action"].as_array() {
+            Some(actions) => actions,
+            None => panic!("node has no a11y actions: {save}"),
+        };
+        assert!(actions.contains(&serde_json::json!("Increment")), "{actions:?}");
+        assert!(actions.contains(&serde_json::json!("Expand")), "{actions:?}");
         drop(visual);
         cx.run_until_parked();
     }

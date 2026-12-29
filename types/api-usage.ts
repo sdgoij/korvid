@@ -198,7 +198,12 @@ function Accessible() {
     .ariaRowIndex(0)
     .ariaColumnIndex(1)
     .ariaRowCount(2)
-    .ariaColumnCount(2);
+    .ariaColumnCount(2)
+    .onA11yAction("expand", (event, ctx) => {
+      void event.action;
+      void event.data;
+      void ctx;
+    });
 }
 
 void Accessible;

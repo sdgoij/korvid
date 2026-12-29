@@ -137,6 +137,7 @@ The JS prelude lowers builders/components into a small plain tree, roughly:
   focusable: { tabIndex: 2 }, // omitted when not focusable; tabIndex is null when unset
   group: "card",
   accessibility: { role: "button", label: "Save", ... }, // omitted when no a11y props
+  a11yActions: { expand: 15, increment: 16 }, // accessibility action handlers, omitted when empty
   children: [ ... ],
   events: { click: 12, mouseDown: 13, keyDown: 14, ... }, // callback table ids
   props: { src: "assets/logo.png", ... }
@@ -312,15 +313,22 @@ surface through chained builders that mirror GPUI's `StatefulInteractiveElement`
   `ariaMinNumericValue`, `ariaMaxNumericValue`, `ariaOrientation`, `ariaLevel`,
   `ariaPositionInSet`, `ariaSizeOfSet`, `ariaRowIndex`, `ariaColumnIndex`,
   `ariaRowCount` and `ariaColumnCount`.
+- `onA11yAction(action, handler)` handles a screen-reader action from the
+  `A11yAction` union (`click`, `focus`, `expand`, `increment`, `setValue`,
+  `scrollIntoView`, `setTextSelection`, ...). The handler receives
+  `{ action, data }`; `data` carries the action-specific payload
+  (`customAction`, `value`, `numericValue`, `scrollUnit`, `scrollHint`,
+  `scrollToPoint`, `setScrollOffset` or `setTextSelection`) or is `null`.
 
-The builders record a `descriptor.accessibility` object; the converter
-validates role names, orientation, toggled values and counts with the element
-path and `accessibility.<property>` in errors, then applies them to the GPUI
-stateful element. An element with accessibility properties is stateful even
-with no events or styles, because an accessibility node requires an element id
-and a role. `input()` fills in the `textbox` role, the live value and the
-placeholder when the app does not set them. Accessibility actions
-(`on_a11y_action`) are not exposed yet.
+The builders record a `descriptor.accessibility` object and
+`descriptor.a11yActions`; the converter validates role names, orientation,
+toggled values, counts and action names with the element path
+(`accessibility.<property>` / `a11yActions`) in errors, then applies them to
+the GPUI stateful element. An element with accessibility properties or actions
+is stateful even with no events or styles, because an accessibility node
+requires an element id and a role. `input()` fills in the `textbox` role, the
+live value and the placeholder when the app does not set them. Actions require
+an explicit or derived role to appear in the accessibility tree.
 
 The accessibility tree is verified through GPUI's test platform
 (`VisualTestContext::simulate_accessibility_activation` and
@@ -676,12 +684,12 @@ handles as its third argument.
 | **M0 — spike** | `korvid` crate with host bootstrap, prelude `"korvid"` module, `main(app)`, `div/vFlex/hFlex`, text children, basic style subset, `onClick`, `useState`, one window, job pump, `console.log`, d.ts skeleton. |
 | **M1 — core API** | Full d.ts style surface, `h()` components, `key`/ids, `Entity`, hover/active/focus/groupHover, focusable + key events, `App`/`Window` handles, `openWindow` promise, `useEffect`/context. |
 | **M2 — assets & paint** | Snapshot asset source, `img`/`svg`, `text` helper, canvas + path builder, effects cleanup, error reporting, headless test renderer, API surface tests, example apps. |
-| **M3 — rich apps** | Single-line text input (IME + clipboard + selection), accessibility props, virtualization (`uniformList`), actions/keymaps, animations (GPUI `Animation`), menus/dialogs/notifications, drag & drop, DevTools via Slag's inspector/CDP. Single-line input, accessibility props and `uniformList` have landed; the rest remain. |
+| **M3 — rich apps** | Single-line text input (IME + clipboard + selection), accessibility props, virtualization (`uniformList`), actions/keymaps, animations (GPUI `Animation`), menus/dialogs/notifications, drag & drop, DevTools via Slag's inspector/CDP. Single-line input, accessibility props/actions and `uniformList` have landed; the rest remain. |
 
 ## Open questions
 
 - Multi-line text input (`textarea`), word navigation, undo/redo, composition
-  underlines, controlled selection and accessibility actions are follow-ups.
+  underlines and controlled selection are follow-ups.
 - Programmatic list scrolling (`UniformListScrollHandle`), list decorations
   and a JS test helper for materializing `uniformList` items in `korvid test`
   are virtualization follow-ups.

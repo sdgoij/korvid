@@ -499,6 +499,12 @@ function App() {
     .ariaColumnIndex(1)
     .ariaRowCount(3)
     .ariaColumnCount(2)
+    .onA11yAction("expand", () => {})
+    .onA11yAction("increment", (event, ctx) => {
+      void event.action;
+      void event.data;
+      void ctx;
+    })
     .child(div().id("plain"));
 }
 
@@ -536,7 +542,10 @@ fn accessibility_builders_reach_the_descriptor() -> Result<(), Box<dyn Error>> {
     assert_eq!(accessibility["columnIndex"], 1);
     assert_eq!(accessibility["rowCount"], 3);
     assert_eq!(accessibility["columnCount"], 2);
+    assert!(tree["a11yActions"]["expand"].is_number());
+    assert!(tree["a11yActions"]["increment"].is_number());
     assert!(tree["children"][0].get("accessibility").is_none());
+    assert!(tree["children"][0].get("a11yActions").is_none());
     Ok(())
 }
 
@@ -551,6 +560,8 @@ export function badLevel() { return div().ariaLevel(-1); }
 export function badFraction() { return div().ariaRowCount(1.5); }
 export function badNumeric() { return div().ariaNumericValue(Infinity); }
 export function badId() { return div().accessibilityId(5); }
+export function badAction() { return div().onA11yAction(3, () => {}); }
+export function badActionHandler() { return div().onA11yAction("expand", 4); }
 "#;
 
 #[test]
@@ -570,6 +581,8 @@ fn accessibility_builders_validate_their_arguments() -> Result<(), Box<dyn Error
         ("badFraction", "ariaRowCount expects a non-negative integer"),
         ("badNumeric", "ariaNumericValue expects a finite number"),
         ("badId", "accessibilityId expects a string"),
+        ("badAction", "onA11yAction expects a string"),
+        ("badActionHandler", "onA11yAction expects a function"),
     ];
     for (name, expected) in cases {
         let function = context.get_property(namespace.clone(), JsValue::string(name))?;
@@ -1230,6 +1243,56 @@ fn roles_match_the_contract_schema_and_converter() {
         schema,
         convert_role_names(),
         "convert.rs ROLE_TABLE drifted from crates/contract/src/korvid.rs"
+    );
+}
+
+fn schema_a11y_action_names() -> BTreeSet<String> {
+    let module = match contract::korvid::CONTRACT
+        .modules
+        .iter()
+        .find(|module| module.name == "korvid")
+    {
+        Some(module) => module,
+        None => panic!("the contract has no korvid module"),
+    };
+    let mut names = BTreeSet::new();
+    for decl in module.decls {
+        if let contract::Decl::StringUnion {
+            name: "A11yAction",
+            variants,
+            ..
+        } = decl
+        {
+            for variant in *variants {
+                names.insert((*variant).to_owned());
+            }
+        }
+    }
+    names
+}
+
+fn convert_a11y_action_names() -> BTreeSet<String> {
+    let marker = "const A11Y_ACTION_TABLE: &[(&str, A11yAction)] = &[";
+    let start = match CONVERT.find(marker) {
+        Some(index) => index + marker.len(),
+        None => panic!("convert.rs has no A11Y_ACTION_TABLE"),
+    };
+    let rest = &CONVERT[start..];
+    let end = match rest.find("\n];") {
+        Some(index) => index,
+        None => panic!("A11Y_ACTION_TABLE is unterminated"),
+    };
+    rest[..end].split('"').skip(1).step_by(2).map(str::to_owned).collect()
+}
+
+#[test]
+fn a11y_actions_match_the_contract_schema_and_converter() {
+    let schema = schema_a11y_action_names();
+    assert!(!schema.is_empty(), "the A11yAction schema has no variants");
+    assert_eq!(
+        schema,
+        convert_a11y_action_names(),
+        "convert.rs A11Y_ACTION_TABLE drifted from crates/contract/src/korvid.rs"
     );
 }
 

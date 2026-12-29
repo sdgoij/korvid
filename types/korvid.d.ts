@@ -514,6 +514,33 @@ declare module "korvid" {
   export type Orientation = "horizontal" | "vertical";
 
   /**
+   * An accessibility action a screen reader can request.
+   */
+  export type A11yAction =
+    | "click"
+    | "focus"
+    | "blur"
+    | "collapse"
+    | "expand"
+    | "customAction"
+    | "decrement"
+    | "increment"
+    | "hideTooltip"
+    | "showTooltip"
+    | "replaceSelectedText"
+    | "scrollDown"
+    | "scrollLeft"
+    | "scrollRight"
+    | "scrollUp"
+    | "scrollIntoView"
+    | "scrollToPoint"
+    | "setScrollOffset"
+    | "setTextSelection"
+    | "setSequentialFocusNavigationStartingPoint"
+    | "setValue"
+    | "showContextMenu";
+
+  /**
    * The accessibility properties recorded on a descriptor element. The prelude
    * emits this object as `descriptor.accessibility`; the converter applies
    * each field to the GPUI element.
@@ -691,6 +718,16 @@ declare module "korvid" {
     onKeyUp(handler: (event: KeyUpEvent, ctx: EventContext) => void): this;
     onFocus(handler: (ctx: EventContext) => void): this;
     onBlur(handler: (ctx: EventContext) => void): this;
+
+    /**
+     * Register a handler for an accessibility action requested by a screen reader.
+     * Call it multiple times to handle several actions. The element needs an accessibility
+     * `role(...)` to appear in the accessibility tree.
+     */
+    onA11yAction(
+      action: A11yAction,
+      handler: (event: A11yActionEvent, ctx: EventContext) => void,
+    ): this;
   }
 
   /**
@@ -985,6 +1022,69 @@ declare module "korvid" {
   export interface KeyUpEvent {
     key: string;
     modifiers: Modifiers;
+  }
+
+  /**
+   * A position in a text run reported with a text selection action.
+   */
+  export interface A11yTextPosition {
+    node: number;
+    characterIndex: number;
+  }
+
+  export interface A11yTextSelection {
+    anchor: A11yTextPosition;
+    focus: A11yTextPosition;
+  }
+
+  /**
+   * Action data supplied by the assistive client; the field matches the requested action.
+   */
+  export interface A11yActionData {
+    /**
+     * Payload of `customAction`.
+     */
+    customAction?: number;
+
+    /**
+     * Payload of actions that replace or set a value.
+     */
+    value?: string;
+
+    /**
+     * Payload of numeric value actions.
+     */
+    numericValue?: number;
+
+    /**
+     * Scroll unit for scroll actions.
+     */
+    scrollUnit?: "item" | "page";
+
+    /**
+     * Optional target placement for `scrollIntoView`.
+     */
+    scrollHint?: "topLeft" | "bottomRight" | "topEdge" | "bottomEdge" | "leftEdge" | "rightEdge";
+
+    /**
+     * Target for `scrollToPoint`.
+     */
+    scrollToPoint?: Point;
+
+    /**
+     * Offset for `setScrollOffset`.
+     */
+    setScrollOffset?: Point;
+
+    /**
+     * Selection for `setTextSelection`.
+     */
+    setTextSelection?: A11yTextSelection;
+  }
+
+  export interface A11yActionEvent {
+    action: A11yAction;
+    data: A11yActionData | null;
   }
 
   /**

@@ -62,4 +62,13 @@ set the role and ARIA state.
 
 ## Amendment log
 
-None.
+- 2026-12-29: `onA11yAction(action, handler)` is implemented, superseding the
+  "No accessibility actions in v1" bullet and its alternatives row. The
+  `A11yAction` string union lists the 22 supported action names mapped to
+  `accesskit::Action` in `convert.rs`'s `A11Y_ACTION_TABLE`; handlers receive
+  `{ action, data }` where `data` mirrors `accesskit::ActionData` in camelCase
+  (`customAction`, `value`, `numericValue`, `scrollUnit`, `scrollHint`,
+  `scrollToPoint`, `setScrollOffset`, `setTextSelection`) or is `null`.
+  Handlers are registered per action on the element's accessibility node, so
+  the element still needs a `role(...)` to appear in the accessibility tree; a
+  schema test keeps the union and table in lockstep.
