@@ -125,3 +125,44 @@ fn host_result_alias_is_usable_from_a_host_crate() {
     assert!(register(&mut duplicate).is_ok());
     assert!(register(&mut duplicate).is_err());
 }
+
+struct UnifiedPlugin;
+
+impl korvid_plugin::Plugin for UnifiedPlugin {
+    fn register(&self, host: &mut korvid_plugin::PluginHost) -> Result<(), String> {
+        host.register_fn("host_platform", 0, |call| Ok(call.value_string("test-os")))?;
+        host.register_module("my_native", |module| {
+            module.export_fn("double", 1, |call| {
+                let value = call.arg(0).and_then(|arg| call.number_of(arg)).unwrap_or(0.0);
+                Ok(call.value_number(value * 2.0))
+            })?;
+            module.export_fn("label", 0, |call| Ok(call.value_string("from-module")))?;
+            Ok(())
+        })?;
+        host.on_launch(|context| {
+            let value = context.value_string("launched");
+            context.set_global("host_note", value)
+        })?;
+        Ok(())
+    }
+}
+
+#[test]
+fn one_plugin_implementation_serves_the_static_host_adapter() -> Result<(), String> {
+    let mut host = HostBuilder::new();
+    <UnifiedPlugin as korvid::HostPlugin>::register(&UnifiedPlugin, &mut host)?;
+    let app = Headless::launch_with_host(&bundle(), host).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(
+        texts(&tree),
+        vec![
+            "platform=test-os",
+            "note=launched",
+            "double=42",
+            "label=from-module",
+            "count=0"
+        ],
+        "unexpected tree: {tree}"
+    );
+    Ok(())
+}

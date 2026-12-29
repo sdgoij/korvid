@@ -185,6 +185,30 @@ impl HostBuilder {
     pub(crate) fn module_specifiers(&self) -> HashSet<String> {
         self.modules.iter().map(|module| module.specifier.clone()).collect()
     }
+
+    /// Merge registrations built by the plugin bridge into this builder,
+    /// keeping the same validation as direct registration.
+    pub(crate) fn append_from(&mut self, other: HostBuilder) -> HostResult {
+        let HostBuilder {
+            globals,
+            modules,
+            launch_hooks,
+            net_transport,
+        } = other;
+        for global in globals {
+            self.validate_global_name(&global.name)?;
+            self.push_global(global.name, global.arity, global.callback);
+        }
+        for module in modules {
+            self.validate_module_specifier(&module.specifier)?;
+            self.push_module(module);
+        }
+        if let Some(transport) = net_transport {
+            self.net_transport(transport)?;
+        }
+        self.launch_hooks.extend(launch_hooks);
+        Ok(())
+    }
 }
 
 pub(crate) fn is_valid_identifier(name: &str) -> bool {

@@ -35,25 +35,12 @@ fn write(path: &Path, content: &str) -> Result<(), String> {
 
 fn plugin_source(marker: &str) -> String {
     format!(
-        r#"#[cfg_attr(feature = "static-host", korvid::plugin)]
+        r#"use korvid_plugin::{{Plugin, PluginHost}};
+
 pub struct BenchPlugin;
 
-#[cfg(feature = "static-host")]
-mod static_host {{
-    use super::{{BenchPlugin, MARKER}};
-    use korvid::slag::JsValue;
-    use korvid::{{HostBuilder, HostPlugin, HostResult}};
-
-    impl HostPlugin for BenchPlugin {{
-        fn register(&self, host: &mut HostBuilder) -> HostResult {{
-            host.register_fn("bench_marker", 0, |_call| Ok(JsValue::string(MARKER)))?;
-            Ok(())
-        }}
-    }}
-}}
-
-impl korvid_plugin::Plugin for BenchPlugin {{
-    fn register(&self, host: &mut korvid_plugin::PluginHost) -> Result<(), String> {{
+impl Plugin for BenchPlugin {{
+    fn register(&self, host: &mut PluginHost) -> Result<(), String> {{
         host.register_fn("bench_marker", 0, |call| Ok(call.value_string(MARKER)))?;
         Ok(())
     }}
@@ -95,7 +82,7 @@ fn dynamic_rebuild_and_load_are_measured_against_host_dev() -> Result<(), String
     )?;
     write(&root.join("src").join("main.js"), "export default function main() {}\n")?;
     let manifest = format!(
-        "[package]\nname = \"bench-plugin\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[features]\ndefault = [\"static-host\"]\nstatic-host = [\"dep:korvid\"]\n\n[dependencies]\nkorvid = {{ path = {:?}, optional = true }}\nkorvid-plugin = {{ path = {:?} }}\n",
+        "[package]\nname = \"bench-plugin\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nkorvid = {{ path = {:?}, optional = true }}\nkorvid-plugin = {{ path = {:?} }}\n",
         path_string(&repo_path("crates/korvid")),
         path_string(&repo_path("crates/plugin"))
     );

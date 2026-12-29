@@ -496,6 +496,14 @@ The plugin crate's `Cargo.toml` owns the `korvid` dependency source and
 features; the generated host mirrors it. In-repo development can point that
 dependency at a path or git checkout (see `examples/host`).
 
+A plugin can instead implement the `korvid-plugin` `Plugin` trait (see
+[Dynamic plugin loading for dev](#dynamic-plugin-loading-for-dev---dynamic-plugin)):
+`korvid` adapts it to `HostPlugin` with a blanket implementation,
+`korvid_plugin::export_plugin!` also generates the `korvid_plugin()` constructor
+for the static host, and the same implementation serves both the static host
+and the optional dynamic cdylib. The legacy `#[korvid::plugin]`/`HostPlugin`
+contract above remains supported for static-only plugins.
+
 ### Building a plugin host
 
 `korvid build` for a project with a host plugin:
@@ -523,18 +531,15 @@ CLI process instead (ADR 023).
 ### Dynamic plugin loading for dev (`--dynamic-plugin`)
 
 Dynamic plugin loading is an opt-in dev-only prototype (ADR 024); packaged
-builds and `korvid test` stay on the static generated hosts. A plugin opts in
-by depending on the lightweight `korvid-plugin` crate (which does not link GPUI
-or Slag) and implementing its `Plugin` trait. To keep GPUI/Slag out of the
-dynamic build graph as well, make the static `korvid` dependency optional
-behind a default feature (as `examples/host` does):
+builds and `korvid test` stay on the static generated hosts. A plugin writes
+one implementation against the lightweight `korvid-plugin` crate (which does
+not link GPUI or Slag); the same implementation serves both the linked static
+host and the dev-only dynamic cdylib. Keep `korvid` as an optional dependency
+so the CLI can mirror the host runtime pin and the dynamic wrapper can skip
+compiling GPUI/Slag entirely:
 
 ```toml
 # rust/Cargo.toml
-[features]
-default = ["static-host"]
-static-host = ["dep:korvid"]
-
 [dependencies]
 korvid = { path = "...", optional = true }
 korvid-plugin = { path = "..." }
@@ -544,24 +549,7 @@ korvid-plugin = { path = "..." }
 // rust/src/lib.rs
 use korvid_plugin::{Plugin, PluginHost};
 
-#[cfg_attr(feature = "static-host", korvid::plugin)]
 pub struct HostDemo;
-
-#[cfg(feature = "static-host")]
-mod static_host {
-    use super::HostDemo;
-    use korvid::slag::JsValue;
-    use korvid::{HostBuilder, HostPlugin, HostResult};
-
-    impl HostPlugin for HostDemo {
-        fn register(&self, host: &mut HostBuilder) -> HostResult {
-            host.register_fn("host_platform", 0, |_call| {
-                Ok(JsValue::string(std::env::consts::OS))
-            })?;
-            Ok(())
-        }
-    }
-}
 
 impl Plugin for HostDemo {
     fn register(&self, host: &mut PluginHost) -> Result<(), String> {
@@ -585,18 +573,26 @@ impl Plugin for HostDemo {
 korvid_plugin::export_plugin!(HostDemo, HostDemo);
 ```
 
-When `korvid` is optional, the generated dynamic wrapper depends on the plugin
-crate with `default-features = false`, so the dynamic build never compiles
-GPUI/Slag; the static generated host mirrors `korvid` without
-`optional = true` and keeps the plugin's default features. When `korvid` is
-not optional, the dynamic wrapper keeps default features (older plugin
-manifests still work; linker GC removes unreferenced runtime code, though
-Cargo still compiles it). Dynamic values are opaque host-owned `u64` words
-built and inspected through `PluginCall`/`PluginContext` helpers
-(`value_string`, `value_number`, `number_of`, `string_of`, ...), never Slag
-types across the boundary. Launch hooks in the prototype can set globals;
-`net_transport` and direct Slag context control are not part of the dynamic
-ABI.
+`export_plugin!` generates both the `korvid_plugin()` constructor the static
+host calls and the C-ABI `__korvid_plugin_register` entry the dynamic wrapper
+exports. `korvid` implements `HostPlugin` for any `korvid_plugin::Plugin`, so
+the static generated host (and `korvid::dev`/`run_tests`) adapt the same
+implementation through the shared `plugin_bridge`. A static-only plugin can
+still implement the legacy `korvid::HostPlugin`/`#[korvid::plugin]` contract;
+do not implement both traits for the same type.
+
+When `korvid` is optional, the generated static host mirrors it without
+`optional = true` (the host itself calls `korvid`) and the plugin's optional
+dependency is never compiled into the plugin crate. The dynamic wrapper
+depends on the plugin crate with `default-features = false`, so the dynamic
+build never compiles GPUI/Slag. When `korvid` is not optional, the dynamic
+wrapper keeps default features (older plugin manifests still work; linker GC
+removes unreferenced runtime code, though Cargo still compiles it). Dynamic
+values are opaque host-owned `u64` words built and inspected through
+`PluginCall`/`PluginContext` helpers (`value_string`, `value_number`,
+`number_of`, `string_of`, ...), never Slag types across the boundary. Launch
+hooks in the prototype can set globals; `net_transport` and direct Slag
+context control are not part of the dynamic ABI.
 
 `korvid dev --dynamic-plugin` / `korvid run --dynamic-plugin` generates a small
 `cdylib` wrapper under `target/korvid/host-dylib/`, builds it into

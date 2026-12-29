@@ -49,7 +49,10 @@ default plugin path and not part of packaged builds.
   `extern "C"` registration table; the plugin receives an opaque host handle
   and registers its modules/globals/launch hooks through host callbacks
   (`HostBuilder`-equivalent operations). The exact marshalling of `JsValue` and
-  `HostBuilder` inputs is part of the prototype.
+  `HostBuilder` inputs is part of the prototype. One `korvid-plugin::Plugin`
+  implementation is also adapted for the linked static host through `korvid`'s
+  blanket `HostPlugin` implementation (`plugin_bridge`), so a plugin needs a
+  single implementation rather than a static/dynamic pair.
 - **Fingerprint before calling in.** The dylib exports metadata: target triple,
   Rust compiler version, `korvid` API/version identity, Slag/GPUI pin
   fingerprints and an ABI version. The host verifies the metadata before
@@ -65,9 +68,11 @@ default plugin path and not part of packaged builds.
 - **`unsafe` is confined.** `libloading`/`dlopen`/`LoadLibrary` loading lives
   in one dedicated module with an ADR-backed `#[allow(unsafe_code)]` boundary
   and a `SAFETY:` note per call; the rest of the workspace keeps
-  `unsafe_code = "forbid"`. Panics in plugin code must be caught at the
-  plugin wrapper boundary or abort; the prototype must measure this and the
-  baseline child remains the crash-isolated option.
+  `unsafe_code = "forbid"` (in the implemented prototype `korvid` and
+  `korvid-plugin` use `deny` with scoped allows in the audited loader and
+  bridge modules). Panics in plugin code must be caught at the plugin wrapper
+  boundary or abort; the prototype must measure this and the baseline child
+  remains the crash-isolated option.
 - **Opt-in only.** The feature is enabled by an explicit dev option or Cargo
   feature (decision left open). Without it, plugin projects continue to use
   the generated `host-dev` child exactly as proposed in ADR 023.
@@ -137,10 +142,10 @@ flowchart LR
   each build to a unique path under `target/korvid/plugin-dylib/loaded/`
   before loading so a rebuild never overwrites a mapped library on Windows.
   The loader lives in `crates/korvid/src/dynamic.rs` behind the feature. A
-  plugin that makes its static `korvid` dependency optional behind a default
-  feature (as `examples/host` does) builds its dynamic wrapper with
-  `default-features = false`, keeping GPUI/Slag out of the dynamic graph; the
-  generated static host mirrors `korvid` without `optional = true`.
+  plugin that makes its static `korvid` dependency optional (as `examples/host`
+  does) builds its dynamic wrapper with `default-features = false`, keeping
+  GPUI/Slag out of the dynamic graph; the generated static host mirrors
+  `korvid` without `optional = true`.
 - **Fingerprint:** metadata carries the ABI version, target triple, `rustc -V`
   string and `korvid-plugin` version. Slag/GPUI pins are intentionally absent:
   the plugin dylib links neither (the `korvid-plugin` crate is the ABI
@@ -198,6 +203,11 @@ flowchart LR
 - What opt-in surface should select it (CLI dev flag, manifest field, Cargo
   feature), keeping default behaviour identical to ADR 023?
 
+The prototype resolved these questions (the CLI flag plus Cargo feature, the
+fingerprint fields, keep-loaded lifetime, panic-to-error conversion and the
+child baseline for tests); rich JS object/array interop, `net_transport` and
+direct Slag context control stay out of prototype scope.
+
 ## Amendment log
 
 - 2026-12-29: Proposed. No implementation yet.
@@ -251,3 +261,24 @@ flowchart LR
   **70.2 s**; warm rebuild median **0.9 s** (samples 1.2, 0.9, 0.6 s) versus
   **6.4 s** (6.4, 7.4, 5.3 s); fresh copied-library load + fingerprint +
   register **28-42 ms** (3 samples; repeated same path ~0.1-0.2 ms).
+- 2026-12-29: Unified the plugin implementation. `korvid-plugin::Plugin` is
+  now the single implementation: `korvid` always compiles the shared
+  `plugin_bridge` (host ops, registration table, value/launch adaptation) and
+  implements `HostPlugin` for any `korvid_plugin::Plugin`; `export_plugin!`
+  also generates the `korvid_plugin()` constructor the static generated host
+  calls, so static and dynamic builds run the same registration code. The
+  legacy `korvid::HostPlugin`/`#[korvid::plugin]` contract remains for
+  static-only plugins, but plugins opting into dynamic dev implement only
+  `korvid_plugin::Plugin` (no `korvid` imports, no duplicate registration).
+  `examples/host` now has one implementation and keeps `korvid` only as an
+  optional host-runtime pin; `dynamic-plugin` now gates only the `libloading`
+  loader, not the bridge. A static-host integration test drives the same
+  `korvid_plugin::Plugin` type through `HostBuilder` and `Headless`.
+- 2026-12-29: Prototype requirements complete. One implementation serves both
+  hosts; the dev loader is gated behind the CLI-only feature and the
+  fingerprint/registration/reload/fallback/measurement paths are covered by
+  unit, integration and GPUI tests. Measured timings are Windows debug numbers;
+  the platform-aware tests run in the three-OS CI gate. Known limits stay out
+  of scope: `panic = "abort"`/segfaults are not supervised back to `host-dev`,
+  rich JS object/array/function marshalling and `net_transport`/direct context
+  access need the static host baseline.

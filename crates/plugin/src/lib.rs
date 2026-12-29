@@ -12,7 +12,7 @@ mod call;
 mod ffi;
 mod metadata;
 
-pub use builder::{Plugin, PluginHost, PluginModule, register_plugin};
+pub use builder::{Plugin, PluginHost, PluginModule, register_plugin, register_plugin_ref};
 pub use call::{PluginCall, PluginContext, PluginValue};
 pub use ffi::{
     ABI_VERSION, AbiStatus, AbiString, Callback, CallbackFn, HostOps, KIND_BOOLEAN, KIND_NULL, KIND_NUMBER,

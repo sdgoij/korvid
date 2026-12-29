@@ -19,6 +19,7 @@ mod net;
 mod node_modules;
 mod options;
 mod paths;
+mod plugin_bridge;
 mod refresh;
 mod storage;
 mod view;
