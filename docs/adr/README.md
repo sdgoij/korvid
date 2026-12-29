@@ -30,6 +30,7 @@ and what was rejected.
 | [022](0022-module-hot-replacement-and-fast-refresh.md) | Module hot replacement is a development-only Slag module-graph operation (staged evaluation, stable export interfaces, commit-time import retargeting) with React Fast Refresh on top |
 | [023](0023-two-runners-and-in-process-dev.md) | Packaged runner is compiled at CLI build time for host and cross targets; stock `run`/`dev`/`test` run in the CLI process; host plugins cross-compile |
 | [024](0024-dynamic-plugin-loading-for-dev.md) | Dynamic plugin (`cdylib`) loading is an optional, dev-only path for host plugins; the generated `host-dev` child stays the baseline (dev-only prototype implemented) |
+| [025](0025-in-process-typescript-erasure.md) | TypeScript is erased in process by a shared OXC-based `ts` crate; no type checker, original `.ts` paths stay module keys |
 
 A superseded ADR stays in the tree with its status changed; the replacement
 names it. Do not silently edit an accepted decision: write the new one and link
