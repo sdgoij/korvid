@@ -860,6 +860,27 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel::<Vec<String>>();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         spawn_watch(config, sender, stop.clone())?;
+        // FSEvents can replay events for the setup write from before the stream
+        // started. Make one included change and wait for it to settle so the
+        // ignored writes below cannot be confused with that startup replay.
+        write(root, "src/main.js", b"two");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_setup = false;
+        loop {
+            if !saw_setup && Instant::now() >= deadline {
+                return Err("no settled notification for the setup write".to_owned());
+            }
+            match receiver.recv_timeout(Duration::from_millis(400)) {
+                Ok(paths) => {
+                    if paths.iter().any(|path| path == "src/main.js") {
+                        saw_setup = true;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if saw_setup => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("watcher stopped".to_owned()),
+            }
+        }
         write(root, "notes.txt", b"ignored");
         write(root, "src/target/cache.js", b"ignored");
         write(root, "target/korvid/cache.js", b"ignored");
@@ -868,7 +889,7 @@ mod tests {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("watcher stopped".to_owned()),
             Ok(paths) => return Err(format!("an ignored change must not be reported: {paths:?}")),
         }
-        write(root, "src/main.js", b"two");
+        write(root, "src/main.js", b"three");
         let changed = receiver
             .recv_timeout(Duration::from_secs(5))
             .map_err(|error| format!("no change notification: {error}"))?;
