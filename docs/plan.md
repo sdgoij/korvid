@@ -105,6 +105,8 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
   it.
 - **Test runner conveniences**: `korvid test --filter <text>` is implemented;
   watch mode, async test timeouts and snapshot testing remain open.
+- **npm dependencies and `package.json` import**: design proposal in
+  [`docs/dependencies.md`](dependencies.md); no implementation yet.
 
 ## Milestones
 
