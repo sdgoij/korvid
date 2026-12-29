@@ -195,9 +195,10 @@ Rules:
 - `[npm]` is optional resolution policy: `registry` (http/https URL, default
   `https://registry.npmjs.org/`), `conditions` (extra export conditions;
   non-empty, excluding the implicit `default` and non-runtime `types`),
-  `pnpm_store` (`"off"` default, `"auto"` or a directory path) and
-  `include_whole` (package names). `[npm]` requires at least one dependency
-  entry. Without dependency sections the existing behavior is unchanged.
+  `pnpm_store` (`"off"` default, `"auto"` or a directory path; discovery and
+  reuse rules are under `korvid install` below) and `include_whole` (package
+  names). `[npm]` requires at least one dependency entry. Without dependency
+  sections the existing behavior is unchanged.
 - `korvid import package.json` is implemented: it merges the root
   `package.json` dependency maps (`dependencies`, `optionalDependencies`,
   `devDependencies`) into `[dependencies]` and `[dev.dependencies]` using
@@ -215,7 +216,17 @@ Rules:
   when the manifest inputs still match), downloads and verifies missing locked
   tarballs into the global store, extracts them under immutable package paths,
   and writes `korvid.lock` only when its content changes. `--offline` uses only
-  cached registry metadata and the local store. No lifecycle scripts run.
+  cached registry metadata and the local store. No lifecycle scripts run. For
+  packages missing from the Korvid store it can also import read-only from a
+  pnpm store in the supported `v10` layout. Discovery order is an explicit
+  `[npm].pnpm_store` path, `KORVID_PNPM_STORE`, `node_modules/.modules.yaml`
+  `storeDir`, then platform default pnpm store directories. An explicit invalid
+  path is an error; `"auto"` ignores unknown layouts and is used only for
+  offline installs, while explicit stores are also used online for packages
+  missing from the Korvid store. Per-file pnpm hashes are verified, and a
+  warning plus a provenance record under `store/v1/imports/` note that the
+  first import was not checked against the registry tarball. `pnpm-lock.yaml`
+  is not read and `node_modules` is never a runtime source.
 - Package imports are wired into `check`, `build`, `dev`, `run` and `test`:
   they read `korvid.lock` and the global store, failing with `korvid install`
   guidance when the lockfile is missing or out of date or a locked package is

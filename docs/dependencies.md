@@ -15,9 +15,10 @@
 Implemented so far: the `korvid.toml` dependency sections (`[dependencies]`,
 `[dev.dependencies]`, `[npm]`), `korvid import package.json`, `korvid install`
 with `korvid.lock` and the global dependency store, package `exports`/entry
-resolution, the resolved import table, the reachable package-file graph, and
-CLI `check`/`compile`/`build` plus disk `dev`/`run`/`test` wiring. The pnpm
-store importer and the CommonJS layer (phase 2) remain planned.
+resolution, the resolved import table, the reachable package-file graph, the
+read-only pnpm store importer (`v10` layout), and CLI `check`/`compile`/`build`
+plus disk `dev`/`run`/`test` wiring. The CommonJS layer (phase 2) remains
+planned.
 
 ## Summary
 
@@ -475,6 +476,7 @@ $KORVID_HOME/
   registry/<host>/<package>.json          # packument cache + validators
   store/v1/blobs/sha512/<hex>             # downloaded tarballs (SRI keyed)
   store/v1/packages/<escaped-key>/<hash>/ # extracted immutable package tree
+  store/v1/imports/<key>-<tree-hash>.json # pnpm import provenance records
   store/v1/tmp/                           # atomic staging
 ```
 
@@ -508,25 +510,35 @@ index metadata for packages installed by pnpm. Reusing it can avoid downloads
 on machines that already use pnpm, but its layout is an internal pnpm contract
 that changes between major versions.
 
-Proposed behavior:
+Implemented behavior (verified with pnpm 10.28.2):
 
 - A dedicated adapter (`crates/deps/src/pnpm.rs`) is **read-only and
-  version-gated**. It recognizes a small set of tested pnpm store layouts,
-  parses the store's package index for `name@version` entries, verifies each
-  file's hash against the index, and copies files into Korvid's own store.
-  It never writes or prunes the pnpm store.
+  version-gated**. It recognizes the tested pnpm `v10` store layout:
+  `v10/index/<2hex>/<126hex>-*.json` package index entries and
+  `v10/files/<2hex>/<126hex>[-exec]` content-addressed files. It walks the
+  index for `name@version` entries, verifies each file's size and sha512 hash
+  against the index, and copies the bytes into Korvid's own immutable package
+  store under the locked key/integrity. It never writes or prunes the pnpm
+  store.
+- Importing writes a deterministic provenance record under
+  `store/v1/imports/` naming the key, tree digest, file count and pnpm store
+  root, and emits a warning that the per-file pnpm hashes were verified but the
+  first import was not checked against the registry tarball.
 - Store discovery order: explicit `[npm].pnpm_store = "path"` or
   `KORVID_PNPM_STORE`; then `node_modules/.modules.yaml`'s `storeDir` in the
-  project if present; then platform default pnpm store directories. `"auto"`
-  uses the first valid candidate silently (with a debug log) and ignores
-  unknown layouts; an explicit path that is invalid is an error.
-- Reuse is opportunistic: when registry metadata and a tarball are available,
-  Korvid verifies and uses its own tarball; the pnpm store fills missing
-  packages when offline or when `[npm].pnpm_store` is explicit. If a package
-  is imported from pnpm's store, Korvid records a computed tree digest in its
-  own store/lock verification path; the local pnpm store is trusted only to
-  the extent of its per-file hashes. A warning notes that first import from
-  pnpm could not be checked against the registry tarball.
+  project if present; then platform default pnpm store directories. An explicit
+  manifest path takes precedence over the environment variable, which takes
+  precedence over `.modules.yaml` and platform defaults. `"auto"` uses the
+  first valid candidate silently and ignores unknown layouts; an explicit path
+  that is invalid is an error. `"off"` (the default) discovers nothing unless
+  `KORVID_PNPM_STORE` is set.
+- Reuse policy: an explicit store is used for packages missing from Korvid's
+  store regardless of `--offline`; an auto-discovered store is used only for
+  offline installs. Packages already present in the Korvid store are reused
+  directly. If the package is absent from the pnpm index, offline installs
+  report the missing package and online installs download and verify the
+  registry tarball as before. Integrity/size mismatches and other import errors
+  fail the package with a named diagnostic.
 - `pnpm-lock.yaml` parsing and pnpm workspace layouts are **not** required for
   the importer. Korvid continues to resolve versions from the dependency
   ranges in `korvid.toml` + registry metadata or its own `korvid.lock`; feeding

@@ -401,15 +401,14 @@ fn command_install(args: &[String]) -> Result<u8, Error> {
         println!("no dependencies declared; nothing to install");
         return Ok(0);
     };
-    let installed = outcome.downloaded + outcome.cached;
-    let detail = if outcome.optional_skipped > 0 {
-        format!(
-            "{} downloaded, {} cached, {} optional skipped",
-            outcome.downloaded, outcome.cached, outcome.optional_skipped
-        )
-    } else {
-        format!("{} downloaded, {} cached", outcome.downloaded, outcome.cached)
-    };
+    let installed = outcome.downloaded + outcome.cached + outcome.imported_from_pnpm;
+    let mut detail = format!("{} downloaded, {} cached", outcome.downloaded, outcome.cached);
+    if outcome.imported_from_pnpm > 0 {
+        detail.push_str(&format!(", {} imported from pnpm", outcome.imported_from_pnpm));
+    }
+    if outcome.optional_skipped > 0 {
+        detail.push_str(&format!(", {} optional skipped", outcome.optional_skipped));
+    }
     let lock_state = if outcome.lock_written {
         "wrote korvid.lock"
     } else {

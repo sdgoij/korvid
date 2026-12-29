@@ -5,6 +5,7 @@
 //! builds and the runtime is a later layer.
 
 use std::collections::BTreeMap;
+use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -13,12 +14,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use deps::{
-    DepError, HashAlgorithm, LockedPackage, Lockfile, Registry, RegistryRequest, RegistryTransport, RootRequirements,
-    Store, UreqTransport, parse_integrity, resolve_dependencies,
+    DepError, HashAlgorithm, LockedPackage, Lockfile, Platform, PnpmError, PnpmStore, Registry, RegistryRequest,
+    RegistryTransport, RootRequirements, Store, UreqTransport, default_pnpm_store_candidates, parse_integrity,
+    resolve_dependencies, store_dir_from_modules_yaml,
 };
 use thiserror::Error;
 
-use crate::manifest::{Manifest, ManifestError};
+use crate::manifest::{Manifest, ManifestError, PnpmStoreSetting};
 
 /// The lockfile name at the project root.
 pub const LOCKFILE_FILE: &str = "korvid.lock";
@@ -43,6 +45,8 @@ pub struct InstallOutcome {
     pub downloaded: usize,
     /// Locked packages already present in the store.
     pub cached: usize,
+    /// Locked packages imported read-only from a pnpm store in this run.
+    pub imported_from_pnpm: usize,
     /// Optional packages whose download or extraction failed and were skipped.
     pub optional_skipped: usize,
     /// Whether `korvid.lock` was created or replaced.
@@ -56,6 +60,7 @@ impl InstallOutcome {
             warnings: Vec::new(),
             downloaded: 0,
             cached: 0,
+            imported_from_pnpm: 0,
             optional_skipped: 0,
             lock_written: false,
         }
@@ -97,12 +102,118 @@ pub enum InstallError {
     },
     #[error("offline: package `{package}` is not in the dependency store at `{path}`; run `korvid install` online")]
     OfflineMissing { package: String, path: PathBuf },
+    #[error("pnpm store at `{path}`: {message}")]
+    PnpmStore { path: PathBuf, message: String },
+    #[error("cannot import package `{package}` from pnpm store `{path}`: {message}")]
+    PnpmImport {
+        package: String,
+        path: PathBuf,
+        message: String,
+    },
+}
+
+/// Process-environment inputs for pnpm store discovery.
+///
+/// Production entry points read the environment once; tests and the transport
+/// seam pass explicit paths so discovery never depends on ambient variables.
+struct PnpmDiscovery {
+    env_store: Option<PathBuf>,
+    platform: Platform,
+    local_app_data: Option<PathBuf>,
+    home: Option<PathBuf>,
+    xdg_data_home: Option<PathBuf>,
+}
+
+impl PnpmDiscovery {
+    fn from_process() -> Self {
+        Self {
+            env_store: env_path("KORVID_PNPM_STORE"),
+            platform: Platform::current(),
+            local_app_data: env_path("LOCALAPPDATA"),
+            home: env_path("HOME").or_else(|| env_path("USERPROFILE")),
+            xdg_data_home: env_path("XDG_DATA_HOME"),
+        }
+    }
+
+    fn without_environment() -> Self {
+        Self {
+            env_store: None,
+            platform: Platform::current(),
+            local_app_data: None,
+            home: None,
+            xdg_data_home: None,
+        }
+    }
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
+struct DiscoveredPnpmStore {
+    store: PnpmStore,
+    explicit: bool,
+}
+
+fn open_pnpm_store(
+    project_root: &Path,
+    setting: &PnpmStoreSetting,
+    env_store: Option<&Path>,
+    platform: Platform,
+    local_app_data: Option<&Path>,
+    home: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+) -> Result<Option<DiscoveredPnpmStore>, InstallError> {
+    if let PnpmStoreSetting::Path(configured) = setting {
+        let configured_path = PathBuf::from(configured);
+        let path = if configured_path.is_absolute() {
+            configured_path
+        } else {
+            project_root.join(configured_path)
+        };
+        let store = PnpmStore::open(&path).map_err(|error| InstallError::PnpmStore {
+            path: path.clone(),
+            message: error.to_string(),
+        })?;
+        return Ok(Some(DiscoveredPnpmStore { store, explicit: true }));
+    }
+
+    if let Some(env_store) = env_store.filter(|path| !path.as_os_str().is_empty()) {
+        let store = PnpmStore::open(env_store).map_err(|error| InstallError::PnpmStore {
+            path: env_store.to_path_buf(),
+            message: error.to_string(),
+        })?;
+        return Ok(Some(DiscoveredPnpmStore { store, explicit: true }));
+    }
+
+    if !matches!(setting, PnpmStoreSetting::Auto) {
+        return Ok(None);
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(path) = store_dir_from_modules_yaml(project_root) {
+        candidates.push(path);
+    }
+    candidates.extend(default_pnpm_store_candidates(
+        platform,
+        local_app_data,
+        home,
+        xdg_data_home,
+    ));
+    for candidate in candidates {
+        if let Ok(store) = PnpmStore::open(&candidate) {
+            return Ok(Some(DiscoveredPnpmStore { store, explicit: false }));
+        }
+    }
+    Ok(None)
 }
 
 /// Install the project's npm dependencies into the global store and write
 /// `korvid.lock`.
 pub fn install_project(root: &Path, options: InstallOptions) -> Result<InstallOutcome, InstallError> {
-    install_project_with(root, options, || {
+    install_project_with(root, options, PnpmDiscovery::from_process(), || {
         let store = Store::default().map_err(|error| InstallError::Store {
             package: "global store".to_owned(),
             message: error.to_string(),
@@ -113,17 +224,26 @@ pub fn install_project(root: &Path, options: InstallOptions) -> Result<InstallOu
 }
 
 /// Test and embedding seam: install against an explicit cache root and
-/// registry transport so no real network I/O is required.
+/// registry transport so no real network I/O is required. pnpm discovery uses
+/// only the manifest and `node_modules/.modules.yaml`, not ambient environment
+/// variables.
 pub fn install_project_with_transport(
     root: &Path,
     options: InstallOptions,
     cache_root: &Path,
     transport: Arc<dyn RegistryTransport>,
 ) -> Result<InstallOutcome, InstallError> {
-    install_project_with(root, options, || Ok((Store::open(cache_root), transport)))
+    install_project_with(root, options, PnpmDiscovery::without_environment(), || {
+        Ok((Store::open(cache_root), transport))
+    })
 }
 
-fn install_project_with<F>(root: &Path, options: InstallOptions, open_store: F) -> Result<InstallOutcome, InstallError>
+fn install_project_with<F>(
+    root: &Path,
+    options: InstallOptions,
+    discovery: PnpmDiscovery,
+    open_store: F,
+) -> Result<InstallOutcome, InstallError>
 where
     F: FnOnce() -> Result<(Store, Arc<dyn RegistryTransport>), InstallError>,
 {
@@ -135,6 +255,21 @@ where
     if requirements.dependencies.is_empty() && requirements.dev_dependencies.is_empty() {
         return Ok(InstallOutcome::nothing_to_install());
     }
+
+    let pnpm_setting = manifest
+        .npm
+        .as_ref()
+        .map(|npm| npm.pnpm_store.clone())
+        .unwrap_or(PnpmStoreSetting::Off);
+    let mut pnpm_store = open_pnpm_store(
+        root,
+        &pnpm_setting,
+        discovery.env_store.as_deref(),
+        discovery.platform,
+        discovery.local_app_data.as_deref(),
+        discovery.home.as_deref(),
+        discovery.xdg_data_home.as_deref(),
+    )?;
 
     let (lock_path, existing_text, existing_lock) = load_existing_lock(root)?;
     let (store, transport) = open_store()?;
@@ -153,6 +288,7 @@ where
     let mut install_warnings: BTreeMap<String, String> = BTreeMap::new();
     let mut downloaded = 0usize;
     let mut cached = 0usize;
+    let mut imported_from_pnpm = 0usize;
     let mut optional_skipped = 0usize;
 
     for (key, locked) in &resolution.lockfile.packages {
@@ -165,9 +301,19 @@ where
             );
         }
 
-        match install_locked_package(key, locked, &store, &transport, options.offline) {
+        match install_locked_package(key, locked, &store, &transport, options.offline, pnpm_store.as_mut()) {
             Ok(PackageAction::Cached) => cached += 1,
             Ok(PackageAction::Downloaded) => downloaded += 1,
+            Ok(PackageAction::ImportedFromPnpm { store_root }) => {
+                imported_from_pnpm += 1;
+                install_warnings.insert(
+                    format!("pnpm-import:{key}"),
+                    format!(
+                        "package `{key}` was imported from the pnpm store at `{}`: per-file pnpm hashes were verified, but the first import was not checked against the registry tarball",
+                        store_root.display()
+                    ),
+                );
+            }
             Err(error) if locked.optional => {
                 install_warnings.insert(
                     format!("optional-install:{key}"),
@@ -200,6 +346,7 @@ where
         warnings,
         downloaded,
         cached,
+        imported_from_pnpm,
         optional_skipped,
         lock_written,
     })
@@ -208,6 +355,7 @@ where
 enum PackageAction {
     Cached,
     Downloaded,
+    ImportedFromPnpm { store_root: PathBuf },
 }
 
 fn install_locked_package(
@@ -216,6 +364,7 @@ fn install_locked_package(
     store: &Store,
     transport: &Arc<dyn RegistryTransport>,
     offline: bool,
+    pnpm: Option<&mut DiscoveredPnpmStore>,
 ) -> Result<PackageAction, InstallError> {
     let exists = store
         .package_exists(key, &locked.integrity)
@@ -225,6 +374,30 @@ fn install_locked_package(
         })?;
     if exists {
         return Ok(PackageAction::Cached);
+    }
+
+    if let Some(discovered) = pnpm
+        && (discovered.explicit || offline)
+    {
+        let pnpm_root = discovered.store.root().to_path_buf();
+        match discovered
+            .store
+            .import_package(&locked.name, &locked.version, key, &locked.integrity, store)
+        {
+            Ok(imported) => {
+                return Ok(PackageAction::ImportedFromPnpm {
+                    store_root: imported.version_root,
+                });
+            }
+            Err(PnpmError::PackageNotFound { .. }) => {}
+            Err(error) => {
+                return Err(InstallError::PnpmImport {
+                    package: key.to_owned(),
+                    path: pnpm_root,
+                    message: error.to_string(),
+                });
+            }
+        }
     }
 
     if offline {
@@ -349,7 +522,8 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    use deps::{RegistryResponse, sri_sha1, sri_sha512};
+    use crate::project::Project;
+    use deps::{LockRoot, RegistryResponse, sri_sha1, sri_sha512};
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use serde_json::{Map, json};
@@ -560,6 +734,7 @@ mod tests {
         assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
         assert_eq!(outcome.downloaded, 1);
         assert_eq!(outcome.cached, 0);
+        assert_eq!(outcome.imported_from_pnpm, 0);
         assert_eq!(outcome.optional_skipped, 0);
         assert!(outcome.lock_written);
         let lockfile = match &outcome.lockfile {
@@ -617,6 +792,7 @@ mod tests {
         );
         assert_eq!(second.downloaded, 0);
         assert_eq!(second.cached, 1);
+        assert_eq!(second.imported_from_pnpm, 0);
         assert_eq!(second.optional_skipped, 0);
         assert!(!second.lock_written);
         assert!(second.warnings.is_empty(), "{:?}", second.warnings);
@@ -1012,6 +1188,7 @@ mod tests {
         assert!(outcome.warnings.is_empty());
         assert_eq!(outcome.downloaded, 0);
         assert_eq!(outcome.cached, 0);
+        assert_eq!(outcome.imported_from_pnpm, 0);
         assert_eq!(outcome.optional_skipped, 0);
         assert!(!outcome.lock_written);
         assert_eq!(transport.request_count(), 0);
@@ -1148,5 +1325,656 @@ mod tests {
         assert_eq!(outcome.downloaded, 1);
         assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
         assert!(outcome.warnings[0].contains("legacy sha1"), "{:?}", outcome.warnings);
+    }
+
+    const DEMO_PACKAGE_JSON: &[u8] =
+        b"{\"name\":\"demo\",\"version\":\"1.0.0\",\"type\":\"module\",\"main\":\"index.js\"}\n";
+    const DEMO_INDEX_JS: &[u8] = b"export { helper } from \"./lib/helper.js\";\nexport const answer = 42;\n";
+    const DEMO_HELPER_JS: &[u8] = b"export const helper = () => \"ok\";\n";
+    const DEMO_TOOL_JS: &[u8] = b"#!/usr/bin/env node\nconsole.log(\"tool\");\n";
+
+    fn snapshot_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        snapshot_tree_inner(root, Path::new(""), &mut files);
+        files
+    }
+
+    fn snapshot_tree_inner(root: &Path, relative: &Path, files: &mut BTreeMap<String, Vec<u8>>) {
+        let directory = root.join(relative);
+        let entries = must(fs::read_dir(&directory), "read tree directory");
+        for entry in entries {
+            let entry = must(entry, "read tree entry");
+            let file_type = must(entry.file_type(), "inspect tree entry");
+            let child = relative.join(entry.file_name());
+            if file_type.is_dir() {
+                snapshot_tree_inner(root, &child, files);
+            } else {
+                let bytes = must(fs::read(entry.path()), "read tree file");
+                let key = child
+                    .components()
+                    .map(|component| match component {
+                        std::path::Component::Normal(part) => part.to_string_lossy().into_owned(),
+                        other => panic!("unexpected path component: {other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                files.insert(key, bytes);
+            }
+        }
+    }
+
+    fn write_pnpm_package(store_base: &Path, name: &str, version: &str, files: &[(&str, &[u8], u32)]) {
+        let version_root = store_base.join(deps::SUPPORTED_LAYOUT_VERSION);
+        must(fs::create_dir_all(version_root.join("index")), "create pnpm index dir");
+        must(fs::create_dir_all(version_root.join("files")), "create pnpm files dir");
+        let mut entries = Map::new();
+        for &(relative, bytes, mode) in files {
+            let digest = deps::sha512_hex(bytes);
+            let (prefix, rest) = digest.split_at(2);
+            let second = if mode & 0o111 != 0 {
+                format!("{rest}-exec")
+            } else {
+                rest.to_owned()
+            };
+            let content_dir = version_root.join("files").join(prefix);
+            must(fs::create_dir_all(&content_dir), "create pnpm content dir");
+            must(fs::write(content_dir.join(second), bytes), "write pnpm content file");
+            entries.insert(
+                relative.to_owned(),
+                json!({
+                    "integrity": sri_sha512(bytes),
+                    "mode": mode,
+                    "size": bytes.len(),
+                }),
+            );
+        }
+        let identity = deps::sha512_hex(format!("{name}@{version}").as_bytes());
+        let (prefix, rest) = identity.split_at(2);
+        let index_dir = version_root.join("index").join(prefix);
+        must(fs::create_dir_all(&index_dir), "create pnpm index prefix dir");
+        let index = json!({
+            "name": name,
+            "version": version,
+            "files": entries,
+        });
+        let text = must(serde_json::to_string_pretty(&index), "serialize pnpm index");
+        must(
+            fs::write(index_dir.join(format!("{rest}-fixture.json")), text),
+            "write pnpm index",
+        );
+    }
+
+    fn create_valid_pnpm_store(base: &Path) {
+        let version_root = base.join(deps::SUPPORTED_LAYOUT_VERSION);
+        must(fs::create_dir_all(version_root.join("index")), "create pnpm index dir");
+        must(fs::create_dir_all(version_root.join("files")), "create pnpm files dir");
+    }
+
+    fn create_unsupported_pnpm_store(base: &Path) {
+        must(fs::create_dir_all(base.join("v9").join("index")), "create v9 index dir");
+        must(fs::create_dir_all(base.join("v9").join("files")), "create v9 files dir");
+    }
+
+    fn toml_string(value: &str) -> String {
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    }
+
+    fn pnpm_manifest(dependency: &str, setting: &str) -> String {
+        format!(
+            "[package]\nname = \"demo\"\nentry = \"src/main.js\"\n\n[build]\ninclude = [\"src/**\"]\n\n[dependencies]\n{dependency}\n\n[npm]\npnpm_store = {}\n",
+            toml_string(setting)
+        )
+    }
+
+    fn write_matching_lock(root: &Path, name: &str, range: &str, version: &str, integrity: &str) {
+        let key = format!("{name}@{version}");
+        let lock = Lockfile {
+            lockfile_version: deps::LOCKFILE_VERSION,
+            root: LockRoot {
+                dependencies: BTreeMap::from([(name.to_owned(), range.to_owned())]),
+                dev_dependencies: BTreeMap::new(),
+            },
+            packages: BTreeMap::from([(
+                key,
+                LockedPackage {
+                    name: name.to_owned(),
+                    version: version.to_owned(),
+                    resolved: tarball_url(name, version),
+                    integrity: integrity.to_owned(),
+                    dependencies: BTreeMap::new(),
+                    dev: false,
+                    optional: false,
+                },
+            )]),
+        };
+        must(
+            fs::write(root.join(LOCKFILE_FILE), lock.to_json_pretty()),
+            "write matching lockfile",
+        );
+    }
+
+    fn assert_pnpm_provenance(cache: &Path, key: &str) {
+        let imports_dir = Store::open(cache).store_dir().join("imports");
+        let entries = must(fs::read_dir(&imports_dir), "read pnpm import records directory");
+        let mut records = Vec::new();
+        for entry in entries {
+            let entry = must(entry, "read pnpm import record entry");
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            records.push(must(fs::read_to_string(&path), "read pnpm import record"));
+        }
+        assert!(
+            !records.is_empty(),
+            "expected a pnpm import provenance record in {}",
+            imports_dir.display()
+        );
+        assert!(
+            records
+                .iter()
+                .any(|text| text.contains(key) && text.contains("storeRoot")),
+            "provenance record should name `{key}` and storeRoot: {records:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_pnpm_store_imports_missing_package_without_tarball_download() {
+        let dir = temp_dir();
+        let root = dir.path().join("project");
+        let cache = dir.path().join("home");
+        let pnpm_base = dir.path().join("pnpm-store");
+        must(fs::create_dir_all(root.join("src")), "create project src");
+        must(
+            fs::write(
+                root.join("src").join("main.js"),
+                b"import { answer } from \"demo\";\nconsole.log(answer);\n",
+            ),
+            "write app entry",
+        );
+        let files: [(&str, &[u8], u32); 4] = [
+            ("package.json", DEMO_PACKAGE_JSON, 420),
+            ("index.js", DEMO_INDEX_JS, 420),
+            ("lib/helper.js", DEMO_HELPER_JS, 420),
+            ("bin/tool.js", DEMO_TOOL_JS, 493),
+        ];
+        write_pnpm_package(&pnpm_base, "demo", "1.0.0", &files);
+        let pnpm_before = snapshot_tree(&pnpm_base);
+
+        let setting_text = pnpm_base.display().to_string();
+        write_manifest(&root, &pnpm_manifest("demo = \"^1.0.0\"", &setting_text));
+        let integrity = sri_sha512(b"registry tarball for demo@1.0.0");
+        write_matching_lock(&root, "demo", "^1.0.0", "1.0.0", &integrity);
+
+        let transport = Arc::new(FakeTransport::new());
+        let outcome = must(
+            install(&root, InstallOptions::default(), &cache, &transport),
+            "explicit pnpm store import",
+        );
+        assert_eq!(outcome.imported_from_pnpm, 1);
+        assert_eq!(outcome.downloaded, 0);
+        assert_eq!(outcome.cached, 0);
+        assert_eq!(outcome.optional_skipped, 0);
+        assert_eq!(transport.request_count(), 0, "import must not touch the registry");
+        assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+        let warning = &outcome.warnings[0];
+        assert!(warning.contains("pnpm store"), "{warning}");
+        assert!(warning.contains("per-file pnpm hashes"), "{warning}");
+        assert!(warning.contains("registry tarball"), "{warning}");
+
+        let store = Store::open(&cache);
+        let package_dir = must(
+            store.package_dir("demo@1.0.0", &integrity),
+            "imported package directory",
+        );
+        let expected_files = BTreeMap::from([
+            ("bin/tool.js".to_owned(), DEMO_TOOL_JS.to_vec()),
+            ("index.js".to_owned(), DEMO_INDEX_JS.to_vec()),
+            ("lib/helper.js".to_owned(), DEMO_HELPER_JS.to_vec()),
+            ("package.json".to_owned(), DEMO_PACKAGE_JSON.to_vec()),
+        ]);
+        assert_eq!(snapshot_tree(&package_dir), expected_files);
+        assert_pnpm_provenance(&cache, "demo@1.0.0");
+        assert_eq!(
+            snapshot_tree(&pnpm_base),
+            pnpm_before,
+            "the pnpm store must only ever be read"
+        );
+
+        let project = must(
+            Project::load_with_store(&root, &store),
+            "load project with imported package",
+        );
+        assert_eq!(
+            project.resolved_imports.root.get("demo").map(String::as_str),
+            Some("node_modules/.korvid/demo@1.0.0/node_modules/demo/index.js")
+        );
+
+        let second = must(
+            install(&root, InstallOptions::default(), &cache, &transport),
+            "second install after pnpm import",
+        );
+        assert_eq!(second.imported_from_pnpm, 0);
+        assert_eq!(second.downloaded, 0);
+        assert_eq!(second.cached, 1);
+        assert!(!second.lock_written);
+        assert!(second.warnings.is_empty(), "{:?}", second.warnings);
+        assert_eq!(transport.request_count(), 0);
+        assert_eq!(
+            snapshot_tree(&pnpm_base),
+            pnpm_before,
+            "the pnpm store must only ever be read"
+        );
+    }
+
+    #[test]
+    fn auto_pnpm_store_uses_modules_yaml_when_offline() {
+        let dir = temp_dir();
+        let root = dir.path().join("project");
+        let cache = dir.path().join("home");
+        let pnpm_base = dir.path().join("pnpm-store");
+        write_pnpm_package(
+            &pnpm_base,
+            "demo",
+            "1.0.0",
+            &[
+                ("package.json", DEMO_PACKAGE_JSON, 420),
+                ("index.js", DEMO_INDEX_JS, 420),
+                ("lib/helper.js", DEMO_HELPER_JS, 420),
+            ],
+        );
+        must(fs::create_dir_all(root.join("node_modules")), "create node_modules");
+        must(
+            fs::write(
+                root.join("node_modules").join(".modules.yaml"),
+                format!("storeDir: {}\n", pnpm_base.display()),
+            ),
+            "write .modules.yaml",
+        );
+        write_manifest(&root, &pnpm_manifest("demo = \"^1.0.0\"", "auto"));
+        let integrity = sri_sha512(b"registry tarball for demo@1.0.0");
+        write_matching_lock(&root, "demo", "^1.0.0", "1.0.0", &integrity);
+
+        let transport = Arc::new(FakeTransport::new());
+        let outcome = must(
+            install(&root, InstallOptions { offline: true }, &cache, &transport),
+            "auto pnpm store offline install",
+        );
+        assert_eq!(outcome.imported_from_pnpm, 1);
+        assert_eq!(outcome.downloaded, 0);
+        assert_eq!(outcome.cached, 0);
+        assert_eq!(transport.request_count(), 0);
+        assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+        assert!(outcome.warnings[0].contains("pnpm store"), "{:?}", outcome.warnings);
+        assert_pnpm_provenance(&cache, "demo@1.0.0");
+
+        let bad_dir = temp_dir();
+        let bad_root = bad_dir.path().join("project");
+        let bad_cache = bad_dir.path().join("home");
+        let bad_store = bad_dir.path().join("pnpm-v9");
+        create_unsupported_pnpm_store(&bad_store);
+        must(
+            fs::create_dir_all(bad_root.join("node_modules")),
+            "create bad node_modules",
+        );
+        must(
+            fs::write(
+                bad_root.join("node_modules").join(".modules.yaml"),
+                format!("storeDir: {}\n", bad_store.display()),
+            ),
+            "write unsupported .modules.yaml",
+        );
+        write_manifest(&bad_root, &pnpm_manifest("demo = \"^1.0.0\"", "auto"));
+        let bad_integrity = sri_sha512(b"registry tarball for demo@1.0.0");
+        write_matching_lock(&bad_root, "demo", "^1.0.0", "1.0.0", &bad_integrity);
+        let bad_transport = Arc::new(FakeTransport::new());
+        let error = match install(&bad_root, InstallOptions { offline: true }, &bad_cache, &bad_transport) {
+            Ok(outcome) => panic!("offline install without a valid pnpm store should fail: {outcome:?}"),
+            Err(error) => error,
+        };
+        assert!(matches!(&error, InstallError::OfflineMissing { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("korvid install"), "{message}");
+        assert_eq!(bad_transport.request_count(), 0);
+    }
+
+    #[test]
+    fn explicit_invalid_pnpm_store_path_is_an_error() {
+        let dir = temp_dir();
+        let root = dir.path().join("project");
+        let cache = dir.path().join("home");
+        must(fs::create_dir_all(&root), "create project");
+        let invalid_store = dir.path().join("pnpm-v9");
+        create_unsupported_pnpm_store(&invalid_store);
+        write_manifest(
+            &root,
+            &pnpm_manifest("demo = \"^1.0.0\"", &invalid_store.display().to_string()),
+        );
+        let integrity = sri_sha512(b"registry tarball for demo@1.0.0");
+        write_matching_lock(&root, "demo", "^1.0.0", "1.0.0", &integrity);
+        let transport = Arc::new(FakeTransport::new());
+        let error = match install(&root, InstallOptions { offline: true }, &cache, &transport) {
+            Ok(outcome) => panic!("invalid explicit pnpm store should fail: {outcome:?}"),
+            Err(error) => error,
+        };
+        assert!(matches!(&error, InstallError::PnpmStore { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains(&invalid_store.display().to_string()), "{message}");
+        assert!(message.contains("unsupported"), "{message}");
+        assert!(message.contains("v9"), "{message}");
+        assert_eq!(transport.request_count(), 0);
+
+        let missing_store = dir.path().join("missing-store");
+        write_manifest(
+            &root,
+            &pnpm_manifest("demo = \"^1.0.0\"", &missing_store.display().to_string()),
+        );
+        let error = match install(&root, InstallOptions { offline: true }, &cache, &transport) {
+            Ok(outcome) => panic!("missing explicit pnpm store should fail: {outcome:?}"),
+            Err(error) => error,
+        };
+        assert!(matches!(&error, InstallError::PnpmStore { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains(&missing_store.display().to_string()), "{message}");
+        assert!(message.contains("does not exist"), "{message}");
+        assert_eq!(transport.request_count(), 0);
+    }
+
+    #[test]
+    fn explicit_pnpm_store_online_falls_back_to_download_when_package_absent() {
+        let dir = temp_dir();
+        let root = dir.path().join("project");
+        let cache = dir.path().join("home");
+        let pnpm_base = dir.path().join("pnpm-store");
+        write_pnpm_package(
+            &pnpm_base,
+            "other",
+            "1.0.0",
+            &[
+                ("package.json", b"{\"name\":\"other\",\"version\":\"1.0.0\"}\n", 420),
+                ("index.js", b"export const other = true;\n", 420),
+            ],
+        );
+        must(fs::create_dir_all(&root), "create project");
+        write_manifest(
+            &root,
+            &pnpm_manifest("demo = \"^1.0.0\"", &pnpm_base.display().to_string()),
+        );
+        let tarball = package_tgz("demo", "1.0.0");
+        let integrity = sri_sha512(&tarball);
+        write_matching_lock(&root, "demo", "^1.0.0", "1.0.0", &integrity);
+        let tarball_url = tarball_url("demo", "1.0.0");
+        let transport = Arc::new(FakeTransport::new().serve_bytes(&tarball_url, tarball));
+
+        let outcome = must(
+            install(&root, InstallOptions::default(), &cache, &transport),
+            "online fallback to tarball download",
+        );
+        assert_eq!(outcome.imported_from_pnpm, 0);
+        assert_eq!(outcome.downloaded, 1);
+        assert_eq!(outcome.cached, 0);
+        assert_eq!(outcome.optional_skipped, 0);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0].url, tarball_url);
+        let store = Store::open(&cache);
+        assert!(
+            must(store.package_exists("demo@1.0.0", &integrity), "downloaded package"),
+            "registry fallback should extract the tarball"
+        );
+    }
+
+    #[test]
+    fn open_pnpm_store_discovers_in_order_and_errors_for_explicit_paths() {
+        let dir = temp_dir();
+        let project = dir.path().join("project");
+        must(fs::create_dir_all(&project), "create project root");
+        let manifest_store = dir.path().join("manifest-store");
+        let env_store = dir.path().join("env-store");
+        let yaml_store = dir.path().join("yaml-store");
+        let local_app_data = dir.path().join("local-app-data");
+        let default_store = local_app_data.join("pnpm").join("store");
+        create_valid_pnpm_store(&manifest_store);
+        create_valid_pnpm_store(&env_store);
+        create_valid_pnpm_store(&yaml_store);
+        create_valid_pnpm_store(&default_store);
+        let unsupported_store = dir.path().join("v9-store");
+        create_unsupported_pnpm_store(&unsupported_store);
+        let version_dir = deps::SUPPORTED_LAYOUT_VERSION;
+
+        let setting_path = PnpmStoreSetting::Path(manifest_store.display().to_string());
+        let found = match must(
+            open_pnpm_store(
+                &project,
+                &setting_path,
+                Some(&env_store),
+                Platform::Windows,
+                Some(&local_app_data),
+                None,
+                None,
+            ),
+            "manifest explicit store",
+        ) {
+            Some(found) => found,
+            None => panic!("manifest explicit pnpm store should be discovered"),
+        };
+        assert!(found.explicit);
+        assert_eq!(found.store.root(), manifest_store.join(version_dir).as_path());
+
+        must(fs::create_dir_all(project.join("node_modules")), "create node_modules");
+        let modules_yaml = project.join("node_modules").join(".modules.yaml");
+        must(
+            fs::write(&modules_yaml, format!("storeDir: {}\n", yaml_store.display())),
+            "write .modules.yaml",
+        );
+
+        let found = match must(
+            open_pnpm_store(
+                &project,
+                &PnpmStoreSetting::Off,
+                Some(&env_store),
+                Platform::Windows,
+                Some(&local_app_data),
+                None,
+                None,
+            ),
+            "env store with Off",
+        ) {
+            Some(found) => found,
+            None => panic!("env pnpm store should override Off"),
+        };
+        assert!(found.explicit);
+        assert_eq!(found.store.root(), env_store.join(version_dir).as_path());
+
+        match must(
+            open_pnpm_store(
+                &project,
+                &PnpmStoreSetting::Auto,
+                Some(&env_store),
+                Platform::Windows,
+                Some(&local_app_data),
+                None,
+                None,
+            ),
+            "env store with Auto",
+        ) {
+            Some(found) => {
+                assert!(found.explicit);
+                assert_eq!(found.store.root(), env_store.join(version_dir).as_path());
+            }
+            None => panic!("env pnpm store should override Auto discovery"),
+        }
+
+        match must(
+            open_pnpm_store(
+                &project,
+                &PnpmStoreSetting::Off,
+                None,
+                Platform::Windows,
+                Some(&local_app_data),
+                None,
+                None,
+            ),
+            "Off discovery",
+        ) {
+            None => {}
+            Some(found) => panic!(
+                "Off should not discover a pnpm store at {}",
+                found.store.root().display()
+            ),
+        }
+
+        let found = match must(
+            open_pnpm_store(
+                &project,
+                &PnpmStoreSetting::Auto,
+                None,
+                Platform::Windows,
+                Some(&local_app_data),
+                None,
+                None,
+            ),
+            "Auto yaml discovery",
+        ) {
+            Some(found) => found,
+            None => panic!("Auto should discover the .modules.yaml store"),
+        };
+        assert!(!found.explicit);
+        assert_eq!(found.store.root(), yaml_store.join(version_dir).as_path());
+
+        must(
+            fs::write(&modules_yaml, format!("storeDir: {}\n", unsupported_store.display())),
+            "write unsupported .modules.yaml",
+        );
+        let found = match must(
+            open_pnpm_store(
+                &project,
+                &PnpmStoreSetting::Auto,
+                None,
+                Platform::Windows,
+                Some(&local_app_data),
+                None,
+                None,
+            ),
+            "Auto fallback to platform default",
+        ) {
+            Some(found) => found,
+            None => panic!("Auto should fall back to the platform default store"),
+        };
+        assert!(!found.explicit);
+        assert_eq!(found.store.root(), default_store.join(version_dir).as_path());
+
+        must(fs::remove_file(&modules_yaml), "remove .modules.yaml");
+        let found = match must(
+            open_pnpm_store(
+                &project,
+                &PnpmStoreSetting::Auto,
+                None,
+                Platform::Windows,
+                Some(&local_app_data),
+                None,
+                None,
+            ),
+            "Auto platform default discovery",
+        ) {
+            Some(found) => found,
+            None => panic!("Auto should discover the platform default store"),
+        };
+        assert!(!found.explicit);
+        assert_eq!(found.store.root(), default_store.join(version_dir).as_path());
+
+        let project_invalid = dir.path().join("project-invalid");
+        must(
+            fs::create_dir_all(project_invalid.join("node_modules")),
+            "create invalid project node_modules",
+        );
+        must(
+            fs::write(
+                project_invalid.join("node_modules").join(".modules.yaml"),
+                format!("storeDir: {}\n", unsupported_store.display()),
+            ),
+            "write invalid .modules.yaml",
+        );
+        let invalid_local = dir.path().join("invalid-local");
+        create_unsupported_pnpm_store(&invalid_local.join("pnpm").join("store"));
+        match must(
+            open_pnpm_store(
+                &project_invalid,
+                &PnpmStoreSetting::Auto,
+                None,
+                Platform::Windows,
+                Some(&invalid_local),
+                None,
+                None,
+            ),
+            "Auto ignores unknown layouts",
+        ) {
+            None => {}
+            Some(found) => panic!(
+                "unknown pnpm layouts should be ignored, got {}",
+                found.store.root().display()
+            ),
+        }
+
+        let invalid = match open_pnpm_store(
+            &project,
+            &PnpmStoreSetting::Path(unsupported_store.display().to_string()),
+            None,
+            Platform::Windows,
+            None,
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("explicit unsupported pnpm store should fail"),
+            Err(error) => error,
+        };
+        assert!(matches!(&invalid, InstallError::PnpmStore { .. }), "{invalid:?}");
+        let invalid_message = invalid.to_string();
+        assert!(
+            invalid_message.contains(&unsupported_store.display().to_string()),
+            "{invalid_message}"
+        );
+        assert!(invalid_message.contains("v9"), "{invalid_message}");
+
+        let missing_store = dir.path().join("missing-store");
+        let missing = match open_pnpm_store(
+            &project,
+            &PnpmStoreSetting::Path(missing_store.display().to_string()),
+            Some(&env_store),
+            Platform::Windows,
+            None,
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("explicit missing pnpm store should fail without env fallback"),
+            Err(error) => error,
+        };
+        assert!(matches!(&missing, InstallError::PnpmStore { .. }), "{missing:?}");
+        let missing_message = missing.to_string();
+        assert!(
+            missing_message.contains(&missing_store.display().to_string()),
+            "{missing_message}"
+        );
+        assert!(missing_message.contains("does not exist"), "{missing_message}");
+
+        let invalid_env = match open_pnpm_store(
+            &project,
+            &PnpmStoreSetting::Off,
+            Some(&unsupported_store),
+            Platform::Windows,
+            None,
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("invalid KORVID_PNPM_STORE should fail"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(&invalid_env, InstallError::PnpmStore { .. }),
+            "{invalid_env:?}"
+        );
+        assert!(invalid_env.to_string().contains("v9"), "{invalid_env}");
     }
 }
