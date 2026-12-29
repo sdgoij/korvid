@@ -54,7 +54,7 @@ pub enum BuildError {
     #[error("cargo did not produce the host binary at `{path}`")]
     MissingHostBinary { path: PathBuf },
     #[error(
-        "no embedded runner for target `{target}`; embedded runners: {embedded}; rebuild the CLI with KORVID_RUNNERS_DIR or add a host plugin (root Cargo.toml)"
+        "no embedded runner for target `{target}`; embedded runners: {embedded}; build the CLI with that target's cross toolchain or add a host plugin (root Cargo.toml)"
     )]
     MissingRunner { target: String, embedded: String },
     #[error("cannot create `{path}`: {source}")]
@@ -204,43 +204,11 @@ pub fn summary(built: &BuiltApp) -> String {
     )
 }
 
-/// The host runner binary for `dev` and `test`: a Cargo dev build of the
-/// generated host crate for a host plugin project, or the embedded stock
-/// runner extracted to the cache.
-pub(crate) fn host_runner(project: &Project, cache: &Path, quiet: bool) -> Result<PathBuf, BuildError> {
-    if project.plugin()?.is_some() {
-        return host::build_plugin_host(project, Profile::Dev, quiet);
-    }
-    let target = runners::host_target();
-    let runner = runners::runner_for(target).ok_or_else(|| BuildError::missing_runner(target))?;
-    let runner_path = cache
-        .join("runner")
-        .join(snapshot::CLI_VERSION)
-        .join(target)
-        .join(runners::artifact_file_name("runner", target));
-    ensure_runner(&runner_path, runner)?;
-    Ok(runner_path)
-}
-
-/// Extract an embedded runner for `dev`, rewriting it only when the bytes
-/// differ from the cached copy.
-pub fn ensure_runner(path: &Path, runner: &[u8]) -> Result<(), BuildError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|source| BuildError::CreateDir {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    let current = std::fs::read(path).ok();
-    if current.as_deref() != Some(runner) {
-        std::fs::write(path, runner).map_err(|source| BuildError::Write {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    }
-    set_executable(path)
+/// The host runner for `dev`/`test` on a host plugin project: a Cargo dev
+/// build of the generated `host-dev` binary (ADR 023). Stock dev/test run in
+/// process in the CLI and never touch a runner binary.
+pub(crate) fn plugin_dev_host(project: &Project, quiet: bool) -> Result<PathBuf, BuildError> {
+    host::build_plugin_host(project, Profile::Dev, quiet)
 }
 
 #[cfg(unix)]
@@ -377,19 +345,5 @@ mod tests {
             "{error}"
         );
         assert!(error.to_string().contains("Cargo.toml"), "{error}");
-    }
-
-    #[test]
-    fn ensure_runner_writes_only_when_the_bytes_differ() -> Result<(), String> {
-        let dir = match tempfile::tempdir() {
-            Ok(dir) => dir,
-            Err(error) => return Err(format!("temp dir: {error}")),
-        };
-        let path = dir.path().join("runner").join("runner");
-        ensure_runner(&path, b"one").map_err(|error| error.to_string())?;
-        assert_eq!(std::fs::read(&path).map_err(|error| error.to_string())?, b"one");
-        ensure_runner(&path, b"two").map_err(|error| error.to_string())?;
-        assert_eq!(std::fs::read(&path).map_err(|error| error.to_string())?, b"two");
-        Ok(())
     }
 }

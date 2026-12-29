@@ -98,7 +98,7 @@ arguments to the app as `process.argv`.
 | `crates/korvid` | Bindings library: host bootstrap, JS prelude, conversion, dispatch, `HostBuilder`, runner runtime, disk source and dev reload |
 | `crates/glob` | Shared include-glob patterns for the manifest and disk source |
 | `crates/contract` | Rust-owned JS API schema and generator for `types/korvid.d.ts` |
-| `crates/runner` | Thin binary over `korvid::runner::run_with_plugin(NullPlugin)` used as the prebuilt runner |
+| `crates/runner` | Thin packaged binary over `korvid::runner::run_packaged_with_plugin(NullPlugin)` used as the embedded runner |
 | `crates/cli` | The `korvid` binary: manifest, snapshot encode/decode, stock/plugin builds, dev and test workflows |
 | `crates/macros` | `#[korvid::plugin]` proc macro exporting the plugin symbol the generated host links |
 | `types/korvid.d.ts` | Generated JS API contract (source of truth: `crates/contract/src/korvid.rs`) |

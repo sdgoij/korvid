@@ -65,3 +65,8 @@ macOS, where appending bytes invalidates an existing signature).
 - 2026-12-27: the `basic` name and `--mode full` escape hatch are replaced by
   the stock runner and host plugins (ADR 015). The embedded target matrix,
   `KORVID_RUNNERS_DIR` build pipeline and no-signing rule remain unchanged.
+- 2026-12-29: The prebuilt runner matrix and `KORVID_RUNNERS_DIR` staging are
+  replaced by build-time runner compilation (ADR 023): `crates/cli/build.rs`
+  compiles the runner for the host and any cross target whose toolchain is
+  available, and `korvid build` selects from the compiled table. Cross-target
+  packaging remains supported; the no-signing rule is unchanged.

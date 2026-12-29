@@ -658,8 +658,8 @@ replacement keeps the module's JSX config. `korvid dev` watches `src/**`
 itself — no Node, npm, esbuild, Babel or second watcher process. Component edits
 hot-apply through `performReactRefresh()`; changes to the vendor modules,
 entry, exports or non-JS files fall back to the realm swap. From the repository
-root, `just react` stages the debug runner and launches `korvid dev`;
-`just runner` only stages the runner under `target/korvid/runners/`.
+root, `just react` launches `korvid dev` in the example; the CLI build compiles
+and embeds the runner itself (ADR 023), so no runner staging is needed.
 
 The compile step keeps plain console/timer probe stubs for development libraries
 during module evaluation while still refusing top-level logging/timer calls and

@@ -1,5 +1,6 @@
 //! Acceptance tests for the `korvid` binary: every command, flag and exit code
-//! exercised through the real executable with no embedded runners.
+//! exercised through the real executable. The CLI build compiles and embeds the
+//! host runner automatically (ADR 023).
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -69,7 +70,7 @@ fn init_react_template_scaffolds_a_checkable_project() {
 }
 
 #[test]
-fn init_check_doctor_and_failed_stock_build() {
+fn init_check_doctor_and_stock_build() {
     let dir = match tempfile::tempdir() {
         Ok(dir) => dir,
         Err(error) => panic!("temp dir: {error}"),
@@ -105,22 +106,28 @@ fn init_check_doctor_and_failed_stock_build() {
         "{text}"
     );
     assert!(text.contains("embedded runners:"), "{text}");
+    let embedded = text
+        .lines()
+        .find(|line| line.starts_with("embedded runners:"))
+        .unwrap_or_default();
+    assert!(
+        embedded.contains(cli::runners::host_target()),
+        "host runner is embedded: {text}"
+    );
     assert!(text.contains("cargo:"), "{text}");
     assert!(!text.contains("modes:"), "{text}");
 
-    // No runners are embedded in the test build: the stock runner build names
-    // the target and points at host plugins.
+    // The CLI build compiles and embeds the host runner, so a stock build
+    // succeeds without any runner staging.
     let build = korvid(&project, &["build"]);
-    assert_eq!(code(&build), 1, "unexpected build: {}", stdout(&build));
-    let text = stderr(&build);
-    assert!(
-        text.contains(&format!(
-            "no embedded runner for target `{}`",
-            cli::runners::host_target()
-        )),
-        "{text}"
-    );
-    assert!(text.contains("host plugin"), "{text}");
+    assert_eq!(code(&build), 0, "build failed: {}", stderr(&build));
+    let text = stdout(&build);
+    assert!(text.contains("built "), "{text}");
+    assert!(text.contains("stock"), "{text}");
+    let artifact = project
+        .join("dist")
+        .join(cli::runners::artifact_file_name("demo", cli::runners::host_target()));
+    assert!(artifact.is_file(), "missing built app at {}", artifact.display());
 
     let profile = korvid(&project, &["build", "--profile", "release"]);
     assert_eq!(code(&profile), 1);
@@ -129,14 +136,6 @@ fn init_check_doctor_and_failed_stock_build() {
         "{}",
         stderr(&profile)
     );
-
-    let dev = korvid(&project, &["dev", "--no-watch"]);
-    assert_eq!(code(&dev), 1);
-    assert!(stderr(&dev).contains("no embedded runner"), "{}", stderr(&dev));
-
-    let run = korvid(&project, &["run"]);
-    assert_eq!(code(&run), 1);
-    assert!(stderr(&run).contains("no embedded runner"), "{}", stderr(&run));
 
     let unknown = korvid(&project, &["frobnicate"]);
     assert_eq!(code(&unknown), 2);
@@ -308,7 +307,7 @@ fn plugin_projects_accept_bare_imports_and_bad_plugins_error_before_cargo() {
 }
 
 #[test]
-fn test_command_finds_validates_and_requires_a_runner() {
+fn test_command_finds_validates_and_runs_stock_tests() {
     let dir = match tempfile::tempdir() {
         Ok(dir) => dir,
         Err(error) => panic!("temp dir: {error}"),
@@ -334,13 +333,13 @@ fn test_command_finds_validates_and_requires_a_runner() {
     assert_eq!(code(&check), 0, "{}", stderr(&check));
     assert!(stdout(&check).contains("1 test file"), "{}", stdout(&check));
 
-    // No runner is embedded in the acceptance-test build: the stock path names
-    // the target and points at host plugins.
+    // Stock tests run in process on the real host and prelude; no runner
+    // binary is extracted or spawned.
     let run = korvid(&project, &["test"]);
-    assert_eq!(code(&run), 1, "{}", stdout(&run));
-    let text = stderr(&run);
-    assert!(text.contains("no embedded runner"), "{text}");
-    assert!(text.contains("host plugin"), "{text}");
+    assert_eq!(code(&run), 0, "test failed: {}\n{}", stdout(&run), stderr(&run));
+    let text = stdout(&run);
+    assert!(text.contains("PASS tests/counter.test.js > ok"), "{text}");
+    assert!(text.contains("1 test in 1 file: 1 passed, 0 failed"), "{text}");
 
     if let Err(error) = std::fs::write(tests.join("broken.test.js"), "import x from \"./missing.js\";\n") {
         panic!("write broken.test.js: {error}");

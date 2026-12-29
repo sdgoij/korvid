@@ -1,59 +1,125 @@
-//! Embed the prebuilt runner binaries found in `KORVID_RUNNERS_DIR`.
+//! Compile the packaged runner at CLI build time and embed it (ADR 023).
 //!
-//! Release builds point `KORVID_RUNNERS_DIR` at the runner artifacts, one file
-//! per target named `<triple>` or `<triple>.exe` (ADR 005). Without the variable
-//! the table is empty: `check`, `init`, `doctor` and `clean` still work and
-//! basic builds report the missing target runner.
+//! The stock runner is a Cargo binary (`crates/runner`), so unlike `pietrs` it
+//! cannot be produced by a single `rustc` call. This script invokes Cargo for
+//! the host target and any cross target whose Rust target/toolchain is
+//! available, into a fixed build directory:
+//!
+//! `target/korvid/runner-build/<target>/<profile>/runner[.exe]`
+//!
+//! The generated `OUT_DIR/runners.rs` table points at those known paths with
+//! `include_bytes!`; there is no runner-directory environment variable.
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Desktop targets the CLI can embed runners for. The host target is always
+/// compiled; other targets are compiled when their target std/linker is
+/// available on this host.
+const CROSS_TARGETS: &[&str] = &[
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+];
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=KORVID_RUNNERS_DIR");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../runner/Cargo.toml");
+    println!("cargo:rerun-if-changed=../runner/src");
+    println!("cargo:rerun-if-changed=../korvid/Cargo.toml");
+    println!("cargo:rerun-if-changed=../korvid/src");
+    println!("cargo:rerun-if-changed=../macros/Cargo.toml");
+    println!("cargo:rerun-if-changed=../macros/src");
+    println!("cargo:rerun-if-changed=../glob/Cargo.toml");
+    println!("cargo:rerun-if-changed=../glob/src");
+    println!("cargo:rerun-if-changed=../../Cargo.toml");
+    println!("cargo:rerun-if-changed=../../Cargo.lock");
+
     let host = env::var("TARGET").unwrap_or_default();
     println!("cargo:rustc-env=KORVID_HOST_TARGET={host}");
+    let manifest_dir = match env::var("CARGO_MANIFEST_DIR") {
+        Ok(dir) => PathBuf::from(dir),
+        Err(error) => panic!("CARGO_MANIFEST_DIR is not set: {error}"),
+    };
+    let workspace = match manifest_dir.parent().and_then(Path::parent) {
+        Some(root) => root.to_path_buf(),
+        None => panic!("crates/cli must live under the workspace root"),
+    };
+    let runner_target_dir = workspace.join("target").join("korvid").join("runner-build");
+    let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".to_owned());
+    let cargo_profile = if profile == "debug" {
+        "dev".to_owned()
+    } else {
+        profile.clone()
+    };
+    let profile_dir = if profile == "debug" {
+        "debug".to_owned()
+    } else {
+        profile.clone()
+    };
+
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+
+    let mut targets = vec![host.clone()];
+    for target in CROSS_TARGETS {
+        if *target != host && target_available(&rustc, target) {
+            targets.push((*target).to_owned());
+        }
+    }
+    targets.sort();
+    targets.dedup();
 
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
-    if let Some(dir) = env::var_os("KORVID_RUNNERS_DIR").filter(|dir| !dir.is_empty()) {
-        let dir = PathBuf::from(dir);
-        println!("cargo:rerun-if-changed={}", dir.display());
-        let reader = match std::fs::read_dir(&dir) {
-            Ok(reader) => reader,
-            Err(error) => panic!("KORVID_RUNNERS_DIR `{}` cannot be read: {error}", dir.display()),
-        };
-        for entry in reader {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => panic!("cannot list KORVID_RUNNERS_DIR `{}`: {error}", dir.display()),
+    for target in &targets {
+        let artifact = runner_artifact(&runner_target_dir, target, &profile_dir);
+        let is_host = *target == host;
+        if !is_host {
+            let mut command = cargo_command(&cargo, &runner_target_dir, &cargo_profile, target);
+            match command.status() {
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    println!("cargo:warning=skipping runner for target `{target}`: cargo build exited with {status}");
+                    continue;
+                }
+                Err(error) => {
+                    println!("cargo:warning=skipping runner for target `{target}`: cannot start cargo: {error}");
+                    continue;
+                }
+            }
+        } else {
+            let mut command = cargo_command(&cargo, &runner_target_dir, &cargo_profile, target);
+            let status = match command.status() {
+                Ok(status) => status,
+                Err(error) => panic!("cannot start cargo to build the `{target}` runner: {error}"),
             };
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let target = name.strip_suffix(".exe").unwrap_or(&name).to_owned();
-            if target.is_empty() || target.starts_with('.') {
-                continue;
-            }
-            println!("cargo:rerun-if-changed={}", path.display());
-            if entries.iter().any(|(existing, _)| *existing == target) {
-                panic!(
-                    "KORVID_RUNNERS_DIR `{}` has more than one runner for target `{target}`",
-                    dir.display()
-                );
-            }
-            entries.push((target, path));
+            assert!(
+                status.success(),
+                "the `{target}` runner failed to compile (cargo build exited with {status})"
+            );
         }
-        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        if !artifact.is_file() {
+            let message = format!(
+                "cargo did not produce the `{target}` runner at `{}`",
+                artifact.display()
+            );
+            if is_host {
+                panic!("{message}");
+            }
+            println!("cargo:warning={message}");
+            continue;
+        }
+        entries.push((target.clone(), artifact.canonicalize().unwrap_or(artifact)));
     }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
 
     let mut table = String::from("pub(crate) static RUNNERS: &[(&str, &[u8])] = &[\n");
     for (target, path) in &entries {
-        let absolute = path.canonicalize().unwrap_or_else(|_| path.clone());
         table.push_str(&format!(
             "    ({target:?}, include_bytes!({:?})),\n",
-            absolute.display().to_string()
+            path.display().to_string()
         ));
     }
     table.push_str("];\n");
@@ -64,4 +130,49 @@ fn main() {
     if let Err(error) = std::fs::write(out_dir.join("runners.rs"), table) {
         panic!("cannot write the runner table: {error}");
     }
+}
+
+fn cargo_command(cargo: &std::ffi::OsStr, runner_target_dir: &Path, cargo_profile: &str, target: &str) -> Command {
+    let mut command = Command::new(cargo);
+    command
+        .arg("build")
+        .arg("--package")
+        .arg("runner")
+        .arg("--bin")
+        .arg("runner")
+        .arg("--target")
+        .arg(target)
+        .arg("--profile")
+        .arg(cargo_profile)
+        .arg("--target-dir")
+        .arg(runner_target_dir);
+    command
+}
+
+fn target_available(rustc: &std::ffi::OsStr, target: &str) -> bool {
+    let output = match Command::new(rustc)
+        .arg("--print")
+        .arg("target-libdir")
+        .arg("--target")
+        .arg(target)
+        .output()
+    {
+        Ok(output) => output,
+        Err(_) => return false,
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let libdir = String::from_utf8_lossy(&output.stdout);
+    let libdir = libdir.trim();
+    !libdir.is_empty() && Path::new(libdir).is_dir()
+}
+
+fn runner_artifact(runner_target_dir: &Path, target: &str, profile_dir: &str) -> PathBuf {
+    let file = if target.contains("windows") {
+        "runner.exe"
+    } else {
+        "runner"
+    };
+    runner_target_dir.join(target).join(profile_dir).join(file)
 }

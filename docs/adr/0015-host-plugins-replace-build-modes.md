@@ -97,3 +97,8 @@ the project's Rust from its `Cargo.toml`, exports the plugin through a
   whose `rust/` member is the plugin. Manifests with `[full]` or `[build].mode`
   are rejected with plugin-discovery diagnostics; no format-version bump
   because the project is pre-`v0.1.0`.
+- 2026-12-29: ADR 023 splits the generated host into a packaged `host` bin
+  (`run_packaged_with_plugin`) and a dev/test `host-dev` bin
+  (`run_dev_with_plugin`); stock dev/test run in the CLI process and never use
+  a generated host. Plugin builds pass `--target <triple>` through to the
+  generated host's Cargo build.

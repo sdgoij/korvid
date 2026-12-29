@@ -320,7 +320,7 @@ data state can live in keyed entities.
 - Add `EntityOptions` with an optional `key` to the `"korvid"` contract:
   `createEntity<T>(initial: T, options?: { key?: string }): Entity<T>`.
   This is additive (API minor bump) and leaves existing callers unchanged.
-- No public reload API is added; dev reload remains a runner behavior.
+- No public reload API is added; dev reload remains a dev-session/runtime behavior (in the CLI process for stock projects, inside `host-dev` for plugin projects; ADR 023).
 - Update `crates/contract/src/korvid.rs`, regenerate `types/korvid.d.ts`,
   update `types/api-usage.ts`, and record the semantics in `docs/bindings.md`
   and `docs/cli.md`.

@@ -1,5 +1,6 @@
-//! `korvid test`: run the host runner in headless test mode (`KORVID_TEST`)
-//! with the project read from disk (ADR 016).
+//! `korvid test`: run headless tests from disk (ADR 023). Stock projects run
+//! in process via `korvid::dev::run_tests`; host-plugin projects spawn the
+//! generated `host-dev` binary with `KORVID_TEST` and `KORVID_DISK_CONFIG`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -22,6 +23,8 @@ pub enum TestError {
     Check(#[from] CheckError),
     #[error(transparent)]
     Build(#[from] BuildError),
+    #[error(transparent)]
+    Runner(#[from] korvid::RunnerError),
     #[error("cannot run `{path}`: {source}")]
     Spawn {
         path: PathBuf,
@@ -48,10 +51,10 @@ pub enum TestOutcome {
 /// modules and the `tests/` helper tree (ADR 016).
 const TEST_INCLUDES: &[&str] = &["**/*.test.js", "**/*.test.mjs", "tests/**"];
 
-/// Validate the project and its tests, then run them on the host runner (the
-/// extracted stock runner or a Cargo dev build of the generated plugin host)
-/// with the project read from disk. Test output is streamed through from the
-/// runner.
+/// Validate the project and its tests, then run them headlessly. Stock
+/// projects run in process on the real host and prelude; host-plugin projects
+/// run in the generated `host-dev` binary so the plugin's globals, modules and
+/// launch hooks are visible. Test output is printed to stdout.
 pub fn run_tests(root: &Path, quiet: bool) -> Result<TestOutcome, TestError> {
     let project = Project::load(root)?;
     check::verify_project(&project)?;
@@ -64,17 +67,25 @@ pub fn run_tests(root: &Path, quiet: bool) -> Result<TestOutcome, TestError> {
     if test_modules == 0 {
         return Ok(TestOutcome::NoTests);
     }
-    let cache = project.root.join("target").join("korvid");
-    std::fs::create_dir_all(&cache).map_err(|source| BuildError::CreateDir {
-        path: cache.clone(),
-        source,
-    })?;
-    let cache = std::fs::canonicalize(&cache).unwrap_or(cache);
-    let runner_path = build::host_runner(&project, &cache, quiet)?;
-    if !quiet {
-        eprintln!("test: {} test file(s), host {}", test_modules, runner_path.display());
+    if project.plugin()?.is_some() {
+        return run_plugin_tests(&project, test_modules, quiet);
     }
-    let config = commands::disk_config(&project, false, TEST_INCLUDES, false);
+    if !quiet {
+        eprintln!("test: {test_modules} test file(s), in-process host");
+    }
+    let config = commands::disk_config_value(&project, false, TEST_INCLUDES, false);
+    let report = korvid::dev::run_tests(config, commands::app_argv(&[]), korvid::NullPlugin)?;
+    print!("{}", korvid::testing::format_report(&report));
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    Ok(TestOutcome::Ran(u8::from(report.failed() > 0)))
+}
+
+fn run_plugin_tests(project: &Project, test_modules: usize, quiet: bool) -> Result<TestOutcome, TestError> {
+    let runner_path = build::plugin_dev_host(project, quiet)?;
+    if !quiet {
+        eprintln!("test: {test_modules} test file(s), host {}", runner_path.display());
+    }
+    let config = commands::disk_config(project, false, TEST_INCLUDES, false);
     let status = Command::new(&runner_path)
         .env("KORVID_DISK_CONFIG", &config)
         .env("KORVID_TEST", "1")

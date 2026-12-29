@@ -75,3 +75,8 @@ and full-mode tests need the project's `HostBuilder` extensions.
   `KORVID_TEST=1` and a `KORVID_DISK_CONFIG` whose includes add the test globs,
   so test modules and helpers are read from disk. The test API and runner test
   mode are unchanged.
+- 2026-12-29: ADR 023 moves stock `korvid test` in process: the CLI calls
+  `korvid::dev::run_tests` over `testing::run_tests` with the disk bundle and
+  no GPUI. `KORVID_TEST`/`KORVID_DISK_CONFIG` are now only the internal handoff
+  to the generated `host-dev` plugin host; packaged runners no longer read test
+  mode.

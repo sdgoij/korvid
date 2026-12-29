@@ -102,3 +102,8 @@ changes; only a build embeds anything.
   `dev` watches only manifest/root `Cargo.toml`/plugin sources for restarts, and
   `test` passes test globs in the disk config; `glob` shares include patterns
   between the CLI and runtime.
+- 2026-12-29: ADR 023 makes stock `run`/`dev`/`test` run in the CLI process via
+  `korvid::dev` with `DiskConfig` passed in memory; stock manifest changes push
+  a new `DiskConfig` into the live GPUI session, which reloads the realm and
+  restarts its watcher. `KORVID_DISK_CONFIG` remains only for the generated
+  `host-dev` plugin process; packaged runners no longer read it.

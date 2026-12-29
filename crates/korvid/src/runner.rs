@@ -348,9 +348,10 @@ fn run_in_application(bundle: Bundle, host: HostBuilder) -> Result<(), RunnerErr
     run_with(gpui::Application::with_platform(platform(false)?), bundle, host)
 }
 
-/// True when the process was started by `korvid test` (the runner reads the
-/// app's snapshot and runs its test modules headlessly). Internal marker kept
-/// in the environment so it never collides with app arguments.
+/// True when a generated `host-dev` process was started by `korvid test`: it
+/// reads `KORVID_DISK_CONFIG` and runs the project's test modules headlessly.
+/// Internal marker kept in the environment so it never collides with app
+/// arguments; stock and packaged runners do not read it (ADR 023).
 pub fn test_mode_requested() -> bool {
     std::env::var_os("KORVID_TEST").is_some_and(|value| !value.is_empty())
 }
@@ -371,34 +372,28 @@ pub fn run_tests_default_with(host: HostBuilder) -> Result<TestReport, RunnerErr
     testing::run_tests(&snapshot.into_bundle(&base_dir, argv), host)
 }
 
-/// The entry point for a host binary with a project's [`HostPlugin`] applied
-/// (ADR 015): the generated host calls this with `korvid_plugin()`, the stock
-/// runner with [`NullPlugin`](crate::NullPlugin). A fresh host is registered
-/// for every dev realm reload.
-pub fn run_with_plugin<P: HostPlugin + 'static>(plugin: P) -> u8 {
-    let factory: HostFactory = Rc::new(move || {
-        let mut host = HostBuilder::new();
-        plugin.register(&mut host).map(|()| host)
-    });
-    run_host_with_factory(factory)
+/// The packaged entry point for a host binary with a project's [`HostPlugin`]
+/// applied (ADR 015/023): `crates/runner` calls this with [`NullPlugin`] and a
+/// generated packaged plugin host calls it with `korvid_plugin()`. It only
+/// runs the snapshot appended to the running executable; dev and test modes
+/// are never reachable from a packaged app.
+pub fn run_packaged_with_plugin<P: HostPlugin + 'static>(plugin: P) -> u8 {
+    let factory = crate::dev::plugin_factory(plugin);
+    match run_packaged_with_factory(&factory) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("korvid host: {error}");
+            1
+        }
+    }
 }
 
-/// The entry point for a host binary (the prebuilt stock runner and generated
-/// plugin hosts): in test mode (see [`test_mode_requested`]) run the snapshot's
-/// test modules and print the report; otherwise run the app. Prints failures to
-/// stderr and returns the process exit code.
-pub fn run_host(host: HostBuilder) -> u8 {
-    let once = Rc::new(RefCell::new(Some(host)));
-    let factory: HostFactory = Rc::new(move || match once.borrow_mut().take() {
-        Some(host) => Ok(host),
-        None => Err("this host cannot be recreated for a dev reload".to_owned()),
-    });
-    run_host_with_factory(factory)
-}
-
-fn run_host_with_factory(factory: HostFactory) -> u8 {
+/// The dev/test entry point for a generated `host-dev` plugin host (ADR 023).
+/// It reads the internal `KORVID_DISK_CONFIG` (and `KORVID_TEST`) handoff and
+/// runs the disk-backed dev session or headless tests with the plugin linked in.
+pub fn run_dev_with_plugin<P: HostPlugin + 'static>(plugin: P) -> u8 {
     if test_mode_requested() {
-        return match run_tests_with_factory(&factory) {
+        return match run_disk_tests_with_plugin(plugin) {
             Ok(report) => {
                 print!("{}", testing::format_report(&report));
                 let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -410,7 +405,7 @@ fn run_host_with_factory(factory: HostFactory) -> u8 {
             }
         };
     }
-    match run_with_factory(factory) {
+    match run_disk_app_with_plugin(plugin) {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("korvid host: {error}");
@@ -419,55 +414,64 @@ fn run_host_with_factory(factory: HostFactory) -> u8 {
     }
 }
 
+/// The packaged entry point for a host binary with a single [`HostBuilder`]
+/// (the prebuilt stock runner and generated plugin hosts before ADR 023). It
+/// only runs the snapshot appended to the running executable.
+pub fn run_host(host: HostBuilder) -> u8 {
+    let once = Rc::new(RefCell::new(Some(host)));
+    let factory: HostFactory = Rc::new(move || match once.borrow_mut().take() {
+        Some(host) => Ok(host),
+        None => Err("this host cannot be recreated for a dev reload".to_owned()),
+    });
+    match run_packaged_with_factory(&factory) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("korvid host: {error}");
+            1
+        }
+    }
+}
+
+fn run_packaged_with_factory(factory: &HostFactory) -> Result<(), RunnerError> {
+    let host = host_for_factory(factory)?;
+    run_default_with(host)
+}
+
+fn run_disk_app_with_plugin<P: HostPlugin + 'static>(plugin: P) -> Result<(), RunnerError> {
+    let config = DiskConfig::from_env().map_err(RunnerError::Startup)?.ok_or_else(|| {
+        RunnerError::Startup("a dev host requires `KORVID_DISK_CONFIG` (set by the korvid CLI)".to_owned())
+    })?;
+    let watch = config.watch;
+    let argv: Vec<String> = std::env::args_os()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    crate::dev::run_app(
+        crate::dev::DevSession {
+            disk: config,
+            watch,
+            argv,
+        },
+        plugin,
+        None,
+    )
+}
+
+fn run_disk_tests_with_plugin<P: HostPlugin + 'static>(plugin: P) -> Result<TestReport, RunnerError> {
+    let config = DiskConfig::from_env().map_err(RunnerError::Startup)?.ok_or_else(|| {
+        RunnerError::Startup("a dev test host requires `KORVID_DISK_CONFIG` (set by the korvid CLI)".to_owned())
+    })?;
+    let argv: Vec<String> = std::env::args_os()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    crate::dev::run_tests(config, argv, plugin)
+}
+
 fn host_for_factory(factory: &HostFactory) -> Result<HostBuilder, RunnerError> {
     factory().map_err(|message| RunnerError::Startup(format!("plugin registration failed: {message}")))
 }
 
-fn run_tests_with_factory(factory: &HostFactory) -> Result<TestReport, RunnerError> {
-    if let Some(config) = DiskConfig::from_env().map_err(RunnerError::Startup)? {
-        let argv: Vec<String> = std::env::args_os()
-            .map(|argument| argument.to_string_lossy().into_owned())
-            .collect();
-        let bundle = config.load_bundle(argv)?;
-        let host = host_for_factory(factory)?;
-        return testing::run_tests(&bundle, host);
-    }
-    let host = host_for_factory(factory)?;
-    run_tests_default_with(host)
-}
-
-fn run_with_factory(factory: HostFactory) -> Result<(), RunnerError> {
-    if let Some(config) = DiskConfig::from_env().map_err(RunnerError::Startup)? {
-        return run_disk_with_factory(config, factory);
-    }
-    let host = host_for_factory(&factory)?;
-    run_default_with(host)
-}
-
-fn run_disk_with_factory(config: DiskConfig, factory: HostFactory) -> Result<(), RunnerError> {
-    let argv: Vec<String> = std::env::args_os()
-        .map(|argument| argument.to_string_lossy().into_owned())
-        .collect();
-    let bundle = config.load_bundle(argv)?;
-    bundle.validate()?;
-    let host = host_for_factory(&factory)?;
-    let (shared, entry_module): (Shared, PreparedEntry) = Shared::prepare(&bundle, host)?;
-    let application = gpui::Application::with_platform(platform(false)?).with_assets(shared.assets());
-    let shared_for_run = shared.clone();
-    application.run(move |cx| {
-        shared_for_run.launch(cx, entry_module);
-        if config.watch {
-            shared_for_run.spawn_watcher(cx, config, factory);
-        }
-    });
-    match shared.take_fatal() {
-        Some(message) => Err(RunnerError::Startup(message)),
-        None => Ok(()),
-    }
-}
-
 /// The GPUI backend for the host target (ADR 010).
-fn platform(headless: bool) -> Result<Rc<dyn Platform>, RunnerError> {
+pub(crate) fn platform(headless: bool) -> Result<Rc<dyn Platform>, RunnerError> {
     #[cfg(target_os = "windows")]
     {
         let platform = gpui_platform_windows::WindowsPlatform::new(headless)

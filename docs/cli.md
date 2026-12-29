@@ -261,20 +261,31 @@ through the same path namespace.
   own tool (esbuild, rollup, ...) into `src/` before building, or vendor the
   needed modules there. A built-in bundler may be a future opt-in.
 
-## Runtime loader (`runner`)
+## Runtime loader (`runner` and `dev`)
 
-The runner binary is a thin main over the `korvid` crate
-(`korvid::runner::run(host)`). Its startup sequence:
+There are two runtime roles (ADR 023):
 
-1. **Locate the app source.** Production runs read the footer and snapshot from
-   the end of `current_exe()`, and a relative `fs` root resolves against the
-   executable's directory. When the CLI sets `KORVID_DISK_CONFIG` (`run`, `dev`,
-   `test`; ADR 016), the runtime instead reads the included files from the
-   project root and never touches the executable tail.
+- **Packaged runner** — `crates/runner` (a thin main over
+  `korvid::runner::run_packaged_with_plugin(NullPlugin)`), embedded in the CLI
+  at build time and used as the base of `korvid build` output. It reads only
+  the snapshot appended to `current_exe()`; dev and test modes are not
+  reachable from it.
+- **Dev/run session** — `korvid::dev::run_app` / `korvid::dev::run_tests`,
+  called directly in the CLI process for stock projects. The generated
+  `host-dev` binary calls the same session for host-plugin projects, with
+  `KORVID_DISK_CONFIG` (and `KORVID_TEST`) crossing only that process boundary.
+  Dev runs read included files from the project root and never touch the
+  executable tail (ADR 016).
+
+The packaged runner startup sequence:
+
+1. **Locate the app source.** Read the footer and snapshot from the end of
+   `current_exe()`; a relative `fs` root resolves against the executable's
+   directory.
 2. **Validate** the footer magic/version/API compatibility and the payload
-   magic/format/checksum for embedded runs. Errors are printed to stderr and
-   exit non-zero; a raw runner run with no payload prints a short usage message.
-3. **Read the file table** (or the disk bundle) into module/asset maps.
+   magic/format/checksum. Errors are printed to stderr and exit non-zero; a raw
+   runner run with no payload prints a short usage message.
+3. **Read the file table** into module/asset maps.
 4. **Create the Slag context** and install:
    - the `"korvid"` prelude module (embedded in the runner, identical for stock
      runners and plugin hosts) and the native host functions;
@@ -295,9 +306,8 @@ The runner binary is a thin main over the `korvid` crate
 6. **Pump** Slag jobs and timers alongside GPUI's event loop (same mechanism as
    the bindings) and resolve host promises (`openWindow`) from GPUI tasks.
 
-When `KORVID_TEST` is set (by `korvid test`), the runner skips GPUI and instead
-evaluates the test modules from the bundled snapshot or disk source on the same
-host and prelude, printing a report and exiting non-zero on failures
+The dev session uses the same host preparation steps 3–6 with the disk bundle,
+and runs `testing::run_tests` without GPUI for `korvid test`
 ([ADR 011](adr/0011-headless-js-tests.md)).
 
 The runner and the bindings prelude share the JS API version; the footer is the
@@ -306,31 +316,32 @@ only the runner bytes are platform-specific.
 
 ## Stock runner
 
-### Runners embedded at CLI build time
+### Runner compiled at CLI build time
 
 `runner` is a normal Rust binary depending on `korvid`, `gpui` and the target's
-`gpui_platform_*` backend crate ([ADR 010](adr/0010-direct-gpui-platform-backends.md)). Building the CLI with runners looks like the `pietrs` approach,
-with one difference: the runner is a multi-crate `cargo` build, not a single
-`rustc` invocation, so the heavy compilation happens before the CLI build.
+`gpui_platform_*` backend crate ([ADR 010](adr/0010-direct-gpui-platform-backends.md)).
+The CLI build compiles it itself, following the `pietrs` approach:
+`crates/cli/build.rs` invokes Cargo for `crates/runner` (the runner is a
+multi-crate build, unlike `pietrs`' single-file `rustc` runner) and embeds the
+result from a known path.
 
 Build pipeline:
 
-1. CI builds `runner --release --target <triple>` for every supported
-   target and publishes the raw runner binaries as artifacts.
-2. The CLI release build runs with `KORVID_RUNNERS_DIR` pointing at those
-   artifacts. Its `build.rs` writes `OUT_DIR/runners.rs` containing
-   `include_bytes!` entries for each `(<target>, bytes)` (the same table shape
-   as `pietrs`' `runners::RUNNERS`), and the CLI embeds the bytes directly. The
-   CLI release therefore embeds runners for every supported target, not only
-   the host ([ADR 0005](adr/0005-basic-runner-matrix.md)).
-3. For local development, `just runner` builds `runner` and copies it into
-   `target/korvid/runners/` as `<host-triple>` (or `<host-triple>.exe`); build
-   `cli` with `KORVID_RUNNERS_DIR` pointing there. `just react` does that build
-   plus the React example's dev-module build/watcher and `korvid dev` in one
-   command. A plain `cargo build` without runner artifacts yields a CLI that
-   reports "no runner embedded for `<target>`" and suggests a host plugin; the
-   CLI still works for host plugin projects and `check`. `korvid doctor` lists
-   the embedded targets.
+1. `crates/cli/build.rs` builds the host runner into
+   `target/korvid/runner-build/<triple>/<debug|release>/runner[.exe]` with
+   `cargo build --package runner --bin runner --target <triple> --profile
+   <profile> --target-dir target/korvid/runner-build`.
+2. It also compiles any additional desktop matrix target whose Rust target and
+   cross toolchain are available on this host (`cargo build --target <triple>`).
+   Missing cross toolchains are skipped with a build warning and the target is
+   absent from the table. Release CI installs the full toolchain set so one
+   host can compile the matrix. There is no prebuilt runner matrix and no
+   `KORVID_RUNNERS_DIR`.
+3. `build.rs` writes `OUT_DIR/runners.rs` with `include_bytes!` entries for the
+   `(<target>, path)` pairs it compiled; `crates/cli/src/runners.rs` exposes
+   `embedded_targets()` / `runner_for(target)` from that table.
+4. `korvid doctor` lists the compiled targets; `korvid build --target <triple>`
+   accepts any target in the table and names the missing target otherwise.
 
 Runner features are fixed per CLI release. The default runner enables Slag's
 WebAssembly support (including native wasm compilation) and the Cranelift JIT.
@@ -353,12 +364,17 @@ Properties:
 
 - **No toolchain on the user machine** — nothing is compiled or linked when
   building a stock app, so builds are fast and can cross-package any target
-  whose runner is embedded.
-- **Cross-compilation is bounded by the embedded runner set.** The payload is
-  architecture-independent, but shipping a Linux app from a Windows CLI needs
-  a Linux runner in the CLI build. The CLI embeds the supported target matrix
-  (ADR 0005); release engineering fixes the matrix in the release pipeline.
-- **Fixed capabilities/features** — whatever the embedded runner offers. Custom
+  whose runner was compiled into the CLI.
+- **Cross-compilation is a build-time capability.** The payload is
+  architecture-independent. `crates/cli/build.rs` compiles the host runner and
+  any cross target whose Rust target and cross toolchain are available; a Linux
+  app from a Windows CLI needs that target's runner compiled into the CLI build.
+  Verified from Windows x86_64 to `x86_64-unknown-linux-gnu` with Zig
+  `cc`/`c++` wrappers (`CC_<target>`, `CXX_<target>`,
+  `CARGO_TARGET_<TARGET>_LINKER`), `RUST_FONTCONFIG_DLOPEN=1`, and a sysroot
+  containing the Linux `libxcb`/`libxkbcommon`/`libxkbcommon-x11` libraries;
+  macOS and Windows cross targets still need their own SDK/linker.
+- **Fixed capabilities/features** — whatever the compiled runner offers. Custom
   host functions, different Cargo features, or a different GPUI build require a
   host plugin.
 - **Size** — the runner carries GPUI's graphics stack and the Slag engine, so
@@ -390,21 +406,31 @@ mirrored into the generated host so the trait resolves to one crate identity.
 The CLI generates a small standalone crate (`[workspace]`) under
 `target/korvid/host/` (wiped by `korvid clean`) with:
 
-- a `Cargo.toml` for package `korvid-host`, binary `host`, depending on
-  `korvid` with the plugin crate's dependency line, and on the plugin crate
-  itself (`<extern_name> = { package = "<package>", path = "<absolute path>" }`);
-- a `src/main.rs` that starts the runner with the plugin the macro exported:
+- a `Cargo.toml` for package `korvid-host` with two binaries, `host` and
+  `host-dev`, depending on `korvid` with the plugin crate's dependency line,
+  and on the plugin crate itself (`<extern_name> = { package = "<package>", path = "<absolute path>" }`);
+- a `src/main.rs` (packaged `host`) that starts the packaged runner with the
+  plugin the macro exported:
 
 ```rust
 fn main() -> std::process::ExitCode {
-    std::process::ExitCode::from(korvid::runner::run_with_plugin(demo_plugin::korvid_plugin()))
+    std::process::ExitCode::from(korvid::runner::run_packaged_with_plugin(demo_plugin::korvid_plugin()))
 }
 ```
 
-Both files are rewritten only when their content changes, so Cargo's
+- a `src/dev.rs` (`host-dev`) that starts the disk-backed dev session:
+
+```rust
+fn main() -> std::process::ExitCode {
+    std::process::ExitCode::from(korvid::runner::run_dev_with_plugin(demo_plugin::korvid_plugin()))
+}
+```
+
+All generated files are rewritten only when their content changes, so Cargo's
 fingerprints survive JS-only rebuilds. The crate's target dir is kept under
 `target/korvid/plugin` so Cargo caches dependencies there without disturbing
-the project root.
+the project root. `host` is the packaged app base; `host-dev` is used only by
+plugin `run`/`dev`/`test` across the process boundary.
 
 ### User plugin contract
 
@@ -486,9 +512,10 @@ If only project JS/assets changed, the host build is a near-instant Cargo no-op
 and only the append runs. `--profile dev` keeps a debug build in the same
 target dir. Cross-compilation is delegated to Cargo: the user supplies the
 target toolchain and platform libraries; the CLI only passes `--target` and
-looks in the right directory. `dev` in a plugin project builds the host with
-the dev profile and restarts it when either the snapshot files or the plugin
-crate's sources change.
+looks in the right directory. `dev` in a plugin project builds `--bin host-dev`
+with the dev profile and restarts it when either the snapshot files or the
+plugin crate's sources change; stock projects host their dev session in the
+CLI process instead (ADR 023).
 
 For power users who need to change the runner's own main, the realistic path is
 to skip the CLI: depend on the `korvid` crate directly in their own binary and
@@ -502,11 +529,11 @@ that, not the only way to embed the bindings.
 | `korvid init [--template counter\|react] [dir]` | Scaffold a project: default counter fixture, or the React template (JSX sources, vendored production/dev React ESM modules, test and tsconfig), plus `korvid.toml`, `korvid.d.ts`, `tsconfig.json`. |
 | `korvid check` | Validate manifest, entry, static imports and specifiers, JS/JSON syntax, WebAssembly modules, asset globs, capabilities; report snapshot size. Optional TypeScript check when a `tsconfig.json` is present and `tsc` is available. |
 | `korvid build` | Produce the single executable in `dist/<name>[.exe]`. Flags: `--target <triple>`, `--out <path>`, `--profile dev|release` (host plugins). |
-| `korvid run` | Run once from disk (alias for `dev --no-watch`), forwarding app arguments after `--`. |
-| `korvid dev` | Run from disk and reload the JS realm in process on JS/asset changes; restart only for manifest or host-plugin (Rust) changes. `--no-watch` disables watching. |
-| `korvid test` | Run `*.test.js` / `*.test.mjs` modules headlessly on the real host and prelude (see Testing). Flags: `--quiet`. |
-| `korvid doctor` | Show CLI version, embedded runner targets, available toolchain (for host plugins), and platform prerequisites. |
-| `korvid clean` | Remove `target/korvid` caches and extracted dev runners. |
+| `korvid run` | Run once from disk (alias for `dev --no-watch`), forwarding app arguments after `--`. Stock projects run in the CLI process; plugin projects use `host-dev`. |
+| `korvid dev` | Run from disk and reload the JS realm in process on JS/asset changes; stock manifest changes reload the live CLI session, and plugin manifest/Rust changes restart `host-dev`. `--no-watch` disables watching. |
+| `korvid test` | Run `*.test.js` / `*.test.mjs` modules headlessly on the real host and prelude (see Testing). Executes in process for stock projects and in `host-dev` for plugin projects. Flags: `--quiet`. |
+| `korvid doctor` | Show CLI version, compiled runner targets, available toolchain (for host plugins), and platform prerequisites. |
+| `korvid clean` | Remove `target/korvid` caches (no extracted dev runners). |
 
 Conventions:
 
@@ -514,12 +541,13 @@ Conventions:
   embedded stock runner. There is no mode flag or manifest mode key.
 - App arguments: `korvid run -- --flag value` passes everything after `--` to
   the app, exposed to JS as `process.argv` (plus the executable path, Node
-  style) through the prelude's `process` bridge getters. Internal runner
-  options, if any, live in environment variables so they never collide with
-  app argv.
-  `korvid test` sets `KORVID_TEST=1` and a `KORVID_DISK_CONFIG` whose includes add
-  the test globs; the runner then runs the disk project's test modules instead
-  of opening a window.
+  style) through the prelude's `process` bridge getters. Internal dev options
+  live in environment variables so they never collide with app argv.
+  For stock projects no environment variable is involved: the CLI calls
+  `korvid::dev::run_app`/`run_tests` with the configuration in memory. Only a
+  generated `host-dev` plugin host receives `KORVID_DISK_CONFIG` (and
+  `KORVID_TEST` for `korvid test`, with the include globs adding the test
+  modules) across the process boundary.
 - Output is verbose by default in `build` (file count, sizes, host kind, target) and
   quiet-able with `--quiet`.
 - Exit codes: `0` success, `1` command failure (diagnostic on stderr), `2`
@@ -534,23 +562,23 @@ Conventions:
 
 ### `dev` workflow
 
-1. Get the host runner: the embedded stock runner extracted once to
-   `target/korvid/runner/<cli-version>/<target>/runner[.exe]`, or a Cargo dev
-   build of the generated plugin host.
-2. Launch it with `KORVID_DISK_CONFIG` describing the project root, entry,
-   include globs, `fs` policy and whether to watch. Nothing is packaged on an
-   edit.
-3. The runner watches the included files in process with debounced filesystem
-   notifications, reloads its Slag realm when they settle, and keeps the GPUI
-   window by reusing window slots in open order. Data-only hook slots (`useState`, `useReducer`, `useRef`),
-   keyed `Entity` values, input text/selection and focus survive the swap where
-   paths, keys and element ids match. A failed reload keeps the previous realm
-   live with its state.
-4. The CLI watches only the manifest, root `Cargo.toml` and host-plugin sources
-   with filesystem notifications; when those change it rebuilds/re-checks and
-   restarts the process.
-5. Inherit stdio so `console.log` and JS errors appear in the terminal with
-   project-relative source paths.
+1. Load the project and run `check`. Stock projects call
+   `korvid::dev::run_app` directly in the `korvid` process with the disk
+   configuration in memory; host-plugin projects build and spawn the generated
+   `host-dev` binary with `KORVID_DISK_CONFIG`. Nothing is packaged on an edit.
+2. The runtime watches the included JS/assets with debounced filesystem
+   notifications, hot-updates or reloads its Slag realm when they settle, and
+   keeps the GPUI window by reusing window slots in open order. Data-only hook
+   slots (`useState`, `useReducer`, `useRef`), keyed `Entity` values, input
+   text/selection and focus survive the swap where paths, keys and element ids
+   match. A failed reload keeps the previous realm live with its state.
+3. For stock projects the CLI watches the manifest on a background thread and
+   sends a new `DiskConfig` into the live GPUI session; the session reloads the
+   realm and restarts its file watcher with the new include globs. For plugin
+   projects the CLI watches the manifest, root `Cargo.toml` and plugin sources
+   and restarts `host-dev` when those change.
+4. Stdio stays attached to the terminal so `console.log` and JS errors appear
+   with project-relative source paths.
 
 Reload is a state-preserving realm swap (ADR 019): windows, data-only hook and
 keyed-entity state, input text/selection and focus survive; derived values,
@@ -585,10 +613,8 @@ endpoint for Chrome DevTools.
 - compare the project's `korvid.d.ts` with the CLI's API version and warn if
   stale.
 
-The CLI is expected to depend on the `slag` crate (parser + wasm validation)
-for this step. If binary size/build time becomes a concern, the same check can
-move behind a hidden runner subcommand (`runner --check`) so the engine is not
-linked twice; either way the validation logic lives in one place.
+The CLI depends on the `slag` crate (parser + wasm validation) for this step,
+and on `korvid` to host stock dev/run/test in process (ADR 023).
 
 ## Testing the tool
 
@@ -608,10 +634,11 @@ linked twice; either way the validation logic lives in one place.
 - **Bindings headless tests**: component/hook tests against the vnode layer
   need no GPUI window and can run anywhere (`korvid::Headless`).
 - **App tests (`korvid test`)**: discover `*.test.js` / `*.test.mjs` modules
-  (plus `tests/**` helper files) into a test snapshot, validate them with the
-  `check` rules, and run them from disk on the real host and prelude through the
-  runner for the project kind (extracted embedded stock runner, or Cargo-built
-  dev host so plugin tests see the host crate's globals and modules). The built-in `"korvid/test"` module exports `test(name, fn)`,
+  (plus `tests/**` helper files) into a test bundle, validate them with the
+  `check` rules, and run them from disk on the real host and prelude. Stock
+  projects run headlessly in the CLI process; plugin projects run in the
+  Cargo-built `host-dev` binary so tests see the host crate's globals and
+  modules (ADR 023). The built-in `"korvid/test"` module exports `test(name, fn)`,
   `expect(actual)` with a small matcher set and `.not`, `render(Component,
   props?)` and `dispatch(node, event, payload?)`. `render` mounts the component in an
   isolated headless test window, renders and flushes effects until no state
@@ -694,21 +721,23 @@ crates/
   glob/           # include-glob patterns shared by the CLI and runtime disk source
   contract/       # Rust-owned JS API schema generating types/korvid.d.ts
   macros/         # `#[korvid::plugin]` proc macro exporting `korvid_plugin()`
-  runner/         # thin binary `korvid::runner::run_with_plugin(NullPlugin)` for stock runners
-  cli/            # `korvid` binary; build.rs embeds runner table
+  runner/         # thin packaged binary `korvid::runner::run_packaged_with_plugin(NullPlugin)`
+  cli/            # `korvid` binary; build.rs compiles and embeds runner bytes; hosts stock dev in process
 types/korvid.d.ts
 examples/counter/
 ```
 
 Release pipeline:
 
-1. Build `runner` release binaries for the target matrix on their own
-   platform runners (GPUI links platform graphics libraries, so native builds
-   are the reliable path).
-2. Collect them and build `cli` with `KORVID_RUNNERS_DIR`; the CLI
-   release archives include the binary (with runners embedded) and the d.ts.
-3. A `--no-default-features` CLI build without embedded runners can still use
-   host plugins and `check`; it is useful for source builds.
+1. Build the CLI normally; its `build.rs` compiles the host runner into
+   `target/korvid/runner-build` and embeds it, and compiles any cross target
+   whose toolchain is configured on the build host. Release CI installs the
+   cross toolchains so the CLI release embeds the desktop matrix (ADR 023).
+2. The CLI release archives include the binary (with compiled runners
+   embedded) and the d.ts.
+3. A feature-free CLI build without embedded runners is still useful for host
+   plugins and `check` if needed; stock dev/run/test work from source regardless
+   because they run in process.
 
 Target matrix ([ADR 0005](adr/0005-basic-runner-matrix.md)):
 

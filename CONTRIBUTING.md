@@ -79,9 +79,8 @@ just types-fix  # regenerate types/korvid.d.ts from crates/contract/src/korvid.r
   long fixtures, cross-runner packaging and measurement cases live here.
 - `just hooks` — enable `.githooks/pre-commit` for this clone. Set
   `KORVID_PRECOMMIT_TESTS=1` to add the suite.
-- `just runner` — build the debug stock runner and stage it under
-  `target/korvid/runners/<host-triple>[.exe]`; `just react` stages it and runs
-  `korvid dev` for the Node-free React example.
+- `just react` — run `korvid dev` for the Node-free React example; the CLI
+  build compiles and embeds the runner itself (no staging step).
 
 On Linux the workspace links GPUI, so the build needs its X11, Wayland, font
 and build packages (as GPUI's own CI does): `build-essential`,
@@ -354,7 +353,7 @@ explains what changed and why.
 | `crates/glob` | Include-glob patterns shared by the CLI manifest and the runtime disk source |
 | `crates/contract` | Rust-owned JS API schema and the `gen-types` generator for `types/korvid.d.ts` |
 | `crates/macros` | `#[korvid::plugin]` proc macro that exports `korvid_plugin()` |
-| `crates/runner` | Thin binary over `korvid::runner::run_with_plugin(NullPlugin)` for prebuilt stock runners |
+| `crates/runner` | Thin packaged binary over `korvid::runner::run_packaged_with_plugin(NullPlugin)`; compiled and embedded by the CLI build |
 | `crates/cli` | The `korvid` binary: manifest, module collection, plugin discovery, snapshot encode/decode, build-time Slag compile, stock/plugin builds, dev and test workflows |
 | `crates/testkit` | Dev-only fakes and golden helpers (created when the first shared fixture needs one) |
 | `examples/` | Fixture apps (counter, assets, input, list, host with its own plugin workspace, react with a bundled React app; `tests/` suites for `korvid test`) used by tests and docs |

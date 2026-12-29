@@ -812,39 +812,77 @@ impl Shared {
         }
     }
 
-    /// Start the in-runner debounced disk watcher; each settled change runs a
-    /// Slag hot update when the realm opted in, or reloads the realm on the UI
-    /// thread (ADR 016/022).
-    pub(crate) fn spawn_watcher(&self, cx: &mut App, config: DiskConfig, factory: HostFactory) {
-        let (sender, receiver) = std::sync::mpsc::channel::<Vec<String>>();
+    /// Start the debounced disk watcher for a dev/run session; each settled
+    /// change runs a Slag hot update when the realm opted in, or reloads the
+    /// realm on the UI thread (ADR 016/022). CLI-pushed manifest/config updates
+    /// reload the realm and restart the watcher with the new include globs
+    /// (ADR 023).
+    pub(crate) fn spawn_watcher(
+        &self,
+        cx: &mut App,
+        config: DiskConfig,
+        factory: HostFactory,
+        control: Option<crate::dev::DevControlReceiver>,
+    ) {
+        let (event_sender, event_receiver) = std::sync::mpsc::channel::<Vec<String>>();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if let Err(error) = disk::spawn_watch(config.clone(), sender, stop.clone()) {
+        if let Err(error) = disk::spawn_watch(config.clone(), event_sender, stop.clone()) {
             eprintln!("korvid: cannot watch project files: {error}");
-            return;
         }
         let shared = self.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
+            let mut config = config;
+            let mut event_receiver = event_receiver;
+            let mut stop = Some(stop);
             loop {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
+                if let Some(control) = &control {
+                    while let Some(command) = control.try_recv() {
+                        match command {
+                            crate::dev::DevCommand::Reload(next) => {
+                                let outcome = cx.update(|cx| shared.reload(cx, &next, &factory));
+                                match outcome {
+                                    Ok(()) => {
+                                        if let Some(old_stop) = stop.take() {
+                                            old_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                        let (sender, receiver) = std::sync::mpsc::channel::<Vec<String>>();
+                                        let next_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                        if let Err(error) = disk::spawn_watch(next.clone(), sender, next_stop.clone()) {
+                                            eprintln!("korvid: cannot watch project files: {error}");
+                                        } else {
+                                            stop = Some(next_stop);
+                                            event_receiver = receiver;
+                                            config = next;
+                                        }
+                                        eprintln!("korvid: reloaded");
+                                    }
+                                    Err(message) => eprintln!("korvid: reload failed: {message}"),
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut changed_paths: Vec<String> = Vec::new();
-                while let Ok(paths) = receiver.try_recv() {
+                while let Ok(paths) = event_receiver.try_recv() {
                     for path in paths {
                         if !changed_paths.contains(&path) {
                             changed_paths.push(path);
                         }
                     }
                 }
-                if changed_paths.is_empty() {
-                    continue;
-                }
-                let outcome = cx.update(|cx| shared.apply_changes(cx, &config, &factory, &changed_paths));
-                match outcome {
-                    Ok(ChangeOutcome::Hot) => eprintln!("korvid: hot updated"),
-                    Ok(ChangeOutcome::Reload) => eprintln!("korvid: reloaded"),
-                    Err(message) => eprintln!("korvid: reload failed: {message}"),
+                if !changed_paths.is_empty() {
+                    let outcome = cx.update(|cx| shared.apply_changes(cx, &config, &factory, &changed_paths));
+                    match outcome {
+                        Ok(ChangeOutcome::Hot) => eprintln!("korvid: hot updated"),
+                        Ok(ChangeOutcome::Reload) => eprintln!("korvid: reloaded"),
+                        Err(message) => eprintln!("korvid: reload failed: {message}"),
+                    }
                 }
                 if shared.state().borrow().quitting {
-                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(stop) = stop.take() {
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     break;
                 }
             }

@@ -3,6 +3,8 @@
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use thiserror::Error;
@@ -67,6 +69,8 @@ pub enum CommandError {
     Check(#[from] CheckError),
     #[error(transparent)]
     Build(#[from] BuildError),
+    #[error(transparent)]
+    Runner(#[from] korvid::RunnerError),
     #[error(transparent)]
     Init(#[from] InitError),
     #[error("cannot determine the current directory: {0}")]
@@ -251,7 +255,7 @@ pub fn doctor_report() -> String {
     out.push_str(&format!("host target {}\n", runners::host_target()));
     let targets = runners::embedded_targets();
     if targets.is_empty() {
-        out.push_str("embedded runners: none (build the CLI with KORVID_RUNNERS_DIR to embed runners)\n");
+        out.push_str("embedded runners: none (build the CLI for a supported target to embed a runner)\n");
     } else {
         out.push_str(&format!("embedded runners: {}\n", targets.join(", ")));
     }
@@ -270,9 +274,15 @@ fn tool_version(tool: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// The JSON config the runtime reads in `KORVID_DISK_CONFIG` (ADR 016).
-/// `extra_includes` adds the test globs for `korvid test`.
-pub(crate) fn disk_config(project: &Project, watch: bool, extra_includes: &[&str], dev: bool) -> String {
+/// The in-memory disk configuration for a project, used directly by the
+/// in-process dev/run/test session (ADR 023). `extra_includes` adds the test
+/// globs for `korvid test`.
+pub(crate) fn disk_config_value(
+    project: &Project,
+    watch: bool,
+    extra_includes: &[&str],
+    dev: bool,
+) -> korvid::DiskConfig {
     let root = match std::fs::canonicalize(&project.root) {
         Ok(root) => root,
         Err(_) => project.root.clone(),
@@ -284,54 +294,140 @@ pub(crate) fn disk_config(project: &Project, watch: bool, extra_includes: &[&str
         }
     }
     let fs = match &project.manifest.capabilities.fs {
-        FsSetting::Full => serde_json::Value::Bool(true),
-        FsSetting::Disabled => serde_json::Value::Bool(false),
-        FsSetting::Rooted(path) => serde_json::Value::String(path.clone()),
+        FsSetting::Full => korvid::disk::DiskFs::Toggle(true),
+        FsSetting::Disabled => korvid::disk::DiskFs::Toggle(false),
+        FsSetting::Rooted(path) => korvid::disk::DiskFs::Rooted(path.clone()),
     };
     let storage = match &project.manifest.capabilities.storage {
-        StorageSetting::Disabled => serde_json::Value::Bool(false),
-        StorageSetting::Enabled => serde_json::Value::Bool(true),
-        StorageSetting::Rooted(path) => serde_json::Value::String(path.clone()),
+        StorageSetting::Disabled => korvid::disk::DiskStorage::Toggle(false),
+        StorageSetting::Enabled => korvid::disk::DiskStorage::Toggle(true),
+        StorageSetting::Rooted(path) => korvid::disk::DiskStorage::Rooted(path.clone()),
     };
     let net = match &project.manifest.capabilities.net {
-        NetSetting::Disabled => serde_json::Value::Bool(false),
-        NetSetting::Unrestricted => serde_json::Value::Bool(true),
-        NetSetting::AllowList(patterns) => serde_json::Value::Array(
-            patterns
-                .iter()
-                .map(|pattern| serde_json::Value::String(pattern.clone()))
-                .collect(),
-        ),
+        NetSetting::Disabled => korvid::disk::DiskNet::Toggle(false),
+        NetSetting::Unrestricted => korvid::disk::DiskNet::Toggle(true),
+        NetSetting::AllowList(patterns) => korvid::disk::DiskNet::List(patterns.clone()),
     };
-    serde_json::json!({
-        "root": root.to_string_lossy(),
-        "name": project.manifest.package.name,
-        "entry": project.manifest.package.entry,
-        "includes": includes,
-        "fs": fs,
-        "storage": storage,
-        "net": net,
-        "modules": project.manifest.module_aliases(dev),
-        "watch": watch,
-    })
-    .to_string()
+    korvid::DiskConfig {
+        root,
+        name: project.manifest.package.name.clone(),
+        entry: project.manifest.package.entry.clone(),
+        includes,
+        fs: Some(fs),
+        storage: Some(storage),
+        net: Some(net),
+        modules: project.manifest.module_aliases(dev),
+        watch,
+    }
 }
 
-/// `dev` (and `run --no-watch`): obtain the host runner (the embedded stock
-/// runner or a Cargo dev build of the generated host crate) and launch it with
-/// the project root in `KORVID_DISK_CONFIG`. The runner watches JS/assets and
-/// reloads its JS realm in process (ADR 016); the CLI watches the manifest and
-/// host-plugin inputs and restarts the process only when those change.
+/// The JSON config a generated `host-dev` plugin host reads in
+/// `KORVID_DISK_CONFIG` (ADR 016/023). Stock projects use
+/// [`disk_config_value`] directly in process.
+pub(crate) fn disk_config(project: &Project, watch: bool, extra_includes: &[&str], dev: bool) -> String {
+    let config = disk_config_value(project, watch, extra_includes, dev);
+    serde_json::to_string(&config).unwrap_or_default()
+}
+
+pub(crate) fn app_argv(app_args: &[String]) -> Vec<String> {
+    let exe = std::env::current_exe()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "korvid".to_owned());
+    let mut argv = Vec::with_capacity(app_args.len() + 1);
+    argv.push(exe);
+    argv.extend(app_args.iter().cloned());
+    argv
+}
+
+/// `dev` (and `run --no-watch`): for a stock project, run the disk-backed
+/// dev/run session in this CLI process (ADR 023); for a host-plugin project,
+/// build and spawn the generated `host-dev` binary with `KORVID_DISK_CONFIG`.
+/// The runtime watches JS/assets and reloads its JS realm in process (ADR 016);
+/// stock manifest changes reload the live session, while plugin manifest/Rust
+/// changes restart the child process.
 pub fn dev(root: &Path, no_watch: bool, quiet: bool, app_args: &[String]) -> Result<u8, CommandError> {
     let project = Project::load(root)?;
     check::verify_project(&project)?;
-    let cache = project.root.join("target").join("korvid");
-    std::fs::create_dir_all(&cache).map_err(|source| BuildError::CreateDir {
-        path: cache.clone(),
-        source,
-    })?;
-    let cache = std::fs::canonicalize(&cache).unwrap_or(cache);
-    let mut runner_path = build::host_runner(&project, &cache, quiet)?;
+    if project.plugin()?.is_some() {
+        return dev_plugin(project, no_watch, quiet, app_args);
+    }
+    dev_stock(project, no_watch, quiet, app_args)
+}
+
+fn dev_stock(project: Project, no_watch: bool, quiet: bool, app_args: &[String]) -> Result<u8, CommandError> {
+    let watch = !no_watch;
+    let config = disk_config_value(&project, watch, &[], true);
+    let session = korvid::dev::DevSession {
+        disk: config,
+        watch,
+        argv: app_argv(app_args),
+    };
+    if !watch {
+        if !quiet {
+            eprintln!("dev: in-process host");
+        }
+        korvid::dev::run_app(session, korvid::NullPlugin, None)?;
+        return Ok(0);
+    }
+    if !quiet {
+        eprintln!("dev: in-process host");
+    }
+    let (sender, receiver) = korvid::dev::control_channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop.clone();
+    let root = project.root.clone();
+    let watcher_thread = std::thread::spawn(move || {
+        watch_manifest_config(root, sender, thread_stop, quiet);
+    });
+    let outcome = korvid::dev::run_app(session, korvid::NullPlugin, Some(receiver));
+    stop.store(true, Ordering::Relaxed);
+    let _ = watcher_thread.join();
+    outcome?;
+    Ok(0)
+}
+
+fn watch_manifest_config(root: PathBuf, sender: korvid::dev::DevControlSender, stop: Arc<AtomicBool>, quiet: bool) {
+    let watcher = match crate::watch::restart_watcher(&root, None) {
+        Ok(watcher) => watcher,
+        Err(message) => {
+            eprintln!("korvid: cannot watch manifest changes: {message}");
+            return;
+        }
+    };
+    let mut last_failure: Option<String> = None;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        match watcher.recv_timeout(Duration::from_millis(250)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        let next = match Project::load(&root) {
+            Ok(next) => next,
+            Err(error) => {
+                report_once(&mut last_failure, &error.to_string());
+                continue;
+            }
+        };
+        if let Err(error) = check::verify_project(&next) {
+            report_once(&mut last_failure, &error.to_string());
+            continue;
+        }
+        let config = disk_config_value(&next, true, &[], true);
+        if !sender.reload(config) {
+            return;
+        }
+        last_failure = None;
+        if !quiet {
+            eprintln!("dev: manifest change detected, reloading");
+        }
+    }
+}
+
+fn dev_plugin(project: Project, no_watch: bool, quiet: bool, app_args: &[String]) -> Result<u8, CommandError> {
+    let mut runner_path = build::plugin_dev_host(&project, quiet)?;
     if !quiet {
         eprintln!("dev: host {}", runner_path.display());
     }
@@ -383,7 +479,7 @@ pub fn dev(root: &Path, no_watch: bool, quiet: bool, app_args: &[String]) -> Res
             report_once(&mut last_failure, &error.to_string());
             continue;
         }
-        match build::host_runner(&next, &cache, quiet) {
+        match build::plugin_dev_host(&next, quiet) {
             Ok(path) => runner_path = path,
             Err(error) => {
                 report_once(&mut last_failure, &error.to_string());
@@ -572,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn clean_requires_yes_when_not_confirmed() -> Result<(), String> {
+    fn clean_removes_the_cache_when_confirmed() -> Result<(), String> {
         let dir = match tempfile::tempdir() {
             Ok(dir) => dir,
             Err(error) => return Err(format!("temp dir: {error}")),
@@ -584,14 +680,9 @@ mod tests {
         if let Err(error) = std::fs::write(cache.join("file"), b"x") {
             return Err(format!("write cache file: {error}"));
         }
-        // In tests stdin is not a terminal, so clean without --yes is refused.
-        match clean(dir.path(), false) {
-            Ok(_) => return Err("clean without --yes must be refused on a non-terminal".to_owned()),
-            Err(CommandError::NeedsYes { path }) => {
-                assert!(path.contains("target"), "{path}");
-            }
-            Err(error) => return Err(format!("unexpected error: {error}")),
-        }
+        // Non-terminal refusal is covered by the CLI acceptance test with
+        // `Stdio::null()`; calling `clean(.., false)` here would inherit the
+        // test runner's terminal stdin and block on the prompt.
         assert!(cache.exists());
         assert_eq!(
             clean(dir.path(), true).map_err(|error| error.to_string())?,

@@ -1,0 +1,159 @@
+# ADR 024 — Dynamic plugin loading is a dev-only option for host plugins
+
+- Status: Proposed
+- Date: 2026-12-29
+- Related: ADR 015 (host plugins, rejects dylib loading for builds),
+  ADR 023 (two runners; generated `host-dev` child), ADR 009 (runtime stack),
+  ADR 019 (state-preserving reload), ADR 022 (module hot replacement)
+
+## Context
+
+ADR 015 rejected dynamic plugin loading (`dylib`/ABI) for packaged builds:
+the Rust ABI is unstable, `unsafe` loading needs a dedicated boundary, and a
+generated linked host binary is simpler and already Cargo-cached.
+
+ADR 023 keeps that decision for packaged apps and introduces a dev-only
+process boundary for host-plugin projects: the CLI still builds a generated
+`host-dev` binary and spawns it for `korvid run`, `dev` and `test`. JS and
+asset changes reload in process inside that child (ADR 016/019/022), but any
+change to the plugin crate or root `Cargo.toml` forces a Cargo rebuild, killing
+the window and starting a new `host-dev` process.
+
+For stock projects the CLI now runs the dev/run session in its own process
+(ADR 023). Host-plugin dev is the only remaining case where a Rust source edit
+tears down the GPUI window and loses carried state. Dynamic plugin loading for
+*dev only* could remove that last process boundary and reload plugin
+registrations into the existing application, at the cost of an audited ABI
+boundary and platform loading code.
+
+## Decision
+
+Dynamic plugin loading is **an opt-in, dev-only investigation**, not the
+default plugin path and not part of packaged builds.
+
+- **Baseline stays static.** ADR 023's generated `host-dev` child remains the
+  correct, supported path for host-plugin `run`, `dev` and `test`. Dynamic
+  loading must fall back to that path (or a process restart) on any mismatch,
+  load failure or crash.
+- **Packaged builds never load dynamic plugins.** `korvid build` keeps
+  generating the statically linked packaged `host` binary (ADR 015/023). The
+  dynamic loader is only linked/reachable in a CLI dev feature and is never
+  invoked by a built app.
+- **The plugin is compiled as a `cdylib` for dev.** Cargo builds the project's
+  plugin crate for the host target into `target/korvid/plugin-dylib/<profile>/`.
+  The CLI's plugin watcher rebuilds this dylib on Rust changes instead of
+  rebuilding the whole `host-dev` binary.
+- **Cross the boundary through a narrow host-owned interface.** The dylib must
+  not statically link its own copy of GPUI/Slag/korvid or pass Rust trait
+  objects across the boundary. The host exports a small versioned
+  `extern "C"` registration table; the plugin receives an opaque host handle
+  and registers its modules/globals/launch hooks through host callbacks
+  (`HostBuilder`-equivalent operations). The exact marshalling of `JsValue` and
+  `HostBuilder` inputs is part of the prototype.
+- **Fingerprint before calling in.** The dylib exports metadata: target triple,
+  Rust compiler version, `korvid` API/version identity, Slag/GPUI pin
+  fingerprints and an ABI version. The host verifies the metadata before
+  invoking registration; a mismatch is a clean error with the expected versus
+  actual fingerprint, never an attempt to call into the library.
+- **Reload rides the existing realm-swap seam.** The CLI plugin watcher builds
+  a new dylib, hands its path to the live GPUI session, and the session
+  creates a new host factory from the new dylib and calls `Shared::reload`
+  (ADR 019). A failed load or fingerprint check keeps the old realm and shows
+  the existing dev error overlay; the next edit retries. Old dylib handles stay
+  loaded until their realm is torn down (or until process exit) so no code or
+  data in use is unmapped.
+- **`unsafe` is confined.** `libloading`/`dlopen`/`LoadLibrary` loading lives
+  in one dedicated module with an ADR-backed `#[allow(unsafe_code)]` boundary
+  and a `SAFETY:` note per call; the rest of the workspace keeps
+  `unsafe_code = "forbid"`. Panics in plugin code must be caught at the
+  plugin wrapper boundary or abort; the prototype must measure this and the
+  baseline child remains the crash-isolated option.
+- **Opt-in only.** The feature is enabled by an explicit dev option or Cargo
+  feature (decision left open). Without it, plugin projects continue to use
+  the generated `host-dev` child exactly as proposed in ADR 023.
+
+## Sketch of the dev reload flow
+
+```mermaid
+sequenceDiagram
+    participant CLI as korvid CLI (main thread)
+    participant MW as CLI plugin watcher
+    participant C as Cargo
+    participant RT as GPUI session
+    U as User edits plugin Rust
+    MW->>C: cargo build --package <plugin> --target host (cdylib)
+    C-->>MW: target/korvid/plugin-dylib/<profile>/<lib>
+    MW-->>RT: DevCommand::PluginDylib(path)
+    RT->>RT: dlopen + verify fingerprint
+    alt fingerprint ok
+        RT->>RT: create HostBuilder via host-owned C table
+        RT->>RT: Shared::reload (new host factory)
+    else load/fingerprint failure
+        RT->>RT: keep old realm, show dev error overlay
+    end
+    Note over RT: fallback to generated host-dev restart if needed
+```
+
+```mermaid
+flowchart LR
+    HOST["korvid host process<br/>GPUI + Slag runtime"] --> API["extern \"C\" registration table<br/>versioned + host-owned"]
+    API --> LIB["plugin cdylib<br/>same toolchain/fingerprint"]
+    LIB -. "metadata checked<br/>before registration" .-> HOST
+```
+
+## Prototype requirements
+
+1. Build a minimal plugin crate as a `cdylib` with a C-ABI registration entry
+   and metadata export; no plugin-side copy of GPUI/Slag/korvid runtime.
+2. Verify loading and registration on Windows, Linux and macOS, including path
+   handling, unload/keep-loaded lifetime and fingerprint mismatch errors.
+3. Reload a plugin change into a running GPUI window via `Shared::reload`;
+   confirm the window survives and whether data-only hook/keyed-entity state
+   carries as in ADR 019.
+4. Measure rebuild/load time versus the generated `host-dev` restart baseline,
+   and compare failure behaviour (panic, missing symbol, mismatched toolchain).
+5. Confirm the loader is unreachable from `korvid build` output and that
+   `korvid test` can stay on the child baseline.
+
+## Consequences
+
+- Host-plugin dev can potentially keep the GPUI window and carried UI state
+  across Rust plugin edits, and the CLI can host plugin sessions in process for
+  dev once the dynamic path is trusted.
+- The project takes on a new platform/ABI surface (dylib loading, symbol
+  visibility, unsafe boundary, version fingerprints) for a dev-only benefit.
+- Two dev paths for plugin projects (static child baseline and optional dylib)
+  must both be tested; the static path remains the fallback and the test path.
+- Packaged builds, cross-target packaging and the `host`/`host-dev` split from
+  ADR 023 are unchanged unless a later ADR promotes dynamic loading.
+
+## Alternatives considered
+
+| Alternative | Why not (yet) |
+|---|---|
+| Direct Rust ABI trait objects across the dylib boundary | Requires identical compiler and dependency layout and risks UB; still useful as an experiment but not a safe contract |
+| Use a stable Rust ABI crate (`abi_stable`/`stabby`) | Adds a dependency and derive constraints to `HostBuilder`/Slag types; a narrow `extern "C"` host table keeps the boundary explicit |
+| WASM plugin for host extensions | Cannot host the native GPUI/GPUI-platform surface a host plugin needs; also a new runtime boundary |
+| Keep the generated `host-dev` child only | Simplest and crash-isolated; this ADR keeps it as baseline, but it restarts the window on every plugin Rust edit |
+| Load dynamic plugins in packaged builds too | ADR 015's reasons still hold for distribution; the payoff here is dev iteration only |
+
+## Open questions
+
+- Can the narrow C table cover all `HostBuilder`/`HostModule` registration
+  surfaces (JS values, callbacks, launch hooks) without exposing Rust layouts?
+- How is the fingerprint computed and embedded so it changes whenever any
+  runtime dependency differs (toolchain, `korvid`, Slag/GPUI pins, features)?
+- Should plugin dylibs be kept loaded for the session, or unloaded after the
+  old realm is torn down? What is the Windows/macOS behaviour for loaded code
+  on exit?
+- Is `panic` handling across the plugin boundary safe enough, or should
+  dynamic dev always run plugin work on a guarded thread / preserve a fast
+  restart fallback?
+- Does `korvid test` benefit from the same loader, or should it stay on the
+  child baseline?
+- What opt-in surface should select it (CLI dev flag, manifest field, Cargo
+  feature), keeping default behaviour identical to ADR 023?
+
+## Amendment log
+
+- 2026-12-29: Proposed. No implementation yet.

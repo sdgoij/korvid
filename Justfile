@@ -74,29 +74,14 @@ lf:
     git ls-files -z | xargs -0 touch
     git checkout -- .
 
-# Build the host debug runner and stage it for the CLI's KORVID_RUNNERS_DIR.
-runner:
-    #!/usr/bin/env sh
-    set -eu
-    {{cargo}} build -p runner
-    triple="$(rustc -vV | sed -n 's/^host: //p')"
-    extension=""
-    case "$triple" in
-        *windows*) extension=".exe" ;;
-    esac
-    mkdir -p target/korvid/runners
-    cp "target/debug/runner$extension" "target/korvid/runners/$triple$extension"
-    echo "staged target/korvid/runners/$triple$extension"
-
 # Run the React example in dev mode with Fast Refresh and Korvid's watcher.
-react: runner
+react:
     #!/usr/bin/env sh
     set -eu
     root="$(pwd)"
-    runners="$root/target/korvid/runners"
     example="$root/examples/react"
     cd "$example"
-    KORVID_RUNNERS_DIR="$runners" {{cargo}} run -p cli -- dev
+    {{cargo}} run -p cli -- dev
 
 # Remove build artefacts.
 clean:

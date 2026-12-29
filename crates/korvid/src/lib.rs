@@ -7,6 +7,7 @@
 mod assets;
 mod base64;
 mod convert;
+pub mod dev;
 pub mod disk;
 mod host;
 mod hot;
@@ -38,6 +39,7 @@ pub use macros::plugin;
 pub use net::{NetError, NetRequest, NetResponse, NetTransport};
 pub use runner::{
     Bundle, FileKind, FsCapability, Launch, NetCapability, RunnerError, SourceFile, StorageCapability, run, run_bundle,
-    run_default, run_default_with, run_host, run_tests_default, run_tests_default_with, test_mode_requested,
+    run_default, run_default_with, run_dev_with_plugin, run_host, run_packaged_with_plugin, run_tests_default,
+    run_tests_default_with, test_mode_requested,
 };
 pub use testing::{TestReport, TestResult};

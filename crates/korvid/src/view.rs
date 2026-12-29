@@ -105,6 +105,7 @@ mod tests {
 
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use crate::disk::{DiskConfig, DiskStorage};
     use crate::host::{ChangeOutcome, Shared};
@@ -1103,29 +1104,34 @@ export default async function main(app) {
 
     #[gpui::test]
     fn react_uniform_list_virtualizes_and_keeps_item_state(cx: &mut gpui::TestAppContext) {
-        let vendor = match std::fs::read_to_string(
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("..")
-                .join("..")
-                .join("examples")
-                .join("react")
-                .join("src")
-                .join("vendor")
-                .join("react-app.js"),
-        ) {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("examples")
+            .join("react");
+        let read = |relative: &str| match std::fs::read_to_string(root.join(relative)) {
             Ok(source) => source,
-            Err(error) => panic!("read the react example bundle: {error}"),
+            Err(error) => panic!("read examples/react/{relative}: {error}"),
         };
         let main = r#"
-import { react, reactListElement } from "./vendor/react-app.js";
+import { react, reactListElement } from "./app.jsx";
 
 export default async function main(app) {
   await app.openWindow({ title: "React list", width: 400, height: 300 }, react.component(reactListElement));
 }
 "#;
         let bundle = Bundle::new("src/main.js")
+            .with_modules(std::collections::BTreeMap::from([
+                ("react".to_owned(), "src/vendor/react.js".to_owned()),
+                ("react-reconciler".to_owned(), "src/vendor/react.js".to_owned()),
+            ]))
             .add_source("src/main.js", main)
-            .add_source("src/vendor/react-app.js", vendor);
+            .add_source("src/app.jsx", read("src/app.jsx"))
+            .add_source("src/components.jsx", read("src/components.jsx"))
+            .add_source("src/elements.jsx", read("src/elements.jsx"))
+            .add_source("src/renderer.js", read("src/renderer.js"))
+            .add_source("src/state.js", read("src/state.js"))
+            .add_source("src/vendor/react.js", read("src/vendor/react.js"));
         let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
             Ok(prepared) => prepared,
             Err(error) => panic!("host preparation failed: {error}"),
@@ -2134,6 +2140,112 @@ export default function main(app) {
         );
         assert!(shared.render_json(1).is_ok_and(|json| json.contains("label=two")));
         assert_eq!(cx.update(|cx| cx.windows()).len(), 1, "the realm was not swapped");
+    }
+
+    #[gpui::test]
+    fn config_reload_restarts_the_watcher_with_new_includes(cx: &mut gpui::TestAppContext) {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        };
+        let root = dir.path();
+        let write = |relative: &str, source: &str| {
+            let path = root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Some(parent) = path.parent()
+                && let Err(error) = std::fs::create_dir_all(parent)
+            {
+                panic!("create {}: {error}", parent.display());
+            }
+            if let Err(error) = std::fs::write(&path, source) {
+                panic!("write {}: {error}", path.display());
+            }
+        };
+        write(
+            "src/main.js",
+            r#"
+import { div } from "korvid";
+
+export default function main(app) {
+  app.openWindow({ title: "Config", width: 300, height: 200 }, () => div().size(300, 200).child("version=one"));
+}
+"#,
+        );
+        let initial = DiskConfig {
+            root: root.to_path_buf(),
+            name: "config-reload-demo".to_owned(),
+            entry: "src/main.js".to_owned(),
+            includes: vec!["src/**".to_owned()],
+            fs: None,
+            storage: None,
+            net: None,
+            modules: Default::default(),
+            watch: true,
+        };
+        let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
+        let bundle = match initial.load_bundle(Vec::new()) {
+            Ok(bundle) => bundle,
+            Err(error) => panic!("load bundle: {error}"),
+        };
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("prepare: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let before = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render before config reload: {error}"),
+        };
+        assert!(before.contains("version=one"), "{before}");
+
+        // Prepare the next realm; the new main imports from a directory that is
+        // only in the updated config's includes.
+        write(
+            "src/main.js",
+            r#"
+import { div } from "korvid";
+import { label } from "../extra/label.js";
+
+export default function main(app) {
+  app.openWindow({ title: "Config", width: 300, height: 200 }, () => div().size(300, 200).child("version=two").child("label=" + label));
+}
+"#,
+        );
+        write("extra/label.js", "export const label = 'alpha';");
+
+        let (sender, receiver) = crate::dev::control_channel();
+        cx.update(|cx| shared.spawn_watcher(cx, initial.clone(), factory.clone(), Some(receiver)));
+        let mut next = initial.clone();
+        next.includes.push("extra/**".to_owned());
+        assert!(sender.reload(next.clone()), "the control channel accepts the reload");
+        cx.background_executor.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        let after = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render after config reload: {error}"),
+        };
+        assert!(after.contains("version=two"), "{after}");
+        assert!(after.contains("label=alpha"), "{after}");
+
+        // Only the restarted watcher (with `extra/**`) can report this change.
+        write("extra/label.js", "export const label = 'beta';");
+        let mut updated = false;
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(100));
+            cx.background_executor.advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            if let Ok(json) = shared.render_json(1)
+                && json.contains("label=beta")
+            {
+                updated = true;
+                break;
+            }
+        }
+        assert!(
+            updated,
+            "the restarted watcher should report extra/label.js: {}",
+            shared.render_json(1).unwrap_or_default()
+        );
     }
 
     #[gpui::test]
