@@ -101,8 +101,6 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
   prebuilding.
 - **Text input follow-ups**: multi-line (`textarea`), word navigation, undo/redo,
   composition underlines and controlled selection.
-- **List follow-ups**: list decorations and materializing list items in
-  `korvid test`.
 - **Signing/notarization**: deferred (ADR 005); define before a release needs
   it.
 - **Test runner conveniences**: `korvid test --filter <text>` is implemented;
@@ -226,4 +224,8 @@ Programmatic `uniformList` scrolling is exposed through
 `window.scrollListToItem(elementId, index, options?)`: GPUI's
 `UniformListScrollHandle` supports `strategy`, item `offset` and `strict`
 mode, handles survive re-renders and development realm swaps, and headless
-runs treat the request as a no-op.
+runs treat the request as a no-op. List decorations are exposed through
+`uniformList().decorate(render)` (`ListDecorationInfo` from GPUI's
+`UniformListDecoration`), and `korvid test` views have
+`materializeList(id, start?, end?)` to render virtualized rows into
+`TestNode`s for queries and `dispatch`.

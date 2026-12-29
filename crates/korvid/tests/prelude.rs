@@ -620,7 +620,8 @@ function App() {
         .id("rows")
         .h(100)
         .count(5)
-        .renderItem((index) => h(Row, { index })),
+        .renderItem((index) => h(Row, { index }))
+        .decorate((info) => div().child("deco-" + info.visibleStart)),
     )
     .child(div().id("bump").onClick(() => total.set((n) => n + 1)).child("bump"));
 }
@@ -640,6 +641,7 @@ fn uniform_list_renders_visible_items_and_keeps_item_state() -> Result<(), Box<d
     assert_eq!(list["type"], "uniformList");
     assert_eq!(list["id"], "rows");
     assert_eq!(list["props"]["count"], 5);
+    assert!(list["props"]["decorate"].is_u64());
     assert_eq!(list["children"], serde_json::json!([]));
     let render_handler = list["props"]["renderItem"]
         .as_u64()
@@ -716,6 +718,7 @@ export function badCountNegative() { return uniformList().count(-1); }
 export function badCountFraction() { return uniformList().count(1.5); }
 export function badCountType() { return uniformList().count("3"); }
 export function badRender() { return uniformList().count(1).renderItem(5); }
+export function badDecorate() { return uniformList().count(1).renderItem(() => div()).decorate(5); }
 "#;
 
 #[test]
@@ -741,6 +744,7 @@ fn uniform_list_requires_count_render_item_and_valid_arguments() -> Result<(), B
         ("badCountFraction", "uniformList.count expects a non-negative integer"),
         ("badCountType", "uniformList.count expects a non-negative integer"),
         ("badRender", "uniformList.renderItem expects a function"),
+        ("badDecorate", "uniformList.decorate expects a function"),
     ];
     for (name, expected) in cases {
         let function = context.get_property(namespace.clone(), JsValue::string(name))?;

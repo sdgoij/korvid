@@ -70,5 +70,12 @@ components' hooks and entity dependencies across frames.
   like input/focus state. Options mirror the handle's methods: `strategy`
   (`"top" | "center" | "bottom" | "nearest"`, default `"nearest"`), `offset`
   (item margin) and `strict` (apply even when visible). Headless runs keep the
-  request as a no-op. List decorations and materializing items in `korvid test`
-  remain open.
+  request as a no-op.
+- 2026-12-29: `uniformList().decorate(render)` exposes GPUI's
+  `UniformListDecoration`: the renderer receives `ListDecorationInfo`
+  (`visibleStart`/`visibleEnd`, content-space `bounds`, `scrollOffset`,
+  `itemHeight`, `itemCount`) and returns an element laid out over the visible
+  list bounds and painted after items. `korvid test` views gain
+  `materializeList(id, start?, end?)`, which runs the real `renderItem`
+  callback for a range and returns `TestNode`s (dispatchable, with item hook
+  state kept between materializations).

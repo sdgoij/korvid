@@ -1027,7 +1027,12 @@ function App() {
         .w(200)
         .h(100)
         .count(1000)
-        .renderItem((index) => h(Row, { index })),
+        .renderItem((index) => h(Row, { index }))
+        .decorate((info) =>
+          div()
+            .id("deco-" + info.itemCount + "-" + Math.round(info.itemHeight) + "-" + info.visibleStart)
+            .child("deco"),
+        ),
     )
     .child(
       div()
@@ -1079,6 +1084,10 @@ export default async function main(app) {
             shared.element_bounds_json(1, "row-500").is_none(),
             "the list must not render row 500 initially"
         );
+        assert!(
+            shared.element_bounds_json(1, "deco-1000-20-0").is_some(),
+            "the decoration should render with the initial visible range"
+        );
 
         visual.simulate_click(point(px(50.0), px(115.0)), Modifiers::none());
         visual.run_until_parked();
@@ -1095,6 +1104,10 @@ export default async function main(app) {
         assert!(
             shared.element_bounds_json(1, "row-0").is_none(),
             "row 0 should unmount after scrolling away"
+        );
+        assert!(
+            shared.element_bounds_json(1, "deco-1000-20-500").is_some(),
+            "the decoration should follow the scrolled visible range"
         );
 
         visual.simulate_click(point(px(50.0), px(145.0)), Modifiers::none());

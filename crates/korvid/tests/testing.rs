@@ -129,6 +129,104 @@ fn renders_components_dispatches_events_and_checks_expectations() -> Result<(), 
     Ok(())
 }
 
+const LIST_TESTS: &str = r#"
+import { div, h, uniformList, useState } from "korvid";
+import { dispatch, expect, render, test } from "korvid/test";
+
+function Row(props) {
+  const [clicks, setClicks] = useState(0);
+  return div()
+    .id("row-" + props.index)
+    .child("row " + props.index + " clicks " + clicks)
+    .onClick(() => setClicks((n) => n + 1));
+}
+
+function App() {
+  return div()
+    .id("root")
+    .child(
+      uniformList()
+        .id("rows")
+        .h(100)
+        .count(500)
+        .renderItem((index) => h(Row, { index })),
+    );
+}
+
+test("materializeList renders a virtualized range and dispatches into items", () => {
+  const view = render(App);
+  const list = view.find("rows");
+  expect(list).not.toBeNull();
+  expect(list.type).toBe("uniformList");
+  expect(list.children).toEqual([]);
+  const items = view.materializeList("rows", 10, 12);
+  expect(items.length).toBe(2);
+  expect(items[0].id).toBe("row-10");
+  expect(items[0].text).toBe("row 10 clicks 0");
+  expect(items[1].id).toBe("row-11");
+  expect(items[0].find("row-10")).not.toBeNull();
+  dispatch(items[0], "click");
+  const again = view.materializeList("rows", 10, 11);
+  expect(again[0].text).toBe("row 10 clicks 1");
+});
+
+test("materializeList defaults to all items and validates arguments", () => {
+  function Small() {
+    return uniformList()
+      .id("small")
+      .count(3)
+      .renderItem((index) => div().child("item " + index));
+  }
+  const view = render(Small);
+  const items = view.materializeList("small");
+  expect(items.length).toBe(3);
+  expect(items[2].text).toBe("item 2");
+  let message = "";
+  try {
+    view.materializeList("missing");
+  } catch (error) {
+    message = String(error.message || error);
+  }
+  expect(message).toContain('is not in the rendered tree');
+  message = "";
+  try {
+    view.materializeList("small", 2, 1);
+  } catch (error) {
+    message = String(error.message || error);
+  }
+  expect(message).toContain("start must not exceed end");
+  message = "";
+  try {
+    view.materializeList("small", 0, 4);
+  } catch (error) {
+    message = String(error.message || error);
+  }
+  expect(message).toContain("end must not exceed count 3");
+});
+
+test("materializeList rejects non-list elements", () => {
+  function Plain() {
+    return div().id("plain").child("not a list");
+  }
+  const view = render(Plain);
+  let message = "";
+  try {
+    view.materializeList("plain");
+  } catch (error) {
+    message = String(error.message || error);
+  }
+  expect(message).toContain("is not a uniformList");
+});
+"#;
+
+#[test]
+fn materializes_virtualized_list_items_in_tests() -> Result<(), String> {
+    let report = run(&bundle_with(&[("tests/list.test.js", LIST_TESTS)]), HostBuilder::new())?;
+    assert_eq!(report.total(), 3, "{}", format_report(&report));
+    assert_eq!(report.failed(), 0, "{}", format_report(&report));
+    Ok(())
+}
+
 #[test]
 fn reports_failures_and_keeps_running_other_tests_and_files() -> Result<(), String> {
     let bundle = bundle_with(&[

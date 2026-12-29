@@ -1083,6 +1083,27 @@ events work as on any interactive element."###,
 viewport edge when applying the strategy."###,
                 ),
                 interface(
+                    "ListDecorationInfo",
+                    "",
+                    &[],
+                    &[
+                        prop("visibleStart", "number", "First visible item index."),
+                        prop("visibleEnd", "number", "One past the last visible item index."),
+                        prop("bounds", "Bounds", "Content-space bounds passed to the decoration."),
+                        prop(
+                            "scrollOffset",
+                            "Point",
+                            "Current list scroll offset (negative when scrolled).",
+                        ),
+                        prop("itemHeight", "number", "Measured height of one row in pixels."),
+                        prop("itemCount", "number", "Total number of items."),
+                    ],
+                    r###"Frame information passed to a `uniformList().decorate(...)` renderer,
+mirroring GPUI's `UniformListDecoration::compute`. The decoration root is
+laid out over the list's visible bounds; position overlays with `scrollOffset`
+and `itemHeight`."###,
+                ),
+                interface(
                     "UniformList",
                     "",
                     &["InteractiveElement"],
@@ -1100,6 +1121,21 @@ viewport edge when applying the strategy."###,
                             &[param("render", "(index: number, ctx: EventContext) => Child")],
                             "this",
                             "Render the item at `index` for the visible range; receives `{ app, window }`.",
+                        ),
+                        method(
+                            "decorate",
+                            "",
+                            &[param(
+                                "render",
+                                "(info: ListDecorationInfo, ctx: EventContext) => Child",
+                            )],
+                            "this",
+                            r###"Render a visual overlay over the visible list area on every frame,
+mirroring GPUI's `UniformListDecoration`. The returned element is laid out
+to the list bounds and painted after the visible items, so the root can hold
+absolutely positioned children. The renderer runs during layout like
+`renderItem`; use it for guides, separators or backgrounds, not interactive
+content."###,
                         ),
                     ],
                     r###"A virtualized list of uniform-height items, backed by GPUI's
@@ -1948,6 +1984,22 @@ Plain JSON description of a rendered element (the converter's input)."###,
                             &[],
                             "RenderNode",
                             "Re-render and return a fresh JSON descriptor of the tree.",
+                        ),
+                        method(
+                            "materializeList",
+                            "",
+                            &[
+                                param("id", "string"),
+                                opt_param("start", "number"),
+                                opt_param("end", "number"),
+                            ],
+                            "TestNode[]",
+                            r###"Render and return the virtualized items of the `uniformList` with the given
+id, in document order. Defaults to the whole list (`0..count`); pass `start`
+and `end` to render a slice. Items run the same `renderItem` callback and
+item paths as a real list, so components keep their hooks between
+materializations and nodes respond to `find`/`text`; `dispatch` works on
+materialized nodes too."###,
                         ),
                     ],
                     r###"A component mounted in a headless test window. Queries re-render first so

@@ -857,6 +857,44 @@ declare module "korvid" {
   }
 
   /**
+   * Frame information passed to a `uniformList().decorate(...)` renderer,
+   * mirroring GPUI's `UniformListDecoration::compute`. The decoration root is
+   * laid out over the list's visible bounds; position overlays with `scrollOffset`
+   * and `itemHeight`.
+   */
+  export interface ListDecorationInfo {
+    /**
+     * First visible item index.
+     */
+    visibleStart: number;
+
+    /**
+     * One past the last visible item index.
+     */
+    visibleEnd: number;
+
+    /**
+     * Content-space bounds passed to the decoration.
+     */
+    bounds: Bounds;
+
+    /**
+     * Current list scroll offset (negative when scrolled).
+     */
+    scrollOffset: Point;
+
+    /**
+     * Measured height of one row in pixels.
+     */
+    itemHeight: number;
+
+    /**
+     * Total number of items.
+     */
+    itemCount: number;
+  }
+
+  /**
    * A virtualized list of uniform-height items, backed by GPUI's
    * `uniform_list`. Only the visible range (plus the item used for measuring)
    * is rendered each frame; give the list a bounded height so GPUI can compute
@@ -885,6 +923,16 @@ declare module "korvid" {
      * Render the item at `index` for the visible range; receives `{ app, window }`.
      */
     renderItem(render: (index: number, ctx: EventContext) => Child): this;
+
+    /**
+     * Render a visual overlay over the visible list area on every frame,
+     * mirroring GPUI's `UniformListDecoration`. The returned element is laid out
+     * to the list bounds and painted after the visible items, so the root can hold
+     * absolutely positioned children. The renderer runs during layout like
+     * `renderItem`; use it for guides, separators or backgrounds, not interactive
+     * content.
+     */
+    decorate(render: (info: ListDecorationInfo, ctx: EventContext) => Child): this;
   }
 
   /**
@@ -1582,6 +1630,20 @@ declare module "korvid/test" {
      * Re-render and return a fresh JSON descriptor of the tree.
      */
     json(): RenderNode;
+
+    /**
+     * Render and return the virtualized items of the `uniformList` with the given
+     * id, in document order. Defaults to the whole list (`0..count`); pass `start`
+     * and `end` to render a slice. Items run the same `renderItem` callback and
+     * item paths as a real list, so components keep their hooks between
+     * materializations and nodes respond to `find`/`text`; `dispatch` works on
+     * materialized nodes too.
+     */
+    materializeList(
+      id: string,
+      start?: number,
+      end?: number,
+    ): TestNode[];
   }
 
   /**

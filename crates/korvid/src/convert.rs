@@ -675,11 +675,12 @@ fn parse_accessibility(map: &Map<String, Value>, path: &str) -> Result<ParsedAcc
 struct UniformListProps {
     count: usize,
     render_item: u64,
+    decorate: Option<u64>,
 }
 
 fn parse_uniform_list_props(map: &Map<String, Value>, path: &str) -> Result<UniformListProps, ConvertError> {
     for key in map.keys() {
-        if !matches!(key.as_str(), "count" | "renderItem") {
+        if !matches!(key.as_str(), "count" | "renderItem" | "decorate") {
             return Err(ConvertError::new(
                 path,
                 key,
@@ -708,7 +709,18 @@ fn parse_uniform_list_props(map: &Map<String, Value>, path: &str) -> Result<Unif
             ));
         }
     };
-    Ok(UniformListProps { count, render_item })
+    Ok(UniformListProps {
+        count,
+        render_item,
+        decorate: match map.get("decorate") {
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .ok_or_else(|| ConvertError::wrong_type(path, "decorate", "a decorate handler id", value))?,
+            ),
+            None => None,
+        },
+    })
 }
 
 fn build_uniform_list(
@@ -729,6 +741,13 @@ fn build_uniform_list(
         render_list_items(&list_shared, window_id, handler_id, range, window, cx)
     })
     .track_scroll(&scroll_handle);
+    if let Some(decorate) = props.decorate {
+        element = element.with_decoration(JsListDecoration {
+            shared: shared.clone(),
+            window_id,
+            handler_id: decorate,
+        });
+    }
     element.style().refine(&style);
     decorate_interactive(element, node, &flags, shared, window_id, window, cx)
 }
@@ -774,6 +793,87 @@ fn render_list_items(
     }
     shared.schedule_effects_if_pending(cx);
     items
+}
+
+struct JsListDecoration {
+    shared: Shared,
+    window_id: u64,
+    handler_id: u64,
+}
+
+impl gpui::UniformListDecoration for JsListDecoration {
+    fn compute(
+        &self,
+        visible_range: std::ops::Range<usize>,
+        bounds: Bounds<Pixels>,
+        scroll_offset: Point<Pixels>,
+        item_height: Pixels,
+        item_count: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let info = serde_json::json!({
+            "visibleStart": visible_range.start,
+            "visibleEnd": visible_range.end,
+            "bounds": {
+                "origin": {
+                    "x": f32::from(bounds.origin.x),
+                    "y": f32::from(bounds.origin.y),
+                },
+                "size": {
+                    "width": f32::from(bounds.size.width),
+                    "height": f32::from(bounds.size.height),
+                },
+            },
+            "scrollOffset": {
+                "x": f32::from(scroll_offset.x),
+                "y": f32::from(scroll_offset.y),
+            },
+            "itemHeight": f32::from(item_height),
+            "itemCount": item_count,
+        })
+        .to_string();
+        let element = match self.shared.render_decoration(self.window_id, self.handler_id, &info) {
+            Ok(json) => decode_list_decoration(&self.shared, self.window_id, &json, window, cx),
+            Err(error) => {
+                eprintln!("korvid: render error: {error}");
+                crate::view::error_element(&error)
+            }
+        };
+        div()
+            .relative()
+            .w(relative(1.0))
+            .h(relative(1.0))
+            .child(element)
+            .into_any_element()
+    }
+}
+
+fn decode_list_decoration(
+    shared: &Shared,
+    window_id: u64,
+    json: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    if json == "null" {
+        return div().into_any_element();
+    }
+    let node: NodeDesc = match serde_json::from_str(json) {
+        Ok(node) => node,
+        Err(error) => {
+            let message = format!("malformed uniformList decoration description: {error}");
+            eprintln!("korvid: render error: {message}");
+            return crate::view::error_element(&message);
+        }
+    };
+    match build_node(&node, shared, window_id, window, cx) {
+        Ok(element) => element,
+        Err(error) => {
+            eprintln!("korvid: render error: {error}");
+            crate::view::error_element(&error.to_string())
+        }
+    }
 }
 
 fn apply_accessibility<E>(mut stateful: Stateful<E>, accessibility: ParsedAccessibility) -> Stateful<E>

@@ -3956,6 +3956,7 @@ class UniformListElement extends InteractiveBase {
     super("uniformList");
     this._count = null;
     this._renderItem = null;
+    this._decorate = null;
   }
 
   count(count) {
@@ -3969,6 +3970,14 @@ class UniformListElement extends InteractiveBase {
       throw new TypeError("korvid: uniformList.renderItem expects a function");
     }
     this._renderItem = render;
+    return this;
+  }
+
+  decorate(render) {
+    if (typeof render !== "function") {
+      throw new TypeError("korvid: uniformList.decorate expects a function");
+    }
+    this._decorate = render;
     return this;
   }
 }
@@ -4578,6 +4587,9 @@ function renderElement(element, path) {
       count: element._count,
       renderItem: registerHandler(element._renderItem, path),
     };
+    if (element._decorate !== null) {
+      descriptor.props.decorate = registerHandler(element._decorate, path);
+    }
     renderState.uniformLists.add(path);
   } else if (element._props !== undefined) {
     descriptor.props = element._props;
@@ -4787,11 +4799,34 @@ function appendPendingEffects(windowId, effects) {
   }
 }
 
-function renderItemDescriptors(windowId, handlerId, start, end) {
+function descriptorFromItemResult(result, itemPath) {
+  if (result !== null && typeof result === "object" && result.__korvidDescriptor === true) {
+    if (result.descriptor === null || typeof result.descriptor !== "object" || Array.isArray(result.descriptor)) {
+      throw new Error("korvid: uniformList item descriptor is malformed at " + itemPath);
+    }
+    return result.descriptor;
+  }
+  const output = [];
+  renderChildList([result], itemPath, output);
+  if (output.length === 1 && typeof output[0] === "object") {
+    return output[0];
+  }
+  const rootPath = itemPath + ".root";
+  return {
+    type: "div",
+    path: rootPath,
+    id: rootPath,
+    style: { flex: true, flexCol: true },
+    events: {},
+    children: output,
+  };
+}
+
+function withListRenderState(windowId, handlerId, render) {
   const entry = handlers.get(handlerId);
   const record = windows.get(windowId);
   if (entry === undefined || entry.itemPath === null || record === undefined) {
-    return [];
+    return null;
   }
   itemRoundSeen.add(windowId);
   const state = {
@@ -4810,43 +4845,9 @@ function renderItemDescriptors(windowId, handlerId, start, end) {
   }
   const previous = renderState;
   renderState = state;
-  const items = [];
+  let result;
   try {
-    for (let index = start; index < end; index++) {
-      const itemPath = entry.itemPath + ".i" + index;
-      const result = entry.fn(index, {
-        app: app,
-        window: record.window,
-        path: itemPath,
-        explicitIds: state.explicitIds,
-      });
-      if (
-        result !== null &&
-        typeof result === "object" &&
-        result.__korvidDescriptor === true
-      ) {
-        if (result.descriptor === null || typeof result.descriptor !== "object" || Array.isArray(result.descriptor)) {
-          throw new Error("korvid: uniformList item descriptor is malformed at " + itemPath);
-        }
-        items.push(result.descriptor);
-        continue;
-      }
-      const output = [];
-      renderChildList([result], itemPath, output);
-      if (output.length === 1 && typeof output[0] === "object") {
-        items.push(output[0]);
-      } else {
-        const rootPath = itemPath + ".root";
-        items.push({
-          type: "div",
-          path: rootPath,
-          id: rootPath,
-          style: { flex: true, flexCol: true },
-          events: {},
-          children: output,
-        });
-      }
-    }
+    result = render(state, entry, record);
   } finally {
     renderState = previous;
   }
@@ -4865,7 +4866,51 @@ function renderItemDescriptors(windowId, handlerId, start, end) {
     }
   }
   appendPendingEffects(windowId, state.pendingEffects);
-  return items;
+  return result;
+}
+
+function renderItemDescriptors(windowId, handlerId, start, end) {
+  const items = withListRenderState(windowId, handlerId, (state, entry, record) => {
+    const items = [];
+    for (let index = start; index < end; index++) {
+      const itemPath = entry.itemPath + ".i" + index;
+      const result = entry.fn(index, {
+        app: app,
+        window: record.window,
+        path: itemPath,
+        explicitIds: state.explicitIds,
+      });
+      items.push(descriptorFromItemResult(result, itemPath));
+    }
+    return items;
+  });
+  return items === null || items === undefined ? [] : items;
+}
+
+function renderDecorationDescriptor(windowId, handlerId, infoJson) {
+  const info = JSON.parse(infoJson);
+  const node = withListRenderState(windowId, handlerId, (state, entry, record) => {
+    const decorationPath = entry.itemPath + ".decorate";
+    const result = entry.fn(info, {
+      app: app,
+      window: record.window,
+      path: decorationPath,
+      explicitIds: state.explicitIds,
+    });
+    if (result === null || result === undefined) {
+      const rootPath = decorationPath + ".root";
+      return {
+        type: "div",
+        path: rootPath,
+        id: rootPath,
+        style: { flex: true, flexCol: true },
+        events: {},
+        children: [],
+      };
+    }
+    return descriptorFromItemResult(result, decorationPath);
+  });
+  return node === null || node === undefined ? "null" : JSON.stringify(node);
 }
 
 // ---------------------------------------------------------------------------
@@ -5865,6 +5910,10 @@ globalThis.__korvid_render_item = function (windowId, handlerId, start, end) {
   return JSON.stringify(renderItemDescriptors(windowId, handlerId, start, end));
 };
 
+globalThis.__korvid_render_decoration = function (windowId, handlerId, infoJson) {
+  return renderDecorationDescriptor(windowId, handlerId, infoJson);
+};
+
 globalThis.__korvid_paint_canvas = function (handlerId, boundsJson) {
   const entry = handlers.get(handlerId);
   if (entry === undefined) {
@@ -6296,10 +6345,86 @@ function renderTestComponent(component, props) {
       view.refresh();
       return JSON.parse(cachedJson);
     },
+    materializeList(id, start, end) {
+      return materializeTestList(view, windowId, id, start, end);
+    },
   };
   Object.defineProperty(view, "__korvidTestWindow", { value: windowId });
   view.refresh();
   return view;
+}
+
+function materializeTestList(view, windowId, id, start, end) {
+  if (typeof id !== "string") {
+    throw new TypeError("korvid: materializeList expects an element id string");
+  }
+  const root = view.refresh();
+  const list = findTestNode(root, id);
+  if (list === null) {
+    throw new Error('korvid: materializeList: element "' + id + '" is not in the rendered tree');
+  }
+  if (list.type !== "uniformList") {
+    throw new Error('korvid: materializeList: element "' + id + '" is not a uniformList');
+  }
+  const props = list.props;
+  if (props === undefined || typeof props.count !== "number" || typeof props.renderItem !== "number") {
+    throw new Error('korvid: materializeList: element "' + id + '" has no uniformList props');
+  }
+  const from = start === undefined ? 0 : requireNonNegativeInteger(start, "materializeList start");
+  const to = end === undefined ? props.count : requireNonNegativeInteger(end, "materializeList end");
+  if (from > to) {
+    throw new RangeError("korvid: materializeList start must not exceed end");
+  }
+  if (to > props.count) {
+    throw new RangeError("korvid: materializeList end must not exceed count " + props.count);
+  }
+  const descriptors = renderItemDescriptors(windowId, props.renderItem, from, to);
+  return descriptors.map((descriptor) => buildTestNode(view, descriptor));
+}
+
+function findMaterializedTestNode(root, view, node) {
+  const windowId = view.__korvidTestWindow;
+  if (typeof node.path !== "string" || typeof windowId !== "number") {
+    return null;
+  }
+  let list = null;
+  const visit = (current) => {
+    if (
+      current.type === "uniformList" &&
+      current.props !== undefined &&
+      typeof current.props.renderItem === "number" &&
+      node.path.startsWith(current.path + ".i")
+    ) {
+      if (list === null || current.path.length > list.path.length) {
+        list = current;
+      }
+    }
+    for (const child of current.children) {
+      if (typeof child !== "string") {
+        visit(child);
+      }
+    }
+  };
+  visit(root);
+  if (list === null) {
+    return null;
+  }
+  const suffix = node.path.slice(list.path.length);
+  const indexMatch = /^\.i(\d+)/.exec(suffix);
+  if (indexMatch === null) {
+    return null;
+  }
+  const index = Number(indexMatch[1]);
+  if (!Number.isInteger(index) || index < 0) {
+    return null;
+  }
+  const descriptors = renderItemDescriptors(windowId, list.props.renderItem, index, index + 1);
+  if (descriptors.length !== 1) {
+    return null;
+  }
+  const itemRoot = buildTestNode(view, descriptors[0]);
+  const found = findByPath(itemRoot, node.path);
+  return found !== null ? found : findTestNode(itemRoot, node.id);
 }
 
 function dispatchTestEvent(node, eventName, payload) {
@@ -6311,7 +6436,10 @@ function dispatchTestEvent(node, eventName, payload) {
   }
   const view = node.__korvidTestView;
   const root = view.refresh();
-  const target = findByPath(root, node.path) || findTestNode(root, node.id);
+  let target = findByPath(root, node.path) || findTestNode(root, node.id);
+  if (target === null) {
+    target = findMaterializedTestNode(root, view, node);
+  }
   if (target === null) {
     throw new Error('korvid: element "' + node.id + '" is no longer in the rendered tree');
   }

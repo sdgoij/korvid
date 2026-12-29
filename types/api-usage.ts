@@ -167,7 +167,17 @@ function Rows() {
           void ctx.app;
           void eventCtx.window;
         }),
-    );
+    )
+    .decorate((info, ctx) => {
+      void info.visibleStart;
+      void info.visibleEnd;
+      void info.bounds;
+      void info.scrollOffset;
+      void info.itemHeight;
+      void info.itemCount;
+      void ctx;
+      return div();
+    });
   return vFlex().child(rows).child(`picked=${picked}`);
 }
 
@@ -245,6 +255,8 @@ test("the probe renders its props", () => {
     dispatch(node, "click");
   }
   expect(view.root().find("probe")).not.toBeNull();
+  const items = view.materializeList("rows", 0, 5);
+  void items;
   expect(1).not.toBe(2);
 });
 

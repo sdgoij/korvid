@@ -374,6 +374,17 @@ uniformList()
   always applies the strategy. The list must have rendered at least once; the
   handle survives re-renders and development realm swaps. Headless runs treat
   the call as a no-op.
+- `uniformList().decorate(render)` adds a visual overlay, mirroring GPUI's
+  `UniformListDecoration`. `render(info, ctx)` receives `visibleStart`,
+  `visibleEnd`, content-space `bounds`, `scrollOffset`, `itemHeight` and
+  `itemCount`; its returned element is laid out over the visible list bounds
+  and painted after the items (use absolute children for guides or
+  separators). Like `renderItem`, it runs during layout, so keep it visual
+  rather than interactive.
+- In `korvid test`, `view.materializeList(id, start?, end?)` runs the list's
+  real `renderItem` callback for the requested range (default `0..count`) and
+  returns `TestNode`s with the normal item paths, so hooks survive between
+  materializations and `find`/`text`/`dispatch` work on the rows.
 
 ### Host bridge surface
 
@@ -666,7 +677,8 @@ handles as its third argument.
    The JS-facing half of the same renderer is the built-in `"korvid/test"`
    module (`test`, `expect`, `render`, `dispatch`), run by `korvid test` through
    the host runner (ADR 011); its contract lives in `types/korvid.d.ts` beside
-   `"korvid"`.
+   `"korvid"`. Test views also expose `materializeList` for virtualized
+   `uniformList` rows.
 4. **GPUI integration tests**: a small fixture app uses GPUI's `test-support`
    headless platform to open a window, render, click and verify state; this
    exercises the converter, ids, event dispatch and job pump.
@@ -697,8 +709,6 @@ handles as its third argument.
 
 - Multi-line text input (`textarea`), word navigation, undo/redo, composition
   underlines and controlled selection are follow-ups.
-- List decorations and a JS test helper for materializing `uniformList`
-  items in `korvid test` are virtualization follow-ups.
 - Whether to expose `Application` configuration (quit mode, asset source
   overrides) to JS or only through the full-mode Rust host.
 - When remote image URLs should be supported by `img()`/`svg()` (v1 resolves

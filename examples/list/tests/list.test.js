@@ -13,6 +13,20 @@ test("the list descriptor carries count, renderItem and accessibility", () => {
   expect(list.accessibility.label).toBe("Quality rows");
 });
 
+test("materializeList renders rows and dispatches into them", () => {
+  const view = render(RowList);
+  const rows = view.materializeList("rows", 0, 2);
+  expect(rows.length).toBe(2);
+  expect(rows[0].id).toBe("row-0");
+  expect(rows[0].text).toContain("Row 0 quality 0");
+  expect(rows[1].text).toContain("Row 1 quality 37");
+  dispatch(rows[0], "click");
+  expect(view.text()).toContain("Selected: 0");
+  const again = view.materializeList("rows", 0, 1);
+  expect(again[0].accessibility.selected).toBe(true);
+  expect(again[0].text).toContain("clicks 1");
+});
+
 test("a row renders its label, accessibility and click state", () => {
   const picked = [];
   const view = render(Row, {

@@ -476,7 +476,7 @@ fn example_tests_run_through_the_headless_test_runner() -> Result<(), String> {
     for (relative, expected_passed) in [
         ("examples/counter", 3),
         ("examples/input", 2),
-        ("examples/list", 2),
+        ("examples/list", 3),
         ("examples/typescript", 2),
         ("examples/react", 18),
     ] {

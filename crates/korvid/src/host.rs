@@ -1071,6 +1071,20 @@ impl Shared {
             .ok_or_else(|| "prelude renderItem returned a non-string".to_owned())
     }
 
+    pub(crate) fn render_decoration(&self, window_id: u64, handler_id: u64, info_json: &str) -> Result<String, String> {
+        let value = self.call_global(
+            "__korvid_render_decoration",
+            &[
+                JsValue::number(window_id as f64),
+                JsValue::number(handler_id as f64),
+                JsValue::string(info_json),
+            ],
+        )?;
+        value
+            .as_string()
+            .ok_or_else(|| "prelude decoration returned a non-string".to_owned())
+    }
+
     pub(crate) fn assets(&self) -> Assets {
         self.inner.borrow().assets.clone()
     }
