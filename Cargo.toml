@@ -70,6 +70,10 @@ tempfile = "3"
 
 # `korvid.toml` project manifests (MIT OR Apache-2.0).
 toml = "1"
+# Format-preserving edits for `korvid import package.json` (MIT OR
+# Apache-2.0; ADR 026). `toml` stays for reading; the alternative was
+# re-serializing through `toml`, which drops comments and ordering.
+toml_edit = "0.25"
 
 
 

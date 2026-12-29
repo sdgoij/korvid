@@ -8,6 +8,7 @@ pub mod compile;
 pub mod dynamic;
 pub mod glob;
 pub mod host;
+pub mod import;
 pub mod manifest;
 mod module;
 pub mod paths;
@@ -72,6 +73,8 @@ Commands:
                         Run from source and reload on JS/asset changes
   test [--quiet] [--filter text]
                         Run headless *.test.js/*.test.ts tests on the host runner
+  import package.json [--dry-run] [--overwrite]
+                        Merge the root package.json dependency maps into korvid.toml
   doctor                Show versions, host target, embedded runners and Cargo
   clean [--yes]         Remove the target/korvid cache
   help, version
@@ -111,6 +114,7 @@ pub fn run(args: &[String]) -> Result<u8, Error> {
         "run" => command_run(rest),
         "dev" => command_dev(rest),
         "test" => command_test(rest),
+        "import" => command_import(rest),
         "doctor" => command_doctor(rest),
         "clean" => command_clean(rest),
         other => Err(Error::Usage(format!("unknown command `{other}`; run `korvid --help`"))),
@@ -324,6 +328,54 @@ fn command_test(args: &[String]) -> Result<u8, Error> {
     }
 }
 
+fn command_import(args: &[String]) -> Result<u8, Error> {
+    let mut options = import::ImportOptions::default();
+    let mut target: Option<&str> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--dry-run" => options.dry_run = true,
+            "--overwrite" => options.overwrite = true,
+            other if other.starts_with('-') => {
+                return Err(Error::Usage(format!("unknown option `{other}` for `import`")));
+            }
+            other => {
+                if target.is_some() {
+                    return Err(Error::Usage(
+                        "`import` takes exactly one target: `package.json`".to_owned(),
+                    ));
+                }
+                target = Some(other);
+            }
+        }
+    }
+    let Some(target) = target else {
+        return Err(Error::Usage(
+            "`import` needs a target: run `korvid import package.json [--dry-run] [--overwrite]`".to_owned(),
+        ));
+    };
+    if target != import::PACKAGE_JSON_FILE {
+        return Err(Error::Usage(format!(
+            "`korvid import` only supports a root `package.json` (got `{target}`); run `korvid import package.json`"
+        )));
+    }
+    let dir = current_dir()?;
+    let outcome = import::import_package_json(&dir, options).map_err(Error::failure)?;
+    if options.dry_run {
+        print!("{}", outcome.merged);
+    } else if outcome.changed {
+        println!(
+            "imported {} dependencies into korvid.toml ({} added, {} updated, {} unchanged); run `korvid install`",
+            outcome.added + outcome.updated + outcome.unchanged,
+            outcome.added,
+            outcome.updated,
+            outcome.unchanged
+        );
+    } else {
+        println!("korvid.toml is already up to date");
+    }
+    Ok(0)
+}
+
 fn command_doctor(args: &[String]) -> Result<u8, Error> {
     if let Some(arg) = args.first() {
         return Err(Error::Usage(format!("unknown argument `{arg}` for `doctor`")));
@@ -384,6 +436,10 @@ mod tests {
             vec!["test", "--filter"],
             vec!["test", "--filter", ""],
             vec!["test", "--mode", "turbo"],
+            vec!["import"],
+            vec!["import", "other.json"],
+            vec!["import", "package.json", "--bogus"],
+            vec!["import", "package.json", "extra"],
             vec!["doctor", "extra"],
             vec!["clean", "--bogus"],
             vec!["run", "stray"],

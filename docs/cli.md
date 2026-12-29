@@ -149,7 +149,8 @@ storage = false
 # or "*.example.com").
 net = false
 
-# npm dependencies (ADR 026; parsed and validated only — see the rules below).
+# npm dependencies (ADR 026; `korvid import package.json` merges these —
+# see the rules below).
 [dependencies]
 zustand = "^5.0.0"
 sharp = { version = "^0.33", optional = true }
@@ -197,10 +198,20 @@ Rules:
   `pnpm_store` (`"off"` default, `"auto"` or a directory path) and
   `include_whole` (package names). `[npm]` requires at least one dependency
   entry. Without dependency sections the existing behavior is unchanged.
-- Dependency sections are manifest support only right now: `korvid import
-  package.json` and `korvid install` are planned in
+- `korvid import package.json` is implemented: it merges the root
+  `package.json` dependency maps (`dependencies`, `optionalDependencies`,
+  `devDependencies`) into `[dependencies]` and `[dev.dependencies]` using
+  `toml_edit`, preserving comments and untouched sections. `optionalDependencies`
+  wins over `dependencies` for the same name, and a package present in both a
+  runtime map and `devDependencies` keeps the runtime entry. Existing entries
+  with the same version and optional flag are unchanged; a different value is a
+  conflict unless `--overwrite` is passed. Non-registry specifiers (`file:`,
+  `link:`, `workspace:`, `git+...`, URL tarballs, `npm:` aliases) and invalid
+  ranges are rejected. It writes only `korvid.toml` and never installs or
+  touches `korvid.lock`; `--dry-run` prints the merged manifest without
+  writing. `korvid install` is still planned in
   [ADR 026](adr/0026-npm-dependencies.md) and
-  [`docs/dependencies.md`](dependencies.md) and are not yet available.
+  [`docs/dependencies.md`](dependencies.md) and is not yet available.
 - The manifest is strict: unknown keys and capabilities are errors.
 
 ## Snapshot artifact
@@ -687,6 +698,7 @@ that, not the only way to embed the bindings.
 | `korvid run` | Run once from disk (alias for `dev --no-watch`), forwarding app arguments after `--`. Stock projects run in the CLI process; plugin projects use `host-dev` unless `--dynamic-plugin` is given. Flags: `--quiet`, `--dynamic-plugin`. |
 | `korvid dev` | Run from disk and reload the JS realm in process on JS/asset changes; stock manifest changes reload the live CLI session, and plugin manifest/Rust changes restart `host-dev` (or reload a dynamic plugin library with `--dynamic-plugin`). Flags: `--no-watch`, `--quiet`, `--dynamic-plugin`. |
 | `korvid test` | Run `*.test.js`, `*.test.mjs`, `*.test.ts`, `*.test.tsx` or `*.test.mts` modules headlessly on the real host and prelude (see Testing). Executes in process for stock projects and in `host-dev` for plugin projects. Flags: `--quiet`, `--filter <text>` (case-insensitive substring of the test name or module path). |
+| `korvid import package.json` | Merge the root `package.json` dependency maps into `korvid.toml` with `toml_edit`, preserving comments and untouched sections. Existing equivalent entries are unchanged; different ranges conflict unless `--overwrite` is passed. Rejects non-registry specifiers and invalid ranges, writes only `korvid.toml` (never `korvid.lock`), and does not install. Flags: `--dry-run`, `--overwrite`. |
 | `korvid doctor` | Show CLI version, compiled runner targets, available toolchain (for host plugins), and platform prerequisites. |
 | `korvid clean` | Remove `target/korvid` caches (no extracted dev runners). |
 

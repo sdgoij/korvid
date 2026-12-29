@@ -32,6 +32,19 @@ fn code(output: &Output) -> i32 {
     }
 }
 
+fn write_file(path: &Path, text: &str) {
+    if let Err(error) = std::fs::write(path, text) {
+        panic!("cannot write {}: {error}", path.display());
+    }
+}
+
+fn read_file(path: &Path) -> String {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => panic!("cannot read {}: {error}", path.display()),
+    }
+}
+
 fn init_project(dir: &Path, name: &str) -> std::path::PathBuf {
     let output = korvid(dir, &["init", name]);
     assert_eq!(code(&output), 0, "init failed: {}", stderr(&output));
@@ -458,6 +471,10 @@ fn usage_errors_exit_two() {
         vec!["dev", "--nope"],
         vec!["test", "--nope"],
         vec!["run", "stray"],
+        vec!["import"],
+        vec!["import", "other.json"],
+        vec!["import", "package.json", "--nope"],
+        vec!["import", "package.json", "extra"],
     ] {
         let output = korvid(dir.path(), &invocation);
         assert_eq!(code(&output), 2, "{invocation:?}: {}", stderr(&output));
@@ -465,4 +482,110 @@ fn usage_errors_exit_two() {
     }
     let no_command = korvid(dir.path(), &[]);
     assert_eq!(code(&no_command), 2);
+}
+
+#[test]
+fn import_merges_package_json_and_never_touches_the_lockfile() {
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => panic!("temp dir: {error}"),
+    };
+    let root = dir.path();
+    let manifest_path = root.join("korvid.toml");
+    let package_path = root.join("package.json");
+    let lock_path = root.join("korvid.lock");
+    let manifest_text = "\
+# top comment
+[package]
+name = \"demo\"
+entry = \"src/main.js\"
+
+[modules]
+\"react\" = \"src/vendor/react.js\"
+
+[dev.modules]
+# keep dev modules
+\"react\" = \"src/vendor/react.dev.js\"
+";
+    write_file(&manifest_path, manifest_text);
+    write_file(
+        &package_path,
+        r#"{
+            "name": "demo",
+            "dependencies": { "zustand": "^5.0.0", "react": "^19.0.0" },
+            "optionalDependencies": { "sharp": "^0.33" },
+            "devDependencies": { "vitest": "^2.0.0", "react": "^18.0.0" }
+        }"#,
+    );
+    write_file(&lock_path, "sentinel");
+
+    let dry = korvid(root, &["import", "package.json", "--dry-run"]);
+    assert_eq!(code(&dry), 0, "{}", stderr(&dry));
+    let dry_stdout = stdout(&dry);
+    assert!(dry_stdout.contains("zustand = \"^5.0.0\""), "{dry_stdout}");
+    assert!(
+        dry_stdout.contains("sharp = { version = \"^0.33\", optional = true }"),
+        "{dry_stdout}"
+    );
+    assert!(dry_stdout.contains("vitest = \"^2.0.0\""), "{dry_stdout}");
+    assert_eq!(
+        read_file(&manifest_path),
+        manifest_text,
+        "--dry-run must not write korvid.toml"
+    );
+    assert_eq!(read_file(&lock_path), "sentinel");
+
+    let imported = korvid(root, &["import", "package.json"]);
+    assert_eq!(code(&imported), 0, "{}", stderr(&imported));
+    let summary = stdout(&imported);
+    assert!(summary.contains("imported"), "{summary}");
+    assert!(summary.contains("run `korvid install`"), "{summary}");
+    let merged = read_file(&manifest_path);
+    assert!(merged.contains("# top comment"), "{merged}");
+    assert!(merged.contains("# keep dev modules"), "{merged}");
+    assert!(merged.contains("[modules]"), "{merged}");
+    assert!(merged.contains("[dev.modules]"), "{merged}");
+    assert!(merged.contains("zustand = \"^5.0.0\""), "{merged}");
+    assert!(merged.contains("react = \"^19.0.0\""), "{merged}");
+    assert!(
+        merged.contains("sharp = { version = \"^0.33\", optional = true }"),
+        "{merged}"
+    );
+    assert!(merged.contains("vitest = \"^2.0.0\""), "{merged}");
+    assert_eq!(read_file(&lock_path), "sentinel");
+
+    let again = korvid(root, &["import", "package.json"]);
+    assert_eq!(code(&again), 0, "{}", stderr(&again));
+    assert!(stdout(&again).contains("already up to date"), "{}", stdout(&again));
+    assert_eq!(read_file(&manifest_path), merged);
+
+    write_file(&package_path, r#"{"dependencies": {"zustand": "^4.0.0"}}"#);
+    let conflict = korvid(root, &["import", "package.json"]);
+    assert_eq!(code(&conflict), 1, "{}", stdout(&conflict));
+    let conflict_stderr = stderr(&conflict);
+    assert!(conflict_stderr.contains("zustand"), "{conflict_stderr}");
+    assert!(conflict_stderr.contains("^5.0.0"), "{conflict_stderr}");
+    assert!(conflict_stderr.contains("^4.0.0"), "{conflict_stderr}");
+    assert!(conflict_stderr.contains("--overwrite"), "{conflict_stderr}");
+    assert_eq!(read_file(&manifest_path), merged);
+
+    let overwritten = korvid(root, &["import", "--overwrite", "package.json"]);
+    assert_eq!(code(&overwritten), 0, "{}", stderr(&overwritten));
+    assert!(stdout(&overwritten).contains("updated"), "{}", stdout(&overwritten));
+    let updated = read_file(&manifest_path);
+    assert!(updated.contains("zustand = \"^4.0.0\""), "{updated}");
+    assert_eq!(read_file(&lock_path), "sentinel");
+}
+
+#[test]
+fn import_reports_a_missing_package_json_as_a_command_failure() {
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => panic!("temp dir: {error}"),
+    };
+    write_file(&dir.path().join("korvid.toml"), "[package]\nname = \"demo\"\n");
+    let output = korvid(dir.path(), &["import", "package.json"]);
+    assert_eq!(code(&output), 1, "{}", stdout(&output));
+    assert!(stderr(&output).contains("package.json"), "{}", stderr(&output));
+    assert!(!dir.path().join("korvid.lock").exists());
 }
