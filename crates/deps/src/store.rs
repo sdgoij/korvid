@@ -6,6 +6,7 @@
 //! ```text
 //! store/v1/blobs/<algorithm>/<hex>      # verified tarballs
 //! store/v1/packages/<escaped-key>/<hash> # immutable extracted package tree
+//! store/v1/imports/<key>-<tree-hash>.json # pnpm import provenance records
 //! store/v1/tmp/                          # atomic staging
 //! ```
 //!
@@ -295,6 +296,80 @@ impl Store {
                 }
             }
         }
+    }
+
+    /// Install an already-extracted package tree into the immutable package
+    /// directory for `key`/`integrity`.
+    ///
+    /// `populate` writes files into a fresh staging directory; on success the
+    /// directory is renamed into place. If the package directory already exists
+    /// it is reused without calling `populate`. Staging is cleaned up on error.
+    pub fn import_extracted_package<F>(&self, key: &str, integrity_text: &str, populate: F) -> Result<PathBuf, DepError>
+    where
+        F: FnOnce(&Path) -> Result<(), DepError>,
+    {
+        let escaped_key = escape_package_key(key)?;
+        let integrity = Integrity::parse(integrity_text)?;
+        let final_dir = self.packages_dir().join(escaped_key).join(integrity.digest_hex());
+        if final_dir.is_dir() {
+            return Ok(final_dir);
+        }
+        if final_dir.exists() {
+            return Err(DepError::Store(format!(
+                "package cache path `{}` exists but is not a directory",
+                final_dir.display()
+            )));
+        }
+        let parent = final_dir.parent().ok_or_else(|| {
+            DepError::Store(format!(
+                "package path `{}` has no parent directory",
+                final_dir.display()
+            ))
+        })?;
+        fs::create_dir_all(parent).map_err(|error| {
+            DepError::Store(format!(
+                "failed to create package directory `{}`: {error}",
+                parent.display()
+            ))
+        })?;
+        let staging = self.create_tmp_dir("import")?;
+        if let Err(error) = populate(&staging) {
+            remove_dir_best_effort(&staging);
+            return Err(error);
+        }
+        match fs::rename(&staging, &final_dir) {
+            Ok(()) => Ok(final_dir),
+            Err(error) => {
+                remove_dir_best_effort(&staging);
+                if final_dir.is_dir() {
+                    // Another install populated the same immutable package.
+                    Ok(final_dir)
+                } else {
+                    Err(DepError::Store(format!(
+                        "failed to move imported package `{key}` into `{}`: {error}",
+                        final_dir.display()
+                    )))
+                }
+            }
+        }
+    }
+
+    /// Path of the provenance record written for a package imported from a
+    /// pnpm store.
+    ///
+    /// Records live under `store/v1/imports/` rather than `packages/` so
+    /// package file walking never sees them.
+    pub fn pnpm_import_record_path(&self, key: &str, tree_digest_hex: &str) -> Result<PathBuf, DepError> {
+        if tree_digest_hex.is_empty() || !tree_digest_hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(DepError::Store(format!(
+                "invalid tree digest `{tree_digest_hex}`: expected non-empty hexadecimal"
+            )));
+        }
+        let escaped = escape_package_key(key)?;
+        Ok(self
+            .store_dir()
+            .join("imports")
+            .join(format!("{escaped}-{tree_digest_hex}.json")))
     }
 
     fn write_blob_atomic(&self, destination: &Path, bytes: &[u8]) -> Result<(), DepError> {
@@ -1102,6 +1177,146 @@ mod tests {
             let archive = tgz(&[link_entry("package/link", entry_type, "target")]);
             let key = format!("special-{index}@1.0.0");
             assert_rejects_archive(&store, &key, &archive, "unsupported entry type");
+        }
+    }
+
+    #[test]
+    fn imports_an_extracted_tree_through_staging() {
+        let (_directory, store) = temp_store();
+        let integrity_text = sri_sha512(b"pnpm package");
+        let mut saw_staging_name = false;
+        let path = must(
+            store.import_extracted_package("demo@1.0.0", &integrity_text, |staging| {
+                saw_staging_name = staging.starts_with(store.tmp_dir());
+                fs::create_dir_all(staging.join("lib"))
+                    .map_err(|error| DepError::Store(format!("create lib dir: {error}")))?;
+                fs::write(staging.join("index.js"), b"export default 1;\n")
+                    .map_err(|error| DepError::Store(format!("write index.js: {error}")))?;
+                fs::write(staging.join("lib").join("util.js"), b"export const u = 2;\n")
+                    .map_err(|error| DepError::Store(format!("write util.js: {error}")))?;
+                Ok(())
+            }),
+            "import extracted package",
+        );
+        assert!(
+            saw_staging_name,
+            "populate should receive a staging directory under tmp/"
+        );
+        assert_eq!(
+            path,
+            must(store.package_dir("demo@1.0.0", &integrity_text), "package dir")
+        );
+        assert!(must(
+            store.package_exists("demo@1.0.0", &integrity_text),
+            "package exists"
+        ));
+        assert_eq!(
+            must(fs::read(path.join("index.js")), "read index.js"),
+            b"export default 1;\n"
+        );
+        assert_eq!(
+            must(fs::read(path.join("lib").join("util.js")), "read util.js"),
+            b"export const u = 2;\n"
+        );
+        assert_eq!(tmp_entries(&store), 0);
+    }
+
+    #[test]
+    fn import_reuses_existing_package_without_calling_populate() {
+        let (_directory, store) = temp_store();
+        let integrity_text = sri_sha512(b"reused package");
+        let first = must(
+            store.import_extracted_package("demo@1.0.0", &integrity_text, |staging| {
+                fs::write(staging.join("index.js"), b"first")
+                    .map_err(|error| DepError::Store(format!("write index.js: {error}")))
+            }),
+            "first import",
+        );
+        must(fs::write(first.join("marker.txt"), b"kept"), "write marker");
+        let mut called = false;
+        let second = must(
+            store.import_extracted_package("demo@1.0.0", &integrity_text, |_staging| {
+                called = true;
+                Err(DepError::Store("populate must not be called".to_owned()))
+            }),
+            "second import",
+        );
+        assert!(!called, "existing package should be reused without populate");
+        assert_eq!(first, second);
+        assert_eq!(must(fs::read(first.join("marker.txt")), "read marker"), b"kept");
+        assert_eq!(tmp_entries(&store), 0);
+    }
+
+    #[test]
+    fn import_cleans_up_staging_when_populate_fails() {
+        let (_directory, store) = temp_store();
+        let integrity_text = sri_sha512(b"failing package");
+        match store.import_extracted_package("demo@1.0.0", &integrity_text, |staging| {
+            fs::write(staging.join("partial.txt"), b"partial")
+                .map_err(|error| DepError::Store(format!("write partial file: {error}")))?;
+            Err(DepError::Store("populate failed on purpose".to_owned()))
+        }) {
+            Err(DepError::Store(message)) => assert!(message.contains("populate failed on purpose"), "{message}"),
+            Err(error) => panic!("unexpected error variant: {error}"),
+            Ok(path) => panic!("failing populate should not install to {}", path.display()),
+        }
+        assert_eq!(tmp_entries(&store), 0, "staging must be cleaned up");
+        assert!(
+            !must(store.package_exists("demo@1.0.0", &integrity_text), "package existence"),
+            "failed import must not create the package directory"
+        );
+    }
+
+    #[test]
+    fn import_rejects_invalid_key_and_integrity() {
+        let (_directory, store) = temp_store();
+        let mut called = false;
+        let result = store.import_extracted_package("", &sri_sha512(b"x"), |_staging| {
+            called = true;
+            Ok(())
+        });
+        match result {
+            Err(DepError::PackageKey(message)) => assert!(message.contains("empty"), "{message}"),
+            Err(error) => panic!("unexpected error variant: {error}"),
+            Ok(path) => panic!("empty key should fail, got {}", path.display()),
+        }
+        assert!(!called, "populate must not run for an invalid key");
+
+        let result = store.import_extracted_package("demo@1.0.0", "notanintegrity", |_staging| {
+            called = true;
+            Ok(())
+        });
+        match result {
+            Err(DepError::Integrity { message, .. }) => assert!(message.contains("malformed"), "{message}"),
+            Err(error) => panic!("unexpected error variant: {error}"),
+            Ok(path) => panic!("invalid integrity should fail, got {}", path.display()),
+        }
+        assert!(!called, "populate must not run for an invalid integrity");
+    }
+
+    #[test]
+    fn pnpm_import_record_path_is_deterministic_and_outside_packages() {
+        let (_directory, store) = temp_store();
+        let digest = sha512_hex(b"tree");
+        let path = must(
+            store.pnpm_import_record_path("@scope/name@1.2.3", &digest),
+            "pnpm import record path",
+        );
+        assert_eq!(
+            path,
+            store
+                .store_dir()
+                .join("imports")
+                .join(format!("@scope%2Fname@1%2E2%2E3-{digest}.json"))
+        );
+        assert!(
+            !path.starts_with(store.packages_dir()),
+            "import records must live outside packages/"
+        );
+        match store.pnpm_import_record_path("demo@1.0.0", "../escape") {
+            Err(DepError::Store(message)) => assert!(message.contains("tree digest"), "{message}"),
+            Err(error) => panic!("unexpected error variant: {error}"),
+            Ok(path) => panic!("invalid digest should fail, got {}", path.display()),
         }
     }
 }

@@ -3,14 +3,15 @@
 //! This crate owns the small, dependency-light core: dependency `package.json`
 //! parsing, the root `package.json` import helper, the `korvid.lock` schema,
 //! npm semver range helpers, SRI integrity verification, the Cargo-like
-//! global dependency store and the registry metadata client and cache. Install
-//! orchestration stays in later layers.
+//! global dependency store, the read-only pnpm store importer and the registry
+//! metadata client and cache. Install orchestration stays in later layers.
 
 pub mod dependency_spec;
 pub mod exports;
 pub mod integrity;
 pub mod lockfile;
 pub mod package_json;
+pub mod pnpm;
 pub mod registry;
 pub mod resolve;
 pub mod semver;
@@ -26,6 +27,10 @@ pub use crate::integrity::{
 };
 pub use crate::lockfile::{LOCKFILE_VERSION, LockRoot, LockedPackage, Lockfile};
 pub use crate::package_json::{PackageJson, RootPackageDependencies, parse_root_dependencies};
+pub use crate::pnpm::{
+    ImportedPnpmPackage, PnpmError, PnpmStore, SUPPORTED_LAYOUT_VERSION, default_pnpm_store_candidates,
+    store_dir_from_modules_yaml,
+};
 pub use crate::registry::{
     DistMetadata, PackageVersion, Packument, Registry, RegistryRequest, RegistryResponse, RegistryTransport,
     UreqTransport,
