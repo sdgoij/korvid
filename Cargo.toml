@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/korvid", "crates/glob", "crates/contract", "crates/macros", "crates/plugin", "crates/runner", "crates/cli", "crates/ts"]
+members = ["crates/korvid", "crates/glob", "crates/contract", "crates/macros", "crates/plugin", "crates/runner", "crates/cli", "crates/ts", "crates/deps"]
 exclude = ["examples/host"]
 # A plain `cargo build` or `cargo run` at the root targets the bindings crate.
 # Commands that must cover everything pass `--workspace`, as the Justfile does.
@@ -46,6 +46,12 @@ macros = { path = "crates/macros" }
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full"] }
+
+# npm/JSR semver range parsing and matching (MIT). Korvid needs npm's `^`/`~`/
+# `||`/x-range/prerelease rules; `deno_semver` implements them directly, whereas
+# `node-semver`/`nodejs-semver` are older fallbacks and a hand-rolled parser is
+# the last resort.
+deno_semver = "0.10"
 
 # Cross-platform filesystem notifications for the dev watchers (CC0-1.0).
 notify = "8"
