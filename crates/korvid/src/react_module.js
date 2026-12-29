@@ -505,7 +505,7 @@ export function createHostConfig() {
     detachDeletedInstance() {},
 
     getRootHostContext() {
-      return null;
+      return {};
     },
     getChildHostContext(parentContext) {
       return parentContext;
@@ -541,6 +541,16 @@ export function createHostConfig() {
     },
     resolveUpdatePriority() {
       return currentUpdatePriority;
+    },
+    trackSchedulerEvent() {},
+    resolveEventType() {
+      return null;
+    },
+    resolveEventTimeStamp() {
+      return -1.1;
+    },
+    shouldAttemptEagerTransition() {
+      return false;
     },
 
     maySuspendCommit() {
@@ -1256,7 +1266,9 @@ export function createReactRenderer(reconcilerFactory, options) {
     if (fastRefresh === null || refreshHookInjected) {
       return;
     }
-    fastRefresh.injectIntoGlobalHook(globalThis);
+    if (globalThis.__korvid_fast_refresh_injected !== fastRefresh) {
+      fastRefresh.injectIntoGlobalHook(globalThis);
+    }
     refreshHookInjected = true;
   }
 

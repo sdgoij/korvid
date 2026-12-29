@@ -1,6 +1,6 @@
 # ADR 022 — Module hot replacement and React Fast Refresh
 
-- Status: Accepted; Slag API and pin bump landed (`18787066`), Korvid hot-update planner and adapter `{ fastRefresh }` option landed; dev build tooling pending
+- Status: Accepted; Slag API and pin bump landed (`18787066`), Korvid hot-update planner and adapter `{ fastRefresh }` option landed, dev build tooling implemented
 - Date: 2026-12-28
 - Related: [ADR 004](0004-state-model.md),
   [ADR 006](0006-js-module-resolution.md),
@@ -254,3 +254,15 @@ change.
 | Ship a fixed Fast Refresh transform/runtime in Korvid | Keeps Korvid tied to a React version and contradicts the thin-adapter/no-React-dependency boundary; the app already owns its React build |
 | Use Slag module hot replacement for every non-React change | Existing callbacks may capture old values at setup; non-React apps keep the predictable realm swap until a general accept/dispose contract is designed |
 | Add a Korvid bundler/Vite dev server | Out of scope (ADR 006); the app's existing esbuild/Babel toolchain can emit the dev module layout |
+
+## Amendment log
+
+- 2026-12-29: Section 4's app-side esbuild/Babel toolchain was replaced by a
+  Node-free layout. The React template/example keep `.jsx` sources in `src/`;
+  Korvid compiles them with Slag's classic React JSX config, manifest
+  `[modules]`/`[dev.modules]` select committed production/development React +
+  reconciler + refresh vendor ESM modules, and Korvid's Rust `.jsx`
+  instrumentation appends refresh registrations and boundary markers before
+  disk execution and hot replacement. `korvid dev` watches `src/**` itself; no
+  Node watcher or external build command runs. Slag `5e4949a6` fixes snapshot
+  restore for functions declared in JSX modules.

@@ -2,6 +2,7 @@
 //!
 //! The schema is strict: unknown keys and capabilities are errors.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -37,7 +38,19 @@ pub struct Manifest {
     #[serde(default)]
     pub build: BuildSection,
     #[serde(default)]
+    pub modules: BTreeMap<String, String>,
+    #[serde(default)]
+    pub dev: DevSection,
+    #[serde(default)]
     pub capabilities: CapabilitiesSection,
+}
+
+/// Development-only overrides and settings.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevSection {
+    #[serde(default)]
+    pub modules: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -216,6 +229,16 @@ impl<'de> Deserialize<'de> for NetSetting {
 }
 
 impl Manifest {
+    /// Bare-specifier aliases for module imports. `dev` applies the
+    /// `[dev.modules]` overrides on top of `[modules]`.
+    pub fn module_aliases(&self, dev: bool) -> BTreeMap<String, String> {
+        let mut aliases = self.modules.clone();
+        if dev {
+            aliases.extend(self.dev.modules.clone());
+        }
+        aliases
+    }
+
     /// Parse manifest text. The removed `build.mode` and `[full]` keys are
     /// rejected with a diagnostic pointing at the host plugin discovery rule
     /// (ADR 015).
@@ -284,6 +307,22 @@ impl Manifest {
         }
         for source in &self.build.include {
             Pattern::parse(source).map_err(|error| ManifestError::Invalid(error.to_string()))?;
+        }
+        for (specifier, target) in self.modules.iter().chain(self.dev.modules.iter()) {
+            if specifier.is_empty()
+                || specifier.starts_with('.')
+                || specifier.starts_with('/')
+                || specifier.contains('\\')
+            {
+                return Err(ManifestError::Invalid(format!(
+                    "module alias `{specifier}` must be a bare specifier"
+                )));
+            }
+            if !is_canonical_bundle_path(target) {
+                return Err(ManifestError::Invalid(format!(
+                    "module alias `{specifier}` target `{target}` is not a project-relative canonical path"
+                )));
+            }
         }
         if let FsSetting::Rooted(root) = &self.capabilities.fs
             && root.trim().is_empty()

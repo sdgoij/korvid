@@ -10,5 +10,5 @@
     "noEmit": true,
     "strict": true
   },
-  "include": ["vendor-src/**/*.jsx", "src/**/*.js", "tests/**/*.js", "korvid.d.ts"]
+  "include": ["src/**/*.js", "src/**/*.jsx", "tests/**/*.js", "korvid.d.ts"]
 }

@@ -2,7 +2,7 @@
 //! application entry point.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -83,6 +83,7 @@ pub struct Bundle {
     storage: StorageCapability,
     net: NetCapability,
     argv: Vec<String>,
+    modules: BTreeMap<String, String>,
     program: Option<Vec<u8>>,
 }
 
@@ -95,8 +96,15 @@ impl Bundle {
             storage: StorageCapability::Disabled,
             net: NetCapability::Disabled,
             argv: Vec::new(),
+            modules: BTreeMap::new(),
             program: None,
         }
+    }
+
+    /// Map bare module specifiers to project-relative module paths.
+    pub fn with_modules(mut self, modules: BTreeMap<String, String>) -> Self {
+        self.modules = modules;
+        self
     }
 
     /// Attach the compiled Slag snapshot a build embeds (ADR 017): the runtime
@@ -157,6 +165,10 @@ impl Bundle {
 
     pub(crate) fn argv(&self) -> &[String] {
         &self.argv
+    }
+
+    pub(crate) fn modules(&self) -> &BTreeMap<String, String> {
+        &self.modules
     }
 
     /// Add a JavaScript module.

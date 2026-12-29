@@ -154,7 +154,7 @@ fn command_init(args: &[String]) -> Result<u8, Error> {
     }
     if template == commands::InitTemplate::React {
         println!(
-            "note: src/vendor/app.js is a prebuilt React bundle; after editing vendor-src/app.jsx run `npm install` (once) and `npm run build:vendor`"
+            "note: edit src/*.jsx and run `korvid dev`; React and the reconciler are vendored under src/vendor (development builds selected by [dev.modules])"
         );
     }
     Ok(0)

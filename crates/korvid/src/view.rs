@@ -1255,6 +1255,7 @@ export default function main() {}
             fs: None,
             storage: None,
             net: None,
+            modules: Default::default(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1414,6 +1415,7 @@ export default function main(app) {
             fs: None,
             storage: None,
             net: None,
+            modules: Default::default(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1562,6 +1564,7 @@ export default function main(app) {
             fs: None,
             storage: Some(DiskStorage::Rooted("data".to_owned())),
             net: None,
+            modules: Default::default(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1692,6 +1695,7 @@ export default async function main(app) {
             fs: None,
             storage: None,
             net: None,
+            modules: Default::default(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1811,6 +1815,7 @@ export default function main(app) {
             fs: None,
             storage: None,
             net: None,
+            modules: Default::default(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1956,6 +1961,7 @@ export default function main(app) {
             fs: None,
             storage: None,
             net: None,
+            modules: Default::default(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -2080,6 +2086,7 @@ export default function main(app) {
             fs: None,
             storage: None,
             net: None,
+            modules: Default::default(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -2158,6 +2165,7 @@ export default function main(app) {
             fs: None,
             storage: None,
             net: None,
+            modules: Default::default(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));

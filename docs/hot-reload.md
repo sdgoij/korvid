@@ -8,7 +8,7 @@
   `docs/bindings.md`, `docs/cli.md`, `docs/react.md`; module hot replacement
   and React Fast Refresh are designed in
   [ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md) (Slag API and
-  Korvid planner landed; React adapter/tooling pending)
+  Korvid planner, React adapter option and dev build tooling landed)
 
 ## Summary
 
@@ -107,7 +107,7 @@ previous realm fully intact.
 | `createEntity(initial)` | No | Unkeyed entity resets |
 | `createEntity(initial, { key })` | Yes | Explicit key; data-only value |
 | Entity subscribers/listeners | No | Closures belong to the old realm |
-| React component state | No (realm swap) | Use keyed entities + `useSyncExternalStore`; Fast Refresh is designed in ADR 022 (pending) |
+| React component state | Yes with Fast Refresh | Components register through Korvid's `.jsx` instrumentation during `korvid dev`; keyed entities + `useSyncExternalStore` remain the realm-swap fallback |
 | React host tree / `uniformList` roots | Rebuilt | Adapter remounts roots; item state via keyed entities |
 | UniformList item frames (prelude) | Yes | Item render path including list path and index |
 | Input text/selection (`HostState.inputs`) | Yes | Reused window slot + element id |
@@ -300,9 +300,14 @@ implementations, which is what Fast Refresh does. The design is recorded in
   `{ fastRefresh }` refresh-runtime object: it installs the Fast Refresh
   DevTools hook before reconciler injection and registers the prelude hot-apply
   handler that calls `performReactRefresh()`.
-- Remaining: the app toolchain emits a stable vendor module plus per-app-file
-  ESM with a `react-refresh` transform and the refresh preamble/boundary
-  markers.
+- The Node-free dev path (`examples/react` and `korvid init --template react`)
+  keeps JSX sources in `src/`; Korvid compiles `.jsx` with Slag's classic React
+  JSX factory and watches `src/**` itself. `[modules]` maps `react` and
+  `react-reconciler` to a committed production vendor ESM module while
+  `[dev.modules]` selects the development vendor with `react-refresh/runtime`
+  under `korvid dev`. Korvid's Rust `.jsx` instrumentation appends refresh
+  registrations and boundary markers before hot replacement; no Node, Babel or
+  esbuild process is involved.
 - That track is separate from realm-swap reload and does not block the general
   capability; non-React apps keep using this realm swap.
 

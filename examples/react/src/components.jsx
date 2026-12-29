@@ -1,24 +1,46 @@
 import React from "react";
-import Reconciler from "react-reconciler";
-import { createEntity, uniformList } from "korvid";
-import { createReactRenderer } from "korvid/react";
-
-export const react = createReactRenderer(Reconciler);
+import { uniformList } from "korvid";
+import { react } from "./renderer.js";
+import {
+  bumpPersistent,
+  counterActions,
+  currentSuspensePromise,
+  effectLog,
+  eventLog,
+  focusLog,
+  hoverLog,
+  inputLog,
+  keyLog,
+  listActions,
+  measured,
+  persistentStore,
+  portalActions,
+  portalLog,
+  reactListLog,
+  stopState,
+  suspenseState,
+} from "./state.js";
 
 export function Title() {
+  const [count, setCount] = React.useState(0);
   return (
     <div id="title" style={{ flex: true, flexCol: true, p: 16, gap: 8 }}>
       <text style={{ textSize: 20, bold: true }}>React on Korvid</text>
       <text>Rendered through the built-in korvid/react adapter</text>
+      <div
+        id="title-counter"
+        onClick={() => setCount((value) => value + 1)}
+        style={{ bg: { r: 0.31, g: 0.27, b: 0.9, a: 1 }, rounded: 6, px: 12, py: 6 }}
+      >
+        <text id="title-count">Count: {count}</text>
+      </div>
     </div>
   );
 }
 
-let bumpCounter = null;
-
 export function Counter() {
   const [count, setCount] = React.useState(0);
-  bumpCounter = () => setCount((value) => value + 1);
+  counterActions.bump = () => setCount((value) => value + 1);
   return (
     <div id="counter" style={{ flex: true, flexCol: true, p: 16, gap: 4 }}>
       <text>Count: {count}</text>
@@ -26,17 +48,9 @@ export function Counter() {
   );
 }
 
-export function bump() {
-  if (bumpCounter !== null) {
-    bumpCounter();
-  }
-}
-
-let reorderList = null;
-
 export function KeyedList() {
   const [items, setItems] = React.useState(["alpha", "beta", "gamma"]);
-  reorderList = () => setItems((current) => [current[2], current[0], current[1]]);
+  listActions.reorder = () => setItems((current) => [current[2], current[0], current[1]]);
   return (
     <div id="list" style={{ flex: true, flexCol: true, p: 8, gap: 4 }}>
       {items.map((item) => (
@@ -47,14 +61,6 @@ export function KeyedList() {
     </div>
   );
 }
-
-export function reorder() {
-  if (reorderList !== null) {
-    reorderList();
-  }
-}
-
-export const effectLog = [];
 
 export function EffectPanel() {
   React.useEffect(() => {
@@ -68,12 +74,6 @@ export function EffectPanel() {
       <text>effects</text>
     </div>
   );
-}
-
-export const eventLog = [];
-
-export function clearEventLog() {
-  eventLog.length = 0;
 }
 
 export function BubblePanel() {
@@ -94,13 +94,6 @@ export function BubblePanel() {
       </div>
     </div>
   );
-}
-
-export const stopState = { prevented: false, parentCalled: false };
-
-export function resetStopState() {
-  stopState.prevented = false;
-  stopState.parentCalled = false;
 }
 
 export function StopPanel() {
@@ -127,12 +120,6 @@ export function StopPanel() {
   );
 }
 
-export const hoverLog = [];
-
-export function clearHoverLog() {
-  hoverLog.length = 0;
-}
-
 export function HoverPanel() {
   return (
     <div
@@ -146,32 +133,18 @@ export function HoverPanel() {
   );
 }
 
-export const keyLog = [];
-
-export function clearKeyLog() {
-  keyLog.length = 0;
-}
-
 export function KeyPanel() {
   return (
     <div
       id="key-target"
       focusable={true}
-      onKeyDown={(event) =>
-        keyLog.push("down:" + event.key + ":" + event.shiftKey + ":" + event.ctrlKey)
-      }
+      onKeyDown={(event) => keyLog.push("down:" + event.key + ":" + event.shiftKey + ":" + event.ctrlKey)}
       onKeyUp={(event) => keyLog.push("up:" + event.key)}
       style={{ flex: true }}
     >
       <text>keys</text>
     </div>
   );
-}
-
-export const focusLog = [];
-
-export function clearFocusLog() {
-  focusLog.length = 0;
 }
 
 export function FocusPanel() {
@@ -192,14 +165,6 @@ export function FocusPanel() {
       </div>
     </div>
   );
-}
-
-export const inputLog = { changes: 0, submits: 0, lastType: null };
-
-export function resetInputLog() {
-  inputLog.changes = 0;
-  inputLog.submits = 0;
-  inputLog.lastType = null;
 }
 
 export function InputPanel() {
@@ -274,23 +239,8 @@ export function A11yRange() {
   );
 }
 
-let suspensePromise = null;
-let resolveSuspensePromise = null;
-let suspenseBlocked = false;
-let suspendSuspense = null;
-let retrySuspense = null;
-
-function currentSuspensePromise() {
-  if (suspensePromise === null) {
-    suspensePromise = new Promise((resolve) => {
-      resolveSuspensePromise = resolve;
-    });
-  }
-  return suspensePromise;
-}
-
 function SuspenseContent() {
-  if (suspenseBlocked) {
+  if (suspenseState.blocked) {
     React.use(currentSuspensePromise());
   }
   return (
@@ -303,9 +253,9 @@ function SuspenseContent() {
 export function SuspensePanel() {
   const [blocked, setBlocked] = React.useState(false);
   const [, setTick] = React.useState(0);
-  suspenseBlocked = blocked;
-  suspendSuspense = () => setBlocked(true);
-  retrySuspense = () => setTick((tick) => tick + 1);
+  suspenseState.blocked = blocked;
+  suspenseState.suspend = () => setBlocked(true);
+  suspenseState.retry = () => setTick((tick) => tick + 1);
   return (
     <React.Suspense fallback={<text id="suspense-fallback">Loading...</text>}>
       <div id="suspense-shell" style={{ flex: true, flexCol: true }}>
@@ -314,32 +264,6 @@ export function SuspensePanel() {
     </React.Suspense>
   );
 }
-
-export function suspendEverything() {
-  if (suspendSuspense !== null) {
-    suspendSuspense();
-  }
-}
-
-export function resolveSuspense() {
-  if (resolveSuspensePromise !== null) {
-    const resolve = resolveSuspensePromise;
-    resolveSuspensePromise = null;
-    resolve("ready");
-  }
-}
-
-export function retrySuspendedSuspense() {
-  if (retrySuspense !== null) {
-    retrySuspense();
-  }
-}
-
-export const measured = {
-  rect: null,
-  measureArgs: null,
-  inWindowArgs: null,
-};
 
 export function MeasurePanel() {
   const ref = React.useRef(null);
@@ -364,18 +288,10 @@ export function MeasurePanel() {
   );
 }
 
-export const portalLog = [];
-
-export function clearPortalLog() {
-  portalLog.length = 0;
-}
-
-let setPortalOpen = null;
-
 export function PortalPanel() {
   const hostRef = React.useRef(null);
   const [open, setOpen] = React.useState(false);
-  setPortalOpen = () => setOpen(true);
+  portalActions.open = () => setOpen(true);
   return (
     <div id="portal-host" style={{ flex: true, flexCol: true, p: 8 }}>
       <text>portal host</text>
@@ -393,18 +309,6 @@ export function PortalPanel() {
         : null}
     </div>
   );
-}
-
-export function showPortal() {
-  if (setPortalOpen !== null) {
-    setPortalOpen();
-  }
-}
-
-export const reactListLog = [];
-
-export function clearReactListLog() {
-  reactListLog.length = 0;
 }
 
 function ReactListRow({ index, onPick }) {
@@ -434,23 +338,11 @@ export function ReactListPanel() {
         id="react-rows"
         style={{ w: 200, h: 100 }}
         count={1000}
-        renderItem={(index) => (
-          <ReactListRow index={index} onPick={(p) => setPicked("picked " + p)} />
-        )}
+        renderItem={(index) => <ReactListRow index={index} onPick={(p) => setPicked("picked " + p)} />}
       />
       <text id="react-list-pick">picked:{picked}</text>
     </div>
   );
-}
-
-export const persistentStore = createEntity({ count: 0 }, { key: "react-example-counter" });
-
-export function resetPersistent() {
-  persistentStore.set({ count: 0 });
-}
-
-export function bumpPersistent() {
-  persistentStore.set((current) => ({ count: current.count + 1 }));
 }
 
 export function PersistentPanel() {
@@ -467,27 +359,3 @@ export function PersistentPanel() {
     </div>
   );
 }
-
-export const titleElement = <Title />;
-export const counterElement = <Counter />;
-export const listElement = <KeyedList />;
-export const effectElement = <EffectPanel />;
-export const bubbleElement = <BubblePanel />;
-export const stopElement = <StopPanel />;
-export const hoverElement = <HoverPanel />;
-export const keyElement = <KeyPanel />;
-export const focusElement = <FocusPanel />;
-export const inputElement = <InputPanel />;
-export const a11yElement = <A11yPanel />;
-export const a11yRangeElement = <A11yRange />;
-export const suspenseElement = <SuspensePanel />;
-export const measureElement = <MeasurePanel />;
-export const portalElement = <PortalPanel />;
-export const reactListElement = <ReactListPanel />;
-export const persistentElement = <PersistentPanel />;
-
-export const classNameElement = <div id="bad-class" className="x" />;
-export const unknownEventElement = <div id="bad-event" onFoo={() => {}} />;
-export const unknownAriaElement = <div id="bad-aria" aria-wat={true} />;
-export const nonFunctionEventElement = <div id="bad-handler" onClick={42} />;
-export const disabledDivElement = <div id="bad-disabled" disabled={true} />;

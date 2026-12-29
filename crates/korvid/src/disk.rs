@@ -57,6 +57,8 @@ pub struct DiskConfig {
     #[serde(default)]
     pub net: Option<DiskNet>,
     #[serde(default)]
+    pub modules: BTreeMap<String, String>,
+    #[serde(default)]
     pub watch: bool,
 }
 
@@ -135,12 +137,21 @@ impl DiskConfig {
             .with_fs(self.capability())
             .with_storage(self.storage_capability())
             .with_net(net)
+            .with_modules(self.modules.clone())
             .with_argv(argv);
         for relative in paths {
             let full = self.root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
             let bytes = std::fs::read(&full)
                 .map_err(|error| RunnerError::Startup(format!("cannot read `{}`: {error}", full.display())))?;
-            bundle = bundle.add_file(relative.clone(), file_kind(&relative), bytes);
+            let kind = file_kind(&relative);
+            let bytes = if kind == FileKind::Js && relative.ends_with(".jsx") {
+                let source = std::str::from_utf8(&bytes)
+                    .map_err(|error| RunnerError::Startup(format!("`{relative}` is not UTF-8: {error}")))?;
+                crate::refresh::instrument_source(&relative, source).into_bytes()
+            } else {
+                bytes
+            };
+            bundle = bundle.add_file(relative.clone(), kind, bytes);
         }
         Ok(bundle)
     }
@@ -216,7 +227,7 @@ fn file_kind(path: &str) -> FileKind {
         .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     match extension.as_str() {
-        "js" | "mjs" => FileKind::Js,
+        "js" | "mjs" | "jsx" => FileKind::Js,
         "json" => FileKind::Json,
         _ => FileKind::Bytes,
     }
@@ -433,6 +444,7 @@ mod tests {
             fs: None,
             storage: None,
             net: None,
+            modules: Default::default(),
             watch: false,
         }
     }
@@ -563,10 +575,11 @@ mod tests {
             fs: None,
             storage: None,
             net: None,
+            modules: Default::default(),
             watch: true,
         };
         let (sender, receiver) = std::sync::mpsc::channel::<Vec<String>>();
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         spawn_watch(config, sender, stop.clone())?;
         write(root, "src/main.js", b"two");
         let changed = receiver
@@ -600,6 +613,7 @@ mod tests {
             fs: None,
             storage: None,
             net: None,
+            modules: Default::default(),
             watch: true,
         };
         let (sender, receiver) = std::sync::mpsc::channel::<Vec<String>>();

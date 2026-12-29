@@ -83,6 +83,91 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
 /// top-level code is host-free by contract (ADR 017).
 const STRIP_HOST_GLOBALS: &str = "delete globalThis.console; delete globalThis.setTimeout; delete globalThis.setInterval; delete globalThis.clearTimeout; delete globalThis.clearInterval;";
 
+/// Plain-JS console/timer stubs for module evaluation. Development libraries
+/// (React's development build reads `console.createTask` while it initializes,
+/// and the development scheduler captures `setTimeout`) probe host globals even
+/// when they never call them at top level. Calling a stub during evaluation fails
+/// as a named build-time host call; a stub captured into a module environment is
+/// restored as a function that delegates to the running realm's real global.
+/// The stubs (and the flag that arms them) are removed before the snapshot write.
+const BUILD_HOST_STUBS: &str = r#"(() => {
+  globalThis.__korvid_build_stubs_active = true;
+  globalThis.console = {
+    log: function () {
+      if (globalThis.__korvid_build_stubs_active) {
+        const error = new Error("korvid: console.log is not available while modules evaluate at build time; move logging into main, a component, effect or handler");
+        error.korvidBuildTime = true;
+        throw error;
+      }
+      return globalThis.console.log(...arguments);
+    },
+    info: function () {
+      if (globalThis.__korvid_build_stubs_active) {
+        const error = new Error("korvid: console.info is not available while modules evaluate at build time; move logging into main, a component, effect or handler");
+        error.korvidBuildTime = true;
+        throw error;
+      }
+      return globalThis.console.info(...arguments);
+    },
+    debug: function () {
+      if (globalThis.__korvid_build_stubs_active) {
+        const error = new Error("korvid: console.debug is not available while modules evaluate at build time; move logging into main, a component, effect or handler");
+        error.korvidBuildTime = true;
+        throw error;
+      }
+      return globalThis.console.debug(...arguments);
+    },
+    warn: function () {
+      if (globalThis.__korvid_build_stubs_active) {
+        const error = new Error("korvid: console.warn is not available while modules evaluate at build time; move logging into main, a component, effect or handler");
+        error.korvidBuildTime = true;
+        throw error;
+      }
+      return globalThis.console.warn(...arguments);
+    },
+    error: function () {
+      if (globalThis.__korvid_build_stubs_active) {
+        const error = new Error("korvid: console.error is not available while modules evaluate at build time; move logging into main, a component, effect or handler");
+        error.korvidBuildTime = true;
+        throw error;
+      }
+      return globalThis.console.error(...arguments);
+    },
+  };
+  globalThis.setTimeout = function () {
+    if (globalThis.__korvid_build_stubs_active) {
+      const error = new Error("korvid: setTimeout is not available while modules evaluate at build time; move timers into main, a component, effect or handler");
+      error.korvidBuildTime = true;
+      throw error;
+    }
+    return globalThis.setTimeout(...arguments);
+  };
+  globalThis.clearTimeout = function () {
+    if (globalThis.__korvid_build_stubs_active) {
+      const error = new Error("korvid: clearTimeout is not available while modules evaluate at build time; move timers into main, a component, effect or handler");
+      error.korvidBuildTime = true;
+      throw error;
+    }
+    return globalThis.clearTimeout(...arguments);
+  };
+  globalThis.setInterval = function () {
+    if (globalThis.__korvid_build_stubs_active) {
+      const error = new Error("korvid: setInterval is not available while modules evaluate at build time; move timers into main, a component, effect or handler");
+      error.korvidBuildTime = true;
+      throw error;
+    }
+    return globalThis.setInterval(...arguments);
+  };
+  globalThis.clearInterval = function () {
+    if (globalThis.__korvid_build_stubs_active) {
+      const error = new Error("korvid: clearInterval is not available while modules evaluate at build time; move timers into main, a component, effect or handler");
+      error.korvidBuildTime = true;
+      throw error;
+    }
+    return globalThis.clearInterval(...arguments);
+  };
+})();"#;
+
 #[derive(Debug, Error)]
 pub enum CompileError {
     #[error(transparent)]
@@ -100,7 +185,9 @@ pub enum CompileError {
 }
 
 #[derive(Debug)]
-struct CompileResolver;
+struct CompileResolver {
+    modules: BTreeMap<String, String>,
+}
 
 impl HostHooks for CompileResolver {
     fn resolve_imported_specifier(&self, specifier: &JsString, referrer: Option<&JsString>) -> Option<JsString> {
@@ -111,6 +198,9 @@ impl HostHooks for CompileResolver {
             || paths::is_node_builtin(&specifier)
         {
             return Some(JsString::from_utf8(&specifier));
+        }
+        if let Some(target) = self.modules.get(&specifier) {
+            return Some(JsString::from_utf8(target));
         }
         let referrer = referrer.map(JsString::to_string_lossy);
         let resolved = paths::resolve_relative(&specifier, referrer.as_deref()?)?;
@@ -124,13 +214,19 @@ impl HostHooks for CompileResolver {
 /// every bare specifier the graph requests.
 pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     let has_plugin = project.plugin()?.is_some();
+    let aliases = project.manifest.module_aliases(false);
     let mut context = JsContext::new().map_err(|error| CompileError::Context(error.message.clone()))?;
-    context.set_host_hooks(Box::new(CompileResolver));
+    context.set_host_hooks(Box::new(CompileResolver {
+        modules: aliases.clone(),
+    }));
     context
         .eval(STRIP_HOST_GLOBALS)
         .map_err(|error| CompileError::Context(describe_js_error(&mut context, &error, None)))?;
     context
         .eval(BRIDGE_STUB_SOURCE)
+        .map_err(|error| CompileError::Context(describe_js_error(&mut context, &error, None)))?;
+    context
+        .eval(BUILD_HOST_STUBS)
         .map_err(|error| CompileError::Context(describe_js_error(&mut context, &error, None)))?;
 
     let prelude = context
@@ -167,12 +263,15 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
                     path: file.path.clone(),
                     message: format!("not valid UTF-8: {error}"),
                 })?;
+                context.set_jsx_config(crate::project::jsx_config_for_path(&file.path));
                 let module = context
                     .compile_module(&file.path, Some(&file.path), source)
                     .map_err(|error| CompileError::Module {
                         path: file.path.clone(),
                         message: describe_js_error(&mut context, &error, Some(source)),
-                    })?;
+                    });
+                context.set_jsx_config(None);
+                let module = module?;
                 context
                     .register_module(&file.path, &module)
                     .map_err(|error| CompileError::Module {
@@ -190,6 +289,7 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
                         || paths::is_node_builtin(&specifier)
                         || specifier.starts_with("./")
                         || specifier.starts_with("../")
+                        || aliases.contains_key(&specifier)
                     {
                         continue;
                     }
@@ -268,7 +368,9 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     evaluate_module(&mut context, entry, project.entry())?;
 
     context
-        .eval("delete globalThis.__korvid;")
+        .eval(
+            "delete globalThis.__korvid; delete globalThis.console; delete globalThis.__korvid_build_stubs_active; delete globalThis.setTimeout; delete globalThis.clearTimeout; delete globalThis.setInterval; delete globalThis.clearInterval;",
+        )
         .map_err(|error| CompileError::Snapshot(describe_js_error(&mut context, &error, None)))?;
     let loaded = context.loaded_modules().map_err(CompileError::Snapshot)?;
     context

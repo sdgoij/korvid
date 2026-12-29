@@ -6,5 +6,13 @@ entry = "src/main.js"
 [build]
 include = ["src/**"]
 
+[modules]
+"react" = "src/vendor/react.js"
+"react-reconciler" = "src/vendor/react.js"
+
+[dev.modules]
+"react" = "src/vendor/react.dev.js"
+"react-reconciler" = "src/vendor/react.dev.js"
+
 [capabilities]
 fs = false

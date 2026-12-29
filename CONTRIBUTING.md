@@ -79,6 +79,9 @@ just types-fix  # regenerate types/korvid.d.ts from crates/contract/src/korvid.r
   long fixtures, cross-runner packaging and measurement cases live here.
 - `just hooks` — enable `.githooks/pre-commit` for this clone. Set
   `KORVID_PRECOMMIT_TESTS=1` to add the suite.
+- `just runner` — build the debug stock runner and stage it under
+  `target/korvid/runners/<host-triple>[.exe]`; `just react` stages it and runs
+  `korvid dev` for the Node-free React example.
 
 On Linux the workspace links GPUI, so the build needs its X11, Wayland, font
 and build packages (as GPUI's own CI does): `build-essential`,
@@ -267,7 +270,7 @@ tests pass.
 ### Dependencies and workspace
 
 - **Slag is pinned** to
-  `rev = "187870662928f711bf60bb7c41f02fc3acea1d1f"`; **GPUI is `0.3`** through
+  `rev = "5e4949a6a8fcb9b79230551087b298494ee44584"`; **GPUI is `0.3`** through
   the per-target `gpui_platform_*` backend crates (with `wayland`/`x11` on Linux
   and `font-kit` on macOS; ADR 010); **Rust is pinned to `1.100.1`** in
   `rust-toolchain.toml` (ADR 009).

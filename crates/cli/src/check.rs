@@ -86,15 +86,23 @@ pub fn verify_test_files(project: &Project, tests: &[FileEntry]) -> Result<(), C
 }
 
 fn verify_files(
-    _project: &Project,
+    project: &Project,
     files: &[FileEntry],
     known: &HashSet<&str>,
     allow_host_modules: bool,
 ) -> Result<(), CheckError> {
+    let aliases = project.manifest.module_aliases(false);
     let mut context = Context::new().map_err(|error| CheckError::Context(error.message.clone()))?;
     for file in files {
         match file.kind {
-            FileKind::Js => verify_js(&mut context, &file.path, &file.bytes, known, allow_host_modules)?,
+            FileKind::Js => verify_js(
+                &mut context,
+                &file.path,
+                &file.bytes,
+                known,
+                allow_host_modules,
+                &aliases,
+            )?,
             FileKind::Json => {
                 if let Err(error) = serde_json::from_slice::<serde_json::Value>(&file.bytes) {
                     return Err(CheckError::JsonSyntax {
@@ -125,17 +133,19 @@ fn verify_js(
     bytes: &[u8],
     known: &HashSet<&str>,
     allow_host_modules: bool,
+    aliases: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), CheckError> {
     let source = std::str::from_utf8(bytes).map_err(|error| CheckError::Utf8 {
         path: path.to_owned(),
         message: error.to_string(),
     })?;
-    let module = context
-        .compile_module(path, Some(path), source)
-        .map_err(|error| CheckError::JsSyntax {
-            path: path.to_owned(),
-            message: describe_syntax_error(source, &error),
-        })?;
+    context.set_jsx_config(crate::project::jsx_config_for_path(path));
+    let module = context.compile_module(path, Some(path), source);
+    context.set_jsx_config(None);
+    let module = module.map_err(|error| CheckError::JsSyntax {
+        path: path.to_owned(),
+        message: describe_syntax_error(source, &error),
+    })?;
     for index in 0..module.request_count() {
         let Some(request) = module.request_specifier(index) else {
             continue;
@@ -155,6 +165,17 @@ fn verify_js(
             }
             None => String::new(),
         };
+        if let Some(target) = aliases.get(&specifier) {
+            if !known.contains(target.as_str()) {
+                return Err(CheckError::Import {
+                    importer: path.to_owned(),
+                    message: format!(
+                        "{position}module alias `{specifier}` targets `{target}`, which is not in the snapshot"
+                    ),
+                });
+            }
+            continue;
+        }
         if !(specifier.starts_with("./") || specifier.starts_with("../")) {
             if allow_host_modules {
                 continue;
@@ -611,6 +632,40 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("namespace or star form"), "{text}");
         assert!(text.contains("my_native"), "{text}");
+    }
+
+    #[test]
+    fn compilation_allows_console_probes_but_refuses_top_level_logging() {
+        let dir = match project(
+            &[(
+                "src/main.js",
+                b"const createTask = console.createTask;\nexport default function main() { return createTask; }\n",
+            )],
+            MANIFEST,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        if let Err(error) = check(dir.path()) {
+            panic!("probing console must be allowed during module evaluation: {error}");
+        }
+        let dir = match project(
+            &[(
+                "src/main.js",
+                b"console.warn(\"top-level\");\nexport default function main() {}\n",
+            )],
+            MANIFEST,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let error = match check(dir.path()) {
+            Ok(_) => panic!("top-level console output must fail check"),
+            Err(error) => error,
+        };
+        let text = error.to_string();
+        assert!(text.contains("console.warn"), "{text}");
+        assert!(text.contains("build time"), "{text}");
     }
 
     #[test]

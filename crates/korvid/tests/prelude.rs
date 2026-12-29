@@ -3607,6 +3607,31 @@ try {
   invalidRefreshMessage = error.message;
 }
 globalThis.__invalidRefreshMessage = invalidRefreshMessage;
+
+// A refresh preamble may have injected the hook before the adapter runs;
+// the adapter must not wrap the DevTools hook a second time.
+globalThis.__refreshOrder2 = [];
+const runtime2 = {
+  injectIntoGlobalHook() {
+    globalThis.__refreshOrder2.push("hook");
+  },
+  performReactRefresh() {
+    return true;
+  },
+};
+globalThis.__korvid_fast_refresh_injected = runtime2;
+const reconciler2 = {
+  createContainer() { return {}; },
+  updateContainerSync() {},
+  flushSyncFromReconciler(callback) { return callback(); },
+  flushPassiveEffects() {},
+  injectIntoDevTools() {
+    globalThis.__refreshOrder2.push("inject");
+    return true;
+  },
+};
+const renderer2 = createReactRenderer(() => reconciler2, { fastRefresh: runtime2 });
+renderer2.injectIntoDevTools();
 "#;
     evaluate(&mut context, "adapter-probe.js", probe)?;
     assert_eq!(
@@ -3621,6 +3646,13 @@ globalThis.__invalidRefreshMessage = invalidRefreshMessage;
             .ok_or("order text")?,
     )?;
     assert_eq!(order, serde_json::json!(["hook", "inject"]));
+    let order2: Value = serde_json::from_str(
+        &context
+            .eval("JSON.stringify(globalThis.__refreshOrder2)")?
+            .as_string()
+            .ok_or("order2 text")?,
+    )?;
+    assert_eq!(order2, serde_json::json!(["inject"]));
     assert_eq!(
         context.eval("globalThis.__reactRendererInjected")?.as_boolean(),
         Some(true)

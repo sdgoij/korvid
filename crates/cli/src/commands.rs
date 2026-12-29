@@ -31,10 +31,12 @@ const TSCONFIG: &str = r#"{
 }
 "#;
 const REACT_MAIN: &str = include_str!("../templates/react/src/main.js");
-const REACT_VENDOR_APP: &str = include_str!("../templates/react/src/vendor/app.js");
-const REACT_APP_JSX: &str = include_str!("../templates/react/vendor-src/app.jsx");
+const REACT_APP_JSX: &str = include_str!("../templates/react/src/app.jsx");
+const REACT_RENDERER_JS: &str = include_str!("../templates/react/src/renderer.js");
+const REACT_COMPONENTS_JSX: &str = include_str!("../templates/react/src/components.jsx");
+const REACT_VENDOR_REACT: &str = include_str!("../templates/react/src/vendor/react.js");
+const REACT_VENDOR_REACT_DEV: &str = include_str!("../templates/react/src/vendor/react.dev.js");
 const REACT_TESTS: &str = include_str!("../templates/react/tests/app.test.js");
-const REACT_PACKAGE_JSON: &str = include_str!("../templates/react/package.json");
 const REACT_TSCONFIG: &str = include_str!("../templates/react/tsconfig.json");
 const REACT_GITIGNORE: &str = include_str!("../templates/react/.gitignore");
 
@@ -125,6 +127,11 @@ pub fn init_with_template(target: &Path, template: InitTemplate) -> Result<Vec<P
         manifest::DEFAULT_VERSION,
         manifest::DEFAULT_ENTRY
     );
+    let react_manifest = format!(
+        "[package]\nname = \"{name}\"\nversion = \"{}\"\nentry = \"{}\"\n\n[build]\ninclude = [\"src/**\", \"assets/**\"]\n\n[modules]\n\"react\" = \"src/vendor/react.js\"\n\"react-reconciler\" = \"src/vendor/react.js\"\n\n[dev.modules]\n\"react\" = \"src/vendor/react.dev.js\"\n\"react-reconciler\" = \"src/vendor/react.dev.js\"\n\n[capabilities]\nfs = true\n",
+        manifest::DEFAULT_VERSION,
+        manifest::DEFAULT_ENTRY
+    );
     let entries: Vec<(&str, &str)> = match template {
         InitTemplate::Counter => vec![
             ("korvid.toml", manifest.as_str()),
@@ -134,12 +141,14 @@ pub fn init_with_template(target: &Path, template: InitTemplate) -> Result<Vec<P
             ("tsconfig.json", TSCONFIG),
         ],
         InitTemplate::React => vec![
-            ("korvid.toml", manifest.as_str()),
+            ("korvid.toml", react_manifest.as_str()),
             ("src/main.js", REACT_MAIN),
-            ("src/vendor/app.js", REACT_VENDOR_APP),
-            ("vendor-src/app.jsx", REACT_APP_JSX),
+            ("src/app.jsx", REACT_APP_JSX),
+            ("src/renderer.js", REACT_RENDERER_JS),
+            ("src/components.jsx", REACT_COMPONENTS_JSX),
+            ("src/vendor/react.js", REACT_VENDOR_REACT),
+            ("src/vendor/react.dev.js", REACT_VENDOR_REACT_DEV),
             ("tests/app.test.js", REACT_TESTS),
-            ("package.json", REACT_PACKAGE_JSON),
             ("assets/.gitkeep", ""),
             (".gitignore", REACT_GITIGNORE),
             ("korvid.d.ts", DTS),
@@ -263,7 +272,7 @@ fn tool_version(tool: &str) -> Option<String> {
 
 /// The JSON config the runtime reads in `KORVID_DISK_CONFIG` (ADR 016).
 /// `extra_includes` adds the test globs for `korvid test`.
-pub(crate) fn disk_config(project: &Project, watch: bool, extra_includes: &[&str]) -> String {
+pub(crate) fn disk_config(project: &Project, watch: bool, extra_includes: &[&str], dev: bool) -> String {
     let root = match std::fs::canonicalize(&project.root) {
         Ok(root) => root,
         Err(_) => project.root.clone(),
@@ -302,6 +311,7 @@ pub(crate) fn disk_config(project: &Project, watch: bool, extra_includes: &[&str
         "fs": fs,
         "storage": storage,
         "net": net,
+        "modules": project.manifest.module_aliases(dev),
         "watch": watch,
     })
     .to_string()
@@ -325,7 +335,7 @@ pub fn dev(root: &Path, no_watch: bool, quiet: bool, app_args: &[String]) -> Res
     if !quiet {
         eprintln!("dev: host {}", runner_path.display());
     }
-    let mut config = disk_config(&project, !no_watch, &[]);
+    let mut config = disk_config(&project, !no_watch, &[], true);
     let mut project = project;
     let mut watcher = start_restart_watcher(&project);
     let mut child = spawn_runner(&runner_path, &config, app_args)?;
@@ -380,7 +390,7 @@ pub fn dev(root: &Path, no_watch: bool, quiet: bool, app_args: &[String]) -> Res
                 continue;
             }
         }
-        config = disk_config(&next, true, &[]);
+        config = disk_config(&next, true, &[], true);
         project = next;
         watcher = start_restart_watcher(&project);
         last_failure = None;
@@ -509,10 +519,12 @@ mod tests {
             vec![
                 PathBuf::from("korvid.toml"),
                 PathBuf::from("src/main.js"),
-                PathBuf::from("src/vendor/app.js"),
-                PathBuf::from("vendor-src/app.jsx"),
+                PathBuf::from("src/app.jsx"),
+                PathBuf::from("src/renderer.js"),
+                PathBuf::from("src/components.jsx"),
+                PathBuf::from("src/vendor/react.js"),
+                PathBuf::from("src/vendor/react.dev.js"),
                 PathBuf::from("tests/app.test.js"),
-                PathBuf::from("package.json"),
                 PathBuf::from("assets/.gitkeep"),
                 PathBuf::from(".gitignore"),
                 PathBuf::from("korvid.d.ts"),
@@ -522,18 +534,25 @@ mod tests {
         let manifest = Manifest::load(&target).map_err(|error| error.to_string())?;
         assert_eq!(manifest.package.name, "react-app");
         assert_eq!(manifest.package.entry, "src/main.js");
+        assert_eq!(
+            manifest.modules.get("react").map(String::as_str),
+            Some("src/vendor/react.js")
+        );
+        assert_eq!(
+            manifest.dev.modules.get("react").map(String::as_str),
+            Some("src/vendor/react.dev.js")
+        );
         let tsconfig = std::fs::read_to_string(target.join("tsconfig.json")).map_err(|error| error.to_string())?;
         assert_eq!(tsconfig, REACT_TSCONFIG);
         assert!(tsconfig.contains("\"jsx\": \"react-jsx\""));
-        let package = std::fs::read_to_string(target.join("package.json")).map_err(|error| error.to_string())?;
-        assert_eq!(package, REACT_PACKAGE_JSON);
-        assert!(package.contains("--jsx=automatic"));
         let source = std::fs::read_to_string(target.join("src/main.js")).map_err(|error| error.to_string())?;
         assert_eq!(source, REACT_MAIN);
+        let app = std::fs::read_to_string(target.join("src/app.jsx")).map_err(|error| error.to_string())?;
+        assert_eq!(app, REACT_APP_JSX);
         let dts = std::fs::read_to_string(target.join("korvid.d.ts")).map_err(|error| error.to_string())?;
         assert_eq!(dts, DTS);
         let report = check::check(&target).map_err(|error| error.to_string())?;
-        assert_eq!(report.files, 3);
+        assert_eq!(report.files, 7);
         assert_eq!(report.tests, 1);
         Ok(())
     }
@@ -599,7 +618,7 @@ mod tests {
         std::fs::write(root.join("src").join("main.js"), "export default function main() {}")
             .map_err(|error| error.to_string())?;
         let project = Project::load(root).map_err(|error| error.to_string())?;
-        let config = disk_config(&project, true, &["tests/**"]);
+        let config = disk_config(&project, true, &["tests/**"], false);
         let value: serde_json::Value = serde_json::from_str(&config).map_err(|error| error.to_string())?;
         assert_eq!(value["entry"], "src/main.js");
         assert_eq!(value["watch"], true);

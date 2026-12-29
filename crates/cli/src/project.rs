@@ -27,7 +27,7 @@ impl FileKind {
             .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
         match extension.as_str() {
-            "js" | "mjs" => FileKind::Js,
+            "js" | "mjs" | "jsx" => FileKind::Js,
             "json" => FileKind::Json,
             _ => FileKind::Bytes,
         }
@@ -86,6 +86,10 @@ pub enum ProjectError {
     MissingEntry { entry: String, globs: String },
     #[error("entry `{entry}` is not a JavaScript module (kind `{kind}`)")]
     EntryNotJs { entry: String, kind: &'static str },
+    #[error("module alias `{specifier}` targets `{target}`, which is not in the snapshot")]
+    MissingModuleTarget { specifier: String, target: String },
+    #[error("module alias `{specifier}` targets `{target}`, which is not a JavaScript module")]
+    ModuleTargetNotJs { specifier: String, target: String },
     #[error("host plugin: {0}")]
     Plugin(String),
 }
@@ -110,6 +114,15 @@ impl Project {
             }
             Some(_) => {}
         }
+        for (specifier, target) in manifest.module_aliases(true) {
+            match files.iter().find(|file| file.path == target) {
+                None => return Err(ProjectError::MissingModuleTarget { specifier, target }),
+                Some(file) if file.kind != FileKind::Js => {
+                    return Err(ProjectError::ModuleTargetNotJs { specifier, target });
+                }
+                Some(_) => {}
+            }
+        }
         Ok(Self {
             root: root.to_path_buf(),
             manifest,
@@ -130,6 +143,15 @@ impl Project {
     /// or `None` for a stock-runner project.
     pub fn plugin(&self) -> Result<Option<PluginCrate>, ProjectError> {
         plugin::discover(&self.root).map_err(ProjectError::Plugin)
+    }
+}
+
+/// `.jsx` modules are compiled with Slag's classic React JSX factory.
+pub(crate) fn jsx_config_for_path(path: &str) -> Option<slag::JsxConfig> {
+    if path.ends_with(".jsx") {
+        slag::JsxConfig::classic("React.createElement", "React.Fragment").ok()
+    } else {
+        None
     }
 }
 

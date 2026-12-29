@@ -49,20 +49,22 @@ fn init_react_template_scaffolds_a_checkable_project() {
     for created in [
         "created korvid.toml",
         "created src/main.js",
-        "created src/vendor/app.js",
-        "created vendor-src/app.jsx",
+        "created src/app.jsx",
+        "created src/renderer.js",
+        "created src/components.jsx",
+        "created src/vendor/react.js",
+        "created src/vendor/react.dev.js",
         "created tests/app.test.js",
-        "created package.json",
         "created tsconfig.json",
     ] {
         assert!(text.contains(created), "{text}");
     }
-    assert!(text.contains("npm run build:vendor"), "{text}");
+    assert!(text.contains("korvid dev"), "{text}");
     let project = dir.path().join("react-app");
     let check = korvid(&project, &["check"]);
     assert_eq!(code(&check), 0, "check failed: {}", stderr(&check));
     let result = stdout(&check);
-    assert!(result.contains("ok: react-app (3 files"), "{result}");
+    assert!(result.contains("ok: react-app (7 files"), "{result}");
     assert!(result.contains("1 test file"), "{result}");
 }
 

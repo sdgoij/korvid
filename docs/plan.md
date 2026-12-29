@@ -50,7 +50,7 @@ plugins (ADR 015); `glob` landed with the disk source (ADR 016); `contract`
 landed with the generated JS contract schema (ADR 018).
 
 Dependencies: Slag at
-`rev = "187870662928f711bf60bb7c41f02fc3acea1d1f"`, GPUI `0.3` through the
+`rev = "5e4949a6a8fcb9b79230551087b298494ee44584"`, GPUI `0.3` through the
 per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-runtime-stack.md),
 [ADR 010](adr/0010-direct-gpui-platform-backends.md)).
 
@@ -190,7 +190,13 @@ Module hot replacement and React Fast Refresh are designed in
 retargeting, graph introspection) landed at `18787066` and is pinned; Korvid's
 watcher now delivers changed paths and `crates/korvid/src/hot.rs` plans
 boundary propagation with fallback to the ADR 019 realm swap, running through
-`Shared::apply_changes` and the prelude hot hooks. `createReactRenderer` now
-takes an optional `{ fastRefresh }` refresh-runtime object. Remaining: the
-React template/example's two-part dev build (stable vendor module plus
-per-file ESM with `react-refresh`).
+`Shared::apply_changes` and the prelude hot hooks. `createReactRenderer` takes
+an optional `{ fastRefresh }` refresh-runtime object. The React template and
+example are Node-free: JSX sources live in `src/`, Korvid compiles `.jsx` with
+Slag's classic React JSX config, manifest `[modules]`/`[dev.modules]` select
+committed production/development React vendor ESM modules, and Korvid's Rust
+`.jsx` instrumentation appends refresh registrations and boundary markers before
+disk execution/hot replacement. `korvid dev` watches `src/**` itself; there is
+no external build or watcher process. The compile step also keeps plain
+console/timer probe stubs for development libraries during module evaluation
+while still refusing top-level console output and timer calls.

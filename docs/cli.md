@@ -72,23 +72,26 @@ file that already exists.
 ```text
 korvid.toml
 src/main.js            # opens a window with the React app
-src/vendor/app.js      # prebuilt React + reconciler + app bundle
-vendor-src/app.jsx     # editable JSX source for the bundle
+src/app.jsx            # app entry re-exporting renderer + components
+src/renderer.js        # createReactRenderer wiring (fastRefresh when present)
+src/components.jsx     # editable JSX components (Fast Refresh boundary)
+src/vendor/react.js    # committed production React + reconciler ESM vendor
+src/vendor/react.dev.js # committed development React + reconciler + refresh ESM vendor
 tests/app.test.js      # one headless test via korvid test
-package.json           # pinned React/reconciler/esbuild + build:vendor script
 assets/.gitkeep
-.gitignore             # node_modules/, target/, dist/
+.gitignore             # target/, dist/
 korvid.d.ts
-tsconfig.json          # jsx: react-jsx and vendor-src/src/tests includes
+tsconfig.json          # jsx: react-jsx and src/tests includes
 ```
 
-The template keeps the thin-adapter workflow: React and `react-reconciler` are
-bundled by the app's toolchain (esbuild, `--jsx=automatic`, `korvid`/`korvid/*`
-external) into `src/vendor/app.js`; `korvid` itself ships no React copy and
-never runs npm. The committed bundle lets `korvid check`, `korvid test` and
-`korvid dev` run immediately; after editing `vendor-src/app.jsx`, run
-`npm install` once and `npm run build:vendor` to regenerate it. See
-[`docs/react.md`](react.md) for the esbuild invocation and TypeScript setup.
+The template is Node-free: Korvid compiles `.jsx` with Slag's classic JSX
+factory (`React.createElement` / `React.Fragment`), and the generated manifest
+maps `react`/`react-reconciler` to `src/vendor/react.js` for production with
+`[dev.modules]` selecting `src/vendor/react.dev.js` under `korvid dev`. The
+committed vendor files let `korvid check`, `korvid test`, `korvid dev` and
+`korvid build` run immediately; `korvid dev` watches `src/**` and hot-updates
+component modules with Fast Refresh. No npm/esbuild/Babel/Node process is run.
+See [`docs/react.md`](react.md) for the layout and TypeScript setup.
 
 ### Manifest (`korvid.toml`)
 
@@ -101,6 +104,14 @@ entry = "src/main.js"        # module specifier/path, relative to the project ro
 [build]
 # Files bundled into the snapshot. Default: ["src/**", "assets/**"].
 include = ["src/**", "assets/**"]
+
+# Optional bare-specifier module aliases pointing at project JS modules.
+# `[dev.modules]` overrides entries while `korvid dev`/`run` execute.
+[modules]
+"react" = "src/vendor/react.js"
+
+[dev.modules]
+"react" = "src/vendor/react.dev.js"
 
 [capabilities]
 # `true` (default) installs Slag's `fs` global with full access.
@@ -121,7 +132,12 @@ Rules:
 
 - `name` must be a valid base filename; `build` derives `dist/<name>` (with
   `.exe` when the target is Windows).
-- `entry` must resolve to a file in the snapshot with module kind `js`.
+- `entry` must resolve to a file in the snapshot with module kind `js`
+  (`.js`, `.mjs` and `.jsx`; `.jsx` parses with Slag's classic React JSX
+  factory).
+- `[modules]` and `[dev.modules]` alias bare import specifiers to project
+  module paths; both keys and targets are validated, and targets must be
+  included JS modules.
 - Every file in the snapshot is available as an asset by its project-relative
   POSIX path; every file also has a module kind determined by extension
   (below).
@@ -307,12 +323,14 @@ Build pipeline:
    as `pietrs`' `runners::RUNNERS`), and the CLI embeds the bytes directly. The
    CLI release therefore embeds runners for every supported target, not only
    the host ([ADR 0005](adr/0005-basic-runner-matrix.md)).
-3. For local development, build `runner`, copy it into a directory as
-   `<host-triple>` (or `<host-triple>.exe`), and build `cli` with
-   `KORVID_RUNNERS_DIR` pointing there. A plain `cargo build` without runner
-   artifacts yields a CLI that reports "no runner embedded for `<target>`" and
-   suggests a host plugin; the CLI still works for host plugin projects and
-   `check`. `korvid doctor` lists the embedded targets.
+3. For local development, `just runner` builds `runner` and copies it into
+   `target/korvid/runners/` as `<host-triple>` (or `<host-triple>.exe`); build
+   `cli` with `KORVID_RUNNERS_DIR` pointing there. `just react` does that build
+   plus the React example's dev-module build/watcher and `korvid dev` in one
+   command. A plain `cargo build` without runner artifacts yields a CLI that
+   reports "no runner embedded for `<target>`" and suggests a host plugin; the
+   CLI still works for host plugin projects and `check`. `korvid doctor` lists
+   the embedded targets.
 
 Runner features are fixed per CLI release. The default runner enables Slag's
 WebAssembly support (including native wasm compilation) and the Cranelift JIT.
@@ -481,7 +499,7 @@ that, not the only way to embed the bindings.
 
 | Command | Purpose |
 |---|---|
-| `korvid init [--template counter\|react] [dir]` | Scaffold a project: default counter fixture, or the React template (bundled React app, JSX source, test, package.json and tsconfig), plus `korvid.toml`, `korvid.d.ts`, `tsconfig.json`. |
+| `korvid init [--template counter\|react] [dir]` | Scaffold a project: default counter fixture, or the React template (JSX sources, vendored production/dev React ESM modules, test and tsconfig), plus `korvid.toml`, `korvid.d.ts`, `tsconfig.json`. |
 | `korvid check` | Validate manifest, entry, static imports and specifiers, JS/JSON syntax, WebAssembly modules, asset globs, capabilities; report snapshot size. Optional TypeScript check when a `tsconfig.json` is present and `tsc` is available. |
 | `korvid build` | Produce the single executable in `dist/<name>[.exe]`. Flags: `--target <triple>`, `--out <path>`, `--profile dev|release` (host plugins). |
 | `korvid run` | Run once from disk (alias for `dev --no-watch`), forwarding app arguments after `--`. |

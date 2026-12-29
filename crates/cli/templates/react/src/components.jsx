@@ -1,8 +1,4 @@
 import React from "react";
-import Reconciler from "react-reconciler";
-import { createReactRenderer } from "korvid/react";
-
-export const react = createReactRenderer(Reconciler);
 
 export function App() {
   const [count, setCount] = React.useState(0);
@@ -21,5 +17,3 @@ export function App() {
     </div>
   );
 }
-
-export const appElement = <App />;

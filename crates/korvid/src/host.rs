@@ -4,7 +4,7 @@
 //! the network transport runs on a background worker (ADR 021).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ use gpui::{
 use slag::api::ModuleStatus;
 use slag::{
     Context as JsContext, ErrorKind, FunctionCall, HostCallbacks, HostHooks, JsError, JsModule, JsString, JsValue,
-    ModuleNamespacePhase, ModuleReplaceError, ModuleSourceKind, ModuleUpdate,
+    JsxConfig, ModuleNamespacePhase, ModuleReplaceError, ModuleSourceKind, ModuleUpdate,
 };
 
 use crate::assets::Assets;
@@ -239,6 +239,7 @@ enum Action {
 #[derive(Debug)]
 pub(crate) struct ModuleResolver {
     pub(crate) host_modules: HashSet<String>,
+    pub(crate) modules: BTreeMap<String, String>,
 }
 
 impl HostHooks for ModuleResolver {
@@ -247,9 +248,30 @@ impl HostHooks for ModuleResolver {
         if self.host_modules.contains(&specifier) {
             return Some(JsString::from_utf8(&specifier));
         }
+        if let Some(target) = self.modules.get(&specifier) {
+            return Some(JsString::from_utf8(target));
+        }
         let referrer = referrer.map(JsString::to_string_lossy);
         let resolved = paths::resolve_specifier(&specifier, referrer.as_deref())?;
         Some(JsString::from_utf8(&resolved))
+    }
+}
+
+/// `.jsx` modules are parsed with Slag's classic React factory.
+fn jsx_config_for(path: &str) -> Option<JsxConfig> {
+    if path.ends_with(".jsx") {
+        JsxConfig::classic("React.createElement", "React.Fragment").ok()
+    } else {
+        None
+    }
+}
+
+fn add_module_source(context: &mut JsContext, path: &str, bytes: &[u8], kind: ModuleSourceKind) {
+    match jsx_config_for(path) {
+        Some(config) if kind == ModuleSourceKind::Js => {
+            context.add_module_source_with_jsx(path, bytes, kind, &config);
+        }
+        _ => context.add_module_source(path, bytes, kind),
     }
 }
 
@@ -266,6 +288,7 @@ impl Shared {
         context.set_host_callbacks(host_callbacks());
         context.set_host_hooks(Box::new(ModuleResolver {
             host_modules: host.module_specifiers(),
+            modules: bundle.modules().clone(),
         }));
         match bundle.fs() {
             FsCapability::Full => context
@@ -307,7 +330,7 @@ impl Shared {
             )));
         }
         for file in bundle.files() {
-            context.add_module_source(&file.path, &file.bytes, module_kind(file.kind));
+            add_module_source(&mut context, &file.path, &file.bytes, module_kind(file.kind));
         }
         for (specifier, source) in NODE_MODULE_SOURCES {
             context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
@@ -439,7 +462,9 @@ impl Shared {
     pub(crate) fn evaluate_module_source(&self, path: &str, source: &str) -> Result<(), String> {
         let engine_rc = self.engine();
         let mut engine = engine_rc.borrow_mut();
+        engine.set_jsx_config(jsx_config_for(path));
         let compiled = engine.compile_module(path, Some(path), source);
+        engine.set_jsx_config(None);
         let module = match compiled {
             Ok(module) => module,
             Err(error) => {
@@ -629,7 +654,7 @@ impl Shared {
                 }
 
                 for file in bundle.files() {
-                    engine.add_module_source(&file.path, &file.bytes, module_kind(file.kind));
+                    add_module_source(&mut engine, &file.path, &file.bytes, module_kind(file.kind));
                 }
 
                 match engine.replace_modules(&updates) {
@@ -637,7 +662,7 @@ impl Shared {
                     Err(ModuleReplaceError::Js { specifier, error }) => {
                         let message = format!("{specifier}: {}", describe_js_error(&mut engine, &error));
                         for (name, source) in &old_sources {
-                            engine.add_module_source(name, source.as_bytes(), ModuleSourceKind::Js);
+                            add_module_source(&mut engine, name, source.as_bytes(), ModuleSourceKind::Js);
                         }
                         Err(HotAttempt::Error(message))
                     }
@@ -3069,6 +3094,7 @@ mod tests {
             fs: None,
             storage: None,
             net: None,
+            modules: Default::default(),
             watch: false,
         }
     }

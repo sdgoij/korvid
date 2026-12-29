@@ -74,7 +74,7 @@ pub fn run_tests(root: &Path, quiet: bool) -> Result<TestOutcome, TestError> {
     if !quiet {
         eprintln!("test: {} test file(s), host {}", test_modules, runner_path.display());
     }
-    let config = commands::disk_config(&project, false, TEST_INCLUDES);
+    let config = commands::disk_config(&project, false, TEST_INCLUDES, false);
     let status = Command::new(&runner_path)
         .env("KORVID_DISK_CONFIG", &config)
         .env("KORVID_TEST", "1")
@@ -105,7 +105,7 @@ mod tests {
             manifest,
             files: Vec::new(),
         };
-        let config = commands::disk_config(&project, false, TEST_INCLUDES);
+        let config = commands::disk_config(&project, false, TEST_INCLUDES, false);
         let value: serde_json::Value = serde_json::from_str(&config).map_err(|error| error.to_string())?;
         let includes: Vec<&str> = value["includes"]
             .as_array()

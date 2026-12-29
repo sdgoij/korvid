@@ -16,6 +16,7 @@ mod net;
 mod node_modules;
 mod options;
 mod paths;
+mod refresh;
 mod storage;
 mod view;
 

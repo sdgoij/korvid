@@ -47,7 +47,7 @@ import {
   titleElement,
   unknownAriaElement,
   unknownEventElement,
-} from "../src/vendor/react-app.js";
+} from "../src/app.jsx";
 
 test("react mounts a component tree through the adapter", () => {
   const view = render(react.component(titleElement));

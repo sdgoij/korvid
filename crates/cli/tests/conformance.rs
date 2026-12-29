@@ -331,7 +331,7 @@ fn example_projects_check_cleanly() -> Result<(), String> {
         ("examples/host", "host-demo", 1, FileKind::Js),
         ("examples/input", "input-demo", 1, FileKind::Js),
         ("examples/list", "list-demo", 1, FileKind::Js),
-        ("examples/react", "react-demo", 2, FileKind::Js),
+        ("examples/react", "react-demo", 8, FileKind::Js),
     ];
     for (relative, name, file_count, entry_kind) in expected {
         let root = repository.join(relative);
@@ -465,6 +465,7 @@ fn disk_config(root: &Path, project: &Project) -> korvid::DiskConfig {
         fs: None,
         storage: None,
         net: None,
+        modules: project.manifest.module_aliases(false),
         watch: false,
     }
 }
@@ -519,10 +520,10 @@ fn react_template_scaffolds_and_runs_its_test() -> Result<(), String> {
     let root = dir.path().join("react-template");
     let created = cli::commands::init_with_template(&root, cli::commands::InitTemplate::React)
         .map_err(|error| error.to_string())?;
-    assert!(created.contains(&PathBuf::from("vendor-src/app.jsx")));
+    assert!(created.contains(&PathBuf::from("src/app.jsx")));
     let project = Project::load(&root).map_err(|error| error.to_string())?;
     let report = check::check(&root).map_err(|error| error.to_string())?;
-    assert_eq!(report.files, 3);
+    assert_eq!(report.files, 7);
     assert_eq!(report.tests, 1);
     let bundle = disk_config(&root, &project)
         .load_bundle(Vec::new())
