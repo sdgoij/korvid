@@ -55,6 +55,20 @@ syn = { version = "2", features = ["full"] }
 # the last resort.
 deno_semver = "0.10"
 
+# Gzip decompression and tar extraction for the dependency store (MIT OR
+# Apache-2.0). `flate2` uses the pure-Rust `miniz_oxide` backend and `tar` is
+# built without its optional `xattr` feature because package trees do not
+# preserve extended attributes; the alternative is a hand-rolled decompressor
+# and tar reader, which is exactly the safety-critical part we should not own.
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+# SHA-512 digest for npm SRI integrity verification (MIT OR Apache-2.0).
+# Legacy sha1 is implemented in `crates/deps/src/integrity.rs` so the single
+# fallback hash does not pull another hash crate.
+sha2 = "0.11"
+# Standard base64 decoding for SRI integrity payloads (MIT OR Apache-2.0).
+base64 = "0.23"
+
 # Cross-platform filesystem notifications for the dev watchers (CC0-1.0).
 notify = "8"
 

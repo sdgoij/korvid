@@ -1,23 +1,32 @@
 //! npm dependency primitives for the CLI (docs/dependencies.md).
 //!
 //! This crate owns the small, dependency-light core: dependency `package.json`
-//! parsing, the root `package.json` import helper, the `korvid.lock` schema and
-//! npm semver range helpers. Registry, store and install logic stay in later
+//! parsing, the root `package.json` import helper, the `korvid.lock` schema,
+//! npm semver range helpers, SRI integrity verification and the Cargo-like
+//! global dependency store. Registry and install orchestration stay in later
 //! layers.
 
 pub mod dependency_spec;
+pub mod integrity;
 pub mod lockfile;
 pub mod package_json;
 pub mod semver;
+pub mod store;
 
 use thiserror::Error;
 
 pub use crate::dependency_spec::DependencySpec;
+pub use crate::integrity::{
+    HashAlgorithm, Integrity, VerifiedIntegrity, hash_hex, parse_integrity, sha1_hex, sha512_hex, sri_sha1, sri_sha512,
+    verify_bytes,
+};
 pub use crate::lockfile::{LOCKFILE_VERSION, LockRoot, LockedPackage, Lockfile};
 pub use crate::package_json::{PackageJson, RootPackageDependencies, parse_root_dependencies};
 pub use crate::semver::{max_satisfying, validate_range};
+pub use crate::store::{Platform, Store, StoredBlob, default_cache_root, escape_package_key, resolve_cache_root};
 
-/// Errors from parsing dependency metadata and npm semver ranges.
+/// Errors from parsing dependency metadata and npm semver ranges, and from
+/// integrity verification and the dependency store.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum DepError {
     #[error("invalid package.json: {0}")]
@@ -32,4 +41,18 @@ pub enum DepError {
     SemverRange { range: String, message: String },
     #[error("invalid npm version `{version}`: {message}")]
     SemverVersion { version: String, message: String },
+    #[error("invalid integrity `{value}`: {message}")]
+    Integrity { value: String, message: String },
+    #[error("integrity mismatch for {algorithm}: expected {expected}, got {actual}")]
+    IntegrityMismatch {
+        algorithm: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("invalid package key: {0}")]
+    PackageKey(String),
+    #[error("dependency store error: {0}")]
+    Store(String),
+    #[error("invalid package archive: {0}")]
+    Archive(String),
 }
