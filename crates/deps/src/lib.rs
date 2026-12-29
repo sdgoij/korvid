@@ -7,6 +7,7 @@
 //! orchestration stays in later layers.
 
 pub mod dependency_spec;
+pub mod exports;
 pub mod integrity;
 pub mod lockfile;
 pub mod package_json;
@@ -18,6 +19,7 @@ pub mod store;
 use thiserror::Error;
 
 pub use crate::dependency_spec::DependencySpec;
+pub use crate::exports::{resolve_package_specifier, resolve_package_subpath, split_package_specifier};
 pub use crate::integrity::{
     HashAlgorithm, Integrity, VerifiedIntegrity, hash_hex, parse_integrity, sha1_hex, sha512_hex, sri_sha1, sri_sha512,
     verify_bytes,
@@ -77,4 +79,24 @@ pub enum DepError {
         range: String,
         reason: String,
     },
+    #[error("invalid package specifier `{specifier}`: {reason}")]
+    InvalidPackageSpecifier { specifier: String, reason: String },
+    #[error("invalid package subpath `{subpath}` for package `{package}`: {reason}")]
+    InvalidPackageSubpath {
+        package: String,
+        subpath: String,
+        reason: String,
+    },
+    #[error("invalid exports in package `{package}`: {reason}")]
+    InvalidPackageExports { package: String, reason: String },
+    #[error("invalid target `{target}` in package `{package}`: {reason}")]
+    InvalidPackageTarget {
+        package: String,
+        target: String,
+        reason: String,
+    },
+    #[error("package `{package}` does not export subpath `{subpath}`")]
+    PackageNotExported { package: String, subpath: String },
+    #[error("package `{package}` entry `{path}` was not found")]
+    PackageEntryMissing { package: String, path: String },
 }
