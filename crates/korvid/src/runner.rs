@@ -13,6 +13,7 @@ use crate::disk::DiskConfig;
 use crate::host::{PreparedEntry, Shared};
 use crate::host_builder::{HostBuilder, HostFactory, HostPlugin};
 use crate::paths;
+use crate::resolved::ResolvedImports;
 use crate::snapshot::{Snapshot, SnapshotError};
 use crate::testing::{self, TestReport};
 
@@ -88,6 +89,8 @@ pub struct Bundle {
     /// TypeScript transpile maps for disk-loaded modules (ADR 025); never
     /// serialized into a snapshot.
     source_maps: BTreeMap<String, ts::SourceMap>,
+    /// Precomputed bare-specifier targets (ADR 026).
+    resolved_imports: ResolvedImports,
 }
 
 impl Bundle {
@@ -102,6 +105,7 @@ impl Bundle {
             modules: BTreeMap::new(),
             program: None,
             source_maps: BTreeMap::new(),
+            resolved_imports: ResolvedImports::default(),
         }
     }
 
@@ -109,6 +113,17 @@ impl Bundle {
     pub fn with_modules(mut self, modules: BTreeMap<String, String>) -> Self {
         self.modules = modules;
         self
+    }
+
+    /// Attach the precomputed npm import table (ADR 026).
+    pub fn with_resolved_imports(mut self, resolved_imports: ResolvedImports) -> Self {
+        self.resolved_imports = resolved_imports;
+        self
+    }
+
+    /// The precomputed npm import table (ADR 026).
+    pub fn resolved_imports(&self) -> &ResolvedImports {
+        &self.resolved_imports
     }
 
     /// Attach the compiled Slag snapshot a build embeds (ADR 017): the runtime
@@ -221,6 +236,9 @@ impl Bundle {
     /// or an entry that is missing or not JavaScript. A compiled bundle carries
     /// its program snapshot and assets instead of JavaScript sources.
     pub(crate) fn validate(&self) -> Result<(), RunnerError> {
+        self.resolved_imports
+            .validate()
+            .map_err(|message| RunnerError::InvalidBundle(format!("resolved imports: {message}")))?;
         if !paths::is_canonical_bundle_path(&self.entry) {
             return Err(RunnerError::InvalidBundle(format!(
                 "entry path `{}` is not a project-relative canonical path",
@@ -545,6 +563,7 @@ pub(crate) fn run_with(application: gpui::Application, bundle: Bundle, host: Hos
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resolved::ResolvedPackageImports;
 
     fn invalid(result: Result<(), RunnerError>) -> RunnerError {
         match result {
@@ -600,5 +619,36 @@ mod tests {
             .add_source("src/main.js", "export default function main() {}")
             .add_file("src/data.json", FileKind::Json, b"{}".to_vec());
         assert!(bundle.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_malformed_resolved_imports() {
+        let error = invalid(
+            Bundle::new("src/main.js")
+                .add_source("src/main.js", "export default function main() {}")
+                .with_resolved_imports(ResolvedImports {
+                    root: BTreeMap::from([("pkg".to_owned(), "../escape.js".to_owned())]),
+                    packages: Vec::new(),
+                })
+                .validate(),
+        );
+        assert!(matches!(error, RunnerError::InvalidBundle(_)));
+        assert!(error.to_string().contains("resolved imports"), "{error}");
+        assert!(error.to_string().contains("canonical path"), "{error}");
+
+        let error = invalid(
+            Bundle::new("src/main.js")
+                .add_source("src/main.js", "export default function main() {}")
+                .with_resolved_imports(ResolvedImports {
+                    root: BTreeMap::new(),
+                    packages: vec![ResolvedPackageImports {
+                        prefix: "a/../b/".to_owned(),
+                        imports: BTreeMap::new(),
+                    }],
+                })
+                .validate(),
+        );
+        assert!(matches!(error, RunnerError::InvalidBundle(_)));
+        assert!(error.to_string().contains("package prefix"), "{error}");
     }
 }

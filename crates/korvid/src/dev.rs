@@ -152,6 +152,7 @@ mod tests {
             storage: None,
             net: None,
             modules: BTreeMap::new(),
+            resolved_imports: Default::default(),
             watch: true,
         }
     }

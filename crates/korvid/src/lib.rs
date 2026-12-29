@@ -21,6 +21,7 @@ mod options;
 mod paths;
 mod plugin_bridge;
 mod refresh;
+pub mod resolved;
 mod storage;
 mod view;
 
@@ -40,6 +41,7 @@ pub use host_builder::{HostBuilder, HostModule, HostPlugin, HostResult, NullPlug
 /// Mark a host plugin type; see [`HostPlugin`] and `#[korvid::plugin]`.
 pub use macros::plugin;
 pub use net::{NetError, NetRequest, NetResponse, NetTransport};
+pub use resolved::{ResolvedImports, ResolvedPackageImports};
 pub use runner::{
     Bundle, FileKind, FsCapability, Launch, NetCapability, RunnerError, SourceFile, StorageCapability, run, run_bundle,
     run_default, run_default_with, run_dev_with_plugin, run_host, run_packaged_with_plugin, run_tests_default,

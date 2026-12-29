@@ -467,6 +467,7 @@ fn disk_config(root: &Path, project: &Project) -> korvid::DiskConfig {
         storage: None,
         net: None,
         modules: project.manifest.module_aliases(false),
+        resolved_imports: Default::default(),
         watch: false,
     }
 }

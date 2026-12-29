@@ -12,6 +12,7 @@ use notify::Watcher;
 use serde::{Deserialize, Serialize};
 
 use crate::net;
+use crate::resolved::ResolvedImports;
 use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, RunnerError, StorageCapability};
 use crate::storage::default_storage_dir;
 
@@ -58,6 +59,8 @@ pub struct DiskConfig {
     pub net: Option<DiskNet>,
     #[serde(default)]
     pub modules: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "ResolvedImports::is_empty")]
+    pub resolved_imports: ResolvedImports,
     #[serde(default)]
     pub watch: bool,
 }
@@ -138,6 +141,7 @@ impl DiskConfig {
             .with_storage(self.storage_capability())
             .with_net(net)
             .with_modules(self.modules.clone())
+            .with_resolved_imports(self.resolved_imports.clone())
             .with_argv(argv);
         for relative in paths {
             let full = self.root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -464,6 +468,7 @@ mod tests {
             storage: None,
             net: None,
             modules: Default::default(),
+            resolved_imports: Default::default(),
             watch: false,
         }
     }
@@ -535,6 +540,40 @@ mod tests {
             .find(|file| file.path == "src/types.d.ts")
             .ok_or_else(|| "types.d.ts missing from bundle".to_owned())?;
         assert_eq!(declaration.kind, FileKind::Bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_imports_round_trip_and_load_into_the_bundle() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write(root, "src/main.js", b"export default function main() {}");
+        let mut config = config(root);
+        let empty_json = serde_json::to_string(&config).map_err(|error| error.to_string())?;
+        assert!(!empty_json.contains("resolved_imports"), "{empty_json}");
+        let parsed: DiskConfig = serde_json::from_str(&empty_json).map_err(|error| error.to_string())?;
+        assert_eq!(parsed, config);
+
+        config.resolved_imports = ResolvedImports {
+            root: BTreeMap::from([(
+                "pkg".to_owned(),
+                "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/index.js".to_owned(),
+            )]),
+            packages: vec![crate::resolved::ResolvedPackageImports {
+                prefix: "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/".to_owned(),
+                imports: BTreeMap::from([(
+                    "dep".to_owned(),
+                    "node_modules/.korvid/dep@1.0.0/node_modules/dep/index.js".to_owned(),
+                )]),
+            }],
+        };
+        let json = serde_json::to_string(&config).map_err(|error| error.to_string())?;
+        assert!(json.contains("resolved_imports"), "{json}");
+        let parsed: DiskConfig = serde_json::from_str(&json).map_err(|error| error.to_string())?;
+        assert_eq!(parsed, config);
+
+        let bundle = config.load_bundle(Vec::new()).map_err(|error| error.to_string())?;
+        assert_eq!(bundle.resolved_imports(), &config.resolved_imports);
         Ok(())
     }
 
@@ -644,6 +683,7 @@ mod tests {
             storage: None,
             net: None,
             modules: Default::default(),
+            resolved_imports: Default::default(),
             watch: true,
         };
         let (sender, receiver) = std::sync::mpsc::channel::<Vec<String>>();
@@ -682,6 +722,7 @@ mod tests {
             storage: None,
             net: None,
             modules: Default::default(),
+            resolved_imports: Default::default(),
             watch: true,
         };
         let (sender, receiver) = std::sync::mpsc::channel::<Vec<String>>();

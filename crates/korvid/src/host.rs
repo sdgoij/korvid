@@ -30,6 +30,7 @@ use crate::options::{
     AppAction, DEFAULT_HEIGHT, DEFAULT_WIDTH, ListScrollSpec, ListScrollStrategy, WindowAction, WindowOptionsSpec,
 };
 use crate::paths;
+use crate::resolved::ResolvedImports;
 use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, RunnerError};
 use crate::storage::{StorageArea, StorageState};
 use crate::view::JsView;
@@ -247,19 +248,29 @@ enum Action {
 pub(crate) struct ModuleResolver {
     pub(crate) host_modules: HashSet<String>,
     pub(crate) modules: BTreeMap<String, String>,
+    pub(crate) resolved_imports: ResolvedImports,
     pub(crate) files: HashSet<String>,
 }
 
 impl HostHooks for ModuleResolver {
     fn resolve_imported_specifier(&self, specifier: &JsString, referrer: Option<&JsString>) -> Option<JsString> {
         let specifier = specifier.to_string_lossy();
-        if self.host_modules.contains(&specifier) {
+        if paths::is_builtin_specifier(&specifier) {
             return Some(JsString::from_utf8(&specifier));
         }
         if let Some(target) = self.modules.get(&specifier) {
             return Some(JsString::from_utf8(target));
         }
         let referrer = referrer.map(JsString::to_string_lossy);
+        if !specifier.starts_with('.')
+            && !specifier.starts_with('/')
+            && let Some(target) = self.resolved_imports.resolve(referrer.as_deref(), &specifier)
+        {
+            return Some(JsString::from_utf8(target));
+        }
+        if self.host_modules.contains(&specifier) {
+            return Some(JsString::from_utf8(&specifier));
+        }
         let resolved = paths::resolve_specifier(&specifier, referrer.as_deref(), |candidate| {
             self.files.contains(candidate)
         })?;
@@ -301,6 +312,7 @@ impl Shared {
         context.set_host_hooks(Box::new(ModuleResolver {
             host_modules: host_modules.clone(),
             modules: bundle.modules().clone(),
+            resolved_imports: bundle.resolved_imports().clone(),
             files: file_paths,
         }));
         match bundle.fs() {
@@ -676,6 +688,7 @@ impl Shared {
                 engine.set_host_hooks(Box::new(ModuleResolver {
                     host_modules: host_modules.clone(),
                     modules: bundle.modules().clone(),
+                    resolved_imports: bundle.resolved_imports().clone(),
                     files: file_paths,
                 }));
                 for file in bundle.files() {
@@ -3003,6 +3016,7 @@ fn node_arch() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resolved::ResolvedPackageImports;
 
     fn prepared() -> Result<(Shared, PreparedEntry), RunnerError> {
         let bundle = Bundle::new("src/main.js").add_source("src/main.js", "export default function main() {}");
@@ -3024,6 +3038,112 @@ mod tests {
         engine
             .eval(source)
             .map_err(|error| RunnerError::Engine(describe_js_error(&mut engine, &error)))
+    }
+
+    #[test]
+    fn module_resolver_prefers_builtins_aliases_resolved_imports_then_host_modules() {
+        let resolver = ModuleResolver {
+            host_modules: HashSet::from(["native".to_owned(), "host_only".to_owned()]),
+            modules: BTreeMap::from([("alias".to_owned(), "src/alias.js".to_owned())]),
+            resolved_imports: ResolvedImports {
+                root: BTreeMap::from([
+                    ("korvid".to_owned(), "src/fake-korvid.js".to_owned()),
+                    ("alias".to_owned(), "src/resolved-alias.js".to_owned()),
+                    (
+                        "pkg".to_owned(),
+                        "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/index.js".to_owned(),
+                    ),
+                    ("native".to_owned(), "src/shadow-native.js".to_owned()),
+                    ("only-root".to_owned(), "src/only-root.js".to_owned()),
+                ]),
+                packages: vec![ResolvedPackageImports {
+                    prefix: "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/".to_owned(),
+                    imports: BTreeMap::from([
+                        ("pkg".to_owned(), "src/pkg-self.js".to_owned()),
+                        ("native".to_owned(), "src/pkg-native.js".to_owned()),
+                    ]),
+                }],
+            },
+            files: HashSet::from(["src/alias.js".to_owned(), "src/dep.js".to_owned()]),
+        };
+        let resolve = |specifier: &str, referrer: Option<&str>| -> Option<String> {
+            let specifier = JsString::from_utf8(specifier);
+            let referrer = referrer.map(JsString::from_utf8);
+            resolver
+                .resolve_imported_specifier(&specifier, referrer.as_ref())
+                .map(|value| value.to_string_lossy())
+        };
+
+        assert_eq!(resolve("korvid", Some("src/main.js")).as_deref(), Some("korvid"));
+        assert_eq!(resolve("node:path", Some("src/main.js")).as_deref(), Some("node:path"));
+        assert_eq!(resolve("alias", Some("src/main.js")).as_deref(), Some("src/alias.js"));
+        assert_eq!(
+            resolve("pkg", Some("src/main.js")).as_deref(),
+            Some("node_modules/.korvid/pkg@1.0.0/node_modules/pkg/index.js")
+        );
+        assert_eq!(
+            resolve("native", Some("src/main.js")).as_deref(),
+            Some("src/shadow-native.js")
+        );
+        assert_eq!(resolve("host_only", Some("src/main.js")).as_deref(), Some("host_only"));
+        assert_eq!(resolve("./dep.js", Some("src/main.js")).as_deref(), Some("src/dep.js"));
+
+        let package_referrer = "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/index.js";
+        assert_eq!(
+            resolve("pkg", Some(package_referrer)).as_deref(),
+            Some("src/pkg-self.js")
+        );
+        assert_eq!(
+            resolve("native", Some(package_referrer)).as_deref(),
+            Some("src/pkg-native.js")
+        );
+        assert_eq!(resolve("only-root", Some(package_referrer)), None);
+        assert_eq!(resolve("unknown", Some("src/main.js")), None);
+    }
+
+    #[test]
+    fn resolved_imports_link_root_and_package_bare_specifiers() -> Result<(), RunnerError> {
+        let bundle = Bundle::new("src/main.js")
+            .with_resolved_imports(ResolvedImports {
+                root: BTreeMap::from([
+                    (
+                        "pkg/sub".to_owned(),
+                        "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/sub.js".to_owned(),
+                    ),
+                    ("pkg2".to_owned(), "src/root-pkg2.js".to_owned()),
+                ]),
+                packages: vec![ResolvedPackageImports {
+                    prefix: "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/".to_owned(),
+                    imports: BTreeMap::from([(
+                        "pkg2".to_owned(),
+                        "node_modules/.korvid/pkg2@1.0.0/node_modules/pkg2/index.js".to_owned(),
+                    )]),
+                }],
+            })
+            .add_source(
+                "src/main.js",
+                "import { value } from 'pkg/sub';\nglobalThis.__resolved = value;\nexport default function main() {}",
+            )
+            .add_source(
+                "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/sub.js",
+                "import { dep } from 'pkg2';\nimport { leaf } from './leaf.js';\nexport const value = `sub+${dep}+${leaf}`;",
+            )
+            .add_source(
+                "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/leaf.js",
+                "export const leaf = 'leaf';",
+            )
+            .add_source(
+                "node_modules/.korvid/pkg2@1.0.0/node_modules/pkg2/index.js",
+                "export const dep = 'package';",
+            )
+            .add_source("src/root-pkg2.js", "export const dep = 'root';");
+        let (shared, entry) = Shared::prepare(&bundle, HostBuilder::new())?;
+        shared.launch_headless(entry).map_err(RunnerError::Startup)?;
+        assert_eq!(
+            eval_value(&shared, "globalThis.__resolved")?.as_string().as_deref(),
+            Some("sub+package+leaf")
+        );
+        Ok(())
     }
 
     #[test]
@@ -3287,6 +3407,7 @@ mod tests {
             storage: None,
             net: None,
             modules: Default::default(),
+            resolved_imports: Default::default(),
             watch: false,
         }
     }

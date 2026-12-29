@@ -348,6 +348,7 @@ pub(crate) fn disk_config_value(
         storage: Some(storage),
         net: Some(net),
         modules: project.manifest.module_aliases(dev),
+        resolved_imports: Default::default(),
         watch,
     }
 }

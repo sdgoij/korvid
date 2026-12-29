@@ -1392,6 +1392,7 @@ export default function main() {}
             storage: None,
             net: None,
             modules: Default::default(),
+            resolved_imports: Default::default(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1552,6 +1553,7 @@ export default function main(app) {
             storage: None,
             net: None,
             modules: Default::default(),
+            resolved_imports: Default::default(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1701,6 +1703,7 @@ export default function main(app) {
             storage: Some(DiskStorage::Rooted("data".to_owned())),
             net: None,
             modules: Default::default(),
+            resolved_imports: Default::default(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1832,6 +1835,7 @@ export default async function main(app) {
             storage: None,
             net: None,
             modules: Default::default(),
+            resolved_imports: Default::default(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1952,6 +1956,7 @@ export default function main(app) {
             storage: None,
             net: None,
             modules: Default::default(),
+            resolved_imports: Default::default(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -2098,6 +2103,7 @@ export default function main(app) {
             storage: None,
             net: None,
             modules: Default::default(),
+            resolved_imports: Default::default(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -2223,6 +2229,7 @@ export default function main(app) {
             storage: None,
             net: None,
             modules: Default::default(),
+            resolved_imports: Default::default(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -2309,6 +2316,7 @@ export default function main(app) {
             storage: None,
             net: None,
             modules: Default::default(),
+            resolved_imports: Default::default(),
             watch: true,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -2408,6 +2416,7 @@ export default function main(app) {
             storage: None,
             net: None,
             modules: Default::default(),
+            resolved_imports: Default::default(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -2484,6 +2493,7 @@ export default function main(app) {
             storage: None,
             net: None,
             modules: Default::default(),
+            resolved_imports: Default::default(),
             watch: false,
         };
         let first = match crate::dynamic::test_support::build_test_plugin(plugin_dir.path(), "one", "one") {
