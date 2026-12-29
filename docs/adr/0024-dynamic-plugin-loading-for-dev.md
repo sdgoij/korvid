@@ -207,3 +207,10 @@ flowchart LR
   Integration tests build real cdylibs and cover globals, modules, launch
   hooks, reload while the old library stays mapped, wrapper symbol export and
   fingerprint rejection.
+- 2026-12-29: Closed follow-up gaps: plugin discovery rejects enabling
+  `korvid`'s `dynamic-plugin` feature so packaged hosts never mirror the
+  dev-only loader; a GPUI test reloads a dynamic plugin into a running
+  `Shared` window via `Shared::reload`, verifying the window id survives,
+  hook state carries and a failed load keeps the old realm with the overlay;
+  plugin-side panic-to-error conversion is covered for registration and
+  callbacks.

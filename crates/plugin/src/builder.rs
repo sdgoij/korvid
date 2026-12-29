@@ -280,7 +280,10 @@ macro_rules! export_plugin {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::c_void;
+
     use super::*;
+    use crate::ffi::{AbiString, HostOps};
 
     struct EmptyPlugin;
 
@@ -290,10 +293,146 @@ mod tests {
         }
     }
 
+    struct PanickingPlugin;
+
+    impl Plugin for PanickingPlugin {
+        fn register(&self, _host: &mut PluginHost) -> Result<(), String> {
+            panic!("register boom");
+        }
+    }
+
+    extern "C" fn dummy_register(_: *mut c_void, _: *const u8, _: usize, _: u32, _: Callback) -> AbiStatus {
+        AbiStatus::OK
+    }
+
+    extern "C" fn dummy_module_begin(_: *mut c_void, _: *const u8, _: usize) -> crate::ffi::ModuleBeginResult {
+        crate::ffi::ModuleBeginResult {
+            module_id: 0,
+            status: AbiStatus::OK,
+        }
+    }
+
+    extern "C" fn dummy_module_export(
+        _: *mut c_void,
+        _: u64,
+        _: *const u8,
+        _: usize,
+        _: u32,
+        _: Callback,
+    ) -> AbiStatus {
+        AbiStatus::OK
+    }
+
+    extern "C" fn dummy_module_commit(_: *mut c_void, _: u64) -> AbiStatus {
+        AbiStatus::OK
+    }
+
+    extern "C" fn dummy_module_abort(_: *mut c_void, _: u64) {}
+
+    extern "C" fn dummy_on_launch(_: *mut c_void, _: LaunchCallback) -> AbiStatus {
+        AbiStatus::OK
+    }
+
+    static DUMMY_TABLE: RegisterTable = RegisterTable {
+        version: ABI_VERSION,
+        register_fn: dummy_register,
+        module_begin: dummy_module_begin,
+        module_export_fn: dummy_module_export,
+        module_commit: dummy_module_commit,
+        module_abort: dummy_module_abort,
+        on_launch: dummy_on_launch,
+    };
+
+    extern "C" fn dummy_undefined() -> u64 {
+        0
+    }
+
+    extern "C" fn dummy_null() -> u64 {
+        0
+    }
+
+    extern "C" fn dummy_boolean(_: bool) -> u64 {
+        0
+    }
+
+    extern "C" fn dummy_number(_: f64) -> u64 {
+        0
+    }
+
+    extern "C" fn dummy_string(_: *const u8, _: usize) -> u64 {
+        0
+    }
+
+    extern "C" fn dummy_kind(_: u64) -> u32 {
+        0
+    }
+
+    extern "C" fn dummy_as_boolean(_: u64, _: *mut bool) -> bool {
+        false
+    }
+
+    extern "C" fn dummy_as_number(_: u64, _: *mut f64) -> bool {
+        false
+    }
+
+    extern "C" fn dummy_as_string(_: u64) -> AbiString {
+        AbiString::EMPTY
+    }
+
+    extern "C" fn dummy_type_name(_: u64) -> AbiString {
+        AbiString::EMPTY
+    }
+
+    static DUMMY_OPS: HostOps = HostOps {
+        version: ABI_VERSION,
+        value_undefined: dummy_undefined,
+        value_null: dummy_null,
+        value_boolean: dummy_boolean,
+        value_number: dummy_number,
+        value_string: dummy_string,
+        value_kind: dummy_kind,
+        value_as_boolean: dummy_as_boolean,
+        value_as_number: dummy_as_number,
+        value_as_string: dummy_as_string,
+        value_type_name: dummy_type_name,
+    };
+
+    fn panicking_callback(_call: &PluginCall<'_>) -> Result<PluginValue, String> {
+        panic!("callback boom");
+    }
+
+    type TestCallback = fn(&PluginCall<'_>) -> Result<PluginValue, String>;
+
     #[test]
     fn rejection_of_a_null_table_is_an_error_status() {
         let status = register_plugin(EmptyPlugin, std::ptr::null(), std::ptr::null_mut());
         assert!(!status.is_ok());
         assert!(status.into_result().is_err());
+    }
+
+    #[test]
+    fn a_panic_during_registration_becomes_an_error_status() {
+        let host = std::ptr::dangling_mut::<c_void>();
+        let status = register_plugin(PanickingPlugin, &DUMMY_TABLE, host);
+        assert!(!status.is_ok());
+        let message = status.into_result().err().unwrap_or_default();
+        assert!(message.contains("register boom"), "{message}");
+    }
+
+    #[test]
+    fn a_panic_in_a_callback_becomes_an_error_result() {
+        let raw = RawCall {
+            ops: &DUMMY_OPS,
+            this: 0,
+            args: std::ptr::null(),
+            argc: 0,
+        };
+        let boxed: Box<TestCallback> = Box::new(panicking_callback);
+        let userdata = Box::into_raw(boxed).cast::<c_void>();
+        let result = unsafe { call_trampoline::<TestCallback>(userdata, &raw) };
+        drop(unsafe { Box::from_raw(userdata.cast::<TestCallback>()) });
+        assert!(!result.error.is_null());
+        let message = result.error.into_string();
+        assert!(message.contains("callback boom"), "{message}");
     }
 }

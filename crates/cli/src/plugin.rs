@@ -136,6 +136,12 @@ pub fn discover(project_root: &Path) -> Result<Option<PluginCrate>, String> {
         &root_value,
         &crate_manifest_path,
     )?;
+    if dependency_has_feature(&korvid_dependency, "dynamic-plugin")? {
+        return Err(format!(
+            "`{}`: the plugin crate must not enable `korvid`'s `dynamic-plugin` feature (ADR 024: it is CLI-only; depend on `korvid-plugin` and use `export_plugin!` for dynamic dev)",
+            crate_manifest_path.display()
+        ));
+    }
     let dynamic_dependency = match dependencies.get("korvid-plugin") {
         Some(dependency) => Some(resolve_dependency_named(
             "korvid-plugin",
@@ -284,6 +290,19 @@ fn resolve_dependency_named(
         }
     }
     inline_toml(&value)
+}
+
+fn dependency_has_feature(inline: &str, feature: &str) -> Result<bool, String> {
+    let text = format!("dependency = {inline}\n");
+    let parsed: toml::Table =
+        toml::from_str(&text).map_err(|error| format!("invalid mirrored dependency `{inline}`: {error}"))?;
+    let Some(dependency) = parsed.get("dependency") else {
+        return Ok(false);
+    };
+    Ok(dependency
+        .get("features")
+        .and_then(Value::as_array)
+        .is_some_and(|features| features.iter().any(|item| item.as_str() == Some(feature))))
 }
 
 fn read_toml(path: &Path) -> Result<Option<Value>, String> {
@@ -575,6 +594,26 @@ mod tests {
             )
         );
         Ok(())
+    }
+
+    #[test]
+    fn rejects_enabling_the_dev_only_dynamic_loader_feature() {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        };
+        let root = dir.path();
+        seed_korvid(root);
+        write(
+            &root.join("Cargo.toml"),
+            "[package]\nname = \"demo-plugin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nkorvid = { path = \"korvid\", features = [\"dynamic-plugin\"] }\n",
+        );
+        let error = match discover(root) {
+            Ok(_) => panic!("a plugin enabling the dynamic loader feature must fail"),
+            Err(error) => error,
+        };
+        assert!(error.contains("dynamic-plugin"), "{error}");
+        assert!(error.contains("korvid-plugin"), "{error}");
     }
 
     #[test]

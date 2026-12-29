@@ -510,6 +510,107 @@ pub fn verify_library(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn library_name() -> &'static str {
+        if cfg!(windows) {
+            "mtest_dyn_plugin.dll"
+        } else if cfg!(target_os = "macos") {
+            "libmtest_dyn_plugin.dylib"
+        } else {
+            "libmtest_dyn_plugin.so"
+        }
+    }
+
+    fn plugin_api_path() -> String {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("plugin");
+        let path = path.canonicalize().unwrap_or(path);
+        let text = path.to_string_lossy().replace('\\', "/");
+        text.strip_prefix("//?/").unwrap_or(&text).to_owned()
+    }
+
+    fn write(path: &Path, content: &str) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| format!("create {}: {error}", parent.display()))?;
+        }
+        std::fs::write(path, content).map_err(|error| format!("write {}: {error}", path.display()))
+    }
+
+    fn source(marker: &str) -> String {
+        format!(
+            r#"use std::ffi::c_void;
+
+use korvid_plugin::{{Plugin, PluginHost}};
+
+struct Demo;
+
+impl Plugin for Demo {{
+    fn register(&self, host: &mut PluginHost) -> Result<(), String> {{
+        host.register_fn("dyn_value", 0, |call| Ok(call.value_string("{marker}")))?;
+        Ok(())
+    }}
+}}
+
+korvid_plugin::export_plugin!(Demo, Demo);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn korvid_plugin_metadata() -> *const korvid_plugin::PluginMetadata {{
+    korvid_plugin::metadata_pointer()
+}}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn korvid_plugin_register(
+    table: *const korvid_plugin::RegisterTable,
+    host: *mut c_void,
+) -> korvid_plugin::AbiStatus {{
+    __korvid_plugin_register(table, host)
+}}
+"#
+        )
+    }
+
+    /// Build a tiny cdylib plugin crate under `root` and copy the artifact to
+    /// `root/loaded/<label>/`. Shared by dynamic-plugin unit/GPUI tests.
+    pub(crate) fn build_test_plugin(root: &Path, label: &str, marker: &str) -> Result<PathBuf, String> {
+        let manifest = format!(
+            "[workspace]\n\n[package]\nname = \"mtest-dyn-plugin\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[lib]\nname = \"mtest_dyn_plugin\"\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nkorvid-plugin = {{ path = {:?} }}\n",
+            plugin_api_path()
+        );
+        write(&root.join("Cargo.toml"), &manifest)?;
+        write(&root.join("src").join("lib.rs"), &source(marker))?;
+        let target_dir = root.join("target");
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+        let output = Command::new(cargo)
+            .args(["build", "--offline", "--quiet", "--manifest-path"])
+            .arg(root.join("Cargo.toml"))
+            .arg("--lib")
+            .arg("--target-dir")
+            .arg(&target_dir)
+            .output()
+            .map_err(|error| format!("cannot run cargo: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "cargo build failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let artifact = target_dir.join("debug").join(library_name());
+        if !artifact.is_file() {
+            return Err(format!("cargo did not produce `{}`", artifact.display()));
+        }
+        let loaded_dir = root.join("loaded").join(label);
+        std::fs::create_dir_all(&loaded_dir).map_err(|error| format!("create {}: {error}", loaded_dir.display()))?;
+        let destination = loaded_dir.join(library_name());
+        std::fs::copy(&artifact, &destination).map_err(|error| format!("copy plugin library: {error}"))?;
+        Ok(destination)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use korvid_plugin::Fingerprint;

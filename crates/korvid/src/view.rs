@@ -2305,4 +2305,142 @@ export default function main(app) {
         cx.run_until_parked();
         assert!(shared.render_json(1).is_ok_and(|json| json.contains("plain two")));
     }
+
+    #[cfg(feature = "dynamic-plugin")]
+    #[gpui::test]
+    fn dynamic_plugin_reload_keeps_the_gpui_window_and_state(cx: &mut gpui::TestAppContext) {
+        let project_dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        };
+        let plugin_dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("plugin temp dir: {error}"),
+        };
+        let root = project_dir.path();
+        let main_path = root.join("src").join("main.js");
+        if let Err(error) = std::fs::create_dir_all(root.join("src")) {
+            panic!("create src: {error}");
+        }
+        if let Err(error) = std::fs::write(
+            &main_path,
+            r#"
+import { div, useState } from "korvid";
+
+function App() {
+  const [count, setCount] = useState(0);
+  return div()
+    .size(300, 200)
+    .flex()
+    .flexCol()
+    .child("plugin=" + dyn_value())
+    .child("count=" + count)
+    .child(div().id("inc").size(100, 30).onClick(() => setCount((n) => n + 1)));
+}
+
+export default function main(app) {
+  app.openWindow({ title: "Dynamic", width: 300, height: 200 }, App);
+}
+"#,
+        ) {
+            panic!("write main.js: {error}");
+        }
+        let config = DiskConfig {
+            root: root.to_path_buf(),
+            name: "dynamic-reload-demo".to_owned(),
+            entry: "src/main.js".to_owned(),
+            includes: vec!["src/**".to_owned()],
+            fs: None,
+            storage: None,
+            net: None,
+            modules: Default::default(),
+            watch: false,
+        };
+        let first = match crate::dynamic::test_support::build_test_plugin(plugin_dir.path(), "one", "one") {
+            Ok(path) => path,
+            Err(error) => panic!("build plugin one: {error}"),
+        };
+        let dynamic = crate::dynamic::DynamicPlugin::new(first);
+        let factory = dynamic.factory();
+        let host = match factory() {
+            Ok(host) => host,
+            Err(error) => panic!("first host: {error}"),
+        };
+        let bundle = match config.load_bundle(Vec::new()) {
+            Ok(bundle) => bundle,
+            Err(error) => panic!("load bundle: {error}"),
+        };
+        let (shared, entry) = match Shared::prepare(&bundle, host) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("prepare: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let window_id = windows[0].window_id();
+        let first_render = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render one: {error}"),
+        };
+        assert!(first_render.contains("plugin=one"), "{first_render}");
+        assert!(first_render.contains("count=0"), "{first_render}");
+        click_id(&shared, cx, 1, "inc");
+        assert!(
+            shared.render_json(1).is_ok_and(|json| json.contains("count=1")),
+            "click did not update state"
+        );
+
+        let second = match crate::dynamic::test_support::build_test_plugin(plugin_dir.path(), "two", "two") {
+            Ok(path) => path,
+            Err(error) => panic!("build plugin two: {error}"),
+        };
+        dynamic.set_path(&second);
+        if let Err(error) = cx.update(|cx| shared.reload(cx, &config, &factory)) {
+            panic!("dynamic reload failed: {error}");
+        }
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "the window is reused, not reopened");
+        assert_eq!(windows[0].window_id(), window_id, "same GPUI window survives reload");
+        let second_render = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render two: {error}"),
+        };
+        assert!(second_render.contains("plugin=two"), "{second_render}");
+        assert!(
+            second_render.contains("count=1"),
+            "state carried across dynamic reload: {second_render}"
+        );
+
+        // A failed load keeps the old realm and its state, and records the
+        // dev overlay error for the next frame.
+        dynamic.set_path(plugin_dir.path().join("missing-library"));
+        let error = match cx.update(|cx| shared.reload(cx, &config, &factory)) {
+            Ok(()) => panic!("a missing dynamic library must fail the reload"),
+            Err(error) => error,
+        };
+        assert!(error.contains("cannot load plugin library"), "{error}");
+        assert!(
+            shared
+                .render_json(1)
+                .is_ok_and(|json| json.contains("plugin=two") && json.contains("count=1")),
+            "the old realm stays live after a failed dynamic reload"
+        );
+        assert!(
+            shared
+                .reload_error()
+                .is_some_and(|message| message.contains("cannot load plugin library")),
+            "a failed dynamic load records the reload error overlay"
+        );
+        dynamic.set_path(&second);
+        if let Err(error) = cx.update(|cx| shared.reload(cx, &config, &factory)) {
+            panic!("recovering reload failed: {error}");
+        }
+        cx.run_until_parked();
+        assert!(
+            shared.reload_error().is_none(),
+            "a successful reload clears the overlay"
+        );
+    }
 }

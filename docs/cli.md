@@ -585,7 +585,9 @@ rebuilds the cdylib, updates the `DynamicPlugin` path and sends a reload; the
 session creates a new host builder from the new library and keeps the old realm
 if the load or fingerprint fails. A failed initial build/load, or a plugin
 without the `korvid-plugin` dependency, falls back to the `host-dev` child
-baseline with a diagnostic. `korvid test` remains on `host-dev`.
+baseline with a diagnostic. `korvid test` remains on `host-dev`. Plugin crates
+must not enable `korvid`'s `dynamic-plugin` feature (the CLI owns it; plugin
+crates use `korvid-plugin` instead), and plugin discovery rejects that.
 
 For power users who need to change the runner's own main, the realistic path is
 to skip the CLI: depend on the `korvid` crate directly in their own binary and
