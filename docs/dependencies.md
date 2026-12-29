@@ -1,12 +1,13 @@
 # npm dependencies and package.json import: design proposal
 
-- Status: Design proposal (no implementation yet)
+- Status: Accepted by [ADR 026](adr/0026-npm-dependencies.md)
 - Date: 2026-12-29
 - Related: [ADR 006](adr/0006-js-module-resolution.md),
   [ADR 007](adr/0007-snapshot-format-v1.md),
   [ADR 016](adr/0016-disk-execution-and-live-reload.md),
   [ADR 017](adr/0017-compiled-slag-snapshots.md),
-  [ADR 025](adr/0025-in-process-typescript-erasure.md);
+  [ADR 025](adr/0025-in-process-typescript-erasure.md),
+  [ADR 026](adr/0026-npm-dependencies.md);
   `docs/cli.md`, `docs/react.md`, `docs/bindings.md`
 
 ## Summary

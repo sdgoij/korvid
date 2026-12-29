@@ -83,6 +83,7 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
 | [023](adr/0023-two-runners-and-in-process-dev.md) | Packaged runner is compiled at CLI build time for host and cross targets; stock `run`/`dev`/`test` run in the CLI process; host plugins cross-compile |
 | [024](adr/0024-dynamic-plugin-loading-for-dev.md) | Dynamic plugin (`cdylib`) loading is an optional, dev-only path for host plugins |
 | [025](adr/0025-in-process-typescript-erasure.md) | TypeScript is erased in process by a shared OXC-based `ts` crate; no type checker, original `.ts` paths stay module keys |
+| [026](adr/0026-npm-dependencies.md) | npm dependencies, `korvid.lock` and `[npm]` policy are owned by `korvid.toml`; an in-process installer populates a Cargo-like global cache and precomputed resolved import table; root `package.json` is an explicit one-way import source |
 
 ## Remaining open questions
 
@@ -105,8 +106,10 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
   it.
 - **Test runner conveniences**: `korvid test --filter <text>` is implemented;
   watch mode, async test timeouts and snapshot testing remain open.
-- **npm dependencies and `package.json` import**: design proposal in
-  [`docs/dependencies.md`](dependencies.md); no implementation yet.
+- **npm dependencies and `package.json` import**: accepted as
+  [ADR 026](adr/0026-npm-dependencies.md); implementation tracked in
+  [`docs/dependencies.md`](dependencies.md) (ESM packages first; the CJS
+  layer and React from npm are follow-up phases).
 
 ## Milestones
 
