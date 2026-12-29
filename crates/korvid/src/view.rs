@@ -1393,6 +1393,7 @@ export default function main() {}
             net: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
+            package_roots: Vec::new(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1554,6 +1555,7 @@ export default function main(app) {
             net: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
+            package_roots: Vec::new(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1704,6 +1706,7 @@ export default function main(app) {
             net: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
+            package_roots: Vec::new(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1836,6 +1839,7 @@ export default async function main(app) {
             net: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
+            package_roots: Vec::new(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -1957,6 +1961,7 @@ export default function main(app) {
             net: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
+            package_roots: Vec::new(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -2104,6 +2109,7 @@ export default function main(app) {
             net: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
+            package_roots: Vec::new(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -2230,6 +2236,7 @@ export default function main(app) {
             net: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
+            package_roots: Vec::new(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -2317,6 +2324,7 @@ export default function main(app) {
             net: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
+            package_roots: Vec::new(),
             watch: true,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -2417,6 +2425,7 @@ export default function main(app) {
             net: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
+            package_roots: Vec::new(),
             watch: false,
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
@@ -2494,6 +2503,7 @@ export default function main(app) {
             net: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
+            package_roots: Vec::new(),
             watch: false,
         };
         let first = match crate::dynamic::test_support::build_test_plugin(plugin_dir.path(), "one", "one") {

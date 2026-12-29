@@ -349,6 +349,7 @@ pub(crate) fn disk_config_value(
         net: Some(net),
         modules: project.manifest.module_aliases(dev),
         resolved_imports: Default::default(),
+        package_roots: Vec::new(),
         watch,
     }
 }

@@ -153,6 +153,7 @@ mod tests {
             net: None,
             modules: BTreeMap::new(),
             resolved_imports: Default::default(),
+            package_roots: Vec::new(),
             watch: true,
         }
     }

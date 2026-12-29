@@ -468,6 +468,7 @@ fn disk_config(root: &Path, project: &Project) -> korvid::DiskConfig {
         net: None,
         modules: project.manifest.module_aliases(false),
         resolved_imports: Default::default(),
+        package_roots: Vec::new(),
         watch: false,
     }
 }

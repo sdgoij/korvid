@@ -43,6 +43,18 @@ pub enum DiskNet {
     List(Vec<String>),
 }
 
+/// One reached npm package instance and its selected files (ADR 026).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskPackageRoot {
+    /// Virtual-store prefix ending in `/`, e.g. `node_modules/.korvid/zustand@5.0.0/node_modules/zustand/`
+    pub prefix: String,
+    /// Absolute extracted package directory in the global store.
+    pub dir: PathBuf,
+    /// Selected package-relative POSIX paths.
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
 /// Where a development run reads the project from, supplied by the CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskConfig {
@@ -61,6 +73,8 @@ pub struct DiskConfig {
     pub modules: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "ResolvedImports::is_empty")]
     pub resolved_imports: ResolvedImports,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_roots: Vec<DiskPackageRoot>,
     #[serde(default)]
     pub watch: bool,
 }
@@ -143,32 +157,17 @@ impl DiskConfig {
             .with_modules(self.modules.clone())
             .with_resolved_imports(self.resolved_imports.clone())
             .with_argv(argv);
+        let mut loaded = BTreeSet::new();
         for relative in paths {
             let full = self.root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
             let bytes = std::fs::read(&full)
                 .map_err(|error| RunnerError::Startup(format!("cannot read `{}`: {error}", full.display())))?;
             let kind = file_kind(&relative);
-            let mut bytes = bytes;
-            if kind == FileKind::Js {
-                let source = std::str::from_utf8(&bytes)
-                    .map_err(|error| RunnerError::Startup(format!("`{relative}` is not UTF-8: {error}")))?;
-                if ts::is_ts_path(&relative) {
-                    let transpiled =
-                        ts::transpile(&relative, source).map_err(|error| RunnerError::Startup(error.to_string()))?;
-                    let code = if ts::is_tsx_path(&relative) {
-                        crate::refresh::instrument_source(&relative, &transpiled.code)
-                    } else {
-                        transpiled.code
-                    };
-                    if let Some(map) = transpiled.map {
-                        bundle = bundle.with_source_map(relative.clone(), map);
-                    }
-                    bytes = code.into_bytes();
-                } else if relative.to_ascii_lowercase().ends_with(".jsx") {
-                    bytes = crate::refresh::instrument_source(&relative, source).into_bytes();
-                }
-            }
-            bundle = bundle.add_file(relative.clone(), kind, bytes);
+            loaded.insert(relative.clone());
+            bundle = add_preprocessed_file(bundle, &relative, kind, bytes)?;
+        }
+        for root in &self.package_roots {
+            bundle = load_package_root(bundle, root, &mut loaded)?;
         }
         Ok(bundle)
     }
@@ -236,6 +235,82 @@ fn walk(
         prefix.pop();
     }
     Ok(())
+}
+
+fn add_preprocessed_file(
+    mut bundle: Bundle,
+    path: &str,
+    kind: FileKind,
+    bytes: Vec<u8>,
+) -> Result<Bundle, RunnerError> {
+    let mut bytes = bytes;
+    if kind == FileKind::Js {
+        let source = std::str::from_utf8(&bytes)
+            .map_err(|error| RunnerError::Startup(format!("`{path}` is not UTF-8: {error}")))?;
+        if ts::is_ts_path(path) {
+            let transpiled = ts::transpile(path, source).map_err(|error| RunnerError::Startup(error.to_string()))?;
+            let code = if ts::is_tsx_path(path) {
+                crate::refresh::instrument_source(path, &transpiled.code)
+            } else {
+                transpiled.code
+            };
+            if let Some(map) = transpiled.map {
+                bundle = bundle.with_source_map(path.to_owned(), map);
+            }
+            bytes = code.into_bytes();
+        } else if path.to_ascii_lowercase().ends_with(".jsx") {
+            bytes = crate::refresh::instrument_source(path, source).into_bytes();
+        }
+    }
+    Ok(bundle.add_file(path.to_owned(), kind, bytes))
+}
+
+fn load_package_root(
+    mut bundle: Bundle,
+    root: &DiskPackageRoot,
+    loaded: &mut BTreeSet<String>,
+) -> Result<Bundle, RunnerError> {
+    let Some(prefix_dir) = root.prefix.strip_suffix('/') else {
+        return Err(RunnerError::Startup(format!(
+            "npm package root prefix `{}` must end with `/`",
+            root.prefix
+        )));
+    };
+    if !crate::paths::is_canonical_bundle_path(prefix_dir) {
+        return Err(RunnerError::Startup(format!(
+            "npm package root prefix `{}` is not a project-relative canonical path",
+            root.prefix
+        )));
+    }
+    for relative in &root.files {
+        if !crate::paths::is_canonical_bundle_path(relative) {
+            return Err(RunnerError::Startup(format!(
+                "npm package root `{}` has a non-canonical file path `{relative}`",
+                root.prefix
+            )));
+        }
+        let virtual_path = format!("{}{relative}", root.prefix);
+        if !loaded.insert(virtual_path.clone()) {
+            return Err(RunnerError::Startup(format!(
+                "npm package file `{virtual_path}` from package root `{}` collides with another bundle file",
+                root.prefix
+            )));
+        }
+        let mut file_path = root.dir.clone();
+        for segment in relative.split('/') {
+            file_path.push(segment);
+        }
+        let bytes = std::fs::read(&file_path).map_err(|error| {
+            RunnerError::Startup(format!(
+                "cannot read npm package file `{relative}` from package root `{}` at `{}`: {error}",
+                root.prefix,
+                file_path.display()
+            ))
+        })?;
+        let kind = file_kind(&virtual_path);
+        bundle = add_preprocessed_file(bundle, &virtual_path, kind, bytes)?;
+    }
+    Ok(bundle)
 }
 
 fn file_kind(path: &str) -> FileKind {
@@ -469,6 +544,7 @@ mod tests {
             net: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
+            package_roots: Vec::new(),
             watch: false,
         }
     }
@@ -684,6 +760,7 @@ mod tests {
             net: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
+            package_roots: Vec::new(),
             watch: true,
         };
         let (sender, receiver) = std::sync::mpsc::channel::<Vec<String>>();
@@ -723,6 +800,7 @@ mod tests {
             net: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
+            package_roots: Vec::new(),
             watch: true,
         };
         let (sender, receiver) = std::sync::mpsc::channel::<Vec<String>>();
@@ -742,6 +820,250 @@ mod tests {
             .map_err(|error| format!("no change notification: {error}"))?;
         assert!(changed.contains(&"src/main.js".to_owned()), "{changed:?}");
         stop.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn startup_error(result: Result<Bundle, RunnerError>) -> String {
+        match result {
+            Ok(_) => panic!("expected a startup error"),
+            Err(RunnerError::Startup(message)) => message,
+            Err(other) => panic!("expected a startup error, got {other}"),
+        }
+    }
+
+    #[test]
+    fn loads_package_files_under_virtual_store_paths() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write(root, "src/main.js", b"export default function main() {}");
+        let package_dir = root.join("store").join("zustand");
+        write(&package_dir, "index.js", b"export const create = () => {};");
+        write(&package_dir, "package.json", b"{\"name\":\"zustand\"}");
+        let prefix = "node_modules/.korvid/zustand@5.0.0/node_modules/zustand/";
+        let mut config = config(root);
+        config.package_roots = vec![DiskPackageRoot {
+            prefix: prefix.to_owned(),
+            dir: package_dir,
+            files: vec!["index.js".to_owned(), "package.json".to_owned()],
+        }];
+        let bundle = config.load_bundle(Vec::new()).map_err(|error| error.to_string())?;
+        let paths: Vec<&str> = bundle.files().iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "src/main.js",
+                "node_modules/.korvid/zustand@5.0.0/node_modules/zustand/index.js",
+                "node_modules/.korvid/zustand@5.0.0/node_modules/zustand/package.json",
+            ]
+        );
+        let index_path = format!("{prefix}index.js");
+        let index = bundle
+            .files()
+            .iter()
+            .find(|file| file.path == index_path)
+            .ok_or_else(|| "package index.js missing from bundle".to_owned())?;
+        assert_eq!(index.kind, FileKind::Js);
+        assert_eq!(index.bytes, b"export const create = () => {};");
+        let manifest_path = format!("{prefix}package.json");
+        let manifest = bundle
+            .files()
+            .iter()
+            .find(|file| file.path == manifest_path)
+            .ok_or_else(|| "package package.json missing from bundle".to_owned())?;
+        assert_eq!(manifest.kind, FileKind::Json);
+        assert_eq!(manifest.bytes, b"{\"name\":\"zustand\"}");
+        Ok(())
+    }
+
+    #[test]
+    fn preprocesses_package_typescript_and_jsx_files() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write(root, "src/main.js", b"export default function main() {}");
+        let package_dir = root.join("store").join("pkg");
+        write(
+            &package_dir,
+            "index.ts",
+            b"export function typed(value: string): string { return value; }\n",
+        );
+        write(
+            &package_dir,
+            "App.jsx",
+            b"export function App() { return <div>hi</div>; }\n",
+        );
+        let prefix = "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/";
+        let mut config = config(root);
+        config.package_roots = vec![DiskPackageRoot {
+            prefix: prefix.to_owned(),
+            dir: package_dir,
+            files: vec!["App.jsx".to_owned(), "index.ts".to_owned()],
+        }];
+        let bundle = config.load_bundle(Vec::new()).map_err(|error| error.to_string())?;
+        let index_path = format!("{prefix}index.ts");
+        let index = bundle
+            .files()
+            .iter()
+            .find(|file| file.path == index_path)
+            .ok_or_else(|| "package index.ts missing from bundle".to_owned())?;
+        assert_eq!(index.kind, FileKind::Js);
+        let index_source = std::str::from_utf8(&index.bytes).map_err(|error| error.to_string())?;
+        assert!(!index_source.contains(": string"), "{index_source}");
+        assert!(bundle.source_map(&index_path).is_some());
+        let app_path = format!("{prefix}App.jsx");
+        let app = bundle
+            .files()
+            .iter()
+            .find(|file| file.path == app_path)
+            .ok_or_else(|| "package App.jsx missing from bundle".to_owned())?;
+        let app_source = std::str::from_utf8(&app.bytes).map_err(|error| error.to_string())?;
+        assert!(app_source.contains("__korvid_fast_refresh"), "{app_source}");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_package_prefixes_and_relative_files() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write(root, "src/main.js", b"export default function main() {}");
+        let package_dir = root.join("store").join("pkg");
+        write(&package_dir, "index.js", b"export {};");
+        let mut config = config(root);
+
+        config.package_roots = vec![DiskPackageRoot {
+            prefix: "node_modules/.korvid/pkg@1.0.0/node_modules/pkg".to_owned(),
+            dir: package_dir.clone(),
+            files: vec!["index.js".to_owned()],
+        }];
+        let error = startup_error(config.load_bundle(Vec::new()));
+        assert!(error.contains("must end with `/`"), "{error}");
+        assert!(
+            error.contains("node_modules/.korvid/pkg@1.0.0/node_modules/pkg"),
+            "{error}"
+        );
+
+        config.package_roots = vec![DiskPackageRoot {
+            prefix: "node_modules/.korvid/../pkg/".to_owned(),
+            dir: package_dir.clone(),
+            files: vec!["index.js".to_owned()],
+        }];
+        let error = startup_error(config.load_bundle(Vec::new()));
+        assert!(error.contains("canonical path"), "{error}");
+
+        let prefix = "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/";
+        config.package_roots = vec![DiskPackageRoot {
+            prefix: prefix.to_owned(),
+            dir: package_dir,
+            files: vec!["../escape.js".to_owned()],
+        }];
+        let error = startup_error(config.load_bundle(Vec::new()));
+        assert!(error.contains("non-canonical"), "{error}");
+        assert!(error.contains("../escape.js"), "{error}");
+        assert!(error.contains(prefix), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_duplicate_package_virtual_paths() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write(root, "src/main.js", b"export default function main() {}");
+        let package_dir = root.join("store").join("pkg");
+        write(&package_dir, "index.js", b"export {};");
+        let prefix = "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/";
+        let mut config = config(root);
+        config.package_roots = vec![
+            DiskPackageRoot {
+                prefix: prefix.to_owned(),
+                dir: package_dir.clone(),
+                files: vec!["index.js".to_owned()],
+            },
+            DiskPackageRoot {
+                prefix: prefix.to_owned(),
+                dir: package_dir,
+                files: vec!["index.js".to_owned()],
+            },
+        ];
+        let error = startup_error(config.load_bundle(Vec::new()));
+        assert!(error.contains("collides"), "{error}");
+        assert!(
+            error.contains("node_modules/.korvid/pkg@1.0.0/node_modules/pkg/index.js"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_package_files_colliding_with_project_files() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write(root, "src/main.js", b"export default function main() {}");
+        let package_dir = root.join("store").join("pkg");
+        write(&package_dir, "main.js", b"export {};");
+        let mut config = config(root);
+        config.package_roots = vec![DiskPackageRoot {
+            prefix: "src/".to_owned(),
+            dir: package_dir,
+            files: vec!["main.js".to_owned()],
+        }];
+        let error = startup_error(config.load_bundle(Vec::new()));
+        assert!(error.contains("collides"), "{error}");
+        assert!(error.contains("src/main.js"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn reports_missing_package_files_and_directories() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write(root, "src/main.js", b"export default function main() {}");
+        let prefix = "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/";
+        let package_dir = root.join("store").join("pkg");
+        let mut config = config(root);
+        config.package_roots = vec![DiskPackageRoot {
+            prefix: prefix.to_owned(),
+            dir: package_dir.clone(),
+            files: vec!["missing.js".to_owned()],
+        }];
+        let error = startup_error(config.load_bundle(Vec::new()));
+        assert!(error.contains(prefix), "{error}");
+        assert!(error.contains("missing.js"), "{error}");
+
+        write(&package_dir, "index.js", b"export {};");
+        config.package_roots = vec![DiskPackageRoot {
+            prefix: prefix.to_owned(),
+            dir: root.join("store").join("absent"),
+            files: vec!["index.js".to_owned()],
+        }];
+        let error = startup_error(config.load_bundle(Vec::new()));
+        assert!(error.contains(prefix), "{error}");
+        assert!(error.contains("index.js"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn package_roots_round_trip_and_omit_when_empty() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        let empty = config(root);
+        let empty_json = serde_json::to_string(&empty).map_err(|error| error.to_string())?;
+        assert!(!empty_json.contains("package_roots"), "{empty_json}");
+        let parsed: DiskConfig = serde_json::from_str(&empty_json).map_err(|error| error.to_string())?;
+        assert_eq!(parsed, empty);
+
+        let mut config = empty;
+        config.package_roots = vec![DiskPackageRoot {
+            prefix: "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/".to_owned(),
+            dir: dir.path().join("store").join("pkg"),
+            files: vec!["index.js".to_owned()],
+        }];
+        let json = serde_json::to_string(&config).map_err(|error| error.to_string())?;
+        assert!(json.contains("package_roots"), "{json}");
+        let parsed: DiskConfig = serde_json::from_str(&json).map_err(|error| error.to_string())?;
+        assert_eq!(parsed, config);
+
+        let defaulted: DiskPackageRoot =
+            serde_json::from_str(r#"{"prefix":"pkg/","dir":"store"}"#).map_err(|error| error.to_string())?;
+        assert!(defaulted.files.is_empty());
         Ok(())
     }
 }

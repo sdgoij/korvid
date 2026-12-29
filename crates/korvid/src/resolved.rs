@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::paths;
 
+/// Virtual-store root shared with the CLI package graph (ADR 026).
+const VIRTUAL_STORE_ROOT: &str = "node_modules/.korvid/";
+
 /// Bare import targets for the app root and each package instance.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedImports {
@@ -31,16 +34,23 @@ pub struct ResolvedPackageImports {
 impl ResolvedImports {
     /// Resolve a bare `specifier` written in `referrer`. A referrer inside a
     /// package instance uses only that instance's import map (never the root
-    /// map); the longest matching prefix wins.
+    /// map); the longest matching prefix wins. A referrer under the virtual
+    /// package store with no recorded package entry also never consults the
+    /// root map.
     pub fn resolve(&self, referrer: Option<&str>, specifier: &str) -> Option<&str> {
-        if let Some(referrer) = referrer
-            && let Some(package) = self
-                .packages
-                .iter()
-                .filter(|package| referrer.starts_with(&package.prefix))
-                .max_by_key(|package| package.prefix.len())
+        let Some(referrer) = referrer else {
+            return self.root.get(specifier).map(String::as_str);
+        };
+        if let Some(package) = self
+            .packages
+            .iter()
+            .filter(|package| referrer.starts_with(&package.prefix))
+            .max_by_key(|package| package.prefix.len())
         {
             return package.imports.get(specifier).map(String::as_str);
+        }
+        if referrer.starts_with(VIRTUAL_STORE_ROOT) {
+            return None;
         }
         self.root.get(specifier).map(String::as_str)
     }
@@ -204,6 +214,18 @@ mod tests {
                 "nested"
             ),
             Some("node_modules/.korvid/deep-nested@1.0.0/node_modules/deep-nested/index.js")
+        );
+    }
+
+    #[test]
+    fn unlisted_virtual_package_referrers_never_fall_back_to_the_root_map() {
+        let table = sample();
+        let referrer = "node_modules/.korvid/unlisted@1.0.0/node_modules/unlisted/index.js";
+        assert_eq!(table.resolve(Some(referrer), "only-root"), None);
+        assert_eq!(table.resolve(Some(referrer), "zustand"), None);
+        assert_eq!(
+            table.resolve(Some("node_modules/.korvid-other/index.js"), "only-root"),
+            Some("src/root-only.js")
         );
     }
 

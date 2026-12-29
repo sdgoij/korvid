@@ -3408,6 +3408,7 @@ mod tests {
             net: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
+            package_roots: Vec::new(),
             watch: false,
         }
     }
