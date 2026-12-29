@@ -41,7 +41,7 @@ crates/
   cli/             # `korvid` CLI
 types/korvid.d.ts  # JS API contract (source of truth for the bindings)
 docs/               # plan, design proposals and ADRs
-examples/           # fixture apps (counter, assets, input, list, host with plugin crate, react)
+examples/           # fixture apps (counter, assets, input, list, host with plugin crate, react, typescript)
 ```
 
 A crate is created when its first real content exists: `korvid` landed in M0;
@@ -136,7 +136,7 @@ console routing, snapshot assets (`assets.read/readText/has/list` and a GPUI
 `AssetSource`), `img`/`svg` elements, `canvas` with `path()` custom painting,
 and `korvid::Headless` (the display-free test renderer: launch, render,
 dispatch, click). Every runtime name in `types/korvid.d.ts` is implemented and
-covered by the API-surface, type-check and prelude tests; `examples/counter`, `examples/assets`, `examples/input` and `examples/list`
+covered by the API-surface, type-check and prelude tests; `examples/counter`, `examples/assets`, `examples/input`, `examples/list` and `examples/typescript`
 are the fixture apps, each with a `korvid.toml`. The
 basic-mode CLI is in place: `crates/cli` implements the strict `korvid.toml`
 manifest, include globs and file collection, snapshot payload/footer encoding

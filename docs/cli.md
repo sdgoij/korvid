@@ -735,8 +735,9 @@ and on `korvid` to host stock dev/run/test in process (ADR 023).
   inputs, malformed tables.
 - **Manifest/glob tests**: default includes, path normalisation, duplicate or
   escaping paths, unknown keys/capabilities.
-- **Example apps**: `examples/counter`, `examples/input` (controlled text
-  input and submit), `examples/list` (virtualized `uniformList`), `examples/assets`
+- **Example apps**: `examples/counter`, `examples/typescript` (in-process
+  TypeScript erasure), `examples/input` (controlled text input and submit),
+  `examples/list` (virtualized `uniformList`), `examples/assets`
   and `examples/host` are built in CI with the stock runner on all supported
   targets and with the host plugin on the host. A headless
   smoke path is desirable: a runner `--check`/`--smoke` mode that loads the

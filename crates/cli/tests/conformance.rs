@@ -331,6 +331,7 @@ fn example_projects_check_cleanly() -> Result<(), String> {
         ("examples/host", "host-demo", 1, FileKind::Js),
         ("examples/input", "input-demo", 1, FileKind::Js),
         ("examples/list", "list-demo", 1, FileKind::Js),
+        ("examples/typescript", "typescript-demo", 2, FileKind::Js),
         ("examples/react", "react-demo", 8, FileKind::Js),
     ];
     for (relative, name, file_count, entry_kind) in expected {
@@ -476,6 +477,7 @@ fn example_tests_run_through_the_headless_test_runner() -> Result<(), String> {
         ("examples/counter", 3),
         ("examples/input", 2),
         ("examples/list", 2),
+        ("examples/typescript", 2),
         ("examples/react", 18),
     ] {
         let root = repository().join(relative);
@@ -485,7 +487,7 @@ fn example_tests_run_through_the_headless_test_runner() -> Result<(), String> {
         check::verify_test_files(&project, &tests).map_err(|error| error.to_string())?;
         let test_module = tests
             .iter()
-            .find(|file| file.path.ends_with(".test.js"))
+            .find(|file| cli::project::is_test_module(&file.path))
             .ok_or_else(|| format!("{relative}: no test module discovered"))?;
         let test_path = test_module.path.clone();
         let bundle = disk_config(&root, &project)

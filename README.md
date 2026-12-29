@@ -111,7 +111,7 @@ arguments to the app as `process.argv`.
 | `crates/plugin` | `korvid-plugin`: std-only C-ABI and trampolines for the dev-only dynamic plugin cdylib (ADR 024) |
 | `types/korvid.d.ts` | Generated JS API contract (source of truth: `crates/contract/src/korvid.rs`) |
 | `docs/` | Plan, design docs and the accepted [ADRs](docs/adr/README.md) |
-| `examples/` | Fixture apps: `counter`, `assets`, `input`, `list`, `host`, `react` |
+| `examples/` | Fixture apps: `counter`, `assets`, `input`, `list`, `host`, `react`, `typescript` |
 
 Design details live in [`docs/bindings.md`](docs/bindings.md) (bindings),
 [`docs/cli.md`](docs/cli.md) (manifest, snapshot format, CLI),

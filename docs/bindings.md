@@ -655,7 +655,8 @@ handles as its third argument.
 4. **GPUI integration tests**: a small fixture app uses GPUI's `test-support`
    headless platform to open a window, render, click and verify state; this
    exercises the converter, ids, event dispatch and job pump.
-5. **Example apps**: `examples/counter`, `examples/assets` (images, SVG,
+5. **Example apps**: `examples/counter`, `examples/typescript` (typed counter
+   with a `.test.ts` suite), `examples/assets` (images, SVG,
    `assets.readText` and canvas painting), `examples/input` (controlled text
    input and submit) and `examples/list` (virtualized `uniformList` with
    accessibility) are built by CI in both CLI modes; the assets fixture is
