@@ -11,6 +11,7 @@ pub mod integrity;
 pub mod lockfile;
 pub mod package_json;
 pub mod registry;
+pub mod resolve;
 pub mod semver;
 pub mod store;
 
@@ -27,6 +28,7 @@ pub use crate::registry::{
     DistMetadata, PackageVersion, Packument, Registry, RegistryRequest, RegistryResponse, RegistryTransport,
     UreqTransport,
 };
+pub use crate::resolve::{ResolutionOutcome, RootRequirements, resolve_dependencies};
 pub use crate::semver::{max_satisfying, validate_range};
 pub use crate::store::{Platform, Store, StoredBlob, default_cache_root, escape_package_key, resolve_cache_root};
 
@@ -64,4 +66,15 @@ pub enum DepError {
     PackageNotFound(String),
     #[error("registry error: {0}")]
     Registry(String),
+    #[error("no version of package `{package}` satisfies `{range}`")]
+    NoMatchingVersion { package: String, range: String },
+    #[error("invalid registry metadata for `{package}`: {message}")]
+    InvalidPackument { package: String, message: String },
+    #[error("peer dependency `{peer}` ({range}) of package `{package}` is not satisfied: {reason}")]
+    PeerUnsatisfied {
+        package: String,
+        peer: String,
+        range: String,
+        reason: String,
+    },
 }
