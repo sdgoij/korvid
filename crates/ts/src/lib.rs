@@ -23,7 +23,10 @@ use oxc_span::SourceType;
 use oxc_transformer::{EnvOptions, JsxOptions, Module, TransformOptions, Transformer, TypeScriptOptions};
 use thiserror::Error;
 
-pub use crate::cjs::{CjsScan, CjsTransformed, is_cjs_path, is_common_js_file, scan_common_js, transform_common_js};
+pub use crate::cjs::{
+    CjsScan, CjsTransformed, NodeEnv, is_cjs_path, is_common_js_file, scan_common_js, scan_common_js_with_env,
+    transform_common_js, transform_common_js_with_env,
+};
 pub use crate::resolve::resolution_candidates;
 pub use crate::scan::{ImportScan, ImportSpecifier, scan_imports};
 

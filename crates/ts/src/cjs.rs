@@ -8,22 +8,30 @@
 //! positioned [`TsError`]s instead of being evaluated at runtime. The source
 //! body is preserved verbatim aside from the `require` call replacements.
 //!
-//! ## Development-policy dead-branch pruning
+//! ## `NodeEnv` dead-branch pruning
 //!
-//! Korvid's runtime `process.env` is an empty object, so
-//! `process.env.NODE_ENV` is `undefined` (development). Packages such as React
-//! and `react-refresh` choose a development or production file with a
-//! top-level `if (process.env.NODE_ENV === "production")` and the production
-//! files may guard themselves or even throw if included. To keep those
-//! production branches out of the import graph, analysis treats
-//! `process.env.NODE_ENV` as unset for static reachability:
+//! Korvid selects the `process.env.NODE_ENV` value for a build or run mode
+//! with [`NodeEnv`]. The static analysis models `process.env.NODE_ENV` as that
+//! defined string (`env.as_str()`): the previous development-policy assumption
+//! that `process.env.NODE_ENV` was always unset (`undefined`) is now
+//! parameterized, and the default [`scan_common_js`]/[`transform_common_js`]
+//! wrappers keep the development behavior. Packages such as React and
+//! `react-refresh` choose a development or production file with a top-level
+//! `if (process.env.NODE_ENV === "production")` and the production files may
+//! guard themselves or even throw if included. To keep dead branches out of
+//! the import graph, analysis evaluates conditions against the selected
+//! environment:
 //!
 //! - `process.env.NODE_ENV` is only recognized when `process` is the
 //!   unshadowed global (or remains unresolved by OXC semantic scoping).
 //! - Equality/inequality comparisons (`===`, `!==`, `==`, `!=`) against string
 //!   literals, no-substitution template literals and the global `undefined` are
 //!   evaluated in either operand order, as are `!`, `typeof ...` and simple
-//!   `&&`/`||` combinations of known boolean conditions.
+//!   `&&`/`||` combinations of known boolean conditions. `typeof
+//!   process.env.NODE_ENV` is `"string"`, comparisons against `"development"` or
+//!   `"production"` depend on the selected [`NodeEnv`], comparisons against any
+//!   other string literal are unequal, and comparisons against `undefined` are
+//!   false for equality and true for inequality.
 //! - `if` statements (with or without `else`) and conditional expressions whose
 //!   test is statically known exclude their dead branch from [`CjsScan`] and
 //!   from `require` rewriting; live branches are analyzed recursively.
@@ -33,10 +41,9 @@
 //! `require` calls are not imported or replaced, dynamic imports and
 //! unsupported-`require` errors inside it are ignored, and the wrapper's
 //! `require` stub remains as a backstop if the branch were ever reached. This
-//! is reachability reasoning consistent with the current empty `process.env`,
-//! not a runtime environment-probe policy: generated modules have no
-//! `NODE_ENV` switch, and production code that depends on the probe still
-//! needs a follow-up policy.
+//! is compile-time reachability reasoning under the passed [`NodeEnv`], not a
+//! runtime environment-probe policy: generated modules have no `NODE_ENV`
+//! switch.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -60,6 +67,23 @@ const ARITY_REQUIRE_MESSAGE: &str =
     "unsupported `require(...)` call in CommonJS modules: expected a single string literal argument";
 const UNSUPPORTED_REQUIRE_USE_MESSAGE: &str =
     "unsupported use of `require` in CommonJS modules; only literal require(\"...\") calls are supported";
+
+/// The `process.env.NODE_ENV` value selected by Korvid for a build or run mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeEnv {
+    Development,
+    Production,
+}
+
+impl NodeEnv {
+    /// The string installed in `process.env.NODE_ENV`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Development => "development",
+            Self::Production => "production",
+        }
+    }
+}
 
 /// Whether `path` is a CommonJS module by extension (`.cjs`).
 pub fn is_cjs_path(path: &str) -> bool {
@@ -101,20 +125,39 @@ pub struct CjsTransformed {
     pub scan: CjsScan,
 }
 
-/// Analyze and validate a CommonJS source without emitting code. Returns
-/// positioned `TsError`s for unsupported require patterns and parse errors.
+/// Analyze and validate a CommonJS source without emitting code, using the
+/// development `NODE_ENV` policy. Returns positioned `TsError`s for unsupported
+/// require patterns and parse errors.
 pub fn scan_common_js(path: &str, source: &str) -> Result<CjsScan, TsError> {
-    Ok(analyze(path, source)?.scan)
+    scan_common_js_with_env(path, source, NodeEnv::Development)
 }
 
-/// Transform a CommonJS source into an ESM module for Slag.
+/// Analyze and validate a CommonJS source without emitting code under `env`.
+/// Returns positioned `TsError`s for unsupported require patterns and parse
+/// errors.
+pub fn scan_common_js_with_env(path: &str, source: &str, env: NodeEnv) -> Result<CjsScan, TsError> {
+    Ok(analyze(path, source, env)?.scan)
+}
+
+/// Transform a CommonJS source into an ESM module for Slag, using the
+/// development `NODE_ENV` policy.
 ///
 /// Literal `require("...")` calls become generated default imports and the
 /// original body runs inside an emulated Node wrapper whose final
 /// `module.exports` is the default export. Unsupported `require` patterns are
 /// rejected with positioned [`TsError`]s.
 pub fn transform_common_js(path: &str, source: &str) -> Result<CjsTransformed, TsError> {
-    let analysis = analyze(path, source)?;
+    transform_common_js_with_env(path, source, NodeEnv::Development)
+}
+
+/// Transform a CommonJS source into an ESM module for Slag under `env`.
+///
+/// Literal `require("...")` calls become generated default imports and the
+/// original body runs inside an emulated Node wrapper whose final
+/// `module.exports` is the default export. Unsupported `require` patterns are
+/// rejected with positioned [`TsError`]s.
+pub fn transform_common_js_with_env(path: &str, source: &str, env: NodeEnv) -> Result<CjsTransformed, TsError> {
+    let analysis = analyze(path, source, env)?;
     let code = emit(path, source, &analysis)?;
     Ok(CjsTransformed {
         code,
@@ -138,7 +181,7 @@ struct AnalysisError {
     message: String,
 }
 
-fn analyze(path: &str, source: &str) -> Result<Analysis, TsError> {
+fn analyze(path: &str, source: &str, env: NodeEnv) -> Result<Analysis, TsError> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, SourceType::cjs())
         .with_options(ParseOptions {
@@ -164,7 +207,7 @@ fn analyze(path: &str, source: &str) -> Result<Analysis, TsError> {
         .semantic;
     let scoping = semantic.scoping();
     let mut errors: Vec<AnalysisError> = Vec::new();
-    let dead_ranges = collect_dead_ranges(&semantic, scoping);
+    let dead_ranges = collect_dead_ranges(&semantic, scoping, env);
 
     let root_scope_id = scoping.root_scope_id();
     for symbol_id in scoping.iter_bindings_in(root_scope_id) {
@@ -277,12 +320,12 @@ enum StaticValue {
     String(String),
 }
 
-fn collect_dead_ranges(semantic: &Semantic<'_>, scoping: &Scoping) -> Vec<(u32, u32)> {
+fn collect_dead_ranges(semantic: &Semantic<'_>, scoping: &Scoping, env: NodeEnv) -> Vec<(u32, u32)> {
     let mut ranges = Vec::new();
     for node in semantic.nodes().iter() {
         match node.kind() {
             AstKind::IfStatement(statement) => {
-                let Some(condition) = eval_condition(&statement.test, scoping) else {
+                let Some(condition) = eval_condition(&statement.test, scoping, env) else {
                     continue;
                 };
                 if condition {
@@ -296,7 +339,7 @@ fn collect_dead_ranges(semantic: &Semantic<'_>, scoping: &Scoping) -> Vec<(u32, 
                 }
             }
             AstKind::ConditionalExpression(expression) => {
-                let Some(condition) = eval_condition(&expression.test, scoping) else {
+                let Some(condition) = eval_condition(&expression.test, scoping, env) else {
                     continue;
                 };
                 let dead = if condition {
@@ -319,44 +362,44 @@ fn is_dead_range(start: u32, end: u32, dead_ranges: &[(u32, u32)]) -> bool {
         .any(|&(range_start, range_end)| range_start <= start && end <= range_end)
 }
 
-fn eval_condition<'a>(expression: &'a Expression<'a>, scoping: &Scoping) -> Option<bool> {
+fn eval_condition<'a>(expression: &'a Expression<'a>, scoping: &Scoping, env: NodeEnv) -> Option<bool> {
     let expression = unwrap_parentheses(expression);
     match expression {
         Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::LogicalNot => {
-            Some(!eval_condition(&unary.argument, scoping)?)
+            Some(!eval_condition(&unary.argument, scoping, env)?)
         }
         Expression::LogicalExpression(logical) => match logical.operator {
             LogicalOperator::And => {
-                let left = eval_condition(&logical.left, scoping)?;
+                let left = eval_condition(&logical.left, scoping, env)?;
                 if left {
-                    eval_condition(&logical.right, scoping)
+                    eval_condition(&logical.right, scoping, env)
                 } else {
                     Some(false)
                 }
             }
             LogicalOperator::Or => {
-                let left = eval_condition(&logical.left, scoping)?;
+                let left = eval_condition(&logical.left, scoping, env)?;
                 if left {
                     Some(true)
                 } else {
-                    eval_condition(&logical.right, scoping)
+                    eval_condition(&logical.right, scoping, env)
                 }
             }
             LogicalOperator::Coalesce => None,
         },
-        Expression::BinaryExpression(binary) => eval_equality(binary, scoping),
-        _ => eval_static_value(expression, scoping).map(|value| to_boolean(&value)),
+        Expression::BinaryExpression(binary) => eval_equality(binary, scoping, env),
+        _ => eval_static_value(expression, scoping, env).map(|value| to_boolean(&value)),
     }
 }
 
-fn eval_equality<'a>(binary: &'a BinaryExpression<'a>, scoping: &Scoping) -> Option<bool> {
+fn eval_equality<'a>(binary: &'a BinaryExpression<'a>, scoping: &Scoping, env: NodeEnv) -> Option<bool> {
     let strict = match binary.operator {
         BinaryOperator::StrictEquality | BinaryOperator::StrictInequality => true,
         BinaryOperator::Equality | BinaryOperator::Inequality => false,
         _ => return None,
     };
-    let left = eval_static_value(&binary.left, scoping)?;
-    let right = eval_static_value(&binary.right, scoping)?;
+    let left = eval_static_value(&binary.left, scoping, env)?;
+    let right = eval_static_value(&binary.right, scoping, env)?;
     let equal = static_equality(&left, &right, strict)?;
     Some(match binary.operator {
         BinaryOperator::StrictInequality | BinaryOperator::Inequality => !equal,
@@ -364,10 +407,10 @@ fn eval_equality<'a>(binary: &'a BinaryExpression<'a>, scoping: &Scoping) -> Opt
     })
 }
 
-fn eval_static_value<'a>(expression: &'a Expression<'a>, scoping: &Scoping) -> Option<StaticValue> {
+fn eval_static_value<'a>(expression: &'a Expression<'a>, scoping: &Scoping, env: NodeEnv) -> Option<StaticValue> {
     let expression = unwrap_parentheses(expression);
     if is_process_env_node_env(expression, scoping) {
-        return Some(StaticValue::Undefined);
+        return Some(StaticValue::String(env.as_str().to_owned()));
     }
     match expression {
         Expression::StringLiteral(literal) => Some(StaticValue::String(string_literal_value(literal))),
@@ -379,7 +422,8 @@ fn eval_static_value<'a>(expression: &'a Expression<'a>, scoping: &Scoping) -> O
             Some(StaticValue::Undefined)
         }
         Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::Typeof => {
-            eval_static_value(&unary.argument, scoping).map(|value| StaticValue::String(type_name(&value).to_owned()))
+            eval_static_value(&unary.argument, scoping, env)
+                .map(|value| StaticValue::String(type_name(&value).to_owned()))
         }
         _ => None,
     }
@@ -638,6 +682,27 @@ mod tests {
 
     fn error(path: &str, source: &str) -> TsError {
         match transform_common_js(path, source) {
+            Ok(_) => panic!("transform should fail"),
+            Err(error) => error,
+        }
+    }
+
+    fn transform_with_env(path: &str, source: &str, env: NodeEnv) -> CjsTransformed {
+        match transform_common_js_with_env(path, source, env) {
+            Ok(transformed) => transformed,
+            Err(error) => panic!("transform failed: {error}"),
+        }
+    }
+
+    fn scan_with_env(path: &str, source: &str, env: NodeEnv) -> CjsScan {
+        match scan_common_js_with_env(path, source, env) {
+            Ok(scan) => scan,
+            Err(error) => panic!("scan failed: {error}"),
+        }
+    }
+
+    fn error_with_env(path: &str, source: &str, env: NodeEnv) -> TsError {
+        match transform_common_js_with_env(path, source, env) {
             Ok(_) => panic!("transform should fail"),
             Err(error) => error,
         }
@@ -1077,7 +1142,7 @@ mod tests {
             "  require('./prod.js');\n",
             "}\n",
         );
-        assert_eq!(scan("pkg/index.js", typeof_undefined).requires, vec!["./dev.js"]);
+        assert_eq!(scan("pkg/index.js", typeof_undefined).requires, vec!["./prod.js"]);
 
         let not_undefined = concat!(
             "if (typeof process.env.NODE_ENV !== 'undefined') {\n",
@@ -1086,13 +1151,13 @@ mod tests {
             "  require('./dev.js');\n",
             "}\n",
         );
-        assert_eq!(scan("pkg/index.js", not_undefined).requires, vec!["./dev.js"]);
+        assert_eq!(scan("pkg/index.js", not_undefined).requires, vec!["./prod.js"]);
 
         let equals_undefined = "if (process.env.NODE_ENV === undefined) {\n  require('./dev.js');\n}\n";
-        assert_eq!(scan("pkg/index.js", equals_undefined).requires, vec!["./dev.js"]);
+        assert!(scan("pkg/index.js", equals_undefined).requires.is_empty());
 
         let not_equals_undefined = "if (process.env.NODE_ENV !== undefined) {\n  require('./prod.js');\n}\n";
-        assert!(scan("pkg/index.js", not_equals_undefined).requires.is_empty());
+        assert_eq!(scan("pkg/index.js", not_equals_undefined).requires, vec!["./prod.js"]);
     }
 
     #[test]
@@ -1225,5 +1290,468 @@ mod tests {
         assert_eq!(esm.path, "pkg/esm.js");
         assert_eq!(esm.line, 1);
         assert!(!esm.message.is_empty());
+    }
+
+    #[test]
+    fn selects_development_or_production_requires_for_node_env() {
+        let source = concat!(
+            "if (process.env.NODE_ENV === 'production') {\n",
+            "  module.exports = require('./cjs/x.production.js');\n",
+            "} else {\n",
+            "  module.exports = require('./cjs/x.development.js');\n",
+            "}\n",
+        );
+
+        let development_scan = scan_with_env("pkg/index.js", source, NodeEnv::Development);
+        assert_eq!(development_scan.requires, vec!["./cjs/x.development.js"]);
+        let development = transform_with_env("pkg/index.js", source, NodeEnv::Development);
+        assert_eq!(development.scan, development_scan);
+        assert!(
+            development
+                .code
+                .contains("import __korvid_cjs_import_0 from \"./cjs/x.development.js\";"),
+            "{}",
+            development.code
+        );
+        assert!(
+            !development.code.contains("from \"./cjs/x.production.js\""),
+            "{}",
+            development.code
+        );
+        assert!(
+            development
+                .code
+                .contains("module.exports = require('./cjs/x.production.js');"),
+            "{}",
+            development.code
+        );
+        assert!(
+            development.code.contains("module.exports = __korvid_cjs_import_0;"),
+            "{}",
+            development.code
+        );
+        assert_esm_parses(&development.code);
+
+        let production_scan = scan_with_env("pkg/index.js", source, NodeEnv::Production);
+        assert_eq!(production_scan.requires, vec!["./cjs/x.production.js"]);
+        let production = transform_with_env("pkg/index.js", source, NodeEnv::Production);
+        assert_eq!(production.scan, production_scan);
+        assert!(
+            production
+                .code
+                .contains("import __korvid_cjs_import_0 from \"./cjs/x.production.js\";"),
+            "{}",
+            production.code
+        );
+        assert!(
+            !production.code.contains("from \"./cjs/x.development.js\""),
+            "{}",
+            production.code
+        );
+        assert!(
+            production
+                .code
+                .contains("module.exports = require('./cjs/x.development.js');"),
+            "{}",
+            production.code
+        );
+        assert!(
+            production.code.contains("module.exports = __korvid_cjs_import_0;"),
+            "{}",
+            production.code
+        );
+        assert_esm_parses(&production.code);
+    }
+
+    #[test]
+    fn prunes_reversed_inequality_forms_in_production() {
+        let source = concat!(
+            "if ('production' !== process.env.NODE_ENV) {\n",
+            "  require('./dev.js');\n",
+            "} else {\n",
+            "  require('./prod.js');\n",
+            "}\n",
+            "if (process.env.NODE_ENV !== 'production') {\n",
+            "  require('./dev-only.js');\n",
+            "}\n",
+            "if (process.env.NODE_ENV === 'production') {\n",
+            "  require('./prod-only.js');\n",
+            "}\n",
+        );
+
+        let production_scan = scan_with_env("pkg/index.js", source, NodeEnv::Production);
+        assert_eq!(production_scan.requires, vec!["./prod.js", "./prod-only.js"]);
+        let production = transform_with_env("pkg/index.js", source, NodeEnv::Production);
+        assert_eq!(production.scan, production_scan);
+        assert!(production.code.contains("from \"./prod.js\";"), "{}", production.code);
+        assert!(
+            production.code.contains("from \"./prod-only.js\";"),
+            "{}",
+            production.code
+        );
+        assert!(!production.code.contains("from \"./dev.js\";"), "{}", production.code);
+        assert!(
+            !production.code.contains("from \"./dev-only.js\";"),
+            "{}",
+            production.code
+        );
+        assert!(production.code.contains("require('./dev.js');"), "{}", production.code);
+        assert!(
+            production.code.contains("require('./dev-only.js');"),
+            "{}",
+            production.code
+        );
+        assert!(
+            !production.code.contains("require('./prod.js');"),
+            "{}",
+            production.code
+        );
+        assert_esm_parses(&production.code);
+
+        let development_scan = scan_with_env("pkg/index.js", source, NodeEnv::Development);
+        assert_eq!(development_scan.requires, vec!["./dev.js", "./dev-only.js"]);
+        let development = transform_with_env("pkg/index.js", source, NodeEnv::Development);
+        assert_eq!(development.scan, development_scan);
+        assert!(development.code.contains("from \"./dev.js\";"), "{}", development.code);
+        assert!(
+            development.code.contains("from \"./dev-only.js\";"),
+            "{}",
+            development.code
+        );
+        assert!(
+            !development.code.contains("from \"./prod.js\";"),
+            "{}",
+            development.code
+        );
+        assert!(
+            !development.code.contains("from \"./prod-only.js\";"),
+            "{}",
+            development.code
+        );
+        assert!(
+            development.code.contains("require('./prod.js');"),
+            "{}",
+            development.code
+        );
+        assert_esm_parses(&development.code);
+    }
+
+    #[test]
+    fn prunes_conditional_expressions_and_nested_branches_in_both_envs() {
+        let source = concat!(
+            "const mod = process.env.NODE_ENV === 'production'\n",
+            "  ? require('./prod.js')\n",
+            "  : require('./dev.js');\n",
+            "if (process.env.NODE_ENV === 'production') {\n",
+            "  if (process.env.NODE_ENV !== 'development') {\n",
+            "    require('./prod-inner.js');\n",
+            "  }\n",
+            "} else {\n",
+            "  if (process.env.NODE_ENV === 'development') {\n",
+            "    require('./dev-inner.js');\n",
+            "  }\n",
+            "}\n",
+            "module.exports = mod;\n",
+        );
+
+        let development_scan = scan_with_env("pkg/index.js", source, NodeEnv::Development);
+        assert_eq!(development_scan.requires, vec!["./dev.js", "./dev-inner.js"]);
+        let development = transform_with_env("pkg/index.js", source, NodeEnv::Development);
+        assert_eq!(development.scan, development_scan);
+        assert!(development.code.contains("from \"./dev.js\";"), "{}", development.code);
+        assert!(
+            development.code.contains("from \"./dev-inner.js\";"),
+            "{}",
+            development.code
+        );
+        assert!(
+            !development.code.contains("from \"./prod.js\";"),
+            "{}",
+            development.code
+        );
+        assert!(
+            !development.code.contains("from \"./prod-inner.js\";"),
+            "{}",
+            development.code
+        );
+        assert!(
+            development.code.contains("require('./prod.js')"),
+            "{}",
+            development.code
+        );
+        assert!(
+            development.code.contains("require('./prod-inner.js');"),
+            "{}",
+            development.code
+        );
+        assert!(
+            development.code.contains(": __korvid_cjs_import_0;"),
+            "{}",
+            development.code
+        );
+        assert_esm_parses(&development.code);
+
+        let production_scan = scan_with_env("pkg/index.js", source, NodeEnv::Production);
+        assert_eq!(production_scan.requires, vec!["./prod.js", "./prod-inner.js"]);
+        let production = transform_with_env("pkg/index.js", source, NodeEnv::Production);
+        assert_eq!(production.scan, production_scan);
+        assert!(production.code.contains("from \"./prod.js\";"), "{}", production.code);
+        assert!(
+            production.code.contains("from \"./prod-inner.js\";"),
+            "{}",
+            production.code
+        );
+        assert!(!production.code.contains("from \"./dev.js\";"), "{}", production.code);
+        assert!(
+            !production.code.contains("from \"./dev-inner.js\";"),
+            "{}",
+            production.code
+        );
+        assert!(production.code.contains("require('./dev.js')"), "{}", production.code);
+        assert!(
+            production.code.contains("require('./dev-inner.js');"),
+            "{}",
+            production.code
+        );
+        assert_esm_parses(&production.code);
+    }
+
+    #[test]
+    fn keeps_branches_when_condition_is_unknown_in_both_envs() {
+        let source = concat!(
+            "if (globalThis.flag) {\n",
+            "  require('./a.js');\n",
+            "} else {\n",
+            "  require('./b.js');\n",
+            "}\n",
+            "module.exports = 1;\n",
+        );
+        for env in [NodeEnv::Development, NodeEnv::Production] {
+            let scanned = scan_with_env("pkg/index.js", source, env);
+            assert_eq!(scanned.requires, vec!["./a.js", "./b.js"]);
+            let output = transform_with_env("pkg/index.js", source, env);
+            assert_eq!(output.scan, scanned);
+            assert_eq!(
+                output.code.lines().filter(|line| line.starts_with("import ")).count(),
+                2,
+                "{}",
+                output.code
+            );
+            assert_esm_parses(&output.code);
+        }
+    }
+
+    #[test]
+    fn compares_node_env_to_development_strings_and_undefined_in_both_envs() {
+        let source = concat!(
+            "if (process.env.NODE_ENV === 'development') {\n",
+            "  require('./is-dev.js');\n",
+            "} else {\n",
+            "  require('./not-dev.js');\n",
+            "}\n",
+            "if (process.env.NODE_ENV === undefined) {\n",
+            "  require('./equals-undefined.js');\n",
+            "}\n",
+            "if (process.env.NODE_ENV !== undefined) {\n",
+            "  require('./not-equals-undefined.js');\n",
+            "}\n",
+            "if (process.env.NODE_ENV == undefined) {\n",
+            "  require('./loose-equals-undefined.js');\n",
+            "}\n",
+            "if (process.env.NODE_ENV != undefined) {\n",
+            "  require('./loose-not-equals-undefined.js');\n",
+            "}\n",
+            "if (typeof process.env.NODE_ENV === 'string') {\n",
+            "  require('./typeof-string.js');\n",
+            "}\n",
+            "if (process.env.NODE_ENV === 'staging') {\n",
+            "  require('./staging.js');\n",
+            "} else {\n",
+            "  require('./not-staging.js');\n",
+            "}\n",
+            "if (process.env.NODE_ENV !== 'staging') {\n",
+            "  require('./not-equal-staging.js');\n",
+            "}\n",
+            "module.exports = 1;\n",
+        );
+
+        let development_scan = scan_with_env("pkg/index.js", source, NodeEnv::Development);
+        assert_eq!(
+            development_scan.requires,
+            vec![
+                "./is-dev.js",
+                "./not-equals-undefined.js",
+                "./loose-not-equals-undefined.js",
+                "./typeof-string.js",
+                "./not-staging.js",
+                "./not-equal-staging.js",
+            ]
+        );
+        let development = transform_with_env("pkg/index.js", source, NodeEnv::Development);
+        assert_eq!(development.scan, development_scan);
+        for dead in [
+            "require('./not-dev.js');",
+            "require('./equals-undefined.js');",
+            "require('./loose-equals-undefined.js');",
+            "require('./staging.js');",
+        ] {
+            assert!(
+                development.code.contains(dead),
+                "{dead} missing in {}",
+                development.code
+            );
+        }
+        for dead in [
+            "from \"./not-dev.js\"",
+            "from \"./equals-undefined.js\"",
+            "from \"./loose-equals-undefined.js\"",
+            "from \"./staging.js\"",
+        ] {
+            assert!(
+                !development.code.contains(dead),
+                "{dead} imported in {}",
+                development.code
+            );
+        }
+        assert_esm_parses(&development.code);
+
+        let production_scan = scan_with_env("pkg/index.js", source, NodeEnv::Production);
+        assert_eq!(
+            production_scan.requires,
+            vec![
+                "./not-dev.js",
+                "./not-equals-undefined.js",
+                "./loose-not-equals-undefined.js",
+                "./typeof-string.js",
+                "./not-staging.js",
+                "./not-equal-staging.js",
+            ]
+        );
+        let production = transform_with_env("pkg/index.js", source, NodeEnv::Production);
+        assert_eq!(production.scan, production_scan);
+        for dead in [
+            "require('./is-dev.js');",
+            "require('./equals-undefined.js');",
+            "require('./loose-equals-undefined.js');",
+            "require('./staging.js');",
+        ] {
+            assert!(production.code.contains(dead), "{dead} missing in {}", production.code);
+        }
+        for dead in [
+            "from \"./is-dev.js\"",
+            "from \"./equals-undefined.js\"",
+            "from \"./loose-equals-undefined.js\"",
+            "from \"./staging.js\"",
+        ] {
+            assert!(
+                !production.code.contains(dead),
+                "{dead} imported in {}",
+                production.code
+            );
+        }
+        assert_esm_parses(&production.code);
+    }
+
+    #[test]
+    fn default_wrappers_match_development_variant() {
+        let source = concat!(
+            "if (process.env.NODE_ENV === 'production') {\n",
+            "  require('./cjs/x.production.js');\n",
+            "} else {\n",
+            "  require('./cjs/x.development.js');\n",
+            "}\n",
+            "if (process.env.NODE_ENV !== undefined) {\n",
+            "  require('./defined.js');\n",
+            "}\n",
+        );
+        assert_eq!(NodeEnv::Development.as_str(), "development");
+        assert_eq!(NodeEnv::Production.as_str(), "production");
+        assert_eq!(
+            scan("pkg/index.js", source),
+            scan_with_env("pkg/index.js", source, NodeEnv::Development)
+        );
+        assert_eq!(
+            transform("pkg/index.js", source),
+            transform_with_env("pkg/index.js", source, NodeEnv::Development)
+        );
+    }
+
+    #[test]
+    fn ignores_dead_branch_errors_and_positions_live_errors_in_both_envs() {
+        let dead_production = concat!(
+            "if (process.env.NODE_ENV === 'production') {\n",
+            "  require.resolve('x');\n",
+            "  require(dynamicName);\n",
+            "  const r = require;\n",
+            "  import('./prod.js');\n",
+            "  import(dynamicImport);\n",
+            "} else {\n",
+            "  module.exports = require('./dev.js');\n",
+            "}\n",
+        );
+        let development_scan = scan_with_env("pkg/index.js", dead_production, NodeEnv::Development);
+        assert_eq!(development_scan.requires, vec!["./dev.js"]);
+        assert!(development_scan.dynamic_imports.is_empty());
+        assert!(!development_scan.has_non_literal_dynamic_import);
+        let development = transform_with_env("pkg/index.js", dead_production, NodeEnv::Development);
+        assert_eq!(development.scan, development_scan);
+        assert_esm_parses(&development.code);
+
+        let production_error = error_with_env("pkg/index.js", dead_production, NodeEnv::Production);
+        assert_eq!(production_error.path, "pkg/index.js");
+        assert_eq!(production_error.line, 2);
+        assert_eq!(production_error.column, 3);
+        assert_eq!(production_error.message, UNSUPPORTED_REQUIRE_USE_MESSAGE);
+
+        let dead_development = concat!(
+            "if (process.env.NODE_ENV === 'production') {\n",
+            "  module.exports = require('./prod.js');\n",
+            "} else {\n",
+            "  require.resolve('x');\n",
+            "  require(dynamicName);\n",
+            "  const r = require;\n",
+            "  import('./dev.js');\n",
+            "  import(dynamicImport);\n",
+            "}\n",
+        );
+        let production_scan = scan_with_env("pkg/index.js", dead_development, NodeEnv::Production);
+        assert_eq!(production_scan.requires, vec!["./prod.js"]);
+        assert!(production_scan.dynamic_imports.is_empty());
+        assert!(!production_scan.has_non_literal_dynamic_import);
+        let production = transform_with_env("pkg/index.js", dead_development, NodeEnv::Production);
+        assert_eq!(production.scan, production_scan);
+        assert_esm_parses(&production.code);
+
+        let development_error = error_with_env("pkg/index.js", dead_development, NodeEnv::Development);
+        assert_eq!(development_error.path, "pkg/index.js");
+        assert_eq!(development_error.line, 4);
+        assert_eq!(development_error.column, 3);
+        assert_eq!(development_error.message, UNSUPPORTED_REQUIRE_USE_MESSAGE);
+
+        let production_dynamic = concat!(
+            "if (process.env.NODE_ENV === 'production') {\n",
+            "  require(dynamicName);\n",
+            "} else {\n",
+            "  module.exports = require('./dev.js');\n",
+            "}\n",
+        );
+        let production_dynamic_error = error_with_env("pkg/index.js", production_dynamic, NodeEnv::Production);
+        assert_eq!(production_dynamic_error.line, 2);
+        assert_eq!(production_dynamic_error.message, NON_LITERAL_REQUIRE_MESSAGE);
+        let development_clean = scan_with_env("pkg/index.js", production_dynamic, NodeEnv::Development);
+        assert_eq!(development_clean.requires, vec!["./dev.js"]);
+
+        let development_dynamic = concat!(
+            "if (process.env.NODE_ENV === 'production') {\n",
+            "  module.exports = require('./prod.js');\n",
+            "} else {\n",
+            "  require(dynamicName);\n",
+            "}\n",
+        );
+        let development_dynamic_error = error_with_env("pkg/index.js", development_dynamic, NodeEnv::Development);
+        assert_eq!(development_dynamic_error.line, 4);
+        assert_eq!(development_dynamic_error.message, NON_LITERAL_REQUIRE_MESSAGE);
+        let production_clean = scan_with_env("pkg/index.js", development_dynamic, NodeEnv::Production);
+        assert_eq!(production_clean.requires, vec!["./prod.js"]);
     }
 }
