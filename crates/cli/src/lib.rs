@@ -63,7 +63,7 @@ Usage:
 
 Commands:
   init [--template name] [dir]
-                        Scaffold a project (templates: counter, react)
+                        Scaffold a project (templates: counter, typescript, react)
   check                 Validate the project and report the snapshot size
   build [options]       Build the app into dist/<name>[.exe]
   run [--quiet] [--dynamic-plugin] [-- app-args...]
@@ -76,7 +76,7 @@ Commands:
   help, version
 
 Init options:
-  --template counter|react  Project template (default: counter; react needs npm for the JSX build)
+  --template counter|typescript|react  Project template (default: counter)
 
 Build options:
   --target <triple>       Target for the runner (default: host target; passed to Cargo for host plugins)
@@ -136,8 +136,11 @@ fn command_init(args: &[String]) -> Result<u8, Error> {
         let arg = &args[index];
         if arg == "--template" {
             let value = take_value(args, &mut index, "--template")?;
-            template = commands::InitTemplate::parse(&value)
-                .ok_or_else(|| Error::Usage(format!("unknown template `{value}`; expected counter or react")))?;
+            template = commands::InitTemplate::parse(&value).ok_or_else(|| {
+                Error::Usage(format!(
+                    "unknown template `{value}`; expected counter, typescript or react"
+                ))
+            })?;
         } else if arg.starts_with('-') {
             return Err(Error::Usage(format!("unknown option `{arg}` for `init`")));
         } else if directory.is_some() {
@@ -158,6 +161,10 @@ fn command_init(args: &[String]) -> Result<u8, Error> {
     if template == commands::InitTemplate::React {
         println!(
             "note: edit src/*.jsx and run `korvid dev`; React and the reconciler are vendored under src/vendor (development builds selected by [dev.modules])"
+        );
+    } else if template == commands::InitTemplate::TypeScript {
+        println!(
+            "note: edit src/*.ts and run `korvid dev`; TypeScript is erased in process and `tsc` can check it through tsconfig.json"
         );
     }
     Ok(0)

@@ -94,9 +94,9 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
   preferred.
 - **`fs` defaults and capabilities**: full fs access by default versus opt-in
   per project; the first additional capability beyond `fs`.
-- **TypeScript template**: TypeScript modules and tests are supported in
-  process (ADR 025); `korvid init` still ships the `.js` counter fixture and
-  `.jsx` React template — decide whether to add `.ts`/`.tsx` template variants.
+- **TypeScript React template**: `korvid init --template typescript`
+  scaffolds the typed counter app; decide whether to add a `.tsx` React
+  template variant as well.
 - **Runner variants**: whether lighter embedded runners (JIT off) are worth
   prebuilding.
 - **Text input follow-ups**: multi-line (`textarea`), word navigation, undo/redo,

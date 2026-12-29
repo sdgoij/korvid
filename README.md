@@ -79,6 +79,11 @@ export default async function main(app) {
 }
 ```
 
+For TypeScript, `korvid init --template typescript my-ts-app` scaffolds the
+counter fixture as `src/main.ts` + `src/counter.ts` with a `.test.ts` suite
+and a `tsconfig.json`; Korvid erases types in process, so no Node or `tsc` is
+needed to run or test it (`tsc` can still type-check the project).
+
 For React, `korvid init --template react my-react-app` scaffolds a project with
 the built-in `"korvid/react"` adapter, an editable `vendor-src/app.jsx`, a
 prebuilt `src/vendor/app.js` bundle (React + `react-reconciler`), a `korvid test`

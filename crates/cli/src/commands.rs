@@ -19,6 +19,9 @@ use crate::snapshot;
 
 const DTS: &str = include_str!("../../../types/korvid.d.ts");
 const COUNTER_TEMPLATE: &str = include_str!("../../../examples/counter/src/main.js");
+const TYPESCRIPT_MAIN: &str = include_str!("../../../examples/typescript/src/main.ts");
+const TYPESCRIPT_COUNTER: &str = include_str!("../../../examples/typescript/src/counter.ts");
+const TYPESCRIPT_TESTS: &str = include_str!("../../../examples/typescript/tests/counter.test.ts");
 const TSCONFIG: &str = r#"{
   "compilerOptions": {
     "target": "ES2022",
@@ -30,6 +33,19 @@ const TSCONFIG: &str = r#"{
     "strict": true
   },
   "include": ["src/**/*.js", "src/**/*.ts", "src/**/*.tsx", "korvid.d.ts"]
+}
+"#;
+const TYPESCRIPT_TSCONFIG: &str = r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022"],
+    "allowJs": false,
+    "noEmit": true,
+    "strict": true
+  },
+  "include": ["src/**/*.ts", "src/**/*.tsx", "tests/**/*.ts", "tests/**/*.tsx", "korvid.d.ts"]
 }
 "#;
 const REACT_MAIN: &str = include_str!("../templates/react/src/main.js");
@@ -46,6 +62,7 @@ const REACT_GITIGNORE: &str = include_str!("../templates/react/.gitignore");
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InitTemplate {
     Counter,
+    TypeScript,
     React,
 }
 
@@ -53,6 +70,7 @@ impl InitTemplate {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "counter" => Some(Self::Counter),
+            "typescript" => Some(Self::TypeScript),
             "react" => Some(Self::React),
             _ => None,
         }
@@ -131,6 +149,10 @@ pub fn init_with_template(target: &Path, template: InitTemplate) -> Result<Vec<P
         manifest::DEFAULT_VERSION,
         manifest::DEFAULT_ENTRY
     );
+    let typescript_manifest = format!(
+        "[package]\nname = \"{name}\"\nversion = \"{}\"\nentry = \"src/main.ts\"\n\n[build]\ninclude = [\"src/**\", \"assets/**\"]\n\n[capabilities]\nfs = true\n",
+        manifest::DEFAULT_VERSION
+    );
     let react_manifest = format!(
         "[package]\nname = \"{name}\"\nversion = \"{}\"\nentry = \"{}\"\n\n[build]\ninclude = [\"src/**\", \"assets/**\"]\n\n[modules]\n\"react\" = \"src/vendor/react.js\"\n\"react-reconciler\" = \"src/vendor/react.js\"\n\n[dev.modules]\n\"react\" = \"src/vendor/react.dev.js\"\n\"react-reconciler\" = \"src/vendor/react.dev.js\"\n\n[capabilities]\nfs = true\n",
         manifest::DEFAULT_VERSION,
@@ -143,6 +165,15 @@ pub fn init_with_template(target: &Path, template: InitTemplate) -> Result<Vec<P
             ("assets/.gitkeep", ""),
             ("korvid.d.ts", DTS),
             ("tsconfig.json", TSCONFIG),
+        ],
+        InitTemplate::TypeScript => vec![
+            ("korvid.toml", typescript_manifest.as_str()),
+            ("src/main.ts", TYPESCRIPT_MAIN),
+            ("src/counter.ts", TYPESCRIPT_COUNTER),
+            ("tests/counter.test.ts", TYPESCRIPT_TESTS),
+            ("assets/.gitkeep", ""),
+            ("korvid.d.ts", DTS),
+            ("tsconfig.json", TYPESCRIPT_TSCONFIG),
         ],
         InitTemplate::React => vec![
             ("korvid.toml", react_manifest.as_str()),
@@ -730,6 +761,44 @@ mod tests {
             Err(InitError::Exists { .. }) => {}
             Err(error) => return Err(format!("unexpected error: {error}")),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn init_with_typescript_template_scaffolds_a_checkable_project() -> Result<(), String> {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => return Err(format!("temp dir: {error}")),
+        };
+        let target = dir.path().join("ts-app");
+        assert_eq!(InitTemplate::parse("typescript"), Some(InitTemplate::TypeScript));
+        let created = init_with_template(&target, InitTemplate::TypeScript).map_err(|error| error.to_string())?;
+        assert_eq!(
+            created,
+            vec![
+                PathBuf::from("korvid.toml"),
+                PathBuf::from("src/main.ts"),
+                PathBuf::from("src/counter.ts"),
+                PathBuf::from("tests/counter.test.ts"),
+                PathBuf::from("assets/.gitkeep"),
+                PathBuf::from("korvid.d.ts"),
+                PathBuf::from("tsconfig.json")
+            ]
+        );
+        let manifest = Manifest::load(&target).map_err(|error| error.to_string())?;
+        assert_eq!(manifest.package.name, "ts-app");
+        assert_eq!(manifest.package.entry, "src/main.ts");
+        let main = std::fs::read_to_string(target.join("src/main.ts")).map_err(|error| error.to_string())?;
+        assert_eq!(main, TYPESCRIPT_MAIN);
+        let counter = std::fs::read_to_string(target.join("src/counter.ts")).map_err(|error| error.to_string())?;
+        assert_eq!(counter, TYPESCRIPT_COUNTER);
+        let tests = std::fs::read_to_string(target.join("tests/counter.test.ts")).map_err(|error| error.to_string())?;
+        assert_eq!(tests, TYPESCRIPT_TESTS);
+        let tsconfig = std::fs::read_to_string(target.join("tsconfig.json")).map_err(|error| error.to_string())?;
+        assert_eq!(tsconfig, TYPESCRIPT_TSCONFIG);
+        let report = check::check(&target).map_err(|error| error.to_string())?;
+        assert_eq!(report.files, 3);
+        assert_eq!(report.tests, 1);
         Ok(())
     }
 

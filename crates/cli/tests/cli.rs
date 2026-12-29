@@ -70,6 +70,38 @@ fn init_react_template_scaffolds_a_checkable_project() {
 }
 
 #[test]
+fn init_typescript_template_scaffolds_and_runs_its_tests() {
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => panic!("temp dir: {error}"),
+    };
+    let output = korvid(dir.path(), &["init", "--template", "typescript", "ts-app"]);
+    assert_eq!(code(&output), 0, "init failed: {}", stderr(&output));
+    let text = stdout(&output);
+    for created in [
+        "created korvid.toml",
+        "created src/main.ts",
+        "created src/counter.ts",
+        "created tests/counter.test.ts",
+        "created tsconfig.json",
+    ] {
+        assert!(text.contains(created), "{text}");
+    }
+    assert!(text.contains("korvid dev"), "{text}");
+    let project = dir.path().join("ts-app");
+    let check = korvid(&project, &["check"]);
+    assert_eq!(code(&check), 0, "check failed: {}", stderr(&check));
+    let result = stdout(&check);
+    assert!(result.contains("ok: ts-app (3 files"), "{result}");
+    assert!(result.contains("1 test file"), "{result}");
+    let tests = korvid(&project, &["test"]);
+    assert_eq!(code(&tests), 0, "test failed: {}\n{}", stdout(&tests), stderr(&tests));
+    let text = stdout(&tests);
+    assert!(text.contains("PASS tests/counter.test.ts"), "{text}");
+    assert!(text.contains("2 tests in 1 file: 2 passed, 0 failed"), "{text}");
+}
+
+#[test]
 fn init_check_doctor_and_stock_build() {
     let dir = match tempfile::tempdir() {
         Ok(dir) => dir,

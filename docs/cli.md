@@ -67,6 +67,24 @@ engine parses the result (ADR 025); type checking remains the editor's or
 supported because the module model is ESM-only. `init` refuses to overwrite
 any scaffold file that already exists.
 
+### TypeScript template
+
+`korvid init --template typescript <dir>` scaffolds the counter fixture in
+TypeScript rather than JavaScript. It writes:
+
+```text
+korvid.toml           # entry src/main.ts
+src/main.ts            # typed app entry opening the counter window
+src/counter.ts         # typed Counter component
+tests/counter.test.ts  # headless test suite
+assets/.gitkeep
+korvid.d.ts
+tsconfig.json          # covers src/tests .ts/.tsx plus korvid.d.ts
+```
+
+Korvid erases type syntax in process (ADR 025); `tsc` can check the project
+against `korvid.d.ts` through the generated tsconfig.
+
 ### React template
 
 `korvid init --template react <dir>` scaffolds a React app using the built-in
@@ -633,7 +651,7 @@ that, not the only way to embed the bindings.
 
 | Command | Purpose |
 |---|---|
-| `korvid init [--template counter\|react] [dir]` | Scaffold a project: default counter fixture, or the React template (JSX sources, vendored production/dev React ESM modules, test and tsconfig), plus `korvid.toml`, `korvid.d.ts`, `tsconfig.json`. |
+| `korvid init [--template counter\|typescript\|react] [dir]` | Scaffold a project: default counter fixture, the TypeScript counter template (`.ts` sources, `.test.ts` suite, tsconfig), or the React template (JSX sources, vendored production/dev React ESM modules, test and tsconfig), plus `korvid.toml`, `korvid.d.ts`, `tsconfig.json`. |
 | `korvid check` | Validate manifest, entry, static imports and specifiers, JS/TS/JSON syntax, WebAssembly modules, asset globs, capabilities; report snapshot size. TypeScript syntax is erased in process (ADR 025); optional type check when a `tsconfig.json` is present and `tsc` is available. |
 | `korvid build` | Produce the single executable in `dist/<name>[.exe]`. Flags: `--target <triple>`, `--out <path>`, `--profile dev|release` (host plugins). |
 | `korvid run` | Run once from disk (alias for `dev --no-watch`), forwarding app arguments after `--`. Stock projects run in the CLI process; plugin projects use `host-dev` unless `--dynamic-plugin` is given. Flags: `--quiet`, `--dynamic-plugin`. |
@@ -877,10 +895,9 @@ questions were resolved by ADRs 015–017; remaining:
    proposed) versus opt-in per project; storage (ADR 020) and network access
    (ADR 021) are implemented as additional capabilities, and the remaining
    capability questions are dialogs and clipboard surface design.
-2. **TypeScript template**: TypeScript modules and tests are supported in
-   process (ADR 025), but `korvid init` still scaffolds the `.js` counter
-   fixture and `.jsx` React template; decide whether to offer `.ts`/`.tsx`
-   template variants.
+2. **TypeScript React template**: `korvid init --template typescript` covers
+   the typed counter app (ADR 025); decide whether to add a `.tsx` React
+   template variant as well.
 3. **Runner variants**: beyond the default embedded runner, are lighter
    variants (JIT off) or per-app feature selection worth prebuilding?
 4. **Signing/notarization** (deferred): define the macOS and Windows signing
