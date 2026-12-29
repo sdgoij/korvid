@@ -93,13 +93,12 @@ against `korvid.d.ts` through the generated tsconfig.
 `"korvid/react"` adapter rather than the counter fixture. It writes:
 
 ```text
-korvid.toml
+korvid.toml            # declares [dependencies] react/react-reconciler/scheduler
+korvid.lock            # pinned resolved versions and integrities for the template
 src/main.js            # opens a window with the React app
 src/app.jsx            # app entry re-exporting renderer + components
 src/renderer.js        # createReactRenderer wiring (fastRefresh when present)
-src/components.jsx     # editable JSX components (Fast Refresh boundary)
-src/vendor/react.js    # committed production React + reconciler ESM vendor
-src/vendor/react.dev.js # committed development React + reconciler + refresh ESM vendor
+src/components.jsx     # editable JSX components
 tests/app.test.js      # one headless test via korvid test
 assets/.gitkeep
 .gitignore             # target/, dist/
@@ -109,13 +108,20 @@ tsconfig.json          # jsx: react-jsx and src/tests includes
 
 The template is Node-free: Korvid compiles `.jsx` (and `.tsx` after TypeScript
 erasure) with Slag's classic JSX factory (`React.createElement` /
-`React.Fragment`), and the generated manifest
-maps `react`/`react-reconciler` to `src/vendor/react.js` for production with
-`[dev.modules]` selecting `src/vendor/react.dev.js` under `korvid dev`. The
-committed vendor files let `korvid check`, `korvid test`, `korvid dev` and
-`korvid build` run immediately; `korvid dev` watches `src/**` and hot-updates
-component modules with Fast Refresh. No npm/esbuild/Babel/Node process is run.
-See [`docs/react.md`](react.md) for the layout and TypeScript setup.
+`React.Fragment`). Its manifest declares `[dependencies]` pinned to
+`react = "19.3.1"`, `react-reconciler = "0.34.0"` and
+`scheduler = "0.28.0"` and ships a matching `korvid.lock`; run `korvid install`
+once (the one network step) to fetch and verify those tarballs into the global
+store. Afterwards `korvid check`, `korvid test`, `korvid dev` and
+`korvid build` work offline from the store and lockfile. The template imports
+the CommonJS packages with default imports (`import React from "react"`,
+`import Reconciler from "react-reconciler"`) and uses `"korvid/react"` as the
+adapter; it does not map `[modules]`/`[dev.modules]` to vendor files. The
+template does not ship a react-refresh runtime, so Fast Refresh is inactive and
+component hot updates fall back to a realm reload until a runtime is wired;
+`examples/react` still uses vendored modules for its Fast Refresh demo. No
+npm/esbuild/Babel/Node process is run at check, test, dev or build time. See
+[`docs/react.md`](react.md) for the layout and TypeScript setup.
 
 ### Manifest (`korvid.toml`)
 
@@ -129,13 +135,14 @@ entry = "src/main.js"        # module specifier/path, relative to the project ro
 # Files bundled into the snapshot. Default: ["src/**", "assets/**"].
 include = ["src/**", "assets/**"]
 
-# Optional bare-specifier module aliases pointing at project JS modules.
+# Optional bare-specifier module aliases pointing at project JS modules
+# (generic alias example; the React template uses [dependencies] instead).
 # `[dev.modules]` overrides entries while `korvid dev`/`run` execute.
 [modules]
-"react" = "src/vendor/react.js"
+"my-alias" = "src/alias.js"
 
 [dev.modules]
-"react" = "src/vendor/react.dev.js"
+"my-alias" = "src/alias.dev.js"
 
 [capabilities]
 # `true` (default) installs Slag's `fs` global with full access.
@@ -166,6 +173,10 @@ conditions = ["browser"]
 pnpm_store = "auto"
 include_whole = ["some-package"]
 ```
+
+The React template's manifest uses `[dependencies]` with
+`react = "19.3.1"`, `react-reconciler = "0.34.0"` and
+`scheduler = "0.28.0"`, plus a matching `korvid.lock`.
 
 Rules:
 
@@ -254,9 +265,9 @@ Rules:
   otherwise unsupported `require` patterns (including `require.resolve`) fail
   at `check` with the package virtual-file path and line/column. The
   vendor/bundle escape hatch remains available and is no longer required for
-  CJS-only packages; full React-from-npm acceptance (phase 3) is still
-  pending. `korvid.lock` changes trigger the same reload/restart path as
-  `korvid.toml`.
+  CJS-only packages, and the React template now uses npm dependencies with a
+  pinned `korvid.lock` (phase 3 acceptance). `korvid.lock` changes trigger the
+  same reload/restart path as `korvid.toml`.
 - The manifest is strict: unknown keys and capabilities are errors.
 
 ## Snapshot artifact
@@ -748,7 +759,7 @@ that, not the only way to embed the bindings.
 
 | Command | Purpose |
 |---|---|
-| `korvid init [--template counter\|typescript\|react] [dir]` | Scaffold a project: default counter fixture, the TypeScript counter template (`.ts` sources, `.test.ts` suite, tsconfig), or the React template (JSX sources, vendored production/dev React ESM modules, test and tsconfig), plus `korvid.toml`, `korvid.d.ts`, `tsconfig.json`. |
+| `korvid init [--template counter\|typescript\|react] [dir]` | Scaffold a project: default counter fixture, the TypeScript counter template (`.ts` sources, `.test.ts` suite, tsconfig), or the React template (JSX sources, pinned npm React dependencies and `korvid.lock`, test and tsconfig), plus `korvid.toml`, `korvid.d.ts`, `tsconfig.json`. |
 | `korvid check` | Validate manifest, entry, static imports and specifiers, JS/TS/JSON syntax, WebAssembly modules, asset globs, capabilities; report snapshot size. TypeScript syntax is erased in process (ADR 025); optional type check when a `tsconfig.json` is present and `tsc` is available. |
 | `korvid build` | Produce the single executable in `dist/<name>[.exe]`. Flags: `--target <triple>`, `--out <path>`, `--profile dev|release` (host plugins). |
 | `korvid run` | Run once from disk (alias for `dev --no-watch`), forwarding app arguments after `--`. Stock projects run in the CLI process; plugin projects use `host-dev` unless `--dynamic-plugin` is given. Flags: `--quiet`, `--dynamic-plugin`. |

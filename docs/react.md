@@ -36,9 +36,12 @@ reorder and effects). Step 3 adds the synthetic React event layer (capture and
 bubble, `stopPropagation`/`preventDefault`, update priorities), `input`
 change/submit events with controlled values, `onMouseEnter`/`onMouseLeave` via
 hover, focus/blur bubbling, and ARIA-to-descriptor accessibility mapping. Step
-4 settles the tooling workflow: thin adapter with app-bundled React, an
-external esbuild JSX transform into `src/`, and a `korvid init --template react`
-scaffold with TypeScript `jsx: react-jsx` configuration.
+4 settles the tooling workflow: thin adapter with app-supplied React and a
+`korvid init --template react` scaffold with TypeScript `jsx: react-jsx`
+configuration. The template originally committed esbuild-built vendor bundles
+and now declares `react`, `react-reconciler` and `scheduler` as npm
+`[dependencies]` with a pinned `korvid.lock` (ADR 026, phase 3);
+`examples/react` keeps the vendored setup.
 
 Two things this document is careful about:
 
@@ -266,12 +269,14 @@ own) would provide:
    renderer-aware registration path; pruning must also use React's used-handler
    set so stale closures do not leak.
 
-The React runtime itself stays supplied by the app's bundle (`react`,
-`react-reconciler`, `react/jsx-runtime`). That preserves ADR 006's "pre-bundled
-or vendored by the user's toolchain" model and keeps the adapter independent of
-a particular React release. The adapter receives or constructs the renderer
-through the app entry (for example an exported helper that takes the reconciler
-factory and the element).
+The React runtime itself stays supplied by the app (`react`,
+`react-reconciler`, `react/jsx-runtime`): either bundled/vendored by the
+user's toolchain (`examples/react`) or declared as npm `[dependencies]` and
+installed into the global store through `korvid install`/`korvid.lock` (the
+React template, ADR 026). That keeps the adapter independent of a particular
+React release. The adapter receives or constructs the renderer through the app
+entry (for example an exported helper that takes the reconciler factory and
+the element).
 
 **Implemented adapter surface (steps 2–3).** `"korvid/react"` exports
 `createHostConfig()` and
@@ -348,7 +353,7 @@ window); with `options.fastRefresh` it installs the Fast Refresh hook first so
 the reconciler exposes `scheduleRefresh`/`setRefreshHandler`. No DevTools
 frontend is bundled.
 
-`examples/react` is the Node-free fixture: its sources live in `src/`
+`examples/react` is the Node-free vendored fixture: its sources live in `src/`
 (`renderer.js`, `state.js`, `components.jsx`, `elements.jsx`, `app.jsx`)
 with committed production/development React vendors under `src/vendor/`.
 Korvid compiles `.jsx` with Slag's classic React JSX factory, instruments
@@ -559,12 +564,14 @@ safer first cut.
   an installed `__REACT_DEVTOOLS_GLOBAL_HOOK__` (explicitly or automatically
   before rendering), but Korvid ships no DevTools frontend/panel. Slag module
   hot replacement, Korvid's planner, the adapter's `{ fastRefresh }` option and
-  the Node-free dev pipeline are in place (ADR 022). Fast Refresh uses the
-  development vendor from `[dev.modules]`; production builds use `[modules]`.
-  Korvid instruments disk-loaded `.jsx` modules in Rust. When a hot update is
-  not safe, dev reload falls back to the realm swap: Korvid hook slots, keyed
-  entities, input and focus are preserved (ADR 019), while React component-local
-  hooks reset unless backed by keyed entities.
+  the Node-free dev pipeline are in place (ADR 022). `examples/react` wires Fast
+  Refresh through its vendored development module selected by `[dev.modules]`
+  (production builds use `[modules]`); the npm-based React template ships no
+  react-refresh runtime, so its component edits fall back to realm reload until
+  one is wired and installed. Korvid instruments disk-loaded `.jsx` modules in
+  Rust. When a hot update is not safe, dev reload falls back to the realm swap:
+  Korvid hook slots, keyed entities, input and focus are preserved (ADR 019),
+  while React component-local hooks reset unless backed by keyed entities.
 - **View transitions, resources, singletons, hydration, suspendy commits** are
   deliberately unimplemented stubs. Suspense fallbacks plus element/text
   `hide`/`unhide` are supported; automatic retries after a promise resolves use
@@ -573,9 +580,10 @@ safer first cut.
 
 ## Distribution and JSX workflow options
 
-ADR 006 says no npm resolution and no bundled package manager; third-party
-packages are pre-bundled or vendored by the user's toolchain. Three ways to
-ship React support:
+ADR 006 said no npm resolution and no bundled package manager; third-party
+packages were pre-bundled or vendored by the user's toolchain. ADR 026 later
+added in-process npm dependencies and a lockfile; this section records the
+options considered. Three ways to ship React support:
 
 1. **Thin adapter + user-bundled React (recommended first step).** Korvid ships
    the `"korvid/react"` adapter only. The app bundles `react`,
@@ -615,31 +623,34 @@ any cached compiled snapshots.
 
 ### Project setup and tooling decisions (step 4)
 
-**Decision: option 1, thin adapter + app-bundled React.** Korvid ships only the
-`"korvid/react"` adapter; React, `react-reconciler`, `scheduler` and the app's
-JSX stay in the app's own toolchain. Korvid does not vendor React, does not run
-`npm` during `check`/`build`/`dev`/`test`, and keeps ADR 006's rule that `src/`
-contains plain ESM JavaScript modules.
+**Decision: option 1, thin adapter + app-supplied React.** Korvid ships only
+the `"korvid/react"` adapter; React, `react-reconciler`, `scheduler` and the
+app's JSX stay in the app's own toolchain. Korvid does not vendor React and
+does not run `npm` during `check`/`build`/`dev`/`test`; the React template
+declares the three packages in `[dependencies]` pinned to
+`react = "19.3.1"`, `react-reconciler = "0.34.0"` and
+`scheduler = "0.28.0"` with a matching `korvid.lock` (ADR 026). `korvid install`
+is the one network step that populates the global store; afterwards
+`check`/`build`/`dev`/`test` work offline from the store and lockfile.
 
-**Decision: keep an external JSX transform while Slag's automatic runtime is
-pending.** The project template uses esbuild with `--jsx=automatic` and
-commits the result under `src/`; Slag's classic JSX lowering is not used for
-the template. React and `react-reconciler` are CommonJS and still need an
-ESM bundle step regardless, and the automatic runtime (`react/jsx-runtime`) is
-what React 19 tooling emits by default. Slag's classic lowering remains an
-option for a no-bundler setup only once a pre-bundled ESM React is available
-with `React` in scope, so it is deliberately not the template path.
+**Decision: keep JSX sources in `src/*.jsx` and lower them in process.** Slag's
+classic JSX factory (`React.createElement`, `React.Fragment`) compiles `.jsx`
+and `.tsx` sources with no external transform; JSX modules import React.
+`tsconfig.json` carries `jsx: react-jsx`/`jsxImportSource: react` for editor
+and `tsc` type checking, which Korvid does not read. React and
+`react-reconciler` are CommonJS, handled by the static CommonJS layer (ADR 026)
+and imported with default imports (`import React from "react"`,
+`import Reconciler from "react-reconciler"`).
 
 `korvid init --template react <dir>` scaffolds:
 
 ```text
-korvid.toml            # entry src/main.js; [modules]/[dev.modules] aliases
+korvid.toml            # entry src/main.js; [dependencies] react/react-reconciler/scheduler
+korvid.lock            # pinned resolved versions and integrities for the template
 src/main.js            # opens a Korvid window with the React app
 src/app.jsx            # app entry re-exporting renderer + components
-src/renderer.js        # createReactRenderer wiring (fastRefresh when present)
-src/components.jsx     # editable JSX components (Fast Refresh boundary)
-src/vendor/react.js    # committed production React + reconciler vendor
-src/vendor/react.dev.js # committed development React + reconciler + refresh vendor
+src/renderer.js        # createReactRenderer wiring (default reconciler import)
+src/components.jsx     # editable JSX components
 tests/app.test.js      # one headless test via korvid test
 assets/.gitkeep
 .gitignore             # target/, dist/
@@ -647,21 +658,30 @@ korvid.d.ts
 tsconfig.json          # jsx: react-jsx and src/tests includes
 ```
 
-The template is Node-free: JSX stays in `src/` and Korvid compiles it with
-Slag's classic factory (`React.createElement`, `React.Fragment`; JSX modules
-import React). TypeScript `.tsx` modules are supported too: Korvid erases
-type syntax in process (ADR 025), preserves JSX for the same classic factory
-and instruments `.tsx` components for Fast Refresh under their source path. `[modules]` maps `react`/`react-reconciler` to
-`src/vendor/react.js`; `[dev.modules]` selects `src/vendor/react.dev.js` under
-`korvid dev`/`run`, which installs the refresh preamble and marks itself
-stable. Korvid's Rust `.jsx` instrumentation appends component registrations
-(exported PascalCase bindings) and refresh-boundary markers; Slag hot
-replacement keeps the module's JSX config. `korvid dev` watches `src/**`
-itself — no Node, npm, esbuild, Babel or second watcher process. Component edits
-hot-apply through `performReactRefresh()`; changes to the vendor modules,
-entry, exports or non-JS files fall back to the realm swap. From the repository
-root, `just react` launches `korvid dev` in the example; the CLI build compiles
-and embeds the runner itself (ADR 023), so no runner staging is needed.
+The template is Node-free at check/test/dev/build time: JSX stays in `src/`
+and Korvid compiles it with Slag's classic factory (`React.createElement`,
+`React.Fragment`; JSX modules import React). TypeScript `.tsx` modules are
+supported too: Korvid erases type syntax in process (ADR 025), preserves JSX
+for the same classic factory and instruments `.tsx` components for Fast Refresh
+under their source path. The template declares `[dependencies]`
+(`react = "19.3.1"`, `react-reconciler = "0.34.0"`, `scheduler = "0.28.0"`) and
+ships a matching `korvid.lock`; run `korvid install` once to populate the
+global store (one network step), then `korvid check`, `korvid test`,
+`korvid dev` and `korvid build` work offline. It imports the CommonJS packages
+with default imports and uses `"korvid/react"` as the adapter; it does not map
+`[modules]`/`[dev.modules]` to vendor files. The template installs no
+react-refresh runtime, so component edits fall back to a realm reload until one
+is wired; `examples/react` keeps its vendored production/development modules and
+`[modules]`/`[dev.modules]` aliases, where the development module installs the
+refresh preamble and marks itself stable. Korvid's Rust `.jsx` instrumentation
+appends component registrations (exported PascalCase bindings) and
+refresh-boundary markers; Slag hot replacement keeps the module's JSX config.
+`korvid dev` watches `src/**` itself — no Node, npm, esbuild, Babel or second
+watcher process. With a refresh runtime wired, component edits hot-apply
+through `performReactRefresh()`; changes to the entry, exports or non-JS files
+fall back to the realm swap. From the repository root, `just react` launches
+`korvid dev` in the example; the CLI build compiles and embeds the runner itself
+(ADR 023), so no runner staging is needed.
 
 The compile step keeps plain console/timer probe stubs for development libraries
 during module evaluation while still refusing top-level logging/timer calls and
@@ -690,39 +710,39 @@ compile, and its test module.
 
 ### Using React from npm (phase 3)
 
-The static CommonJS layer (ADR 026) allows an app to take React from the npm
-registry instead of committing vendor bundles:
+This is now the React template default (ADR 026). The template declares the
+packages in `korvid.toml`:
 
-1. Declare the packages in `korvid.toml`:
+```toml
+[dependencies]
+react = "19.3.1"
+react-reconciler = "0.34.0"
+scheduler = "0.28.0"
+```
 
-   ```toml
-   [dependencies]
-   react = "19.3.1"
-   react-reconciler = "0.34.0"
-   scheduler = "0.28.0"
-   ```
-
-2. Run `korvid install` to write `korvid.lock` and populate the global store.
-3. Remove `src/vendor/react.js` and `src/vendor/react.dev.js` and drop the
-   React entries from `[modules]` and `[dev.modules]`.
-4. Import the CommonJS packages with default imports: `import React from
-   "react"` in components and, in `src/renderer.js`, `import Reconciler from
-   "react-reconciler"`. CommonJS exposes only a default export, so named
-   imports such as `import { Reconciler }` are not synthesized.
+and ships a matching `korvid.lock`. Run `korvid install` once to verify the
+locked integrities and populate the global store; after that `check`/`test`/
+`dev`/`build` work offline from the store and lockfile. The template creates no
+`src/vendor` files and no React `[modules]`/`[dev.modules]` aliases. It imports
+the CommonJS packages with default imports: `import React from "react"` in
+components and, in `src/renderer.js`, `import Reconciler from
+"react-reconciler"`. CommonJS exposes only a default export, so named imports
+such as `import { Reconciler }` are not synthesized.
 
 `"korvid/react"` stays as the adapter; only where React comes from changes.
 Both `require("./cjs/*.production.js")` and
 `require("./cjs/*.development.js")` branches are bundled; with
 `process.env.NODE_ENV` absent (the current empty `process.env`), the
 development branch is evaluated. An environment-probe policy is a follow-up.
-
-The checked-in React template and `examples/react` keep their vendored files as
-the offline-first default; dropping them is a possible follow-up. The npm path
-is covered end to end by
-`react_packages_from_npm_compile_and_pass_the_example_suite` in
-`crates/cli/tests/conformance.rs`, which extracts the checked-in tarballs in
-`crates/cli/fixtures/react-npm/`, compiles the example app and runs its React
-test suite headlessly.
+The template ships no react-refresh runtime, so Fast Refresh is inactive and
+component edits fall back to realm reload; wiring `react-refresh` from npm is a
+follow-up. `examples/react` still keeps its committed vendor files and fixture
+tarballs. The npm path is covered end to end by
+`react_packages_from_npm_compile_and_pass_the_example_suite` and
+`react_template_scaffolds_and_runs_its_test` in
+`crates/cli/tests/conformance.rs`, which extract the checked-in tarballs in
+`crates/cli/fixtures/react-npm/`, compile and run the app test suites
+headlessly.
 
 ## Risks and open questions
 
@@ -800,13 +820,16 @@ test suite headlessly.
    focusable mapping, and ARIA-to-descriptor accessibility mapping. Covered by
    the `examples/react` headless tests; GPUI-level dispatch behavior is
    covered by the existing host event/bubbling tests.
-4. **Tooling/template (done)**: chose option 1 (thin adapter + app-bundled
-   React) and kept an external esbuild `--jsx=automatic` transform into `src/`
-   while Slag's automatic runtime is pending. `korvid init --template react`
-   scaffolds `korvid.toml`, `src/main.js`, the prebuilt
-   `src/vendor/react.js` and `src/vendor/react.dev.js`, editable `src/*.jsx`, a headless test,
+4. **Tooling/template (done)**: chose option 1 (thin adapter + app-supplied
+   React). `korvid init --template react` scaffolds `korvid.toml` (with
+   `[dependencies]` pinned to `react = "19.3.1"`, `react-reconciler = "0.34.0"`
+   and `scheduler = "0.28.0"`), a matching `korvid.lock`, `src/main.js`,
+   editable `src/*.jsx` with Slag's classic JSX lowering, a headless test,
    `tsconfig.json` with `jsx: react-jsx`, `.gitignore`, `korvid.d.ts` and
-   assets; the esbuild invocation and TypeScript setup are documented above.
+   assets. It no longer commits `src/vendor/react.js` or
+   `src/vendor/react.dev.js`; `korvid install` populates the store. The
+   esbuild-based vendored setup remains documented above and in
+   `examples/react`.
 5. **Advanced (in progress)**: Suspense hide/unhide is implemented and covered
    by the `examples/react` suite (hidden host instances map to descriptor
    `style.hidden`, hidden text serializes as empty, and a resolved promise
@@ -836,7 +859,9 @@ test suite headlessly.
    Fast Refresh/module hot-replacement track designed in
    [ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md). The Slag
    module-replacement API, hot-update planner, adapter `{ fastRefresh }` option
-   and the Node-free dev pipeline (Slag JSX, vendored React ESM modules, manifest module aliases and Rust refresh instrumentation) are implemented.
+   and the Node-free dev pipeline (Slag JSX, npm React dependencies in the
+   template, vendored React ESM modules and manifest module aliases in
+   `examples/react`, and Rust refresh instrumentation) are implemented.
 
 ## Browser and Node API plan
 

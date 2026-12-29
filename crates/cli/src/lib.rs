@@ -168,9 +168,7 @@ fn command_init(args: &[String]) -> Result<u8, Error> {
         println!("created {}", path.display());
     }
     if template == commands::InitTemplate::React {
-        println!(
-            "note: edit src/*.jsx and run `korvid dev`; React and the reconciler are vendored under src/vendor (development builds selected by [dev.modules])"
-        );
+        println!("note: run `korvid install` to fetch React dependencies, then edit src/*.jsx and run `korvid dev`");
     } else if template == commands::InitTemplate::TypeScript {
         println!(
             "note: edit src/*.ts and run `korvid dev`; TypeScript is erased in process and `tsc` can check it through tsconfig.json"

@@ -17,6 +17,19 @@ fn korvid(cwd: &Path, args: &[&str]) -> Output {
     }
 }
 
+fn korvid_with_home(cwd: &Path, home: &Path, args: &[&str]) -> Output {
+    match Command::new(env!("CARGO_BIN_EXE_korvid"))
+        .args(args)
+        .current_dir(cwd)
+        .env("KORVID_HOME", home)
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => panic!("cannot run korvid {args:?}: {error}"),
+    }
+}
+
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -62,23 +75,44 @@ fn init_react_template_scaffolds_a_checkable_project() {
     let text = stdout(&output);
     for created in [
         "created korvid.toml",
+        "created korvid.lock",
         "created src/main.js",
         "created src/app.jsx",
         "created src/renderer.js",
         "created src/components.jsx",
-        "created src/vendor/react.js",
-        "created src/vendor/react.dev.js",
         "created tests/app.test.js",
         "created tsconfig.json",
     ] {
         assert!(text.contains(created), "{text}");
     }
+    assert!(text.contains("korvid install"), "{text}");
     assert!(text.contains("korvid dev"), "{text}");
     let project = dir.path().join("react-app");
-    let check = korvid(&project, &["check"]);
+    assert!(!project.join("src/vendor").exists());
+    let cache = match tempfile::tempdir() {
+        Ok(cache) => cache,
+        Err(error) => panic!("cache temp dir: {error}"),
+    };
+    let store = deps::Store::open(cache.path());
+    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join("react-npm");
+    for (name, version) in [
+        ("react", "19.3.1"),
+        ("react-reconciler", "0.34.0"),
+        ("scheduler", "0.28.0"),
+    ] {
+        let tarball = fixture_dir.join(format!("{name}-{version}.tgz"));
+        let bytes = match std::fs::read(&tarball) {
+            Ok(bytes) => bytes,
+            Err(error) => panic!("read {}: {error}", tarball.display()),
+        };
+        if let Err(error) = store.extract_package(&format!("{name}@{version}"), &deps::sri_sha512(&bytes), &bytes) {
+            panic!("extract {name}@{version}: {error}");
+        }
+    }
+    let check = korvid_with_home(&project, cache.path(), &["check"]);
     assert_eq!(code(&check), 0, "check failed: {}", stderr(&check));
     let result = stdout(&check);
-    assert!(result.contains("ok: react-app (7 files"), "{result}");
+    assert!(result.contains("ok: react-app (14 files"), "{result}");
     assert!(result.contains("1 test file"), "{result}");
 }
 

@@ -620,9 +620,40 @@ fn react_template_scaffolds_and_runs_its_test() -> Result<(), String> {
     let created = cli::commands::init_with_template(&root, cli::commands::InitTemplate::React)
         .map_err(|error| error.to_string())?;
     assert!(created.contains(&PathBuf::from("src/app.jsx")));
-    let project = Project::load(&root).map_err(|error| error.to_string())?;
-    let report = check::check(&root).map_err(|error| error.to_string())?;
-    assert_eq!(report.files, 7);
+    assert!(created.contains(&PathBuf::from("korvid.lock")));
+    assert!(
+        !created.iter().any(|path| path.starts_with("src/vendor")),
+        "the template must not scaffold vendor files: {created:?}"
+    );
+    assert!(!root.join("src/vendor").exists());
+    assert!(root.join("korvid.lock").is_file());
+    let manifest = cli::manifest::Manifest::load(&root).map_err(|error| error.to_string())?;
+    let dependencies: Vec<(&str, &str)> = manifest
+        .dependencies
+        .iter()
+        .map(|(name, spec)| (name.as_str(), spec.version.as_str()))
+        .collect();
+    assert_eq!(
+        dependencies,
+        vec![
+            ("react", "19.3.1"),
+            ("react-reconciler", "0.34.0"),
+            ("scheduler", "0.28.0")
+        ]
+    );
+    let renderer = std::fs::read_to_string(root.join("src/renderer.js")).map_err(|error| error.to_string())?;
+    assert!(renderer.contains(REACT_RECONCILER_DEFAULT_IMPORT), "{renderer}");
+    assert!(!renderer.contains(REACT_RECONCILER_NAMED_IMPORT), "{renderer}");
+
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let store = deps::Store::open(cache.path());
+    extract_react_npm_fixture(&store)?;
+    let project = Project::load_with_store(&root, &store).map_err(|error| error.to_string())?;
+    check::verify_project(&project).map_err(|error| error.to_string())?;
+    compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let report = check::check_with_store(&root, &store).map_err(|error| error.to_string())?;
+    // Five app/asset files plus nine reachable React package files.
+    assert_eq!(report.files, 14);
     assert_eq!(report.tests, 1);
     let bundle = disk_config(&root, &project)
         .load_bundle(Vec::new())
@@ -1451,6 +1482,27 @@ const REACT_RECONCILER_DEFAULT_IMPORT: &str = "import Reconciler from \"react-re
 
 type ReactNpmPackageSpec<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
 
+fn extract_react_npm_fixture(store: &deps::Store) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join("react-npm");
+    let mut integrities = std::collections::BTreeMap::new();
+    for (name, version) in [
+        ("react", "19.3.1"),
+        ("react-reconciler", "0.34.0"),
+        ("scheduler", "0.28.0"),
+    ] {
+        let tarball_path = fixture_dir.join(format!("{name}-{version}.tgz"));
+        let bytes =
+            std::fs::read(&tarball_path).map_err(|error| format!("read {}: {error}", tarball_path.display()))?;
+        let integrity = deps::sri_sha512(&bytes);
+        let key = format!("{name}@{version}");
+        store
+            .extract_package(&key, &integrity, &bytes)
+            .map_err(|error| format!("extract {key}: {error}"))?;
+        integrities.insert(key, integrity);
+    }
+    Ok(integrities)
+}
+
 fn copy_react_example_sources(root: &Path) -> Result<(), String> {
     let source_root = repository().join("examples").join("react").join("src");
     let mut pending = vec![source_root.clone()];
@@ -1504,7 +1556,6 @@ fn copy_react_example_sources(root: &Path) -> Result<(), String> {
 
 #[test]
 fn react_packages_from_npm_compile_and_pass_the_example_suite() -> Result<(), String> {
-    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join("react-npm");
     let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
     let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
     let store = deps::Store::open(cache.path());
@@ -1525,16 +1576,14 @@ fn react_packages_from_npm_compile_and_pass_the_example_suite() -> Result<(), St
         ("react-reconciler", "0.34.0", &[("scheduler", "0.28.0")]),
         ("scheduler", "0.28.0", &[]),
     ];
+    let integrities = extract_react_npm_fixture(&store)?;
     let mut locked = std::collections::BTreeMap::new();
     for (name, version, dependencies) in packages {
-        let tarball_path = fixture_dir.join(format!("{name}-{version}.tgz"));
-        let bytes =
-            std::fs::read(&tarball_path).map_err(|error| format!("read {}: {error}", tarball_path.display()))?;
-        let integrity = deps::sri_sha512(&bytes);
         let key = format!("{name}@{version}");
-        store
-            .extract_package(&key, &integrity, &bytes)
-            .map_err(|error| format!("extract {key}: {error}"))?;
+        let integrity = integrities
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| format!("fixture integrity missing for {key}"))?;
         locked.insert(
             key,
             deps::LockedPackage {

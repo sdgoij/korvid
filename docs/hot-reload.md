@@ -306,12 +306,16 @@ implementations, which is what Fast Refresh does. The design is recorded in
   handler that calls `performReactRefresh()`.
 - The Node-free dev path (`examples/react` and `korvid init --template react`)
   keeps JSX sources in `src/`; Korvid compiles `.jsx` with Slag's classic React
-  JSX factory and watches `src/**` itself. `[modules]` maps `react` and
-  `react-reconciler` to a committed production vendor ESM module while
-  `[dev.modules]` selects the development vendor with `react-refresh/runtime`
-  under `korvid dev`. Korvid's Rust `.jsx` instrumentation appends refresh
-  registrations and boundary markers before hot replacement; no Node, Babel or
-  esbuild process is involved.
+  JSX factory and watches `src/**` itself. `examples/react` maps `react` and
+  `react-reconciler` to a committed production vendor ESM module via
+  `[modules]` while `[dev.modules]` selects the development vendor with
+  `react-refresh/runtime` under `korvid dev`. The React template instead
+  declares `react`, `react-reconciler` and `scheduler` as npm `[dependencies]`
+  with a pinned `korvid.lock` (`korvid install` populates the store) and ships
+  no react-refresh runtime, so its component hot updates fall back to realm
+  reload until one is wired. Korvid's Rust `.jsx` instrumentation appends
+  refresh registrations and boundary markers before hot replacement; no Node,
+  Babel or esbuild process is involved.
 - That track is separate from realm-swap reload and does not block the general
   capability; non-React apps keep using this realm swap.
 

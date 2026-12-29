@@ -1,8 +1,9 @@
-import { Reconciler } from "react-reconciler";
+import Reconciler from "react-reconciler";
 import { createReactRenderer } from "korvid/react";
 
-// The dev vendor module installs the Fast Refresh runtime on globalThis before
-// this module evaluates; the production vendor leaves it absent.
+// Fast Refresh is used when a runtime installs itself on globalThis; the npm
+// React packages do not ship one, so component hot updates fall back to a
+// realm reload until a react-refresh runtime is wired.
 export const react = createReactRenderer(Reconciler, {
   fastRefresh: globalThis.__korvid_fast_refresh,
 });

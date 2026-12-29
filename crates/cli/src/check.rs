@@ -48,12 +48,23 @@ pub enum CheckError {
 /// snapshot payload.
 pub fn check(root: &Path) -> Result<CheckReport, CheckError> {
     let project = Project::load(root)?;
-    verify_project(&project)?;
+    check_project(&project)
+}
+
+/// Validate a project directory against an explicit dependency store instead of
+/// the default global cache; used by tests and tooling.
+pub fn check_with_store(root: &Path, store: &deps::Store) -> Result<CheckReport, CheckError> {
+    let project = Project::load_with_store(root, store)?;
+    check_project(&project)
+}
+
+fn check_project(project: &Project) -> Result<CheckReport, CheckError> {
+    verify_project(project)?;
     let tests = discover_test_files(&project.root)?;
-    verify_test_files(&project, &tests)?;
+    verify_test_files(project, &tests)?;
     let test_count = tests.iter().filter(|file| is_test_module(&file.path)).count();
-    let program = compile::compile_project(&project)?;
-    let payload = snapshot::encode_payload(&project, runners::host_target(), Some(&program))?;
+    let program = compile::compile_project(project)?;
+    let payload = snapshot::encode_payload(project, runners::host_target(), Some(&program))?;
     Ok(CheckReport {
         name: project.manifest.package.name.clone(),
         files: project.files.len(),

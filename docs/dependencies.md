@@ -27,18 +27,21 @@ the `module`/`exports` wrapper becomes the default export, and unsupported
 `require` patterns fail at project load/`check` with package-file locations.
 The phase 3 React-from-npm acceptance target is covered by a network-free
 conformance test using checked-in `react@19.3.1`, `react-reconciler@0.34.0`
-and `scheduler@0.28.0` tarballs. Named CJS export synthesis, `require` of an
-ESM module without a default export, the `process.env.NODE_ENV` probe policy,
-broader Node builtin/CJS breadth and the template vendor-file decision remain
-open.
+and `scheduler@0.28.0` tarballs. The React template now declares these packages
+in `[dependencies]` with a pinned `korvid.lock` and no vendor files (run
+`korvid install` once); `examples/react` keeps its committed vendor files.
+Named CJS export synthesis, `require` of an ESM module without a default
+export, the `process.env.NODE_ENV` probe policy and broader Node builtin/CJS
+breadth remain open.
 
 ## Summary
 
-Korvid currently rejects every bare import except built-ins (`korvid`,
+Korvid originally rejected every bare import except built-ins (`korvid`,
 `korvid/*`, `node:*`) and manifest `[modules]` aliases (ADR 006). Third-party
-code is vendored or pre-bundled into `src/`, and the React template commits
-`react`/`react-reconciler` vendor bundles. That works, but it makes ordinary npm
-packages a manual copy-and-bundle step.
+code was vendored or pre-bundled into `src/`, and the React template committed
+`react`/`react-reconciler` vendor bundles. That worked, but made ordinary npm
+packages a manual copy-and-bundle step; the template now uses npm dependencies
+and a pinned `korvid.lock` instead.
 
 This proposal adds a **first-class dependency installer and package resolver**:
 
@@ -70,8 +73,10 @@ This proposal adds a **first-class dependency installer and package resolver**:
   example suite. The static layer does not evaluate dynamic requires or
   synthesize named exports from CJS; `require` of an ESM module without a
   default export, the `process.env.NODE_ENV` probe policy, broader Node
-  builtin/CJS breadth and the template vendor-file decision remain open. The
-  vendor/bundle workflow remains an available escape hatch.
+  builtin/CJS breadth remain open. The React template uses npm dependencies
+  with a pinned `korvid.lock` and no vendor files (`korvid install` is the one
+  network step); `examples/react` keeps its vendored modules for the Fast
+  Refresh demo. The vendor/bundle workflow remains an available escape hatch.
 
 ## Current model
 
@@ -94,9 +99,10 @@ Relevant existing constraints:
 - **Node built-ins:** a small set of `node:*` shims (`assert`, `buffer`,
   `events`, `fs`, `fs/promises`, `path`, `process`, `url`, `util`) is bundled
   with the runtime; bare `path`/`fs` are not accepted.
-- **React template:** committed `src/vendor/react.js` and
-  `src/vendor/react.dev.js` ESM bundles, mapped through `[modules]` and
-  `[dev.modules]`.
+- **React template:** `react`/`react-reconciler`/`scheduler` declared in
+  `[dependencies]` with a matching `korvid.lock` and no vendor files
+  (`examples/react` keeps committed `src/vendor/*.js` modules mapped through
+  `[modules]` and `[dev.modules]`).
 
 ## Goals
 
@@ -614,13 +620,16 @@ acceptance target are covered):
    conformance tests; Deno's npm/CJS compatibility implementation is the
    reference for edge cases. `require()` of an ESM module without a default
    export is also not supported by this mapping.
-3. **React from npm (acceptance target covered).** `react@19.3.1`,
-   `react-reconciler@0.34.0` and `scheduler@0.28.0` declared in
-   `[dependencies]` resolve through the CJS layer and run the existing
-   `"korvid/react"` adapter; a network-free conformance test extracts their
-   checked-in tarballs and runs the React example test suite. The template
-   keeps its committed vendor files as the offline-first default; dropping
-   them (or keeping them behind a `--vendored` option) is still open. The
+3. **React from npm (acceptance target implemented in the template).**
+   `react@19.3.1`, `react-reconciler@0.34.0` and `scheduler@0.28.0` declared
+   in `[dependencies]` resolve through the CJS layer and run the existing
+   `"korvid/react"` adapter; network-free conformance tests extract their
+   checked-in tarballs and run the template and React example test suites. The
+   `korvid init --template react` template now uses `[dependencies]` with a
+   pinned `korvid.lock` and no vendor files (`korvid install` populates the
+   store); `examples/react` retains its committed vendor files for the
+   vendored/Fast Refresh demo. The template ships no react-refresh runtime, so
+   its component hot updates fall back to realm reload until one is wired. The
    `process.env.NODE_ENV` probe policy, broader Node builtins/CJS breadth and
    named CJS export synthesis remain open.
 
@@ -698,7 +707,7 @@ Implementation should land with tests before feature wiring:
   transitive deps and conditional exports; a peer-dependency fixture; a
   workspace-style test that `korvid test` can import test-only dev dependencies
   while `korvid build` rejects app imports of them. After CJS support, run the
-  React fixture from npm rather than committed vendor files.
+  React template and fixture from npm rather than committed vendor files.
 
 ## Alternatives considered
 
@@ -775,8 +784,10 @@ Implementation should land with tests before feature wiring:
    fixtures, `--node-modules` follow-up decision.
 4. **CJS compatibility layer:** OXC-based static CJS-to-ESM wrapping and its
    resolver rules (static layer implemented); conformance suite; React
-   `react`/`react-reconciler` from npm as the acceptance target, then decide
-   whether the React template drops its committed vendor files.
+   `react`/`react-reconciler` from npm as the acceptance target. The React
+   template now declares these packages in `[dependencies]` with a pinned
+   `korvid.lock` and no vendor files; `examples/react` keeps its vendored
+   files.
 5. **Broader Node compatibility:** additional builtins/polyfills as real
    packages require them, package fields (`imports`, `browser`), workspace
    packages, private registry/auth, and editor link-farm support.

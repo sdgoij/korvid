@@ -266,3 +266,10 @@ change.
   disk execution and hot replacement. `korvid dev` watches `src/**` itself; no
   Node watcher or external build command runs. Slag `5e4949a6` fixes snapshot
   restore for functions declared in JSX modules.
+- 2026-12-29: The React template (ADR 026 amendment) switched from committed
+  vendor modules with `[modules]`/`[dev.modules]` aliases to npm
+  `[dependencies]` (`react`, `react-reconciler`, `scheduler`) with a pinned
+  `korvid.lock` populated by `korvid install`. It ships no react-refresh
+  runtime, so component hot updates fall back to realm reload until one is
+  wired; `examples/react` keeps the vendored production/development modules
+  and aliases for the Fast Refresh demo.

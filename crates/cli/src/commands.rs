@@ -52,8 +52,7 @@ const REACT_MAIN: &str = include_str!("../templates/react/src/main.js");
 const REACT_APP_JSX: &str = include_str!("../templates/react/src/app.jsx");
 const REACT_RENDERER_JS: &str = include_str!("../templates/react/src/renderer.js");
 const REACT_COMPONENTS_JSX: &str = include_str!("../templates/react/src/components.jsx");
-const REACT_VENDOR_REACT: &str = include_str!("../templates/react/src/vendor/react.js");
-const REACT_VENDOR_REACT_DEV: &str = include_str!("../templates/react/src/vendor/react.dev.js");
+const REACT_LOCKFILE: &str = include_str!("../templates/react/korvid.lock");
 const REACT_TESTS: &str = include_str!("../templates/react/tests/app.test.js");
 const REACT_TSCONFIG: &str = include_str!("../templates/react/tsconfig.json");
 const REACT_GITIGNORE: &str = include_str!("../templates/react/.gitignore");
@@ -154,7 +153,7 @@ pub fn init_with_template(target: &Path, template: InitTemplate) -> Result<Vec<P
         manifest::DEFAULT_VERSION
     );
     let react_manifest = format!(
-        "[package]\nname = \"{name}\"\nversion = \"{}\"\nentry = \"{}\"\n\n[build]\ninclude = [\"src/**\", \"assets/**\"]\n\n[modules]\n\"react\" = \"src/vendor/react.js\"\n\"react-reconciler\" = \"src/vendor/react.js\"\n\n[dev.modules]\n\"react\" = \"src/vendor/react.dev.js\"\n\"react-reconciler\" = \"src/vendor/react.dev.js\"\n\n[capabilities]\nfs = true\n",
+        "[package]\nname = \"{name}\"\nversion = \"{}\"\nentry = \"{}\"\n\n[build]\ninclude = [\"src/**\", \"assets/**\"]\n\n[capabilities]\nfs = true\n\n[dependencies]\nreact = \"19.3.1\"\nreact-reconciler = \"0.34.0\"\nscheduler = \"0.28.0\"\n",
         manifest::DEFAULT_VERSION,
         manifest::DEFAULT_ENTRY
     );
@@ -177,12 +176,11 @@ pub fn init_with_template(target: &Path, template: InitTemplate) -> Result<Vec<P
         ],
         InitTemplate::React => vec![
             ("korvid.toml", react_manifest.as_str()),
+            ("korvid.lock", REACT_LOCKFILE),
             ("src/main.js", REACT_MAIN),
             ("src/app.jsx", REACT_APP_JSX),
             ("src/renderer.js", REACT_RENDERER_JS),
             ("src/components.jsx", REACT_COMPONENTS_JSX),
-            ("src/vendor/react.js", REACT_VENDOR_REACT),
-            ("src/vendor/react.dev.js", REACT_VENDOR_REACT_DEV),
             ("tests/app.test.js", REACT_TESTS),
             ("assets/.gitkeep", ""),
             (".gitignore", REACT_GITIGNORE),
@@ -814,6 +812,24 @@ mod tests {
         Ok(())
     }
 
+    fn extract_react_npm_fixture(store: &deps::Store) -> Result<(), String> {
+        let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join("react-npm");
+        for (name, version) in [
+            ("react", "19.3.1"),
+            ("react-reconciler", "0.34.0"),
+            ("scheduler", "0.28.0"),
+        ] {
+            let tarball = fixture_dir.join(format!("{name}-{version}.tgz"));
+            let bytes = std::fs::read(&tarball).map_err(|error| format!("read {}: {error}", tarball.display()))?;
+            let integrity = deps::sri_sha512(&bytes);
+            let key = format!("{name}@{version}");
+            store
+                .extract_package(&key, &integrity, &bytes)
+                .map_err(|error| format!("extract {key}: {error}"))?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn init_with_react_template_scaffolds_a_compiling_project() -> Result<(), String> {
         let dir = match tempfile::tempdir() {
@@ -826,12 +842,11 @@ mod tests {
             created,
             vec![
                 PathBuf::from("korvid.toml"),
+                PathBuf::from("korvid.lock"),
                 PathBuf::from("src/main.js"),
                 PathBuf::from("src/app.jsx"),
                 PathBuf::from("src/renderer.js"),
                 PathBuf::from("src/components.jsx"),
-                PathBuf::from("src/vendor/react.js"),
-                PathBuf::from("src/vendor/react.dev.js"),
                 PathBuf::from("tests/app.test.js"),
                 PathBuf::from("assets/.gitkeep"),
                 PathBuf::from(".gitignore"),
@@ -839,17 +854,33 @@ mod tests {
                 PathBuf::from("tsconfig.json")
             ]
         );
+        assert!(!target.join("src/vendor").exists());
         let manifest = Manifest::load(&target).map_err(|error| error.to_string())?;
         assert_eq!(manifest.package.name, "react-app");
         assert_eq!(manifest.package.entry, "src/main.js");
+        let dependencies: Vec<(&str, &str)> = manifest
+            .dependencies
+            .iter()
+            .map(|(name, spec)| (name.as_str(), spec.version.as_str()))
+            .collect();
         assert_eq!(
-            manifest.modules.get("react").map(String::as_str),
-            Some("src/vendor/react.js")
+            dependencies,
+            vec![
+                ("react", "19.3.1"),
+                ("react-reconciler", "0.34.0"),
+                ("scheduler", "0.28.0")
+            ]
         );
-        assert_eq!(
-            manifest.dev.modules.get("react").map(String::as_str),
-            Some("src/vendor/react.dev.js")
-        );
+        assert!(manifest.modules.is_empty());
+        assert!(manifest.dev.modules.is_empty());
+        let renderer = std::fs::read_to_string(target.join("src/renderer.js")).map_err(|error| error.to_string())?;
+        assert_eq!(renderer, REACT_RENDERER_JS);
+        assert!(renderer.contains("import Reconciler from \"react-reconciler\";"));
+        assert!(!renderer.contains("import { Reconciler }"));
+        let lock = std::fs::read_to_string(target.join("korvid.lock")).map_err(|error| error.to_string())?;
+        assert_eq!(lock, REACT_LOCKFILE);
+        let parsed_lock = deps::Lockfile::parse(&lock).map_err(|error| error.to_string())?;
+        assert_eq!(parsed_lock.to_json_pretty(), lock);
         let tsconfig = std::fs::read_to_string(target.join("tsconfig.json")).map_err(|error| error.to_string())?;
         assert_eq!(tsconfig, REACT_TSCONFIG);
         assert!(tsconfig.contains("\"jsx\": \"react-jsx\""));
@@ -859,8 +890,24 @@ mod tests {
         assert_eq!(app, REACT_APP_JSX);
         let dts = std::fs::read_to_string(target.join("korvid.d.ts")).map_err(|error| error.to_string())?;
         assert_eq!(dts, DTS);
-        let report = check::check(&target).map_err(|error| error.to_string())?;
-        assert_eq!(report.files, 7);
+
+        let empty_cache = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let empty_store = deps::Store::open(empty_cache.path());
+        let error = match check::check_with_store(&target, &empty_store) {
+            Ok(_) => return Err("check must require the React packages in the store".to_owned()),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(message.contains("korvid install"), "{message}");
+
+        let cache = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let store = deps::Store::open(cache.path());
+        extract_react_npm_fixture(&store)?;
+        let report = check::check_with_store(&target, &store).map_err(|error| error.to_string())?;
+        // Five app/asset files (the four src modules plus assets/.gitkeep) plus
+        // the nine reachable package files: each package's entry plus its
+        // development and production CJS branches.
+        assert_eq!(report.files, 14);
         assert_eq!(report.tests, 1);
         Ok(())
     }

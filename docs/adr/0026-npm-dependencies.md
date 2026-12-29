@@ -226,3 +226,16 @@ dependency model. The key decisions are:
   default; named CJS export synthesis, `require` of ESM without a default
   export, the Node environment probe policy and broader Node builtins/CJS
   breadth remain open.
+- 2026-12-29: The `korvid init --template react` template switched from
+  committed vendored React bundles to npm dependencies. Its manifest now
+  declares `[dependencies]` `react = "19.3.1"`,
+  `react-reconciler = "0.34.0"` and `scheduler = "0.28.0"`, ships a pinned
+  `korvid.lock` matching the checked-in fixture packages, and no longer
+  creates `src/vendor/*` or `[modules]`/`[dev.modules]` React aliases;
+  `src/renderer.js` imports the reconciler with a default import.
+  `korvid install` is now the required setup step to populate the store; after
+  it, `check`/`test`/`dev`/`build` work offline from the store and lockfile.
+  The template ships no react-refresh runtime, so Fast Refresh falls back to
+  realm reload until one is wired; wiring `react-refresh` from npm remains a
+  follow-up. `examples/react` keeps its vendored files and the fixture
+  tarballs are unchanged.
