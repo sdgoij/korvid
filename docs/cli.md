@@ -216,10 +216,21 @@ Rules:
   tarballs into the global store, extracts them under immutable package paths,
   and writes `korvid.lock` only when its content changes. `--offline` uses only
   cached registry metadata and the local store. No lifecycle scripts run.
-  Package import resolution into builds and the runtime (for example a bare
-  `import "pkg"` from app code) is still planned in
-  [ADR 026](adr/0026-npm-dependencies.md) and
-  [`docs/dependencies.md`](dependencies.md).
+- Package imports are wired into `check`, `build`, `dev`, `run` and `test`:
+  they read `korvid.lock` and the global store, failing with `korvid install`
+  guidance when the lockfile is missing or out of date or a locked package is
+  absent. App code resolves `[dependencies]` imports; `[dev.dependencies]`
+  imports resolve from tests and test helpers only (importing one from app
+  code is a named error). Reachable package files enter the project under
+  `node_modules/.korvid/<package-key>/node_modules/<name>/...`, not a classic
+  `node_modules` tree. Bare Node builtin names inside packages map to the
+  existing `node:*` shims; unsupported builtins fail naming the package.
+  Packages are pre-scanned for static imports and string-literal dynamic
+  imports; a non-literal dynamic import includes the remaining JS/JSON/WASM
+  package files with a diagnostic, and `[npm].include_whole` is the explicit
+  per-package opt-in. CommonJS targets are rejected in phase 1 with guidance
+  to use an ESM build or the vendor/bundle workflow, and `korvid.lock` changes
+  trigger the same reload/restart path as `korvid.toml`.
 - The manifest is strict: unknown keys and capabilities are errors.
 
 ## Snapshot artifact
@@ -335,11 +346,14 @@ through the same path namespace.
   by the runner; the `node:` modules require the explicit `node:` prefix.
 - Import attributes (`with { type: "json" }`, `"text"`, `"bytes"`) follow
   Slag's module source-kind rules; the extension table is the default kind.
-- Third-party package import resolution into builds and the runtime is not yet
-  implemented: bundle dependencies with your own tool (esbuild, rollup, ...)
-  into `src/` before building, or vendor the needed modules there. `korvid
-  import package.json` and `korvid install` only prepare `korvid.toml`, the
-  lockfile and the global store. A built-in bundler may be a future opt-in.
+- Package imports declared in `korvid.toml` are resolved into builds and the
+  runtime: the reachable package file graph is merged under
+  `node_modules/.korvid/<package-key>/node_modules/<name>/...` (see the
+  Manifest section for lockfile/store requirements, Node builtin mapping,
+  dynamic-import inclusion and `[npm].include_whole`). The CommonJS layer is
+  still planned (phase 2); until it lands, CJS-only packages are rejected and
+  must be bundled into `src/` with your own tool (esbuild, rollup, ...) or
+  vendored there.
 
 ## Runtime loader (`runner` and `dev`)
 
@@ -709,7 +723,7 @@ that, not the only way to embed the bindings.
 | `korvid dev` | Run from disk and reload the JS realm in process on JS/asset changes; stock manifest changes reload the live CLI session, and plugin manifest/Rust changes restart `host-dev` (or reload a dynamic plugin library with `--dynamic-plugin`). Flags: `--no-watch`, `--quiet`, `--dynamic-plugin`. |
 | `korvid test` | Run `*.test.js`, `*.test.mjs`, `*.test.ts`, `*.test.tsx` or `*.test.mts` modules headlessly on the real host and prelude (see Testing). Executes in process for stock projects and in `host-dev` for plugin projects. Flags: `--quiet`, `--filter <text>` (case-insensitive substring of the test name or module path). |
 | `korvid import package.json` | Merge the root `package.json` dependency maps into `korvid.toml` with `toml_edit`, preserving comments and untouched sections. Existing equivalent entries are unchanged; different ranges conflict unless `--overwrite` is passed. Rejects non-registry specifiers and invalid ranges, writes only `korvid.toml` (never `korvid.lock`), and does not install. Flags: `--dry-run`, `--overwrite`. |
-| `korvid install [--offline]` | Resolve the `korvid.toml` dependency sections using `korvid.lock` when unchanged, fetch/verify/extract missing locked tarballs into the global store, and write `korvid.lock` deterministically (no rewrite when unchanged). `--offline` uses only cached registry metadata and the store. No lifecycle scripts run. Package import resolution into builds/runtime is still planned. |
+| `korvid install [--offline]` | Resolve the `korvid.toml` dependency sections using `korvid.lock` when unchanged, fetch/verify/extract missing locked tarballs into the global store, and write `korvid.lock` deterministically (no rewrite when unchanged). `--offline` uses only cached registry metadata and the store. No lifecycle scripts run. Package imports are then resolved by `check`/`build`/`dev`/`run`/`test`. |
 | `korvid doctor` | Show CLI version, compiled runner targets, available toolchain (for host plugins), and platform prerequisites. |
 | `korvid clean` | Remove `target/korvid` caches (no extracted dev runners). |
 

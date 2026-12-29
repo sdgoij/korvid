@@ -10,6 +10,15 @@
   [ADR 026](adr/0026-npm-dependencies.md);
   `docs/cli.md`, `docs/react.md`, `docs/bindings.md`
 
+## Implementation status
+
+Implemented so far: the `korvid.toml` dependency sections (`[dependencies]`,
+`[dev.dependencies]`, `[npm]`), `korvid import package.json`, `korvid install`
+with `korvid.lock` and the global dependency store, package `exports`/entry
+resolution, the resolved import table, the reachable package-file graph, and
+CLI `check`/`compile`/`build` plus disk `dev`/`run`/`test` wiring. The pnpm
+store importer and the CommonJS layer (phase 2) remain planned.
+
 ## Summary
 
 Korvid currently rejects every bare import except built-ins (`korvid`,

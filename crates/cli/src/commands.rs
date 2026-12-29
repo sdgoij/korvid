@@ -348,8 +348,16 @@ pub(crate) fn disk_config_value(
         storage: Some(storage),
         net: Some(net),
         modules: project.manifest.module_aliases(dev),
-        resolved_imports: Default::default(),
-        package_roots: Vec::new(),
+        resolved_imports: project.resolved_imports.clone(),
+        package_roots: project
+            .package_roots
+            .iter()
+            .map(|root| korvid::disk::DiskPackageRoot {
+                prefix: root.prefix.clone(),
+                dir: root.dir.clone(),
+                files: root.files.clone(),
+            })
+            .collect(),
         watch,
     }
 }

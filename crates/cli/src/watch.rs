@@ -1,7 +1,7 @@
-//! Filesystem notifications for the CLI restart inputs (ADR 016): the
-//! manifest, the root `Cargo.toml` and the host plugin crate's sources. JS,
-//! asset and test changes are handled by the in-runner reload, so only these
-//! paths trigger a process restart.
+//! Filesystem notifications for the CLI restart inputs (ADR 016, ADR 026): the
+//! manifest, the lockfile, the root `Cargo.toml` and the host plugin crate's
+//! sources. JS, asset and test changes are handled by the in-runner reload, so
+//! only these paths trigger a process restart.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -136,7 +136,7 @@ fn event_relevant(root: &Path, plugin_dir: Option<&Path>, event: &notify::Event)
 }
 
 fn path_relevant(root: &Path, plugin_dir: Option<&Path>, path: &Path) -> bool {
-    if path == root.join("korvid.toml") || path == root.join("Cargo.toml") {
+    if path == root.join("korvid.toml") || path == root.join("Cargo.toml") || path == root.join("korvid.lock") {
         return true;
     }
     let Some(dir) = plugin_dir else {
@@ -219,6 +219,7 @@ mod tests {
         let plugin = root.join("plugin");
         assert!(path_relevant(&root, None, &root.join("korvid.toml")));
         assert!(path_relevant(&root, None, &root.join("Cargo.toml")));
+        assert!(path_relevant(&root, None, &root.join("korvid.lock")));
         assert!(!path_relevant(&root, None, &root.join("src").join("main.js")));
         assert!(!path_relevant(&root, Some(&plugin), &root.join("src").join("main.js")));
         assert!(path_relevant(&root, Some(&plugin), &plugin.join("src").join("lib.rs")));

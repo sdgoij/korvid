@@ -276,6 +276,9 @@ mod tests {
                 kind: FileKind::Js,
                 bytes: b"export default function main() {}".to_vec(),
             }],
+            resolved_imports: Default::default(),
+            package_roots: Vec::new(),
+            store: None,
         }
     }
 

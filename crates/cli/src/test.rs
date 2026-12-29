@@ -67,6 +67,7 @@ pub fn run_tests(root: &Path, quiet: bool, filter: Option<&str>) -> Result<TestO
     if test_modules == 0 {
         return Ok(TestOutcome::NoTests);
     }
+    let project = project.with_test_files(&tests)?;
     if project.plugin()?.is_some() {
         return run_plugin_tests(&project, test_modules, quiet, filter);
     }
@@ -126,6 +127,9 @@ mod tests {
             root: dir.path().to_path_buf(),
             manifest,
             files: Vec::new(),
+            resolved_imports: Default::default(),
+            package_roots: Vec::new(),
+            store: None,
         };
         let config = commands::disk_config(&project, false, TEST_INCLUDES, false);
         let value: serde_json::Value = serde_json::from_str(&config).map_err(|error| error.to_string())?;

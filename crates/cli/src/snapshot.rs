@@ -324,6 +324,9 @@ mod tests {
                     bytes: b"{\"a\":1}".to_vec(),
                 },
             ],
+            resolved_imports: Default::default(),
+            package_roots: Vec::new(),
+            store: None,
         }
     }
 

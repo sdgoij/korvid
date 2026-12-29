@@ -69,7 +69,13 @@ pub fn check(root: &Path) -> Result<CheckReport, CheckError> {
 pub fn verify_project(project: &Project) -> Result<(), CheckError> {
     let known: HashSet<&str> = project.files.iter().map(|file| file.path.as_str()).collect();
     let allow_host_modules = project.plugin()?.is_some();
-    verify_files(project, &project.files, &known, allow_host_modules)
+    verify_files(
+        project,
+        &project.files,
+        &known,
+        allow_host_modules,
+        &project.resolved_imports,
+    )
 }
 
 /// Validate the files that join the test snapshot (test modules and `tests/`
@@ -77,12 +83,13 @@ pub fn verify_project(project: &Project) -> Result<(), CheckError> {
 /// the built-in `"korvid"`/`"korvid/react"`/`"korvid/test"` modules are always
 /// allowed.
 pub fn verify_test_files(project: &Project, tests: &[FileEntry]) -> Result<(), CheckError> {
-    let mut known: HashSet<&str> = project.files.iter().map(|file| file.path.as_str()).collect();
+    let combined = project.with_test_files(tests)?;
+    let mut known: HashSet<&str> = combined.files.iter().map(|file| file.path.as_str()).collect();
     for test in tests {
         known.insert(test.path.as_str());
     }
-    let allow_host_modules = project.plugin()?.is_some();
-    verify_files(project, tests, &known, allow_host_modules)
+    let allow_host_modules = combined.plugin()?.is_some();
+    verify_files(&combined, tests, &known, allow_host_modules, &combined.resolved_imports)
 }
 
 fn verify_files(
@@ -90,6 +97,7 @@ fn verify_files(
     files: &[FileEntry],
     known: &HashSet<&str>,
     allow_host_modules: bool,
+    resolved_imports: &korvid::ResolvedImports,
 ) -> Result<(), CheckError> {
     let aliases = project.manifest.module_aliases(false);
     let mut context = Context::new().map_err(|error| CheckError::Context(error.message.clone()))?;
@@ -102,6 +110,7 @@ fn verify_files(
                 known,
                 allow_host_modules,
                 &aliases,
+                resolved_imports,
             )?,
             FileKind::Json => {
                 if let Err(error) = serde_json::from_slice::<serde_json::Value>(&file.bytes) {
@@ -134,6 +143,7 @@ fn verify_js(
     known: &HashSet<&str>,
     allow_host_modules: bool,
     aliases: &std::collections::BTreeMap<String, String>,
+    resolved_imports: &korvid::ResolvedImports,
 ) -> Result<(), CheckError> {
     let loaded = match module::load(path, bytes) {
         Ok(loaded) => loaded,
@@ -190,6 +200,17 @@ fn verify_js(
             continue;
         }
         if !(specifier.starts_with("./") || specifier.starts_with("../")) {
+            if let Some(target) = resolved_imports.resolve(Some(path), &specifier) {
+                if !known.contains(target) {
+                    return Err(CheckError::Import {
+                        importer: path.to_owned(),
+                        message: format!(
+                            "{position}package import `{specifier}` resolves to `{target}`, which is not in the snapshot"
+                        ),
+                    });
+                }
+                continue;
+            }
             if allow_host_modules {
                 continue;
             }

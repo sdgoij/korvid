@@ -9,6 +9,7 @@ use slag::{Context as JsContext, HostHooks, JsError, JsModule, JsString, JsValue
 use thiserror::Error;
 
 use crate::module::{self, SourceError};
+use crate::packages;
 use crate::paths;
 use crate::project::{FileKind, Project, ProjectError};
 
@@ -189,6 +190,7 @@ pub enum CompileError {
 struct CompileResolver {
     modules: BTreeMap<String, String>,
     files: BTreeSet<String>,
+    resolved_imports: korvid::ResolvedImports,
 }
 
 impl HostHooks for CompileResolver {
@@ -204,7 +206,13 @@ impl HostHooks for CompileResolver {
         if let Some(target) = self.modules.get(&specifier) {
             return Some(JsString::from_utf8(target));
         }
-        let referrer = referrer.map(JsString::to_string_lossy)?;
+        let referrer = referrer.map(JsString::to_string_lossy);
+        if !(specifier.starts_with("./") || specifier.starts_with("../"))
+            && let Some(target) = self.resolved_imports.resolve(referrer.as_deref(), &specifier)
+        {
+            return Some(JsString::from_utf8(target));
+        }
+        let referrer = referrer?;
         let resolved = paths::resolve_existing(&specifier, &referrer, |candidate| self.files.contains(candidate))?;
         Some(JsString::from_utf8(&resolved))
     }
@@ -221,7 +229,8 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     let mut context = JsContext::new().map_err(|error| CompileError::Context(error.message.clone()))?;
     context.set_host_hooks(Box::new(CompileResolver {
         modules: aliases.clone(),
-        files,
+        files: files.clone(),
+        resolved_imports: project.resolved_imports.clone(),
     }));
     context
         .eval(STRIP_HOST_GLOBALS)
@@ -309,6 +318,26 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
                         || aliases.contains_key(&specifier)
                     {
                         continue;
+                    }
+                    if let Some(target) = project.resolved_imports.resolve(Some(&file.path), &specifier) {
+                        if !files.contains(target) {
+                            return Err(CompileError::Import {
+                                importer: file.path.clone(),
+                                message: format!(
+                                    "package import `{specifier}` resolves to `{target}`, which is not in the project"
+                                ),
+                            });
+                        }
+                        continue;
+                    }
+                    if file.path.starts_with(packages::VIRTUAL_ROOT) {
+                        return Err(CompileError::Import {
+                            importer: file.path.clone(),
+                            message: format!(
+                                "package file `{}` imports unresolved bare specifier `{specifier}` (packages cannot fall back to host modules)",
+                                file.path
+                            ),
+                        });
                     }
                     if !has_plugin {
                         return Err(CompileError::Import {

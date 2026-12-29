@@ -8,6 +8,7 @@ use thiserror::Error;
 
 use crate::glob::Pattern;
 use crate::manifest::{FsSetting, Manifest, ManifestError};
+use crate::packages::{self, PackageError, PackageRoot};
 use crate::plugin::{self, PluginCrate};
 
 /// The module kind recorded in the snapshot file table (ADR 007).
@@ -71,8 +72,12 @@ pub struct FileEntry {
 pub struct Project {
     pub root: PathBuf,
     pub manifest: Manifest,
-    /// Files matched by `build.include`, sorted by path.
+    /// Files matched by `build.include` plus reachable package files, sorted by path.
     pub files: Vec<FileEntry>,
+    pub resolved_imports: korvid::ResolvedImports,
+    pub package_roots: Vec<PackageRoot>,
+    /// Dependency store used to compute package graphs when the manifest declares dependencies.
+    pub store: Option<deps::Store>,
 }
 
 #[derive(Debug, Error)]
@@ -99,14 +104,28 @@ pub enum ProjectError {
     ModuleTargetNotJs { specifier: String, target: String },
     #[error("host plugin: {0}")]
     Plugin(String),
+    #[error(transparent)]
+    Packages(#[from] PackageError),
+    #[error("package file `{path}` collides with a project file")]
+    PackagePathCollision { path: String },
 }
 
 impl Project {
     /// Load `korvid.toml`, validate it and collect the included files.
     pub fn load(root: &Path) -> Result<Self, ProjectError> {
+        Self::load_inner(root, None)
+    }
+
+    /// Load a project against an explicit dependency store instead of the
+    /// default global cache; used by tests and tooling.
+    pub fn load_with_store(root: &Path, store: &deps::Store) -> Result<Self, ProjectError> {
+        Self::load_inner(root, Some(store))
+    }
+
+    fn load_inner(root: &Path, store: Option<&deps::Store>) -> Result<Self, ProjectError> {
         let manifest = Manifest::load(root)?;
-        let files = collect_files(root, &manifest)?;
-        match files.iter().find(|file| file.path == manifest.package.entry) {
+        let app_files = collect_files(root, &manifest)?;
+        match app_files.iter().find(|file| file.path == manifest.package.entry) {
             None => {
                 return Err(ProjectError::MissingEntry {
                     entry: manifest.package.entry.clone(),
@@ -122,7 +141,7 @@ impl Project {
             Some(_) => {}
         }
         for (specifier, target) in manifest.module_aliases(true) {
-            match files.iter().find(|file| file.path == target) {
+            match app_files.iter().find(|file| file.path == target) {
                 None => return Err(ProjectError::MissingModuleTarget { specifier, target }),
                 Some(file) if file.kind != FileKind::Js => {
                     return Err(ProjectError::ModuleTargetNotJs { specifier, target });
@@ -130,10 +149,75 @@ impl Project {
                 Some(_) => {}
             }
         }
+        if manifest.dependencies.is_empty() && manifest.dev.dependencies.is_empty() {
+            return Ok(Self {
+                root: root.to_path_buf(),
+                manifest,
+                files: app_files,
+                resolved_imports: Default::default(),
+                package_roots: Vec::new(),
+                store: store.cloned(),
+            });
+        }
+        let store = match store {
+            Some(store) => store.clone(),
+            None => deps::Store::default().map_err(|error| {
+                ProjectError::Packages(PackageError::Store {
+                    package: "global store".into(),
+                    message: error.to_string(),
+                })
+            })?,
+        };
+        let graph = packages::build_package_graph(root, &manifest, &app_files, &[], &store)?;
+        let files = merge_package_files(app_files, graph.files)?;
         Ok(Self {
             root: root.to_path_buf(),
             manifest,
             files,
+            resolved_imports: graph.resolved_imports,
+            package_roots: graph.roots,
+            store: Some(store),
+        })
+    }
+
+    /// The app's own files, excluding virtual package files.
+    pub fn app_files(&self) -> Vec<FileEntry> {
+        self.files
+            .iter()
+            .filter(|file| !file.path.starts_with(packages::VIRTUAL_ROOT))
+            .cloned()
+            .collect()
+    }
+
+    /// Recompute the package graph with discovered test files so test-only
+    /// `[dev.dependencies]` imports resolve while app code still rejects them.
+    pub fn with_test_files(&self, tests: &[FileEntry]) -> Result<Project, ProjectError> {
+        let app_files = self.app_files();
+        if self.manifest.dependencies.is_empty() && self.manifest.dev.dependencies.is_empty() {
+            return Ok(Project {
+                root: self.root.clone(),
+                manifest: self.manifest.clone(),
+                files: app_files,
+                resolved_imports: Default::default(),
+                package_roots: Vec::new(),
+                store: self.store.clone(),
+            });
+        }
+        let Some(store) = &self.store else {
+            return Err(ProjectError::Packages(PackageError::Store {
+                package: "global store".into(),
+                message: "the dependency store is not available".to_owned(),
+            }));
+        };
+        let graph = packages::build_package_graph(&self.root, &self.manifest, &app_files, tests, store)?;
+        let files = merge_package_files(app_files, graph.files)?;
+        Ok(Project {
+            root: self.root.clone(),
+            manifest: self.manifest.clone(),
+            files,
+            resolved_imports: graph.resolved_imports,
+            package_roots: graph.roots,
+            store: self.store.clone(),
         })
     }
 
@@ -154,6 +238,25 @@ impl Project {
 }
 
 /// `.jsx` and `.tsx` modules are compiled with Slag's classic React JSX factory.
+fn merge_package_files(
+    app_files: Vec<FileEntry>,
+    package_files: Vec<packages::VirtualFile>,
+) -> Result<Vec<FileEntry>, ProjectError> {
+    let mut files: BTreeMap<String, FileEntry> = app_files.into_iter().map(|file| (file.path.clone(), file)).collect();
+    for file in package_files {
+        if files.contains_key(&file.path) {
+            return Err(ProjectError::PackagePathCollision { path: file.path });
+        }
+        let entry = FileEntry {
+            path: file.path,
+            kind: file.kind,
+            bytes: file.bytes,
+        };
+        files.insert(entry.path.clone(), entry);
+    }
+    Ok(files.into_values().collect())
+}
+
 pub(crate) fn jsx_config_for_path(path: &str) -> Option<slag::JsxConfig> {
     if path.to_ascii_lowercase().ends_with(".jsx") || ts::is_tsx_path(path) {
         slag::JsxConfig::classic("React.createElement", "React.Fragment").ok()

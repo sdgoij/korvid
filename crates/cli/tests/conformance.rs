@@ -467,8 +467,16 @@ fn disk_config(root: &Path, project: &Project) -> korvid::DiskConfig {
         storage: None,
         net: None,
         modules: project.manifest.module_aliases(false),
-        resolved_imports: Default::default(),
-        package_roots: Vec::new(),
+        resolved_imports: project.resolved_imports.clone(),
+        package_roots: project
+            .package_roots
+            .iter()
+            .map(|root| korvid::disk::DiskPackageRoot {
+                prefix: root.prefix.clone(),
+                dir: root.dir.clone(),
+                files: root.files.clone(),
+            })
+            .collect(),
         watch: false,
     }
 }
@@ -674,5 +682,386 @@ fn example_host_crate_registers_through_the_headless_host() -> Result<(), String
     assert!(tree.contains(&format!("pid: {}", std::process::id())), "{tree}");
     assert!(tree.contains("hook: installed by the host launch hook"), "{tree}");
     assert!(tree.contains("Clicks: 0"), "{tree}");
+    Ok(())
+}
+
+fn string_map(entries: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+    entries
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
+fn package_integrity(name: &str, version: &str) -> String {
+    deps::sri_sha512(format!("{name}@{version}").as_bytes())
+}
+
+fn locked_package(name: &str, version: &str, dependencies: &[(&str, &str)], dev: bool) -> deps::LockedPackage {
+    deps::LockedPackage {
+        name: name.to_owned(),
+        version: version.to_owned(),
+        resolved: format!("https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"),
+        integrity: package_integrity(name, version),
+        dependencies: string_map(dependencies),
+        dev,
+        optional: false,
+    }
+}
+
+fn write_package(store: &deps::Store, name: &str, version: &str, files: &[(&str, &[u8])]) -> Result<(), String> {
+    let key = format!("{name}@{version}");
+    let integrity = package_integrity(name, version);
+    let dir = store
+        .package_dir(&key, &integrity)
+        .map_err(|error| format!("package dir for {key}: {error}"))?;
+    for (relative, bytes) in files {
+        let target = dir.join(relative);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| format!("create {}: {error}", parent.display()))?;
+        }
+        std::fs::write(&target, bytes).map_err(|error| format!("write {}: {error}", target.display()))?;
+    }
+    Ok(())
+}
+
+fn write_lockfile(
+    root: &Path,
+    dependencies: &[(&str, &str)],
+    dev_dependencies: &[(&str, &str)],
+    packages: Vec<deps::LockedPackage>,
+) -> Result<(), String> {
+    let lockfile = deps::Lockfile {
+        lockfile_version: deps::LOCKFILE_VERSION,
+        root: deps::LockRoot {
+            dependencies: string_map(dependencies),
+            dev_dependencies: string_map(dev_dependencies),
+        },
+        packages: packages
+            .into_iter()
+            .map(|package| {
+                let key = format!("{}@{}", package.name, package.version);
+                (key, package)
+            })
+            .collect(),
+    };
+    std::fs::write(root.join("korvid.lock"), lockfile.to_json_pretty())
+        .map_err(|error| format!("write korvid.lock: {error}"))
+}
+
+const PACKAGE_APP_MAIN: &str = r#"import { div } from "korvid";
+import { value } from "pkg";
+import { sub } from "pkg/sub";
+import { feature } from "pkg/feature";
+
+export default async function main(app) {
+  await app.openWindow({}, () => div().child(value + "|" + sub + "|" + feature));
+}
+"#;
+
+const PACKAGE_PROJECT_MANIFEST: &str = r#"[package]
+name = "pkg-demo"
+entry = "src/main.js"
+
+[build]
+include = ["src/**"]
+
+[capabilities]
+fs = false
+
+[dependencies]
+pkg = "^1.0.0"
+"#;
+
+const PACKAGE_RENDERED: &str = "dep|leaf|42|leaf-sub|dep-import";
+
+fn write_main_package(store: &deps::Store) -> Result<(), String> {
+    write_package(
+        store,
+        "pkg",
+        "1.0.0",
+        &[
+            (
+                "package.json",
+                br#"{
+                    "name": "pkg",
+                    "version": "1.0.0",
+                    "exports": {
+                        ".": { "import": "./esm/index.js", "default": "./esm/fallback.js" },
+                        "./sub": "./esm/sub.js",
+                        "./feature": { "import": "./esm/feature-import.js", "default": "./esm/feature-default.js" }
+                    }
+                }"#,
+            ),
+            (
+                "esm/index.js",
+                b"import { dep } from \"dep\";\nimport { leaf } from \"./leaf.js\";\nimport data from \"./data.json\";\nexport const value = dep + \"|\" + leaf + \"|\" + data.answer;\n",
+            ),
+            ("esm/leaf.js", b"export const leaf = \"leaf\";\n"),
+            ("esm/data.json", b"{\"answer\":42}\n"),
+            (
+                "esm/sub.js",
+                b"import { leaf } from \"./leaf.js\";\nexport const sub = leaf + \"-sub\";\n",
+            ),
+            (
+                "esm/feature-import.js",
+                b"import { dep } from \"dep\";\nexport const feature = dep + \"-import\";\n",
+            ),
+            ("esm/feature-default.js", b"export const feature = \"default\";\n"),
+            ("esm/fallback.js", b"export const value = \"fallback\";\n"),
+        ],
+    )?;
+    write_package(
+        store,
+        "dep",
+        "2.0.0",
+        &[
+            (
+                "package.json",
+                br#"{ "name": "dep", "version": "2.0.0", "exports": { ".": "./index.js" } }"#,
+            ),
+            ("index.js", b"export const dep = \"dep\";\n"),
+        ],
+    )
+}
+
+#[test]
+fn package_dependencies_resolve_in_check_compile_and_disk_dev() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let store = deps::Store::open(cache.path());
+    write(dir.path(), "korvid.toml", PACKAGE_PROJECT_MANIFEST.as_bytes());
+    write(dir.path(), "src/main.js", PACKAGE_APP_MAIN.as_bytes());
+    write_main_package(&store)?;
+    write_lockfile(
+        dir.path(),
+        &[("pkg", "^1.0.0")],
+        &[],
+        vec![
+            locked_package("pkg", "1.0.0", &[("dep", "2.0.0")], false),
+            locked_package("dep", "2.0.0", &[], false),
+        ],
+    )?;
+    let project = Project::load_with_store(dir.path(), &store).map_err(|error| error.to_string())?;
+    let virtual_paths: Vec<&str> = project
+        .files
+        .iter()
+        .filter(|file| file.path.starts_with("node_modules/.korvid/"))
+        .map(|file| file.path.as_str())
+        .collect();
+    let expected_files = [
+        "node_modules/.korvid/dep@2.0.0/node_modules/dep/index.js",
+        "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/esm/data.json",
+        "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/esm/feature-import.js",
+        "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/esm/index.js",
+        "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/esm/leaf.js",
+        "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/esm/sub.js",
+    ];
+    for expected in expected_files {
+        assert!(
+            virtual_paths.contains(&expected),
+            "missing {expected} in {virtual_paths:?}"
+        );
+    }
+    assert_eq!(
+        project.resolved_imports.root.get("pkg").map(String::as_str),
+        Some("node_modules/.korvid/pkg@1.0.0/node_modules/pkg/esm/index.js")
+    );
+    assert_eq!(
+        project.resolved_imports.root.get("pkg/feature").map(String::as_str),
+        Some("node_modules/.korvid/pkg@1.0.0/node_modules/pkg/esm/feature-import.js")
+    );
+
+    check::verify_project(&project).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot_bytes = snapshot::encode_snapshot(&project, "t", Some(&program)).map_err(|error| error.to_string())?;
+    let payload = &snapshot_bytes[..snapshot_bytes.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    let compiled_bundle = parsed.into_bundle(dir.path(), Vec::new());
+    let compiled_app = Headless::launch(&compiled_bundle).map_err(|error| error.to_string())?;
+    let window = compiled_app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the compiled package app must open a window".to_owned())?;
+    let compiled_tree = compiled_app.render(window).map_err(|error| error.to_string())?;
+    assert!(
+        compiled_tree.contains(PACKAGE_RENDERED),
+        "unexpected compiled tree: {compiled_tree}"
+    );
+
+    let disk_bundle = disk_config(dir.path(), &project)
+        .load_bundle(Vec::new())
+        .map_err(|error| error.to_string())?;
+    let disk_app = Headless::launch(&disk_bundle).map_err(|error| error.to_string())?;
+    let window = disk_app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the disk package app must open a window".to_owned())?;
+    let disk_tree = disk_app.render(window).map_err(|error| error.to_string())?;
+    assert!(
+        disk_tree.contains(PACKAGE_RENDERED),
+        "unexpected disk tree: {disk_tree}"
+    );
+    assert_eq!(disk_tree, compiled_tree, "disk and compiled trees must match");
+    Ok(())
+}
+
+#[test]
+fn dev_only_dependencies_are_rejected_from_app_code_and_allowed_in_tests() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let store = deps::Store::open(cache.path());
+    write(
+        dir.path(),
+        "korvid.toml",
+        b"[package]\nname = \"dev-deps-demo\"\nentry = \"src/main.js\"\n\n[build]\ninclude = [\"src/**\"]\n\n[capabilities]\nfs = false\n\n[dependencies]\npkg = \"^1.0.0\"\n\n[dev.dependencies]\ndev-pkg = \"^1.0.0\"\n",
+    );
+    write_package(
+        &store,
+        "pkg",
+        "1.0.0",
+        &[
+            (
+                "package.json",
+                br#"{ "name": "pkg", "version": "1.0.0", "exports": { ".": "./index.js" } }"#,
+            ),
+            ("index.js", b"export const value = \"pkg-value\";\n"),
+        ],
+    )?;
+    write_package(
+        &store,
+        "dev-pkg",
+        "1.0.0",
+        &[
+            (
+                "package.json",
+                br#"{ "name": "dev-pkg", "version": "1.0.0", "exports": { ".": "./index.js" } }"#,
+            ),
+            ("index.js", b"export const helper = \"dev-helper\";\n"),
+        ],
+    )?;
+    write_lockfile(
+        dir.path(),
+        &[("pkg", "^1.0.0")],
+        &[("dev-pkg", "^1.0.0")],
+        vec![
+            locked_package("pkg", "1.0.0", &[], false),
+            locked_package("dev-pkg", "1.0.0", &[], true),
+        ],
+    )?;
+    write(
+        dir.path(),
+        "src/main.js",
+        b"import { helper } from \"dev-pkg\";\nexport default function main() { return helper; }\n",
+    );
+    let error = match Project::load_with_store(dir.path(), &store) {
+        Ok(_) => return Err("app code importing a dev-only package must fail".to_owned()),
+        Err(error) => error,
+    };
+    match &error {
+        cli::project::ProjectError::Packages(cli::packages::PackageError::DevDependencyFromApp {
+            importer,
+            specifier,
+            package,
+        }) => {
+            assert_eq!(importer, "src/main.js");
+            assert_eq!(specifier, "dev-pkg");
+            assert_eq!(package, "dev-pkg");
+        }
+        other => return Err(format!("unexpected error: {other}")),
+    }
+    let message = error.to_string();
+    assert!(message.contains("dev-only"), "{message}");
+    assert!(message.contains("src/main.js"), "{message}");
+
+    write(
+        dir.path(),
+        "src/main.js",
+        b"import { div } from \"korvid\";\nimport { value } from \"pkg\";\nexport default async function main(app) {\n  await app.openWindow({}, () => div().child(value));\n}\n",
+    );
+    write(
+        dir.path(),
+        "tests/dev-dependency.test.js",
+        b"import { expect, test } from \"korvid/test\";\nimport { helper } from \"dev-pkg\";\n\ntest(\"dev dependency resolves in tests\", () => {\n  expect(helper).toBe(\"dev-helper\");\n});\n",
+    );
+    let project = Project::load_with_store(dir.path(), &store).map_err(|error| error.to_string())?;
+    assert!(
+        !project.files.iter().any(|file| file.path.contains("dev-pkg")),
+        "the app graph must not include dev-only package files"
+    );
+    let tests = cli::project::discover_test_files(dir.path()).map_err(|error| error.to_string())?;
+    check::verify_project(&project).map_err(|error| error.to_string())?;
+    check::verify_test_files(&project, &tests).map_err(|error| error.to_string())?;
+    let combined = project.with_test_files(&tests).map_err(|error| error.to_string())?;
+    assert_eq!(
+        combined.resolved_imports.root.get("dev-pkg").map(String::as_str),
+        Some("node_modules/.korvid/dev-pkg@1.0.0/node_modules/dev-pkg/index.js")
+    );
+    assert!(
+        combined
+            .files
+            .iter()
+            .any(|file| file.path == "node_modules/.korvid/dev-pkg@1.0.0/node_modules/dev-pkg/index.js"),
+        "the test graph must include the dev-only package files"
+    );
+    let bundle = disk_config(dir.path(), &combined)
+        .load_bundle(Vec::new())
+        .map_err(|error| error.to_string())?;
+    let report = korvid::testing::run_tests(&bundle, HostBuilder::new()).map_err(|error| error.to_string())?;
+    assert_eq!(report.files, 1);
+    assert_eq!(report.failed(), 0, "{}", korvid::testing::format_report(&report));
+    assert_eq!(report.passed(), 1, "{}", korvid::testing::format_report(&report));
+    Ok(())
+}
+
+#[test]
+fn missing_and_outdated_lockfiles_and_missing_packages_ask_for_install() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let store = deps::Store::open(cache.path());
+    write(
+        dir.path(),
+        "src/main.js",
+        b"import { value } from \"pkg\";\nexport default function main() { return value; }\n",
+    );
+    let manifest_for = |range: &str| {
+        format!(
+            "[package]\nname = \"demo\"\nentry = \"src/main.js\"\n[build]\ninclude = [\"src/**\"]\n[dependencies]\npkg = \"{range}\"\n"
+        )
+    };
+
+    write(dir.path(), "korvid.toml", manifest_for("^1.0.0").as_bytes());
+    let error = match Project::load_with_store(dir.path(), &store) {
+        Ok(_) => return Err("a missing lockfile must fail".to_owned()),
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    assert!(message.contains("missing lockfile"), "{message}");
+    assert!(message.contains("korvid install"), "{message}");
+
+    write(dir.path(), "korvid.toml", manifest_for("^2.0.0").as_bytes());
+    write_lockfile(
+        dir.path(),
+        &[("pkg", "^1.0.0")],
+        &[],
+        vec![locked_package("pkg", "1.0.0", &[], false)],
+    )?;
+    let error = match Project::load_with_store(dir.path(), &store) {
+        Ok(_) => return Err("an outdated lockfile must fail".to_owned()),
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    assert!(message.contains("out of date"), "{message}");
+    assert!(message.contains("korvid install"), "{message}");
+
+    write(dir.path(), "korvid.toml", manifest_for("^1.0.0").as_bytes());
+    let error = match Project::load_with_store(dir.path(), &store) {
+        Ok(_) => return Err("a package missing from the store must fail".to_owned()),
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    assert!(message.contains("pkg@1.0.0"), "{message}");
+    assert!(message.contains("korvid install"), "{message}");
     Ok(())
 }
