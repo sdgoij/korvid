@@ -3,30 +3,36 @@
 //!
 //! The same surface is also registered against the dev-only dynamic ABI
 //! (`korvid-plugin`, ADR 024) so `korvid dev --dynamic-plugin` can reload the
-//! plugin in process. The static host path never uses the dynamic exports.
+//! plugin in process. The static `korvid` dependency is optional behind the
+//! default `static-host` feature: the dynamic wrapper disables default features
+//! and builds only the `korvid-plugin` surface, skipping GPUI/Slag entirely.
 
-use korvid::slag::JsValue;
-use korvid::{HostBuilder, HostPlugin, HostResult};
-
-#[korvid::plugin]
+#[cfg_attr(feature = "static-host", korvid::plugin)]
 pub struct HostDemo;
 
-impl HostPlugin for HostDemo {
-    fn register(&self, host: &mut HostBuilder) -> HostResult {
-        host.register_fn("host_platform", 0, |_call| Ok(JsValue::string(std::env::consts::OS)))?;
-        host.register_fn("host_arch", 0, |_call| Ok(JsValue::string(std::env::consts::ARCH)))?;
-        host.register_module("host_info", |module| {
-            module.export_fn("host_pid", 0, |_call| {
-                Ok(JsValue::number(f64::from(std::process::id())))
+#[cfg(feature = "static-host")]
+mod static_host {
+    use super::HostDemo;
+    use korvid::slag::JsValue;
+    use korvid::{HostBuilder, HostPlugin, HostResult};
+
+    impl HostPlugin for HostDemo {
+        fn register(&self, host: &mut HostBuilder) -> HostResult {
+            host.register_fn("host_platform", 0, |_call| Ok(JsValue::string(std::env::consts::OS)))?;
+            host.register_fn("host_arch", 0, |_call| Ok(JsValue::string(std::env::consts::ARCH)))?;
+            host.register_module("host_info", |module| {
+                module.export_fn("host_pid", 0, |_call| {
+                    Ok(JsValue::number(f64::from(std::process::id())))
+                })?;
+                Ok(())
+            })?;
+            host.on_launch(|context| {
+                context
+                    .set_global("host_launch_note", JsValue::string("installed by the host launch hook"))
+                    .map_err(|error| error.message.clone())
             })?;
             Ok(())
-        })?;
-        host.on_launch(|context| {
-            context
-                .set_global("host_launch_note", JsValue::string("installed by the host launch hook"))
-                .map_err(|error| error.message.clone())
-        })?;
-        Ok(())
+        }
     }
 }
 

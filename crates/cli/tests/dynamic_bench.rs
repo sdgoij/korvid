@@ -1,5 +1,7 @@
-//! Measurement for ADR 024: warm rebuild time of the generated `host-dev`
-//! binary versus the dynamic plugin cdylib, plus cdylib load/register time.
+//! Measurement for ADR 024: cold and warm rebuild time of the generated
+//! `host-dev` binary versus the dynamic plugin cdylib, plus cdylib
+//! load/register time. The plugin gates its static `korvid` dependency behind
+//! a default feature so the dynamic wrapper skips GPUI/Slag entirely.
 //!
 //! Ignored by default; run with `just test-long` or:
 //! `cargo test -p cli --release --test dynamic_bench -- --ignored --nocapture`
@@ -33,16 +35,20 @@ fn write(path: &Path, content: &str) -> Result<(), String> {
 
 fn plugin_source(marker: &str) -> String {
     format!(
-        r#"use korvid::slag::JsValue;
-use korvid::{{HostBuilder, HostPlugin, HostResult}};
-
-#[korvid::plugin]
+        r#"#[cfg_attr(feature = "static-host", korvid::plugin)]
 pub struct BenchPlugin;
 
-impl HostPlugin for BenchPlugin {{
-    fn register(&self, host: &mut HostBuilder) -> HostResult {{
-        host.register_fn("bench_marker", 0, |_call| Ok(JsValue::string(MARKER)))?;
-        Ok(())
+#[cfg(feature = "static-host")]
+mod static_host {{
+    use super::{{BenchPlugin, MARKER}};
+    use korvid::slag::JsValue;
+    use korvid::{{HostBuilder, HostPlugin, HostResult}};
+
+    impl HostPlugin for BenchPlugin {{
+        fn register(&self, host: &mut HostBuilder) -> HostResult {{
+            host.register_fn("bench_marker", 0, |_call| Ok(JsValue::string(MARKER)))?;
+            Ok(())
+        }}
     }}
 }}
 
@@ -89,7 +95,7 @@ fn dynamic_rebuild_and_load_are_measured_against_host_dev() -> Result<(), String
     )?;
     write(&root.join("src").join("main.js"), "export default function main() {}\n")?;
     let manifest = format!(
-        "[package]\nname = \"bench-plugin\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nkorvid = {{ path = {:?} }}\nkorvid-plugin = {{ path = {:?} }}\n",
+        "[package]\nname = \"bench-plugin\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[features]\ndefault = [\"static-host\"]\nstatic-host = [\"dep:korvid\"]\n\n[dependencies]\nkorvid = {{ path = {:?}, optional = true }}\nkorvid-plugin = {{ path = {:?} }}\n",
         path_string(&repo_path("crates/korvid")),
         path_string(&repo_path("crates/plugin"))
     );
@@ -99,21 +105,23 @@ fn dynamic_rebuild_and_load_are_measured_against_host_dev() -> Result<(), String
     let project = Project::load(root).map_err(|error| error.to_string())?;
 
     // Warm both Cargo graphs once so measured iterations only rebuild the
-    // changed plugin crate and relink their target artifact.
-    let started = Instant::now();
-    if let Err(error) = cli::host::build_plugin_host(&project, Profile::Dev, true) {
-        return Err(format!("host-dev warm build failed: {error}"));
-    }
-    let host_warm = started.elapsed();
+    // changed plugin crate and relink their target artifact. Build dynamic
+    // first in the cold target: with optional static korvid disabled by
+    // `default-features = false` it must not compile GPUI/Slag.
     let started = Instant::now();
     if let Err(error) = cli::dynamic::build_dynamic_plugin(&project, true) {
-        return Err(format!("dynamic warm build failed: {error}"));
+        return Err(format!("dynamic cold build failed: {error}"));
     }
-    let dynamic_warm = started.elapsed();
+    let dynamic_cold = started.elapsed();
+    let started = Instant::now();
+    if let Err(error) = cli::host::build_plugin_host(&project, Profile::Dev, true) {
+        return Err(format!("host-dev cold build failed: {error}"));
+    }
+    let host_cold = started.elapsed();
     eprintln!(
-        "warm-up: host-dev {} ms, dynamic cdylib {} ms",
-        millis(host_warm),
-        millis(dynamic_warm)
+        "cold build: dynamic cdylib {} ms, host-dev {} ms",
+        millis(dynamic_cold),
+        millis(host_cold)
     );
 
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));

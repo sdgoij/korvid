@@ -136,7 +136,11 @@ flowchart LR
   `korvid_plugin_register`, builds it into `target/korvid/plugin/`, and copies
   each build to a unique path under `target/korvid/plugin-dylib/loaded/`
   before loading so a rebuild never overwrites a mapped library on Windows.
-  The loader lives in `crates/korvid/src/dynamic.rs` behind the feature.
+  The loader lives in `crates/korvid/src/dynamic.rs` behind the feature. A
+  plugin that makes its static `korvid` dependency optional behind a default
+  feature (as `examples/host` does) builds its dynamic wrapper with
+  `default-features = false`, keeping GPUI/Slag out of the dynamic graph; the
+  generated static host mirrors `korvid` without `optional = true`.
 - **Fingerprint:** metadata carries the ABI version, target triple, `rustc -V`
   string and `korvid-plugin` version. Slag/GPUI pins are intentionally absent:
   the plugin dylib links neither (the `korvid-plugin` crate is the ABI
@@ -233,3 +237,17 @@ flowchart LR
   let plugin crates make their static `korvid` dependency/feature optional so
   the generated dynamic wrapper can disable it and avoid the cold GPUI/Slag
   compile too.
+- 2026-12-29: Follow-up implemented. Plugin discovery records whether `korvid`
+  is optional; the generated static host mirrors `korvid` without
+  `optional = true` (the host itself calls it), while the dynamic wrapper adds
+  `default-features = false` to the plugin dependency when `korvid` is
+  optional. `examples/host` gates its static `HostPlugin` behind
+  `default = ["static-host"]` / `static-host = ["dep:korvid"]` with
+  `korvid` optional; plugin authors opting in keep the `korvid-plugin`
+  implementation unconditional. A poison-stub test proves the dynamic wrapper
+  does not compile an optional `korvid` (`compile_error!` stub is never
+  built). Refreshed benchmark with the optional layout on the same Windows
+  debug setup: cold build dynamic cdylib **1.1 s** versus `host-dev`
+  **70.2 s**; warm rebuild median **0.9 s** (samples 1.2, 0.9, 0.6 s) versus
+  **6.4 s** (6.4, 7.4, 5.3 s); fresh copied-library load + fingerprint +
+  register **28-42 ms** (3 samples; repeated same path ~0.1-0.2 ms).

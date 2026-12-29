@@ -255,6 +255,57 @@ korvid_plugin::export_plugin!(WrapperDemo, WrapperDemo);
 }
 
 #[test]
+fn optional_static_korvid_is_not_compiled_by_the_dynamic_wrapper() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let root = dir.path();
+    write(
+        &root.join("korvid.toml"),
+        "[package]\nname = \"optional-demo\"\nversion = \"0.1.0\"\nentry = \"src/main.js\"\n\n[build]\ninclude = [\"src/**\"]\n",
+    )?;
+    write(&root.join("src").join("main.js"), "export default function main() {}\n")?;
+    // This stub would fail the build if the dynamic wrapper compiled `korvid`.
+    write(
+        &root.join("static-korvid").join("Cargo.toml"),
+        "[package]\nname = \"korvid\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    )?;
+    write(
+        &root.join("static-korvid").join("src").join("lib.rs"),
+        "compile_error!(\"static korvid must not be compiled in the dynamic wrapper\");\n",
+    )?;
+    let manifest = format!(
+        "[package]\nname = \"optional-demo-plugin\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[features]\ndefault = [\"static-host\"]\nstatic-host = [\"dep:korvid\"]\n\n[dependencies]\nkorvid = {{ path = \"static-korvid\", optional = true }}\nkorvid-plugin = {{ path = {:?} }}\n",
+        plugin_api_path()
+    );
+    write(&root.join("Cargo.toml"), &manifest)?;
+    write(
+        &root.join("src").join("lib.rs"),
+        r#"use korvid_plugin::{Plugin, PluginHost};
+
+struct OptionalDemo;
+
+impl Plugin for OptionalDemo {
+    fn register(&self, host: &mut PluginHost) -> Result<(), String> {
+        host.register_fn("dyn_value", 0, |call| Ok(call.value_string("optional")))?;
+        Ok(())
+    }
+}
+
+korvid_plugin::export_plugin!(OptionalDemo, OptionalDemo);
+"#,
+    )?;
+    let project = cli::project::Project::load(root).map_err(|error| error.to_string())?;
+    let library = cli::dynamic::build_dynamic_plugin(&project, true).map_err(|error| error.to_string())?;
+    let wrapper_manifest = root.join("target").join("korvid").join("host-dylib").join("Cargo.toml");
+    let text = std::fs::read_to_string(wrapper_manifest).map_err(|error| error.to_string())?;
+    assert!(
+        text.contains("optional_demo_plugin = { default-features = false, package = \"optional-demo-plugin\", path = "),
+        "{text}"
+    );
+    verify_library(&library).map_err(|error| format!("verify optional plugin: {error}"))?;
+    Ok(())
+}
+
+#[test]
 fn a_fingerprint_mismatch_is_rejected_before_registration() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
     let root = dir.path();

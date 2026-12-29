@@ -327,6 +327,30 @@ mod tests {
     }
 
     #[test]
+    fn generated_host_strips_the_optional_korvid_flag_for_its_own_dependency() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write(
+            &root.join("korvid").join("Cargo.toml"),
+            "[package]\nname = \"korvid\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write(
+            &root.join("Cargo.toml"),
+            "[package]\nname = \"demo-plugin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\ndefault = [\"static-host\"]\nstatic-host = [\"dep:korvid\"]\n\n[dependencies]\nkorvid = { path = \"korvid\", optional = true }\n",
+        );
+        let project = project(root);
+        let host = generate(&project, Profile::Dev, "x86_64-pc-windows-msvc").map_err(|error| error.to_string())?;
+        let manifest = std::fs::read_to_string(&host.manifest_path).map_err(|error| error.to_string())?;
+        assert!(manifest.contains("korvid = { path = "), "{manifest}");
+        assert!(!manifest.contains("optional = true"), "{manifest}");
+        assert!(
+            manifest.contains("demo_plugin = { package = \"demo-plugin\", path = "),
+            "{manifest}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn requires_a_plugin_for_host_generation() {
         let dir = match tempfile::tempdir() {
             Ok(dir) => dir,

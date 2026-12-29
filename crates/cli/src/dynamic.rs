@@ -87,9 +87,18 @@ pub fn generate(project: &Project, target: &str) -> Result<DynamicCrate, BuildEr
     let manifest_path = dir.join("Cargo.toml");
     let lib_path = dir.join("src").join("lib.rs");
     let plugin_dir = normalize_path(&plugin.dir);
+    // When the plugin gates its static `korvid` dependency behind a default
+    // feature, disabling default features here keeps GPUI/Slag out of the
+    // dynamic build graph entirely (ADR 024).
+    let plugin_defaults = if plugin.korvid_optional {
+        "default-features = false, "
+    } else {
+        ""
+    };
     let plugin_dependency = format!(
-        "{} = {{ package = {}, path = {} }}\n",
+        "{} = {{ {}package = {}, path = {} }}\n",
         plugin.extern_name,
+        plugin_defaults,
         toml_literal(&plugin.package_name),
         toml_literal(&path_string(&plugin_dir))
     );
@@ -258,6 +267,33 @@ mod tests {
                 .join("debug")
                 .join("korvid_host_dylib.dll")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn optional_korvid_makes_the_wrapper_disable_plugin_default_features() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write(
+            &root.join("korvid").join("Cargo.toml"),
+            "[package]\nname = \"korvid\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write(
+            &root.join("korvid-plugin").join("Cargo.toml"),
+            "[package]\nname = \"korvid-plugin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write(
+            &root.join("Cargo.toml"),
+            "[package]\nname = \"demo-plugin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\ndefault = [\"static-host\"]\nstatic-host = [\"dep:korvid\"]\n\n[dependencies]\nkorvid = { path = \"korvid\", optional = true }\nkorvid-plugin = { path = \"korvid-plugin\" }\n",
+        );
+        let project = project(root);
+        let dynamic = generate(&project, "x86_64-pc-windows-msvc").map_err(|error| error.to_string())?;
+        let manifest = std::fs::read_to_string(&dynamic.manifest_path).map_err(|error| error.to_string())?;
+        assert!(
+            manifest.contains("demo_plugin = { default-features = false, package = \"demo-plugin\", path = "),
+            "{manifest}"
+        );
+        assert!(!manifest.contains("korvid = "), "{manifest}");
         Ok(())
     }
 

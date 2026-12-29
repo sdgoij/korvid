@@ -22,6 +22,10 @@ pub struct PluginCrate {
     /// The `korvid` dependency value mirrored into the generated host, as an
     /// inline TOML value (a string or a table).
     pub korvid_dependency: String,
+    /// Whether the plugin crate declares `korvid` as an optional dependency
+    /// (ADR 024): guarded static registration behind a default feature lets
+    /// the dynamic wrapper disable it with `default-features = false`.
+    pub korvid_optional: bool,
     /// The optional `korvid-plugin` dependency (ADR 024) enabling a dynamic
     /// dev cdylib, mirrored into the generated dynamic wrapper.
     pub dynamic_dependency: Option<String>,
@@ -33,9 +37,11 @@ impl PluginCrate {
         format!("{}::korvid_plugin", self.extern_name)
     }
 
-    /// The dependency line for the generated host's `Cargo.toml`.
+    /// The dependency line for the generated host's `Cargo.toml`. The host
+    /// itself calls `korvid`, so an optional plugin dependency loses its
+    /// `optional = true` flag here while keeping its source and features.
     pub fn dependency_line(&self) -> String {
-        format!("korvid = {}", self.korvid_dependency)
+        format!("korvid = {}", without_optional(&self.korvid_dependency))
     }
 }
 
@@ -142,6 +148,7 @@ pub fn discover(project_root: &Path) -> Result<Option<PluginCrate>, String> {
             crate_manifest_path.display()
         ));
     }
+    let korvid_optional = dependency_is_optional(&korvid_dependency)?;
     let dynamic_dependency = match dependencies.get("korvid-plugin") {
         Some(dependency) => Some(resolve_dependency_named(
             "korvid-plugin",
@@ -159,6 +166,7 @@ pub fn discover(project_root: &Path) -> Result<Option<PluginCrate>, String> {
         package_name,
         extern_name,
         korvid_dependency,
+        korvid_optional,
         dynamic_dependency,
     }))
 }
@@ -292,17 +300,44 @@ fn resolve_dependency_named(
     inline_toml(&value)
 }
 
-fn dependency_has_feature(inline: &str, feature: &str) -> Result<bool, String> {
+fn mirrored_dependency(inline: &str) -> Result<Option<Value>, String> {
     let text = format!("dependency = {inline}\n");
     let parsed: toml::Table =
         toml::from_str(&text).map_err(|error| format!("invalid mirrored dependency `{inline}`: {error}"))?;
-    let Some(dependency) = parsed.get("dependency") else {
+    Ok(parsed.get("dependency").cloned())
+}
+
+fn dependency_has_feature(inline: &str, feature: &str) -> Result<bool, String> {
+    let Some(dependency) = mirrored_dependency(inline)? else {
         return Ok(false);
     };
     Ok(dependency
         .get("features")
         .and_then(Value::as_array)
         .is_some_and(|features| features.iter().any(|item| item.as_str() == Some(feature))))
+}
+
+fn dependency_is_optional(inline: &str) -> Result<bool, String> {
+    let Some(dependency) = mirrored_dependency(inline)? else {
+        return Ok(false);
+    };
+    Ok(dependency.get("optional").and_then(Value::as_bool).unwrap_or(false))
+}
+
+fn without_optional(inline: &str) -> String {
+    match mirrored_dependency(inline) {
+        Ok(Some(Value::Table(mut table))) => {
+            if table.remove("optional").is_some() {
+                match inline_toml(&Value::Table(table)) {
+                    Ok(stripped) => stripped,
+                    Err(_) => inline.to_owned(),
+                }
+            } else {
+                inline.to_owned()
+            }
+        }
+        _ => inline.to_owned(),
+    }
 }
 
 fn read_toml(path: &Path) -> Result<Option<Value>, String> {
@@ -614,6 +649,28 @@ mod tests {
         };
         assert!(error.contains("dynamic-plugin"), "{error}");
         assert!(error.contains("korvid-plugin"), "{error}");
+    }
+
+    #[test]
+    fn optional_korvid_dependency_is_reported_and_stripped_for_the_host() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        seed_korvid(root);
+        write(
+            &root.join("Cargo.toml"),
+            "[package]\nname = \"demo-plugin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\ndefault = [\"static-host\"]\nstatic-host = [\"dep:korvid\"]\n\n[dependencies]\nkorvid = { path = \"korvid\", optional = true }\n",
+        );
+        let plugin = discover(root)?.ok_or("expected a plugin")?;
+        assert!(plugin.korvid_optional, "optional korvid must be reported");
+        assert!(
+            plugin.korvid_dependency.contains("optional = true"),
+            "{}",
+            plugin.korvid_dependency
+        );
+        let line = plugin.dependency_line();
+        assert!(line.starts_with("korvid = { path = "), "{line}");
+        assert!(!line.contains("optional"), "{line}");
+        Ok(())
     }
 
     #[test]

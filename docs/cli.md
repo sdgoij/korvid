@@ -525,12 +525,18 @@ CLI process instead (ADR 023).
 Dynamic plugin loading is an opt-in dev-only prototype (ADR 024); packaged
 builds and `korvid test` stay on the static generated hosts. A plugin opts in
 by depending on the lightweight `korvid-plugin` crate (which does not link GPUI
-or Slag) and implementing its `Plugin` trait:
+or Slag) and implementing its `Plugin` trait. To keep GPUI/Slag out of the
+dynamic build graph as well, make the static `korvid` dependency optional
+behind a default feature (as `examples/host` does):
 
 ```toml
 # rust/Cargo.toml
+[features]
+default = ["static-host"]
+static-host = ["dep:korvid"]
+
 [dependencies]
-korvid = { path = "..." }
+korvid = { path = "...", optional = true }
 korvid-plugin = { path = "..." }
 ```
 
@@ -538,7 +544,24 @@ korvid-plugin = { path = "..." }
 // rust/src/lib.rs
 use korvid_plugin::{Plugin, PluginHost};
 
-struct HostDemo;
+#[cfg_attr(feature = "static-host", korvid::plugin)]
+pub struct HostDemo;
+
+#[cfg(feature = "static-host")]
+mod static_host {
+    use super::HostDemo;
+    use korvid::slag::JsValue;
+    use korvid::{HostBuilder, HostPlugin, HostResult};
+
+    impl HostPlugin for HostDemo {
+        fn register(&self, host: &mut HostBuilder) -> HostResult {
+            host.register_fn("host_platform", 0, |_call| {
+                Ok(JsValue::string(std::env::consts::OS))
+            })?;
+            Ok(())
+        }
+    }
+}
 
 impl Plugin for HostDemo {
     fn register(&self, host: &mut PluginHost) -> Result<(), String> {
@@ -562,9 +585,14 @@ impl Plugin for HostDemo {
 korvid_plugin::export_plugin!(HostDemo, HostDemo);
 ```
 
-The plugin can keep its `#[korvid::plugin]`/`HostPlugin` implementation for
-static builds; `examples/host` does both. Dynamic values are opaque host-owned
-`u64` words built and inspected through `PluginCall`/`PluginContext` helpers
+When `korvid` is optional, the generated dynamic wrapper depends on the plugin
+crate with `default-features = false`, so the dynamic build never compiles
+GPUI/Slag; the static generated host mirrors `korvid` without
+`optional = true` and keeps the plugin's default features. When `korvid` is
+not optional, the dynamic wrapper keeps default features (older plugin
+manifests still work; linker GC removes unreferenced runtime code, though
+Cargo still compiles it). Dynamic values are opaque host-owned `u64` words
+built and inspected through `PluginCall`/`PluginContext` helpers
 (`value_string`, `value_number`, `number_of`, `string_of`, ...), never Slag
 types across the boundary. Launch hooks in the prototype can set globals;
 `net_transport` and direct Slag context control are not part of the dynamic

@@ -4,10 +4,17 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+# The static host build (ADR 015) keeps the default feature. `korvid dev
+# --dynamic-plugin` depends on this crate with `default-features = false`,
+# which leaves `korvid` (GPUI + Slag) out of the dynamic build graph (ADR 024).
+default = ["static-host"]
+static-host = ["dep:korvid"]
+
 [dependencies]
 # The plugin crate's own dependency is mirrored into the generated host so the
 # `HostPlugin` trait resolves to one crate identity (ADR 015).
-korvid = { path = "../../../crates/korvid" }
+korvid = { path = "../../../crates/korvid", optional = true }
 # Opt in to `korvid dev --dynamic-plugin` (ADR 024): the dev-only C-ABI
 # crate, which links no GPUI/Slag into the plugin cdylib.
 korvid-plugin = { path = "../../../crates/plugin" }
