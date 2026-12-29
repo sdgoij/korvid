@@ -214,3 +214,22 @@ flowchart LR
   hook state carries and a failed load keeps the old realm with the overlay;
   plugin-side panic-to-error conversion is covered for registration and
   callbacks.
+- 2026-12-29: Measured warm rebuild/load on Windows 11 (`x86_64-pc-windows-msvc`,
+  debug profile) with `crates/cli/tests/dynamic_bench.rs` (`#[ignore]`, runs
+  with `just test-long`). A temp plugin implementing both static and dynamic
+  registration, after warm-up sharing one target dir: incremental plugin edit
+  + rebuild median **6.1 s** for `host-dev` (samples 6.0, 6.1, 8.9 s) versus
+  **3.7 s** for the dynamic cdylib (samples 6.6, 3.7, 3.7 s), plus the
+  in-process reload avoids the child restart/window teardown and preserves
+  ADR 019 state. Fresh copied-library load + fingerprint + register took
+  ~250-270 ms (3 samples; OS file cache makes repeated loads of the same
+  path ~0.2 ms). Warm-up was 81.7 s for `host-dev` and 6.8 s for the dynamic
+  cdylib **after** `host-dev` had compiled the shared target dir; building
+  the dynamic wrapper first in a cold target still compiles the plugin
+  crate's `korvid` dependency (GPUI/Slag) even though linker GC removes it
+  from the cdylib. Functional tests cover mismatch, missing library and
+  panic-to-error conversion; `panic = "abort"` plugin builds still abort, so
+  the child baseline remains the crash-isolated option. Follow-up option:
+  let plugin crates make their static `korvid` dependency/feature optional so
+  the generated dynamic wrapper can disable it and avoid the cold GPUI/Slag
+  compile too.
