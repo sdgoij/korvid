@@ -112,17 +112,28 @@ pub fn run_app_with_factory(
     }
 }
 
-/// Run a disk project's `*.test.js` / `*.test.mjs` modules headlessly on the
-/// real host and prelude. No GPUI platform is created (ADR 023).
+/// Run a disk project's test modules headlessly on the real host and prelude.
+/// No GPUI platform is created (ADR 023).
 pub fn run_tests<P: HostPlugin + 'static>(
     config: DiskConfig,
     argv: Vec<String>,
     plugin: P,
 ) -> Result<TestReport, RunnerError> {
+    run_tests_with_filter(config, argv, plugin, None)
+}
+
+/// Like [`run_tests`], optionally selecting tests whose name or module path
+/// contains `filter` (case-insensitive substring).
+pub fn run_tests_with_filter<P: HostPlugin + 'static>(
+    config: DiskConfig,
+    argv: Vec<String>,
+    plugin: P,
+    filter: Option<&str>,
+) -> Result<TestReport, RunnerError> {
     let bundle = config.load_bundle(argv)?;
     let host = plugin_factory(plugin)()
         .map_err(|message| RunnerError::Startup(format!("plugin registration failed: {message}")))?;
-    testing::run_tests(&bundle, host)
+    testing::run_tests_with_filter(&bundle, host, filter)
 }
 
 #[cfg(test)]

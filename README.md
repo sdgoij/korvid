@@ -29,7 +29,7 @@ The name is intentionally decoupled from Slag ([ADR 001](docs/adr/0001-name-korv
   and extends the app through `HostPlugin`/`HostBuilder`.
 - **Headless tests**: `korvid test` runs `*.test.js` / `*.test.ts` modules on
   the real host and prelude through the built-in `"korvid/test"` module, with
-  no display required.
+  no display required; `--filter <text>` selects tests by name or file path.
 - **TypeScript in process**: `.ts`/`.tsx`/`.mts` modules are erased with OXC
   inside Korvid (no Node or type checker); `.d.ts` files stay assets, module
   keys keep their source paths and diagnostics map back to TypeScript

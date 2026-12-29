@@ -102,6 +102,59 @@ fn init_typescript_template_scaffolds_and_runs_its_tests() {
 }
 
 #[test]
+fn test_command_filters_tests_by_name_or_file() {
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => panic!("temp dir: {error}"),
+    };
+    let project = init_project(dir.path(), "filtered");
+    let tests = project.join("tests");
+    if let Err(error) = std::fs::create_dir_all(&tests) {
+        panic!("create tests dir: {error}");
+    }
+    if let Err(error) = std::fs::write(
+        tests.join("alpha.test.js"),
+        "import { expect, test } from \"korvid/test\";\ntest(\"keeps the counter\", () => { expect(1).toBe(1); });\ntest(\"drops the other\", () => { expect(1).toBe(2); });\n",
+    ) {
+        panic!("write alpha.test.js: {error}");
+    }
+    if let Err(error) = std::fs::write(
+        tests.join("beta.test.js"),
+        "import { expect, test } from \"korvid/test\";\ntest(\"beta test\", () => { expect(2).toBe(2); });\n",
+    ) {
+        panic!("write beta.test.js: {error}");
+    }
+
+    let filtered = korvid(&project, &["test", "--filter", "counter"]);
+    assert_eq!(
+        code(&filtered),
+        0,
+        "filtered test failed: {}\n{}",
+        stdout(&filtered),
+        stderr(&filtered)
+    );
+    let text = stdout(&filtered);
+    assert!(text.contains("PASS tests/alpha.test.js > keeps the counter"), "{text}");
+    assert!(!text.contains("drops the other"), "{text}");
+    assert!(!text.contains("beta test"), "{text}");
+    assert!(text.contains("1 test in 1 file: 1 passed, 0 failed"), "{text}");
+
+    let by_file = korvid(&project, &["test", "--filter", "beta.test"]);
+    assert_eq!(code(&by_file), 0, "{}", stderr(&by_file));
+    let text = stdout(&by_file);
+    assert!(text.contains("PASS tests/beta.test.js > beta test"), "{text}");
+    assert!(!text.contains("keeps the counter"), "{text}");
+
+    let none = korvid(&project, &["test", "--filter", "missing"]);
+    assert_eq!(code(&none), 0, "{}", stderr(&none));
+    assert!(
+        stdout(&none).contains("0 tests in 0 files: 0 passed, 0 failed"),
+        "{}",
+        stdout(&none)
+    );
+}
+
+#[test]
 fn init_check_doctor_and_stock_build() {
     let dir = match tempfile::tempdir() {
         Ok(dir) => dir,

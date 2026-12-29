@@ -6290,6 +6290,10 @@ globalThis.__korvid_test_count = function () {
   return testRegistry.length;
 };
 
+globalThis.__korvid_test_names = function () {
+  return JSON.stringify(testRegistry.map((entry) => entry.name));
+};
+
 globalThis.__korvid_test_run = function (index) {
   const entry = testRegistry[index];
   if (entry === undefined) {

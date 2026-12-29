@@ -70,7 +70,8 @@ Commands:
                         Run once from source (alias for `dev --no-watch`), forwarding app arguments
   dev [--no-watch] [--quiet] [--dynamic-plugin]
                         Run from source and reload on JS/asset changes
-  test [--quiet]        Run headless *.test.js/*.test.ts tests on the host runner
+  test [--quiet] [--filter text]
+                        Run headless *.test.js/*.test.ts tests on the host runner
   doctor                Show versions, host target, embedded runners and Cargo
   clean [--yes]         Remove the target/korvid cache
   help, version
@@ -295,16 +296,26 @@ fn command_dev(args: &[String]) -> Result<u8, Error> {
 
 fn command_test(args: &[String]) -> Result<u8, Error> {
     let mut quiet = false;
-    for arg in args {
-        match arg.as_str() {
+    let mut filter: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
             "--quiet" => quiet = true,
+            "--filter" => {
+                let value = take_value(args, &mut index, "--filter")?;
+                if value.is_empty() {
+                    return Err(Error::Usage("`--filter` must not be empty".to_owned()));
+                }
+                filter = Some(value);
+            }
             other => {
                 return Err(Error::Usage(format!("unknown option or argument `{other}` for `test`")));
             }
         }
+        index += 1;
     }
     let dir = current_dir()?;
-    match test::run_tests(&dir, quiet).map_err(Error::failure)? {
+    match test::run_tests(&dir, quiet, filter.as_deref()).map_err(Error::failure)? {
         test::TestOutcome::NoTests => {
             println!("no test files found (`*.test.js`, `*.test.mjs`, `*.test.ts`, `*.test.tsx` or `*.test.mts`)");
             Ok(0)
@@ -370,6 +381,8 @@ mod tests {
             vec!["init", "one", "two"],
             vec!["dev", "extra"],
             vec!["test", "--bogus"],
+            vec!["test", "--filter"],
+            vec!["test", "--filter", ""],
             vec!["test", "--mode", "turbo"],
             vec!["doctor", "extra"],
             vec!["clean", "--bogus"],

@@ -690,6 +690,7 @@ fn spawn_runner(runner: &Path, config: &str, app_args: &[String]) -> Result<Chil
     Command::new(runner)
         .env("KORVID_DISK_CONFIG", config)
         .env_remove("KORVID_TEST")
+        .env_remove("KORVID_TEST_FILTER")
         .env_remove("KORVID_PAYLOAD_FILE")
         .args(app_args)
         .stdin(Stdio::inherit())

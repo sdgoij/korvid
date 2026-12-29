@@ -106,8 +106,8 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
   `korvid test`.
 - **Signing/notarization**: deferred (ADR 005); define before a release needs
   it.
-- **Test runner conveniences**: filters, watch mode, async test timeouts and
-  snapshot testing for `korvid test`.
+- **Test runner conveniences**: `korvid test --filter <text>` is implemented;
+  watch mode, async test timeouts and snapshot testing remain open.
 
 ## Milestones
 

@@ -374,6 +374,14 @@ pub fn test_mode_requested() -> bool {
     std::env::var_os("KORVID_TEST").is_some_and(|value| !value.is_empty())
 }
 
+/// The optional `korvid test --filter` handoff for generated `host-dev`
+/// processes; an empty value means no filter.
+fn test_filter_from_env() -> Option<String> {
+    std::env::var("KORVID_TEST_FILTER")
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
 /// Load the snapshot appended to the running executable and run its
 /// `*.test.js`/`*.test.mjs` modules with the default host.
 pub fn run_tests_default() -> Result<TestReport, RunnerError> {
@@ -387,7 +395,8 @@ pub fn run_tests_default_with(host: HostBuilder) -> Result<TestReport, RunnerErr
     let argv: Vec<String> = std::env::args_os()
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
-    testing::run_tests(&snapshot.into_bundle(&base_dir, argv), host)
+    let filter = test_filter_from_env();
+    testing::run_tests_with_filter(&snapshot.into_bundle(&base_dir, argv), host, filter.as_deref())
 }
 
 /// The packaged entry point for a host binary with a project's [`HostPlugin`]
@@ -481,7 +490,8 @@ fn run_disk_tests_with_plugin<P: HostPlugin + 'static>(plugin: P) -> Result<Test
     let argv: Vec<String> = std::env::args_os()
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
-    crate::dev::run_tests(config, argv, plugin)
+    let filter = test_filter_from_env();
+    crate::dev::run_tests_with_filter(config, argv, plugin, filter.as_deref())
 }
 
 fn host_for_factory(factory: &HostFactory) -> Result<HostBuilder, RunnerError> {

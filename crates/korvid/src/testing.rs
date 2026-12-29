@@ -7,6 +7,8 @@
 //! `dispatch` create isolated test windows in the prelude without GPUI, and
 //! the Rust side pumps jobs so `async` tests can await promises.
 
+use std::collections::HashSet;
+
 use serde::Deserialize;
 use slag::JsValue;
 
@@ -40,7 +42,8 @@ pub struct TestResult {
 /// The outcome of running a test bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TestReport {
-    /// Test files found in the bundle.
+    /// Test files found in the bundle; with a filter, the files that
+    /// contributed a result (or failed to load).
     pub files: usize,
     pub results: Vec<TestResult>,
 }
@@ -70,6 +73,16 @@ struct RawOutcome {
 
 /// Run every test module in `bundle` on a fresh host with `host` applied.
 pub fn run_tests(bundle: &Bundle, host: HostBuilder) -> Result<TestReport, RunnerError> {
+    run_tests_with_filter(bundle, host, None)
+}
+
+/// Run every test module, optionally selecting tests whose name or module path
+/// contains `filter` (case-insensitive substring).
+pub fn run_tests_with_filter(
+    bundle: &Bundle,
+    host: HostBuilder,
+    filter: Option<&str>,
+) -> Result<TestReport, RunnerError> {
     bundle.validate()?;
     let test_files: Vec<&SourceFile> = bundle
         .files()
@@ -80,10 +93,12 @@ pub fn run_tests(bundle: &Bundle, host: HostBuilder) -> Result<TestReport, Runne
         return Ok(TestReport::default());
     }
     let (shared, _entry) = Shared::prepare(bundle, host)?;
+    let needle = filter.map(str::to_ascii_lowercase);
     let mut report = TestReport {
-        files: test_files.len(),
+        files: if needle.is_none() { test_files.len() } else { 0 },
         results: Vec::new(),
     };
+    let mut matching_files: HashSet<String> = HashSet::new();
     for file in test_files {
         shared
             .call_global("__korvid_test_reset", &[])
@@ -97,6 +112,7 @@ pub fn run_tests(bundle: &Bundle, host: HostBuilder) -> Result<TestReport, Runne
                     passed: false,
                     message: format!("test module is not UTF-8: {error}"),
                 });
+                matching_files.insert(file.path.clone());
                 continue;
             }
         };
@@ -107,24 +123,42 @@ pub fn run_tests(bundle: &Bundle, host: HostBuilder) -> Result<TestReport, Runne
                 passed: false,
                 message,
             });
+            matching_files.insert(file.path.clone());
             continue;
         }
-        let count = shared
-            .call_global("__korvid_test_count", &[])
-            .map_err(RunnerError::Test)?
-            .as_number()
-            .ok_or_else(|| RunnerError::Test("the test registry returned a non-number".to_owned()))?;
-        if !count.is_finite() || count < 0.0 {
-            return Err(RunnerError::Test(format!("invalid test count `{count}`")));
+        let names = test_names(&shared)?;
+        for (index, name) in names.iter().enumerate() {
+            if let Some(needle) = &needle
+                && !test_matches(needle, &file.path, name)
+            {
+                continue;
+            }
+            matching_files.insert(file.path.clone());
+            report.results.push(run_test_case(&shared, &file.path, index as u64)?);
         }
-        for index in 0..count as u64 {
-            report.results.push(run_test_case(&shared, &file.path, index)?);
-        }
+    }
+    if needle.is_some() {
+        report.files = matching_files.len();
     }
     shared
         .call_global("__korvid_test_reset", &[])
         .map_err(RunnerError::Test)?;
     Ok(report)
+}
+
+fn test_names(shared: &Shared) -> Result<Vec<String>, RunnerError> {
+    let value = shared
+        .call_global("__korvid_test_names", &[])
+        .map_err(RunnerError::Test)?;
+    let text = value
+        .as_string()
+        .ok_or_else(|| RunnerError::Test("the test registry returned non-text names".to_owned()))?;
+    serde_json::from_str(&text)
+        .map_err(|error| RunnerError::Test(format!("the test registry returned invalid names: {error}")))
+}
+
+fn test_matches(needle: &str, file: &str, name: &str) -> bool {
+    name.to_ascii_lowercase().contains(needle) || file.to_ascii_lowercase().contains(needle)
 }
 
 fn run_test_case(shared: &Shared, file: &str, index: u64) -> Result<TestResult, RunnerError> {

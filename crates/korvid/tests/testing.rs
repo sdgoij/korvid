@@ -3,7 +3,7 @@
 //! host extensions reaching tests.
 
 use korvid::slag::JsValue;
-use korvid::testing::{TestReport, format_report, run_tests};
+use korvid::testing::{TestReport, format_report, run_tests, run_tests_with_filter};
 use korvid::{Bundle, FsCapability, HostBuilder};
 
 fn bundle_with(tests: &[(&str, &str)]) -> Bundle {
@@ -18,6 +18,10 @@ fn bundle_with(tests: &[(&str, &str)]) -> Bundle {
 
 fn run(bundle: &Bundle, host: HostBuilder) -> Result<TestReport, String> {
     run_tests(bundle, host).map_err(|error| error.to_string())
+}
+
+fn run_filtered(bundle: &Bundle, host: HostBuilder, filter: &str) -> Result<TestReport, String> {
+    run_tests_with_filter(bundle, host, Some(filter)).map_err(|error| error.to_string())
 }
 
 const COMPONENT_TESTS: &str = r#"
@@ -265,6 +269,47 @@ test("host extensions are available", () => {
     let report = run(&bundle, host)?;
     assert_eq!(report.total(), 1, "{}", format_report(&report));
     assert_eq!(report.failed(), 0, "{}", format_report(&report));
+    Ok(())
+}
+
+#[test]
+fn filters_select_matching_test_names_or_files_case_insensitively() -> Result<(), String> {
+    let bundle = bundle_with(&[
+        (
+            "tests/alpha.test.js",
+            r#"
+import { expect, test } from "korvid/test";
+test("keeps the counter", () => { expect(1).toBe(1); });
+test("drops the other", () => { expect(1).toBe(2); });
+"#,
+        ),
+        (
+            "tests/beta.test.js",
+            r#"
+import { expect, test } from "korvid/test";
+test("keeps only this", () => { expect(2).toBe(2); });
+"#,
+        ),
+    ]);
+    let report = run_filtered(&bundle, HostBuilder::new(), "KEEPS")?;
+    assert_eq!(report.total(), 2, "{}", format_report(&report));
+    assert_eq!(report.failed(), 0, "{}", format_report(&report));
+    assert_eq!(report.files, 2, "both files contributed a match");
+    assert!(report.results.iter().all(|result| result.name.contains("keeps")));
+
+    let by_name = run_filtered(&bundle, HostBuilder::new(), "counter")?;
+    assert_eq!(by_name.total(), 1, "{}", format_report(&by_name));
+    assert_eq!(by_name.results[0].file, "tests/alpha.test.js");
+    assert_eq!(by_name.files, 1);
+
+    let by_file = run_filtered(&bundle, HostBuilder::new(), "beta.test")?;
+    assert_eq!(by_file.total(), 1, "{}", format_report(&by_file));
+    assert_eq!(by_file.results[0].name, "keeps only this");
+    assert_eq!(by_file.files, 1);
+
+    let none = run_filtered(&bundle, HostBuilder::new(), "missing")?;
+    assert_eq!(none.total(), 0, "{}", format_report(&none));
+    assert_eq!(none.files, 0);
     Ok(())
 }
 

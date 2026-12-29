@@ -656,7 +656,7 @@ that, not the only way to embed the bindings.
 | `korvid build` | Produce the single executable in `dist/<name>[.exe]`. Flags: `--target <triple>`, `--out <path>`, `--profile dev|release` (host plugins). |
 | `korvid run` | Run once from disk (alias for `dev --no-watch`), forwarding app arguments after `--`. Stock projects run in the CLI process; plugin projects use `host-dev` unless `--dynamic-plugin` is given. Flags: `--quiet`, `--dynamic-plugin`. |
 | `korvid dev` | Run from disk and reload the JS realm in process on JS/asset changes; stock manifest changes reload the live CLI session, and plugin manifest/Rust changes restart `host-dev` (or reload a dynamic plugin library with `--dynamic-plugin`). Flags: `--no-watch`, `--quiet`, `--dynamic-plugin`. |
-| `korvid test` | Run `*.test.js`, `*.test.mjs`, `*.test.ts`, `*.test.tsx` or `*.test.mts` modules headlessly on the real host and prelude (see Testing). Executes in process for stock projects and in `host-dev` for plugin projects. Flags: `--quiet`. |
+| `korvid test` | Run `*.test.js`, `*.test.mjs`, `*.test.ts`, `*.test.tsx` or `*.test.mts` modules headlessly on the real host and prelude (see Testing). Executes in process for stock projects and in `host-dev` for plugin projects. Flags: `--quiet`, `--filter <text>` (case-insensitive substring of the test name or module path). |
 | `korvid doctor` | Show CLI version, compiled runner targets, available toolchain (for host plugins), and platform prerequisites. |
 | `korvid clean` | Remove `target/korvid` caches (no extracted dev runners). |
 
@@ -902,6 +902,6 @@ questions were resolved by ADRs 015–017; remaining:
    variants (JIT off) or per-app feature selection worth prebuilding?
 4. **Signing/notarization** (deferred): define the macOS and Windows signing
    story before a release needs it; see ADR 0005.
-5. **Test runner conveniences**: filters (name/file), watch mode, timeouts for
-   async tests and snapshot testing are not part of v1; decide which are worth
-   adding based on real app tests.
+5. **Test runner conveniences**: `korvid test --filter <text>` selects tests
+   by test name or module path; watch mode, timeouts for async tests and
+   snapshot testing remain open, to decide based on real app tests.

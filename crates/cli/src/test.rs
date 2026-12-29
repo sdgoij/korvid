@@ -55,7 +55,7 @@ const TEST_INCLUDES: &[&str] = project::TEST_INCLUDES;
 /// projects run in process on the real host and prelude; host-plugin projects
 /// run in the generated `host-dev` binary so the plugin's globals, modules and
 /// launch hooks are visible. Test output is printed to stdout.
-pub fn run_tests(root: &Path, quiet: bool) -> Result<TestOutcome, TestError> {
+pub fn run_tests(root: &Path, quiet: bool, filter: Option<&str>) -> Result<TestOutcome, TestError> {
     let project = Project::load(root)?;
     check::verify_project(&project)?;
     let tests = project::discover_test_files(&project.root)?;
@@ -68,28 +68,39 @@ pub fn run_tests(root: &Path, quiet: bool) -> Result<TestOutcome, TestError> {
         return Ok(TestOutcome::NoTests);
     }
     if project.plugin()?.is_some() {
-        return run_plugin_tests(&project, test_modules, quiet);
+        return run_plugin_tests(&project, test_modules, quiet, filter);
     }
     if !quiet {
         eprintln!("test: {test_modules} test file(s), in-process host");
     }
     let config = commands::disk_config_value(&project, false, TEST_INCLUDES, false);
-    let report = korvid::dev::run_tests(config, commands::app_argv(&[]), korvid::NullPlugin)?;
+    let report = korvid::dev::run_tests_with_filter(config, commands::app_argv(&[]), korvid::NullPlugin, filter)?;
     print!("{}", korvid::testing::format_report(&report));
     let _ = std::io::Write::flush(&mut std::io::stdout());
     Ok(TestOutcome::Ran(u8::from(report.failed() > 0)))
 }
 
-fn run_plugin_tests(project: &Project, test_modules: usize, quiet: bool) -> Result<TestOutcome, TestError> {
+fn run_plugin_tests(
+    project: &Project,
+    test_modules: usize,
+    quiet: bool,
+    filter: Option<&str>,
+) -> Result<TestOutcome, TestError> {
     let runner_path = build::plugin_dev_host(project, quiet)?;
     if !quiet {
         eprintln!("test: {test_modules} test file(s), host {}", runner_path.display());
     }
     let config = commands::disk_config(project, false, TEST_INCLUDES, false);
-    let status = Command::new(&runner_path)
+    let mut command = Command::new(&runner_path);
+    command
         .env("KORVID_DISK_CONFIG", &config)
         .env("KORVID_TEST", "1")
-        .env_remove("KORVID_PAYLOAD_FILE")
+        .env_remove("KORVID_TEST_FILTER")
+        .env_remove("KORVID_PAYLOAD_FILE");
+    if let Some(filter) = filter {
+        command.env("KORVID_TEST_FILTER", filter);
+    }
+    let status = command
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
