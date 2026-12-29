@@ -3270,6 +3270,78 @@ export default function main(app) {
         Ok(())
     }
 
+    const TYPESCRIPT_HOT_MAIN: &str = r#"
+import type { App as KorvidApp } from "korvid";
+import { div } from "korvid";
+import { label } from "./app";
+import { suffix } from "./helper";
+
+function App() {
+  return div().size(300, 200).child("label=" + label + suffix(""));
+}
+
+export default function main(app: KorvidApp): void {
+  globalThis.__korvid_hot_register_handler(() => {
+    globalThis.__hotApplied = (globalThis.__hotApplied || 0) + 1;
+  });
+  globalThis.__readLabel = () => label + suffix("");
+  app.openWindow({ title: "Hot TS", width: 300, height: 200 }, App);
+}
+"#;
+
+    const TYPESCRIPT_HOT_APP_ONE: &str = r#"
+globalThis.__korvid_hot_boundary("src/app.tsx");
+globalThis.__appTop = (globalThis.__appTop || 0) + 1;
+export const label: string = "one";
+
+export function Badge({ name }: { readonly name: string }) {
+  return <div className="badge">{name}</div>;
+}
+"#;
+
+    const TYPESCRIPT_HOT_APP_TWO: &str = r#"
+globalThis.__korvid_hot_boundary("src/app.tsx");
+globalThis.__appTop = (globalThis.__appTop || 0) + 1;
+export const label: string = "two";
+
+export function Badge({ name }: { readonly name: string }) {
+  return <div className="badge">{name}</div>;
+}
+"#;
+
+    #[test]
+    fn hot_update_transpiles_typescript_and_tsx_modules_under_source_paths() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write_hot_file(root, "src/main.ts", TYPESCRIPT_HOT_MAIN);
+        write_hot_file(
+            root,
+            "src/helper.ts",
+            "export function suffix(value: string): string { return value + '!'; }",
+        );
+        write_hot_file(root, "src/app.tsx", TYPESCRIPT_HOT_APP_ONE);
+        let mut config = hot_config(root);
+        config.entry = "src/main.ts".to_owned();
+        let shared = launch_hot(&config)?;
+        assert!(shared.render_headless(1)?.contains("label=one!"));
+
+        write_hot_file(root, "src/app.tsx", TYPESCRIPT_HOT_APP_TWO);
+        match shared.try_hot_update(&["src/app.tsx".to_owned()], &config) {
+            HotAttempt::Applied => {}
+            HotAttempt::Fallback(reason) => return Err(format!("unexpected fallback: {reason}")),
+            HotAttempt::Error(message) => return Err(format!("unexpected hot error: {message}")),
+        }
+        assert_eq!(eval_string(&shared, "globalThis.__readLabel()")?, "two!");
+        assert_eq!(eval_number(&shared, "globalThis.__hotApplied")?, Some(1.0));
+        assert_eq!(
+            eval_number(&shared, "globalThis.__appTop")?,
+            Some(2.0),
+            "the changed .tsx boundary module re-evaluated"
+        );
+        assert!(shared.render_headless(1)?.contains("label=two!"));
+        Ok(())
+    }
+
     #[test]
     fn hot_update_propagates_a_helper_to_its_boundary() -> Result<(), String> {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
