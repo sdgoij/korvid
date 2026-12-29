@@ -149,8 +149,8 @@ storage = false
 # or "*.example.com").
 net = false
 
-# npm dependencies (ADR 026; `korvid import package.json` merges these —
-# see the rules below).
+# npm dependencies (ADR 026; `korvid import package.json` merges these and
+# `korvid install` resolves and installs them — see the rules below).
 [dependencies]
 zustand = "^5.0.0"
 sharp = { version = "^0.33", optional = true }
@@ -209,9 +209,17 @@ Rules:
   `link:`, `workspace:`, `git+...`, URL tarballs, `npm:` aliases) and invalid
   ranges are rejected. It writes only `korvid.toml` and never installs or
   touches `korvid.lock`; `--dry-run` prints the merged manifest without
-  writing. `korvid install` is still planned in
+  writing.
+- `korvid install [--offline]` is implemented: it resolves the dependency
+  sections in `korvid.toml` into `korvid.lock` (reusing the lockfile unchanged
+  when the manifest inputs still match), downloads and verifies missing locked
+  tarballs into the global store, extracts them under immutable package paths,
+  and writes `korvid.lock` only when its content changes. `--offline` uses only
+  cached registry metadata and the local store. No lifecycle scripts run.
+  Package import resolution into builds and the runtime (for example a bare
+  `import "pkg"` from app code) is still planned in
   [ADR 026](adr/0026-npm-dependencies.md) and
-  [`docs/dependencies.md`](dependencies.md) and is not yet available.
+  [`docs/dependencies.md`](dependencies.md).
 - The manifest is strict: unknown keys and capabilities are errors.
 
 ## Snapshot artifact
@@ -327,9 +335,11 @@ through the same path namespace.
   by the runner; the `node:` modules require the explicit `node:` prefix.
 - Import attributes (`with { type: "json" }`, `"text"`, `"bytes"`) follow
   Slag's module source-kind rules; the extension table is the default kind.
-- Third-party packages are out of scope for v1: bundle dependencies with your
-  own tool (esbuild, rollup, ...) into `src/` before building, or vendor the
-  needed modules there. A built-in bundler may be a future opt-in.
+- Third-party package import resolution into builds and the runtime is not yet
+  implemented: bundle dependencies with your own tool (esbuild, rollup, ...)
+  into `src/` before building, or vendor the needed modules there. `korvid
+  import package.json` and `korvid install` only prepare `korvid.toml`, the
+  lockfile and the global store. A built-in bundler may be a future opt-in.
 
 ## Runtime loader (`runner` and `dev`)
 
@@ -699,6 +709,7 @@ that, not the only way to embed the bindings.
 | `korvid dev` | Run from disk and reload the JS realm in process on JS/asset changes; stock manifest changes reload the live CLI session, and plugin manifest/Rust changes restart `host-dev` (or reload a dynamic plugin library with `--dynamic-plugin`). Flags: `--no-watch`, `--quiet`, `--dynamic-plugin`. |
 | `korvid test` | Run `*.test.js`, `*.test.mjs`, `*.test.ts`, `*.test.tsx` or `*.test.mts` modules headlessly on the real host and prelude (see Testing). Executes in process for stock projects and in `host-dev` for plugin projects. Flags: `--quiet`, `--filter <text>` (case-insensitive substring of the test name or module path). |
 | `korvid import package.json` | Merge the root `package.json` dependency maps into `korvid.toml` with `toml_edit`, preserving comments and untouched sections. Existing equivalent entries are unchanged; different ranges conflict unless `--overwrite` is passed. Rejects non-registry specifiers and invalid ranges, writes only `korvid.toml` (never `korvid.lock`), and does not install. Flags: `--dry-run`, `--overwrite`. |
+| `korvid install [--offline]` | Resolve the `korvid.toml` dependency sections using `korvid.lock` when unchanged, fetch/verify/extract missing locked tarballs into the global store, and write `korvid.lock` deterministically (no rewrite when unchanged). `--offline` uses only cached registry metadata and the store. No lifecycle scripts run. Package import resolution into builds/runtime is still planned. |
 | `korvid doctor` | Show CLI version, compiled runner targets, available toolchain (for host plugins), and platform prerequisites. |
 | `korvid clean` | Remove `target/korvid` caches (no extracted dev runners). |
 

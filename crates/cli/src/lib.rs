@@ -9,6 +9,7 @@ pub mod dynamic;
 pub mod glob;
 pub mod host;
 pub mod import;
+pub mod install;
 pub mod manifest;
 mod module;
 pub mod paths;
@@ -75,6 +76,7 @@ Commands:
                         Run headless *.test.js/*.test.ts tests on the host runner
   import package.json [--dry-run] [--overwrite]
                         Merge the root package.json dependency maps into korvid.toml
+  install [--offline]   Resolve dependencies, populate the store and write korvid.lock
   doctor                Show versions, host target, embedded runners and Cargo
   clean [--yes]         Remove the target/korvid cache
   help, version
@@ -115,6 +117,7 @@ pub fn run(args: &[String]) -> Result<u8, Error> {
         "dev" => command_dev(rest),
         "test" => command_test(rest),
         "import" => command_import(rest),
+        "install" => command_install(rest),
         "doctor" => command_doctor(rest),
         "clean" => command_clean(rest),
         other => Err(Error::Usage(format!("unknown command `{other}`; run `korvid --help`"))),
@@ -376,6 +379,45 @@ fn command_import(args: &[String]) -> Result<u8, Error> {
     Ok(0)
 }
 
+fn command_install(args: &[String]) -> Result<u8, Error> {
+    let mut options = install::InstallOptions::default();
+    for arg in args {
+        match arg.as_str() {
+            "--offline" => options.offline = true,
+            other => {
+                return Err(Error::Usage(format!(
+                    "unknown option or argument `{other}` for `install`"
+                )));
+            }
+        }
+    }
+    let dir = current_dir()?;
+    let outcome = install::install_project(&dir, options).map_err(Error::failure)?;
+    for warning in &outcome.warnings {
+        eprintln!("warning: {warning}");
+    }
+    let Some(_) = &outcome.lockfile else {
+        println!("no dependencies declared; nothing to install");
+        return Ok(0);
+    };
+    let installed = outcome.downloaded + outcome.cached;
+    let detail = if outcome.optional_skipped > 0 {
+        format!(
+            "{} downloaded, {} cached, {} optional skipped",
+            outcome.downloaded, outcome.cached, outcome.optional_skipped
+        )
+    } else {
+        format!("{} downloaded, {} cached", outcome.downloaded, outcome.cached)
+    };
+    let lock_state = if outcome.lock_written {
+        "wrote korvid.lock"
+    } else {
+        "korvid.lock is already up to date"
+    };
+    println!("installed {installed} packages ({detail}); {lock_state}");
+    Ok(0)
+}
+
 fn command_doctor(args: &[String]) -> Result<u8, Error> {
     if let Some(arg) = args.first() {
         return Err(Error::Usage(format!("unknown argument `{arg}` for `doctor`")));
@@ -440,6 +482,8 @@ mod tests {
             vec!["import", "other.json"],
             vec!["import", "package.json", "--bogus"],
             vec!["import", "package.json", "extra"],
+            vec!["install", "--bogus"],
+            vec!["install", "extra"],
             vec!["doctor", "extra"],
             vec!["clean", "--bogus"],
             vec!["run", "stray"],

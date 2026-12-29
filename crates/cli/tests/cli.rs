@@ -192,7 +192,9 @@ fn init_check_doctor_and_stock_build() {
 
     let help = korvid(&project, &["help"]);
     assert_eq!(code(&help), 0);
-    assert!(stdout(&help).contains("Usage:"), "{}", stdout(&help));
+    let help_text = stdout(&help);
+    assert!(help_text.contains("Usage:"), "{help_text}");
+    assert!(help_text.contains("install [--offline]"), "{help_text}");
 
     let doctor = korvid(&project, &["doctor"]);
     assert_eq!(code(&doctor), 0, "doctor failed: {}", stderr(&doctor));
@@ -475,6 +477,8 @@ fn usage_errors_exit_two() {
         vec!["import", "other.json"],
         vec!["import", "package.json", "--nope"],
         vec!["import", "package.json", "extra"],
+        vec!["install", "--bogus"],
+        vec!["install", "extra"],
     ] {
         let output = korvid(dir.path(), &invocation);
         assert_eq!(code(&output), 2, "{invocation:?}: {}", stderr(&output));
@@ -588,4 +592,35 @@ fn import_reports_a_missing_package_json_as_a_command_failure() {
     assert_eq!(code(&output), 1, "{}", stdout(&output));
     assert!(stderr(&output).contains("package.json"), "{}", stderr(&output));
     assert!(!dir.path().join("korvid.lock").exists());
+}
+
+#[test]
+fn install_without_dependencies_succeeds_and_creates_no_lockfile() {
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => panic!("temp dir: {error}"),
+    };
+    let root = dir.path();
+    write_file(
+        &root.join("korvid.toml"),
+        "[package]\nname = \"demo\"\nentry = \"src/main.js\"\n",
+    );
+    let output = korvid(root, &["install"]);
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("no dependencies declared; nothing to install"), "{text}");
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+    assert!(
+        !root.join("korvid.lock").exists(),
+        "no-deps install must not create korvid.lock"
+    );
+
+    let offline = korvid(root, &["install", "--offline"]);
+    assert_eq!(code(&offline), 0, "{}", stderr(&offline));
+    assert!(
+        stdout(&offline).contains("no dependencies declared; nothing to install"),
+        "{}",
+        stdout(&offline)
+    );
+    assert!(!root.join("korvid.lock").exists());
 }
