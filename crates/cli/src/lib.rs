@@ -28,6 +28,8 @@ use crate::build::BuildOptions;
 use crate::host::Profile;
 use crate::project::Project;
 
+pub use ts::NodeEnv;
+
 /// A CLI failure: usage errors exit 2, command failures exit 1.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -241,7 +243,7 @@ fn parse_build_flags(args: &[String], command: &str, allow_app_args: bool) -> Re
 fn command_build(args: &[String]) -> Result<u8, Error> {
     let flags = parse_build_flags(args, "build", false)?;
     let dir = current_dir()?;
-    let project = Project::load(&dir).map_err(Error::failure)?;
+    let project = Project::load_with_env(&dir, ts::NodeEnv::Production).map_err(Error::failure)?;
     check::verify_project(&project).map_err(Error::failure)?;
     let options = BuildOptions {
         target: flags.target,

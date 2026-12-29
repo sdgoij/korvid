@@ -93,11 +93,13 @@ against `korvid.d.ts` through the generated tsconfig.
 `"korvid/react"` adapter rather than the counter fixture. It writes:
 
 ```text
-korvid.toml            # declares [dependencies] react/react-reconciler/react-refresh/scheduler
+korvid.toml            # declares [dependencies] react/react-reconciler/react-refresh/scheduler and korvid-refresh aliases
 korvid.lock            # pinned resolved versions and integrities for the template
 src/main.js            # opens a window with the React app
 src/app.jsx            # app entry re-exporting renderer + components
-src/renderer.js        # createReactRenderer + react-refresh/runtime wiring
+src/renderer.js        # createReactRenderer + korvid-refresh fast-refresh wiring
+src/refresh.js         # dev alias target: react-refresh/runtime
+src/refresh.prod.js    # production alias target: export default null
 src/components.jsx     # editable JSX components
 tests/app.test.js      # two headless tests via korvid test
 assets/.gitkeep
@@ -116,14 +118,24 @@ verify those tarballs into the global store. Afterwards `korvid check`,
 `korvid test`, `korvid dev` and `korvid build` work offline from the store and
 lockfile. The template imports the CommonJS packages with default imports
 (`import React from "react"`, `import Reconciler from "react-reconciler"`) and
-uses `"korvid/react"` as the adapter; `src/renderer.js` wires Fast Refresh
-through the npm `react-refresh/runtime`. Under the development policy
-`process.env.NODE_ENV` is treated as unset, so statically dead production CJS
-branches (including react-refresh's throwing production runtime) are not
-bundled. The template does not map `[modules]`/`[dev.modules]` to vendor files
-and ships no vendor files; `examples/react` still uses vendored modules for its
-demo. No npm/esbuild/Babel/Node process is run at check, test, dev or build
-time. See [`docs/react.md`](react.md) for the layout and TypeScript setup.
+uses `"korvid/react"` as the adapter; `src/renderer.js` imports the
+`korvid-refresh` alias and wires Fast Refresh only when the runtime is non-null.
+The manifest maps `[modules] "korvid-refresh" = "src/refresh.prod.js"`
+(`export default null`) and `[dev.modules] "korvid-refresh" =
+"src/refresh.js"` (`react-refresh/runtime`), so production builds never
+load/evaluate the throwing production runtime while development runs wire Fast
+Refresh. The template does not map React vendor files and ships no `src/vendor`
+files; `examples/react` still uses vendored modules for its demo. `korvid dev`,
+`run` and `test` run in development mode (`process.env.NODE_ENV =
+"development"`, development CJS branches, `[dev.modules]`), while `korvid
+build` and `korvid check` run in production mode (`"production"`, production
+branches, `[modules]`); compiled snapshots use production. The selected mode
+controls CommonJS dead-branch pruning and disk configs carry it into the
+runtime, which installs `process.env.NODE_ENV` before modules evaluate.
+`process.env.NODE_ENV` is fixed by the mode (no arbitrary env map/override and
+no `NODE_ENV=test`). No npm/esbuild/Babel/Node process is run at check, test,
+dev or build time. See [`docs/react.md`](react.md) for the layout and
+TypeScript setup.
 
 ### Manifest (`korvid.toml`)
 
@@ -138,8 +150,9 @@ entry = "src/main.js"        # module specifier/path, relative to the project ro
 include = ["src/**", "assets/**"]
 
 # Optional bare-specifier module aliases pointing at project JS modules
-# (generic alias example; the React template uses [dependencies] instead).
-# `[dev.modules]` overrides entries while `korvid dev`/`run` execute.
+# (generic alias example; the React template uses one `korvid-refresh` alias).
+# `[dev.modules]` overrides entries for development mode (`korvid dev`/`run`/
+# `test`); `[modules]` applies to production builds and `korvid check`.
 [modules]
 "my-alias" = "src/alias.js"
 
@@ -176,9 +189,10 @@ pnpm_store = "auto"
 include_whole = ["some-package"]
 ```
 
-The React template's manifest uses `[dependencies]` with
-`react = "19.3.1"`, `react-reconciler = "0.34.0"` and
-`scheduler = "0.28.0"`, plus a matching `korvid.lock`.
+The React template's manifest uses `[dependencies]` with `react = "19.3.1"`,
+`react-reconciler = "0.34.0"`, `react-refresh = "0.17.0"` and
+`scheduler = "0.28.0"`, a matching `korvid.lock`, and the `korvid-refresh`
+aliases (`[modules]` production null shim, `[dev.modules]` `react-refresh/runtime`).
 
 Rules:
 
@@ -190,7 +204,9 @@ Rules:
   process before compilation (ADR 025).
 - `[modules]` and `[dev.modules]` alias bare import specifiers to project
   module paths; both keys and targets are validated, and targets must be
-  included JS modules.
+  included JS modules. `[dev.modules]` overrides `[modules]` in development
+  mode (`korvid dev`/`run`/`test`); production mode (`korvid build`,
+  `korvid check`) uses `[modules]`.
 - Every file in the snapshot is available as an asset by its project-relative
   POSIX path; every file also has a module kind determined by extension
   (below).
@@ -265,11 +281,16 @@ Rules:
   top-level `this` is the exports object), and CommonJS modules expose only a
   default export—named exports are never synthesized. Non-literal or
   otherwise unsupported `require` patterns (including `require.resolve`) fail
-  at `check` with the package virtual-file path and line/column. The
-  vendor/bundle escape hatch remains available and is no longer required for
-  CJS-only packages, and the React template now uses npm dependencies with a
-  pinned `korvid.lock` (phase 3 acceptance). `korvid.lock` changes trigger the
-  same reload/restart path as `korvid.toml`.
+  at `check` with the package virtual-file path and line/column. CommonJS
+  analysis and module transforms use the selected mode: `korvid dev`/`run`/
+  `test` use development (`process.env.NODE_ENV = "development"`, development
+  branches, `[dev.modules]`), while `korvid build` and `korvid check` use
+  production (`"production"`, production branches, `[modules]`); the runtime
+  installs the selected value before modules evaluate and compiled snapshots
+  use production. The vendor/bundle escape hatch remains available and is no
+  longer required for CJS-only packages, and the React template now uses npm
+  dependencies with a pinned `korvid.lock` (phase 3 acceptance). `korvid.lock`
+  changes trigger the same reload/restart path as `korvid.toml`.
 - The manifest is strict: unknown keys and capabilities are errors.
 
 ## Snapshot artifact
@@ -398,7 +419,8 @@ through the same path namespace.
   `exports`, `__filename`, `__dirname`, top-level `this`) is emulated, and the
   module exports only a default value. Bundling or vendoring into `src/`
   remains an escape hatch but is no longer required for CJS-only packages;
-  phase 3 React-from-npm acceptance is still pending.
+  phase 3 React-from-npm acceptance is covered by the React template and its
+  conformance tests.
 
 ## Runtime loader (`runner` and `dev`)
 
@@ -440,6 +462,9 @@ The packaged runner startup sequence:
      `Context::install_fs_in`; `storage` on/off/rooted into the app-scoped Web
      Storage store; `process.argv` reaches JS through the prelude's `process`
      bridge getters);
+   - `process.env.NODE_ENV` from the bundle's mode (`"production"` for
+     compiled snapshots, the disk config's selected mode for `dev`/`run`/`test`)
+     before the prelude installs its process basics;
    - `console` callbacks routed to stdout/stderr.
 5. **Launch GPUI** (`gpui::Application::with_platform(...).run(|cx| { ... })`
    over the target's `gpui_platform_*` backend crate, [ADR 010](adr/0010-direct-gpui-platform-backends.md)), connect
@@ -796,6 +821,13 @@ Conventions:
 - `clean` removes `target/korvid`; on a terminal it asks `[y/N]`, and with a
   non-terminal stdin it refuses without `--yes`.
 - `run` propagates the launched app's exit code.
+- Mode policy: `dev`, `run` and `test` run in development mode
+  (`process.env.NODE_ENV = "development"`, development CJS branches and
+  `[dev.modules]`); `build` and `check` validate/compile in production mode
+  (`"production"`, production branches and `[modules]`). Compiled snapshots
+  carry the compiled program and run in production. `process.env.NODE_ENV` is
+  fixed by the mode; arbitrary environment overrides and `NODE_ENV=test` are
+  not supported.
 
 ### `dev` workflow
 
@@ -833,7 +865,10 @@ endpoint for Chrome DevTools.
 
 ## `check` details
 
-`check` is the build gate used by `build`, `run` and `dev`:
+`check` is the build gate used by `build`; `run`/`dev` validate their
+development-mode project with the same file checks. `check` loads the project
+in production mode (`process.env.NODE_ENV = "production"`, production module
+aliases) so it validates what `build` ships:
 
 - manifest schema and paths;
 - every `include` glob resolves, entry is present and is a JS module;

@@ -18,6 +18,40 @@ use crate::storage::default_storage_dir;
 
 pub const DISK_CONFIG_ENV: &str = "KORVID_DISK_CONFIG";
 
+/// The `process.env.NODE_ENV` mode for a disk-loaded project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiskNodeEnv {
+    #[default]
+    Development,
+    Production,
+}
+
+impl DiskNodeEnv {
+    /// Whether this mode selects development branches and module aliases.
+    pub fn is_development(self) -> bool {
+        matches!(self, Self::Development)
+    }
+}
+
+impl From<DiskNodeEnv> for ts::NodeEnv {
+    fn from(value: DiskNodeEnv) -> Self {
+        match value {
+            DiskNodeEnv::Development => Self::Development,
+            DiskNodeEnv::Production => Self::Production,
+        }
+    }
+}
+
+impl From<ts::NodeEnv> for DiskNodeEnv {
+    fn from(value: ts::NodeEnv) -> Self {
+        match value {
+            ts::NodeEnv::Development => Self::Development,
+            ts::NodeEnv::Production => Self::Production,
+        }
+    }
+}
+
 /// The manifest's `fs` capability in the disk config JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -78,6 +112,9 @@ pub struct DiskConfig {
     pub resolved_imports: ResolvedImports,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub package_roots: Vec<DiskPackageRoot>,
+    /// The selected `process.env.NODE_ENV` mode for loading and running.
+    #[serde(default)]
+    pub node_env: DiskNodeEnv,
     #[serde(default)]
     pub watch: bool,
 }
@@ -153,13 +190,15 @@ impl DiskConfig {
             .matching_paths()
             .map_err(|message| RunnerError::Startup(format!("cannot read project from disk: {message}")))?;
         let net = self.net_capability().map_err(RunnerError::Capability)?;
+        let env: ts::NodeEnv = self.node_env.into();
         let mut bundle = Bundle::new(self.entry.clone())
             .with_fs(self.capability())
             .with_storage(self.storage_capability())
             .with_net(net)
             .with_modules(self.modules.clone())
             .with_resolved_imports(self.resolved_imports.clone())
-            .with_argv(argv);
+            .with_argv(argv)
+            .with_node_env(env);
         let mut loaded = BTreeSet::new();
         for relative in paths {
             let full = self.root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -168,10 +207,10 @@ impl DiskConfig {
             let kind = file_kind(&relative);
             let common_js = ts::is_cjs_path(&relative);
             loaded.insert(relative.clone());
-            bundle = add_preprocessed_file(bundle, &relative, kind, bytes, common_js)?;
+            bundle = add_preprocessed_file(bundle, &relative, kind, bytes, common_js, env)?;
         }
         for root in &self.package_roots {
-            bundle = load_package_root(bundle, root, &mut loaded)?;
+            bundle = load_package_root(bundle, root, &mut loaded, env)?;
         }
         Ok(bundle)
     }
@@ -247,6 +286,7 @@ fn add_preprocessed_file(
     kind: FileKind,
     bytes: Vec<u8>,
     common_js: bool,
+    env: ts::NodeEnv,
 ) -> Result<Bundle, RunnerError> {
     let mut bytes = bytes;
     if kind == FileKind::Js {
@@ -266,8 +306,8 @@ fn add_preprocessed_file(
         } else if path.to_ascii_lowercase().ends_with(".jsx") {
             bytes = crate::refresh::instrument_source(path, source).into_bytes();
         } else if common_js {
-            let transformed =
-                ts::transform_common_js(path, source).map_err(|error| RunnerError::Startup(error.to_string()))?;
+            let transformed = ts::transform_common_js_with_env(path, source, env)
+                .map_err(|error| RunnerError::Startup(error.to_string()))?;
             bytes = transformed.code.into_bytes();
         }
     }
@@ -278,6 +318,7 @@ fn load_package_root(
     mut bundle: Bundle,
     root: &DiskPackageRoot,
     loaded: &mut BTreeSet<String>,
+    env: ts::NodeEnv,
 ) -> Result<Bundle, RunnerError> {
     let Some(prefix_dir) = root.prefix.strip_suffix('/') else {
         return Err(RunnerError::Startup(format!(
@@ -318,7 +359,7 @@ fn load_package_root(
         })?;
         let kind = file_kind(&virtual_path);
         let common_js = ts::is_common_js_file(&virtual_path, root.package_type.as_deref());
-        bundle = add_preprocessed_file(bundle, &virtual_path, kind, bytes, common_js)?;
+        bundle = add_preprocessed_file(bundle, &virtual_path, kind, bytes, common_js, env)?;
     }
     Ok(bundle)
 }
@@ -555,6 +596,7 @@ mod tests {
             modules: Default::default(),
             resolved_imports: Default::default(),
             package_roots: Vec::new(),
+            node_env: crate::disk::DiskNodeEnv::Development,
             watch: false,
         }
     }
@@ -771,6 +813,7 @@ mod tests {
             modules: Default::default(),
             resolved_imports: Default::default(),
             package_roots: Vec::new(),
+            node_env: crate::disk::DiskNodeEnv::Development,
             watch: true,
         };
         let (sender, receiver) = std::sync::mpsc::channel::<Vec<String>>();
@@ -811,6 +854,7 @@ mod tests {
             modules: Default::default(),
             resolved_imports: Default::default(),
             package_roots: Vec::new(),
+            node_env: crate::disk::DiskNodeEnv::Development,
             watch: true,
         };
         let (sender, receiver) = std::sync::mpsc::channel::<Vec<String>>();
@@ -1021,6 +1065,89 @@ mod tests {
             .ok_or_else(|| "typed package extra.cjs missing from bundle".to_owned())?;
         let extra_source = std::str::from_utf8(&extra.bytes).map_err(|error| error.to_string())?;
         assert!(extra_source.contains("export default"), "{extra_source}");
+        Ok(())
+    }
+
+    #[test]
+    fn node_env_defaults_to_development_and_round_trips() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let mut config = config(dir.path());
+        let defaulted: DiskConfig = serde_json::from_str(r#"{"root":".","entry":"src/main.js","includes":["src/**"]}"#)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(defaulted.node_env, DiskNodeEnv::Development);
+        assert!(defaulted.node_env.is_development());
+        let json = serde_json::to_string(&config).map_err(|error| error.to_string())?;
+        assert!(json.contains("\"node_env\":\"development\""), "{json}");
+        let parsed: DiskConfig = serde_json::from_str(&json).map_err(|error| error.to_string())?;
+        assert_eq!(parsed, config);
+
+        config.node_env = DiskNodeEnv::Production;
+        assert!(!config.node_env.is_development());
+        let json = serde_json::to_string(&config).map_err(|error| error.to_string())?;
+        assert!(json.contains("\"node_env\":\"production\""), "{json}");
+        let parsed: DiskConfig = serde_json::from_str(&json).map_err(|error| error.to_string())?;
+        assert_eq!(parsed.node_env, DiskNodeEnv::Production);
+        assert_eq!(ts::NodeEnv::from(parsed.node_env), ts::NodeEnv::Production);
+        assert_eq!(DiskNodeEnv::from(ts::NodeEnv::Development), DiskNodeEnv::Development);
+        Ok(())
+    }
+
+    #[test]
+    fn transforms_commonjs_branches_for_the_selected_node_env() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write(root, "src/main.js", b"export default function main() {}");
+        let package_dir = root.join("store").join("pkg");
+        let source = br#"if (process.env.NODE_ENV === "production") {
+  module.exports = require("./cjs/x.production.js");
+} else {
+  module.exports = require("./cjs/x.development.js");
+}
+"#;
+        write(&package_dir, "index.js", source);
+        write(
+            &package_dir,
+            "cjs/x.development.js",
+            b"module.exports = \"development\";\n",
+        );
+        write(
+            &package_dir,
+            "cjs/x.production.js",
+            b"module.exports = \"production\";\n",
+        );
+        let prefix = "node_modules/.korvid/pkg@1.0.0/node_modules/pkg/";
+        let mut config = config(root);
+        config.package_roots = vec![DiskPackageRoot {
+            prefix: prefix.to_owned(),
+            dir: package_dir,
+            files: vec![
+                "index.js".to_owned(),
+                "cjs/x.development.js".to_owned(),
+                "cjs/x.production.js".to_owned(),
+            ],
+            package_type: None,
+        }];
+        let index_path = format!("{prefix}index.js");
+        let index_source = |node_env: DiskNodeEnv| -> Result<String, String> {
+            let mut config = config.clone();
+            config.node_env = node_env;
+            let bundle = config.load_bundle(Vec::new()).map_err(|error| error.to_string())?;
+            assert_eq!(bundle.node_env(), ts::NodeEnv::from(node_env));
+            let index = bundle
+                .files()
+                .iter()
+                .find(|file| file.path == index_path)
+                .ok_or_else(|| "package index.js missing from bundle".to_owned())?;
+            std::str::from_utf8(&index.bytes)
+                .map(str::to_owned)
+                .map_err(|error| error.to_string())
+        };
+        let development = index_source(DiskNodeEnv::Development)?;
+        assert!(development.contains("from \"./cjs/x.development.js\""), "{development}");
+        assert!(!development.contains("from \"./cjs/x.production.js\""), "{development}");
+        let production = index_source(DiskNodeEnv::Production)?;
+        assert!(production.contains("from \"./cjs/x.production.js\""), "{production}");
+        assert!(!production.contains("from \"./cjs/x.development.js\""), "{production}");
         Ok(())
     }
 

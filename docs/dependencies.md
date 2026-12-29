@@ -20,27 +20,32 @@ read-only pnpm store importer (`v10` layout), and CLI `check`/`compile`/`build`
 plus disk `dev`/`run`/`test` wiring. The package graph classifies CommonJS
 package files by Node rules, resolves `require()` and literal `import()` edges
 through `ExportKind::Require`/`ExportKind::Import`, and records their
-resolved-import mappings. CommonJS analysis treats `process.env.NODE_ENV` as
-unset (`undefined`), since Korvid's runtime `process.env` is currently an empty
-object. Statically dead `if`/conditional branches comparing it against strings,
-`undefined` or `typeof` are excluded from the import graph and `require`
-rewriting while remaining verbatim in the emitted wrapper body; production-only
-CommonJS files (such as `react-refresh`'s throwing production runtime) are
-therefore not bundled. This is compile-time reachability reasoning, not a
-runtime `NODE_ENV` policy. The static CommonJS layer is implemented in both
-the CLI module loader (`check`/`compile`) and runtime disk loading
-(`dev`/`run`/`test`): literal `require("...")` becomes default ESM imports,
-the `module`/`exports` wrapper becomes the default export, and unsupported
-`require` patterns fail at project load/`check` with package-file locations.
-The phase 3 React-from-npm acceptance target is covered by a network-free
-conformance test using checked-in `react@19.3.1`, `react-reconciler@0.34.0`,
-`react-refresh@0.17.0` and `scheduler@0.28.0` tarballs. The React template now
-declares these packages in `[dependencies]` with a pinned `korvid.lock`, wires
-Fast Refresh through `react-refresh/runtime`, and has no vendor files (run
-`korvid install` once); `examples/react` keeps its committed vendor files.
-Named CJS export synthesis, `require` of an ESM module without a default
-export, a true runtime `process.env.NODE_ENV` environment policy and broader
-Node builtin/CJS breadth remain open.
+resolved-import mappings. CommonJS analysis is parameterized by the selected
+`process.env.NODE_ENV` mode (`development` for `dev`/`run`/`test`, `production`
+for `build`/`check`): statically dead `if`/conditional branches comparing it
+against strings, `undefined` or `typeof` are excluded from the import graph and
+`require` rewriting while remaining verbatim in the emitted wrapper body, so
+development and production branches (including `react-refresh`'s throwing
+production runtime) are selected at load/build time. Korvid also installs
+`process.env.NODE_ENV` into the runtime context before module evaluation and
+preserves the mode in disk configs and `Bundle`; compiled snapshots use
+production. The static CommonJS layer is implemented in both the CLI module
+loader (`check`/`compile`) and runtime disk loading (`dev`/`run`/`test`):
+literal `require("...")` becomes default ESM imports, the `module`/`exports`
+wrapper becomes the default export, and unsupported `require` patterns fail at
+project load/`check` with package-file locations. The phase 3 React-from-npm
+acceptance target is covered by a network-free conformance test using
+checked-in `react@19.3.1`, `react-reconciler@0.34.0`, `react-refresh@0.17.0`
+and `scheduler@0.28.0` tarballs. The React template declares these packages in
+`[dependencies]` with a pinned `korvid.lock`, has no vendor files (run
+`korvid install` once), and wires Fast Refresh through
+`[dev.modules] "korvid-refresh" = "src/refresh.js"` while
+`[modules] "korvid-refresh" = "src/refresh.prod.js"` keeps production builds
+from loading the throwing runtime; `examples/react` keeps its committed vendor
+files. Named CJS export synthesis, `require` of an ESM module without a
+default export, arbitrary environment maps/overrides (and `NODE_ENV=test`;
+`process.env.NODE_ENV` stays fixed by the mode) and broader Node builtin/CJS
+breadth remain open.
 
 ## Summary
 
@@ -79,17 +84,24 @@ This proposal adds a **first-class dependency installer and package resolver**:
   modules identically. `react@19.3.1`, `react-reconciler@0.34.0` and
   `scheduler@0.28.0` build from checked-in npm tarballs and run the React
   example suite; the template also depends on `react-refresh@0.17.0` from npm
-  and wires Fast Refresh through `react-refresh/runtime`. CommonJS analysis
-  treats `process.env.NODE_ENV` as unset (compile-time reachability only):
-  statically dead production branches, including react-refresh's throwing
-  production runtime, are not bundled. The static layer does not evaluate
-  dynamic requires or synthesize named exports from CJS; `require` of an ESM
-  module without a default export, a true runtime `process.env.NODE_ENV`
-  environment policy, broader Node builtin/CJS breadth remain open. The React
-  template uses npm dependencies with a pinned `korvid.lock` and no vendor
-  files (`korvid install` is the one network step); `examples/react` keeps its
-  vendored modules for the vendored Fast Refresh demo. The vendor/bundle
-  workflow remains an available escape hatch.
+  and wires Fast Refresh through the `korvid-refresh` alias
+  (`src/refresh.js` in `[dev.modules]`, `src/refresh.prod.js` in `[modules]`).
+  CommonJS analysis and module transforms use the mode selected by the
+  command: `dev`/`run`/`test` are development (`process.env.NODE_ENV =
+  "development"`, `[dev.modules]`), `build`/`check` are production
+  (`"production"`, `[modules]`), and compiled snapshots run in production.
+  Statically dead branches, including react-refresh's throwing production
+  runtime in production graphs, are pruned as appropriate; production builds
+  alias away the refresh runtime so it is never evaluated even when its
+  production branch file is compiled/checked. The static layer does not
+  evaluate dynamic requires or synthesize named exports from CJS; `require` of
+  an ESM module without a default export, arbitrary environment overrides
+  (`process.env.NODE_ENV` is fixed by mode, with no `NODE_ENV=test`), broader
+  Node builtin/CJS breadth remain open. The React template uses npm
+  dependencies with a pinned `korvid.lock` and no vendor files (`korvid install`
+  is the one network step); `examples/react` keeps its vendored modules for the
+  vendored Fast Refresh demo. The vendor/bundle workflow remains an available
+  escape hatch.
 
 ## Current model
 
@@ -114,7 +126,9 @@ Relevant existing constraints:
   with the runtime; bare `path`/`fs` are not accepted.
 - **React template:** `react`/`react-reconciler`/`react-refresh`/`scheduler`
   declared in `[dependencies]` with a matching `korvid.lock` and no vendor
-  files (`examples/react` keeps committed `src/vendor/*.js` modules mapped
+  files; `[modules]` and `[dev.modules]` map the `korvid-refresh` alias to the
+  production (`export default null`) and development (`react-refresh/runtime`)
+  shims (`examples/react` keeps committed `src/vendor/*.js` modules mapped
   through `[modules]` and `[dev.modules]`).
 
 ## Goals
@@ -641,26 +655,29 @@ acceptance target are covered):
    and React example test suites. The `korvid init --template react` template
    now uses `[dependencies]` with a pinned `korvid.lock` and no vendor files
    (`korvid install` populates the store) and wires Fast Refresh through the
-   npm `react-refresh/runtime` in `src/renderer.js`; `examples/react` retains
-   its committed vendor files for the vendored demo. Under the development
-   policy, `process.env.NODE_ENV` is treated as unset during CommonJS
-   analysis, so statically dead production branches (including
-   `react-refresh`'s throwing production runtime) are not bundled; a true
-   runtime `NODE_ENV` policy, broader Node builtins/CJS breadth and named CJS
-   export synthesis remain open.
+   `korvid-refresh` alias in `src/renderer.js`: `[dev.modules]` maps it to
+   `src/refresh.js` (`import RefreshRuntime from "react-refresh/runtime"`) and
+   `[modules]` maps it to `src/refresh.prod.js` (`export default null`), so
+   production builds never evaluate `react-refresh`'s throwing production
+   runtime; `examples/react` retains its committed vendor files for the
+   vendored demo. CommonJS analysis and runtime execution use the selected
+   mode (`dev`/`run`/`test` development, `build`/`check` and compiled snapshots
+   production) and install `process.env.NODE_ENV` accordingly. Broader Node
+   builtins/CJS breadth and named CJS export synthesis remain open, and
+   `process.env.NODE_ENV` is fixed by mode (no arbitrary environment map or
+   `NODE_ENV=test`).
 
 Other Node compatibility notes:
 
 - Existing shims are extended as packages need them (for example `stream` or
   `crypto` only if a real use case requires it); unsupported builtin imports
   are hard errors, not empty stubs.
-- `process.env.NODE_ENV` and package environment probes should be handled
-  explicitly by the prelude (likely `"production"` in builds, `"development"`
-  under `korvid dev`), with a documented way for packages that branch on it.
-  The exact policy belongs in an ADR amendment or follow-up; `process.env` is
-  currently an empty object. CommonJS analysis uses that empty-object fact for
-  compile-time dead-branch pruning, but a true runtime environment/production
-  selection policy remains open and is a risk for React/development libraries.
+- `process.env.NODE_ENV` and package environment probes are handled explicitly:
+  `korvid dev`/`run`/`test` install `"development"`, `korvid build`/`check`
+  and compiled snapshots use `"production"`, CommonJS analysis prunes dead
+  branches for the selected mode, and the prelude preserves the installed
+  `process.env.NODE_ENV` while adding its process basics. The value is fixed by
+  the mode; an arbitrary env map/override or `NODE_ENV=test` is not supported.
 - `import.meta.resolve`, `import.meta.env`, `createRequire` and Node ESM
   loader hooks are out of scope and should fail with named diagnostics.
 
@@ -765,11 +782,11 @@ Implementation should land with tests before feature wiring:
   pick code that needs DOM or Node APIs Korvid lacks. Defaulting to
   `korvid`/`import`/`default` and keeping conditions configurable is safer
   than guessing, but may mean some packages need a project setting.
-- **Node environment probes:** `process.env.NODE_ENV` and similar values must
-  have a stable policy; compile-time pruning treats it as unset for reachability
-  under the development policy, while a true runtime environment/production
-  selection policy remains open; verify React/scheduler behavior in dev and
-  build.
+- **Node environment probes:** `process.env.NODE_ENV` has a stable mode
+  policy (development for `dev`/`run`/`test`, production for `build`/`check` and
+  compiled snapshots), drives CommonJS dead-branch selection, and is installed
+  in the runtime context; verify React/scheduler behavior in dev and build and
+  keep the fixed-mode limitation (no arbitrary env overrides) explicit.
 - **pnpm store format drift:** support only tested layouts, keep the adapter
   read-only and versioned, and make failures fall back to normal registry
   fetching unless the user explicitly configured the store.
@@ -807,9 +824,9 @@ Implementation should land with tests before feature wiring:
    resolver rules (static layer implemented); conformance suite; React
    `react`/`react-reconciler` from npm as the acceptance target. The React
    template now declares these packages (including `react-refresh@0.17.0`) in
-   `[dependencies]` with a pinned `korvid.lock`, wires Fast Refresh through
-   `react-refresh/runtime`, and has no vendor files; `examples/react` keeps its
-   vendored files.
+   `[dependencies]` with a pinned `korvid.lock`, wires Fast Refresh through the
+   dev-only `korvid-refresh` alias (`src/refresh.js` vs `src/refresh.prod.js`),
+   and has no vendor files; `examples/react` keeps its vendored files.
 5. **Broader Node compatibility:** additional builtins/polyfills as real
    packages require them, package fields (`imports`, `browser`), workspace
    packages, private registry/auth, and editor link-farm support.

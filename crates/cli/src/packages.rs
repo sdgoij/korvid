@@ -170,6 +170,7 @@ pub fn build_package_graph(
     app_files: &[FileEntry],
     test_files: &[FileEntry],
     store: &Store,
+    env: ts::NodeEnv,
 ) -> Result<PackageGraph, PackageError> {
     let lockfile = match load_and_validate_lockfile(root, manifest)? {
         Some(lockfile) => lockfile,
@@ -179,7 +180,7 @@ pub fn build_package_graph(
             packages: BTreeMap::new(),
         },
     };
-    let mut builder = GraphBuilder::new(manifest, store, &lockfile);
+    let mut builder = GraphBuilder::new(manifest, store, &lockfile, env);
     let test_paths: BTreeSet<String> = test_files.iter().map(|file| file.path.clone()).collect();
     let mut root_files: BTreeMap<String, (&FileEntry, bool)> = BTreeMap::new();
     for entry in app_files {
@@ -332,6 +333,7 @@ struct GraphBuilder<'a> {
     manifest: &'a Manifest,
     store: &'a Store,
     lockfile: &'a Lockfile,
+    env: ts::NodeEnv,
     conditions: Vec<String>,
     include_whole: BTreeSet<String>,
     instances: BTreeMap<String, PackageInstance>,
@@ -347,7 +349,7 @@ struct GraphBuilder<'a> {
 }
 
 impl<'a> GraphBuilder<'a> {
-    fn new(manifest: &'a Manifest, store: &'a Store, lockfile: &'a Lockfile) -> Self {
+    fn new(manifest: &'a Manifest, store: &'a Store, lockfile: &'a Lockfile, env: ts::NodeEnv) -> Self {
         let conditions = manifest
             .npm
             .as_ref()
@@ -362,6 +364,7 @@ impl<'a> GraphBuilder<'a> {
             manifest,
             store,
             lockfile,
+            env,
             conditions,
             include_whole,
             instances: BTreeMap::new(),
@@ -742,7 +745,7 @@ impl<'a> GraphBuilder<'a> {
     }
 
     fn scan_common_js_package_file(&mut self, key: &str, virtual_path: &str, source: &str) -> Result<(), PackageError> {
-        let scan = ts::scan_common_js(virtual_path, source).map_err(|error| PackageError::Scan {
+        let scan = ts::scan_common_js_with_env(virtual_path, source, self.env).map_err(|error| PackageError::Scan {
             path: error.path,
             line: error.line,
             column: error.column,
@@ -1320,7 +1323,7 @@ conditions = ["browser"]
             "import { value } from 'zustand';\nimport { sub } from 'zustand/sub';\nimport { feature } from 'zustand/feature';\nimport 'host-only-module';\nconsole.log(value, sub, feature);\n",
         )];
         let graph = must(
-            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development),
             "build graph",
         );
         let zustand_prefix = package_prefix("zustand@5.0.0", "zustand");
@@ -1472,7 +1475,7 @@ dynamic-pkg = "^1.0.0"
         );
         let app_files = vec![file_entry("src/main.js", "import 'dynamic-pkg';\n")];
         let graph = must(
-            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development),
             "build graph",
         );
         let key = "dynamic-pkg@1.0.0";
@@ -1551,7 +1554,7 @@ include_whole = ["whole-pkg"]
         );
         let app_files = vec![file_entry("src/main.js", "import 'whole-pkg';\n")];
         let graph = must(
-            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development),
             "build graph",
         );
         let key = "whole-pkg@1.0.0";
@@ -1628,7 +1631,7 @@ builtin-pkg = "^1.0.0"
         );
         let app_files = vec![file_entry("src/main.js", "import 'builtin-pkg';\n")];
         let graph = must(
-            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development),
             "build graph",
         );
         assert_eq!(
@@ -1678,7 +1681,7 @@ bad-builtin-pkg = "^1.0.0"
                 ],
             );
             let app_files = vec![file_entry("src/main.js", "import 'bad-builtin-pkg';\n")];
-            let error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+            let error = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
                 Ok(_) => panic!("unsupported builtin `{specifier}` should fail"),
                 Err(error) => error,
             };
@@ -1689,7 +1692,8 @@ bad-builtin-pkg = "^1.0.0"
                 }
                 other => panic!("unexpected error variant: {other}"),
             }
-            let message = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+            let message = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development)
+            {
                 Ok(_) => panic!("unsupported builtin `{specifier}` should fail"),
                 Err(error) => error.to_string(),
             };
@@ -1727,7 +1731,7 @@ test-pkg = "^1.0.0"
         );
         let test_files = vec![file_entry("tests/app.test.js", "import 'test-pkg';\n")];
         let graph = must(
-            build_package_graph(&root, &manifest, &[], &test_files, &store),
+            build_package_graph(&root, &manifest, &[], &test_files, &store, ts::NodeEnv::Development),
             "test graph",
         );
         assert_eq!(
@@ -1736,7 +1740,14 @@ test-pkg = "^1.0.0"
         );
 
         let app_files = vec![file_entry("src/main.js", "import 'test-pkg';\n")];
-        let error = match build_package_graph(&root, &manifest, &app_files, &test_files, &store) {
+        let error = match build_package_graph(
+            &root,
+            &manifest,
+            &app_files,
+            &test_files,
+            &store,
+            ts::NodeEnv::Development,
+        ) {
             Ok(_) => panic!("dev dependency imported from app code should fail"),
             Err(error) => error,
         };
@@ -1805,7 +1816,7 @@ shared = "^2.0.0"
         );
         let app_files = vec![file_entry("src/main.js", "import 'shared';\n")];
         let graph = must(
-            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development),
             "build graph",
         );
         assert_eq!(
@@ -1829,7 +1840,7 @@ zustand = "^5.0.0"
             Err(other) => panic!("unexpected error variant: {other}"),
             Ok(_) => panic!("missing lockfile should fail"),
         }
-        let missing = match build_package_graph(&root, &manifest, &[], &[], &store) {
+        let missing = match build_package_graph(&root, &manifest, &[], &[], &store, ts::NodeEnv::Development) {
             Ok(_) => panic!("missing lockfile should fail"),
             Err(error) => error.to_string(),
         };
@@ -1846,7 +1857,7 @@ zustand = "^5.0.0"
             Err(other) => panic!("unexpected error variant: {other}"),
             Ok(_) => panic!("outdated lockfile should fail"),
         }
-        let outdated = match build_package_graph(&root, &manifest, &[], &[], &store) {
+        let outdated = match build_package_graph(&root, &manifest, &[], &[], &store, ts::NodeEnv::Development) {
             Ok(_) => panic!("outdated lockfile should fail"),
             Err(error) => error.to_string(),
         };
@@ -1878,7 +1889,7 @@ zustand = "^5.0.0"
             vec![locked_package("zustand", "5.0.0", &[])],
         );
         let app_files = vec![file_entry("src/main.js", "import 'zustand';\n")];
-        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
             Ok(_) => panic!("missing store package should fail"),
             Err(error) => error,
         };
@@ -1908,7 +1919,7 @@ zustand = "^5.0.0"
             vec![locked_package("zustand", "4.0.0", &[])],
         );
         let app_files = vec![file_entry("src/main.js", "import 'zustand';\n")];
-        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
             Ok(_) => panic!("unsatisfied locked version should fail"),
             Err(error) => error,
         };
@@ -1928,7 +1939,7 @@ zustand = "^5.0.0"
             vec![locked_package("zustand", "5.0.0", &[])],
         );
         write_package(&store, "zustand", "5.0.0", &[("package.json", b"{ not json")]);
-        let invalid = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+        let invalid = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
             Ok(_) => panic!("invalid package.json should fail"),
             Err(error) => error,
         };
@@ -1944,10 +1955,11 @@ zustand = "^5.0.0"
             "5.0.0",
             &[("package.json", br#"{"name":"zustand","version":"5.0.0"}"#)],
         );
-        let missing_json = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
-            Ok(_) => panic!("entry resolution should fail without an entry"),
-            Err(error) => error,
-        };
+        let missing_json =
+            match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
+                Ok(_) => panic!("entry resolution should fail without an entry"),
+                Err(error) => error,
+            };
         assert!(missing_json.to_string().contains("zustand@5.0.0"), "{missing_json}");
     }
 
@@ -1980,7 +1992,7 @@ escape-pkg = "^1.0.0"
             ],
         );
         let app_files = vec![file_entry("src/main.js", "import 'escape-pkg';\n")];
-        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
             Ok(_) => panic!("escaping relative import should fail"),
             Err(error) => error,
         };
@@ -2031,7 +2043,7 @@ cjs-pkg = "^1.0.0"
         );
         let app_files = vec![file_entry("src/main.js", "import 'cjs-pkg';\n")];
         let graph = must(
-            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development),
             "build graph",
         );
         let key = "cjs-pkg@1.0.0";
@@ -2076,6 +2088,78 @@ cjs-pkg = "^1.0.0"
     }
 
     #[test]
+    fn commonjs_node_env_selects_development_or_production_requires() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+cjs-env = "^1.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("cjs-env", "^1.0.0")],
+            &[],
+            vec![locked_package("cjs-env", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "cjs-env",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"cjs-env","version":"1.0.0","main":"index.js"}"#,
+                ),
+                (
+                    "index.js",
+                    br#"if (process.env.NODE_ENV === "production") {
+  module.exports = require("./cjs/x.production.js");
+} else {
+  module.exports = require("./cjs/x.development.js");
+}
+"#,
+                ),
+                ("cjs/x.development.js", b"module.exports = \"development\";\n"),
+                ("cjs/x.production.js", b"module.exports = \"production\";\n"),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import 'cjs-env';\n")];
+        let key = "cjs-env@1.0.0";
+        let prefix = package_prefix(key, "cjs-env");
+        let selected = |env| {
+            let graph = must(
+                build_package_graph(&root, &manifest, &app_files, &[], &store, env),
+                "build graph",
+            );
+            let paths: Vec<String> = graph.files.iter().map(|file| file.path.clone()).collect();
+            let imports = graph
+                .resolved_imports
+                .packages
+                .iter()
+                .find(|package| package.prefix == prefix)
+                .map(|package| package.imports.clone())
+                .unwrap_or_default();
+            (paths, imports)
+        };
+
+        let (dev_paths, dev_imports) = selected(ts::NodeEnv::Development);
+        let dev_file = virtual_path(key, "cjs-env", "cjs/x.development.js");
+        let prod_file = virtual_path(key, "cjs-env", "cjs/x.production.js");
+        assert!(dev_paths.contains(&dev_file), "{dev_paths:?}");
+        assert!(!dev_paths.contains(&prod_file), "{dev_paths:?}");
+        assert_eq!(dev_imports.get("./cjs/x.development.js"), Some(&dev_file));
+        assert_eq!(dev_imports.get("./cjs/x.production.js"), None);
+
+        let (prod_paths, prod_imports) = selected(ts::NodeEnv::Production);
+        assert!(prod_paths.contains(&prod_file), "{prod_paths:?}");
+        assert!(!prod_paths.contains(&dev_file), "{prod_paths:?}");
+        assert_eq!(prod_imports.get("./cjs/x.production.js"), Some(&prod_file));
+        assert_eq!(prod_imports.get("./cjs/x.development.js"), None);
+    }
+
+    #[test]
     fn esm_and_mjs_package_files_stay_esm() {
         let (_dir, root, store, manifest) = root_with_manifest(
             r#"[package]
@@ -2110,7 +2194,7 @@ esm-pkg = "^1.0.0"
         );
         let app_files = vec![file_entry("src/main.js", "import 'esm-pkg';\n")];
         let graph = must(
-            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development),
             "build graph",
         );
         let key = "esm-pkg@1.0.0";
@@ -2166,7 +2250,7 @@ esm-cjs-pkg = "^1.0.0"
             ],
         );
         let app_files = vec![file_entry("src/main.js", "import 'esm-cjs-pkg';\n")];
-        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
             Ok(_) => panic!("ESM syntax in a .cjs file should be a scan error"),
             Err(error) => error,
         };
@@ -2230,7 +2314,7 @@ wrapper-pkg = "^1.0.0"
             "import 'target-pkg';\nimport 'wrapper-pkg';\n",
         )];
         let graph = must(
-            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development),
             "build graph",
         );
         assert_eq!(
@@ -2295,7 +2379,7 @@ cjs-builtin = "^1.0.0"
         );
         let app_files = vec![file_entry("src/main.js", "import 'cjs-builtin';\n")];
         let graph = must(
-            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development),
             "build graph",
         );
         assert_eq!(
@@ -2345,7 +2429,7 @@ bad-cjs-builtin = "^1.0.0"
                 ],
             );
             let app_files = vec![file_entry("src/main.js", "import 'bad-cjs-builtin';\n")];
-            let error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+            let error = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
                 Ok(_) => panic!("unsupported builtin `{specifier}` should fail"),
                 Err(error) => error,
             };
@@ -2403,7 +2487,7 @@ bad-require = "^1.0.0"
                 ],
             );
             let app_files = vec![file_entry("src/main.js", "import 'bad-require';\n")];
-            let error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+            let error = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
                 Ok(_) => panic!("unsupported require pattern should fail"),
                 Err(error) => error,
             };
@@ -2478,7 +2562,7 @@ dynamic-cjs = "^1.0.0"
         );
         let app_files = vec![file_entry("src/main.js", "import 'dynamic-cjs';\n")];
         let graph = must(
-            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development),
             "build graph",
         );
         assert_eq!(
@@ -2550,7 +2634,7 @@ dynamic-cjs = "^1.0.0"
         );
         let app_files = vec![file_entry("src/main.js", "import 'dynamic-cjs';\n")];
         let graph = must(
-            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development),
             "build graph",
         );
         let key = "dynamic-cjs@1.0.0";
@@ -2632,7 +2716,7 @@ parent-pkg = "^1.0.0"
         );
         let app_files = vec![file_entry("src/main.js", "import 'parent-pkg';\n")];
         let graph = must(
-            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development),
             "build graph",
         );
         assert_eq!(
@@ -2682,7 +2766,7 @@ lonely-pkg = "^1.0.0"
             ],
         );
         let app_files = vec![file_entry("src/main.js", "import 'lonely-pkg';\n")];
-        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
             Ok(_) => panic!("unresolved package import should fail"),
             Err(error) => error,
         };
@@ -2714,7 +2798,7 @@ name = "demo"
             "import 'lodash';\nimport path from 'node:path';\nconsole.log(path);\n",
         )];
         let graph = must(
-            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development),
             "build graph",
         );
         assert!(graph.resolved_imports.is_empty());
@@ -2741,7 +2825,7 @@ broken-pkg = "^1.0.0"
             vec![locked_package("broken-pkg", "1.0.0", &[])],
         );
         let app_files = vec![file_entry("src/main.js", "const ok = 1;\nconst broken = ;\n")];
-        let app_error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+        let app_error = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
             Ok(_) => panic!("broken app module should fail"),
             Err(error) => error,
         };
@@ -2767,10 +2851,11 @@ broken-pkg = "^1.0.0"
             ],
         );
         let valid_app = vec![file_entry("src/main.js", "import 'broken-pkg';\n")];
-        let package_error = match build_package_graph(&root, &manifest, &valid_app, &[], &store) {
-            Ok(_) => panic!("broken package module should fail"),
-            Err(error) => error,
-        };
+        let package_error =
+            match build_package_graph(&root, &manifest, &valid_app, &[], &store, ts::NodeEnv::Development) {
+                Ok(_) => panic!("broken package module should fail"),
+                Err(error) => error,
+            };
         match &package_error {
             PackageError::Scan { path, line, column, .. } => {
                 assert_eq!(path, &virtual_path("broken-pkg@1.0.0", "broken-pkg", "index.js"));

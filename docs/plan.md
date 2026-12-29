@@ -209,9 +209,12 @@ Rust `.jsx` instrumentation appends refresh registrations and boundary markers
 before disk execution/hot replacement. The `korvid init --template react`
 template instead declares `react`/`react-reconciler`/`react-refresh`/`scheduler`
 as npm `[dependencies]` with a pinned `korvid.lock` (`korvid install` populates
-the store; no vendor files) and wires Fast Refresh through the npm
-`react-refresh/runtime` in `src/renderer.js`; dead production CJS branches are
-pruned under the development policy. `korvid dev` watches
+the store; no vendor files) and wires Fast Refresh through the `korvid-refresh`
+alias (`[dev.modules]` -> `src/refresh.js` importing `react-refresh/runtime`,
+`[modules]` -> `src/refresh.prod.js` exporting `null`). `korvid dev`/`run`/
+`test` use development mode (`process.env.NODE_ENV = "development"`, dev CJS
+branches and aliases); `korvid build`/`check` and compiled snapshots use
+production. `korvid dev` watches
 `src/**` itself; there is no external build or watcher process. The compile step also keeps plain
 console/timer probe stubs for development libraries during module evaluation
 while still refusing top-level console output and timer calls.

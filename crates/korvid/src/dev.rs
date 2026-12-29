@@ -154,6 +154,7 @@ mod tests {
             modules: BTreeMap::new(),
             resolved_imports: Default::default(),
             package_roots: Vec::new(),
+            node_env: crate::disk::DiskNodeEnv::Development,
             watch: true,
         }
     }

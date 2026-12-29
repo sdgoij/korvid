@@ -78,6 +78,8 @@ pub struct Project {
     pub package_roots: Vec<PackageRoot>,
     /// Dependency store used to compute package graphs when the manifest declares dependencies.
     pub store: Option<deps::Store>,
+    /// The `process.env.NODE_ENV` mode this project is loaded for.
+    pub node_env: ts::NodeEnv,
 }
 
 #[derive(Debug, Error)]
@@ -111,18 +113,31 @@ pub enum ProjectError {
 }
 
 impl Project {
-    /// Load `korvid.toml`, validate it and collect the included files.
+    /// Load `korvid.toml`, validate it and collect the included files using the
+    /// development `NODE_ENV` mode.
     pub fn load(root: &Path) -> Result<Self, ProjectError> {
-        Self::load_inner(root, None)
+        Self::load_inner(root, None, ts::NodeEnv::Development)
+    }
+
+    /// Load `korvid.toml` for an explicit `NODE_ENV` mode.
+    pub fn load_with_env(root: &Path, env: ts::NodeEnv) -> Result<Self, ProjectError> {
+        Self::load_inner(root, None, env)
     }
 
     /// Load a project against an explicit dependency store instead of the
-    /// default global cache; used by tests and tooling.
+    /// default global cache using the development `NODE_ENV` mode; used by
+    /// tests and tooling.
     pub fn load_with_store(root: &Path, store: &deps::Store) -> Result<Self, ProjectError> {
-        Self::load_inner(root, Some(store))
+        Self::load_inner(root, Some(store), ts::NodeEnv::Development)
     }
 
-    fn load_inner(root: &Path, store: Option<&deps::Store>) -> Result<Self, ProjectError> {
+    /// Load a project against an explicit dependency store and `NODE_ENV` mode;
+    /// used by tests and tooling.
+    pub fn load_with_store_env(root: &Path, store: &deps::Store, env: ts::NodeEnv) -> Result<Self, ProjectError> {
+        Self::load_inner(root, Some(store), env)
+    }
+
+    fn load_inner(root: &Path, store: Option<&deps::Store>, env: ts::NodeEnv) -> Result<Self, ProjectError> {
         let manifest = Manifest::load(root)?;
         let app_files = collect_files(root, &manifest)?;
         match app_files.iter().find(|file| file.path == manifest.package.entry) {
@@ -157,6 +172,7 @@ impl Project {
                 resolved_imports: Default::default(),
                 package_roots: Vec::new(),
                 store: store.cloned(),
+                node_env: env,
             });
         }
         let store = match store {
@@ -168,7 +184,7 @@ impl Project {
                 })
             })?,
         };
-        let graph = packages::build_package_graph(root, &manifest, &app_files, &[], &store)?;
+        let graph = packages::build_package_graph(root, &manifest, &app_files, &[], &store, env)?;
         let files = merge_package_files(app_files, graph.files)?;
         Ok(Self {
             root: root.to_path_buf(),
@@ -177,6 +193,7 @@ impl Project {
             resolved_imports: graph.resolved_imports,
             package_roots: graph.roots,
             store: Some(store),
+            node_env: env,
         })
     }
 
@@ -201,6 +218,7 @@ impl Project {
                 resolved_imports: Default::default(),
                 package_roots: Vec::new(),
                 store: self.store.clone(),
+                node_env: self.node_env,
             });
         }
         let Some(store) = &self.store else {
@@ -209,7 +227,7 @@ impl Project {
                 message: "the dependency store is not available".to_owned(),
             }));
         };
-        let graph = packages::build_package_graph(&self.root, &self.manifest, &app_files, tests, store)?;
+        let graph = packages::build_package_graph(&self.root, &self.manifest, &app_files, tests, store, self.node_env)?;
         let files = merge_package_files(app_files, graph.files)?;
         Ok(Project {
             root: self.root.clone(),
@@ -218,6 +236,7 @@ impl Project {
             resolved_imports: graph.resolved_imports,
             package_roots: graph.roots,
             store: self.store.clone(),
+            node_env: self.node_env,
         })
     }
 

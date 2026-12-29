@@ -85,6 +85,28 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
 /// top-level code is host-free by contract (ADR 017).
 const STRIP_HOST_GLOBALS: &str = "delete globalThis.console; delete globalThis.setTimeout; delete globalThis.setInterval; delete globalThis.clearTimeout; delete globalThis.clearInterval;";
 
+/// Install `process.env.NODE_ENV` before the prelude runs so library module
+/// evaluation observable at build time (and preserved in the snapshot) sees the
+/// selected mode; the prelude's `installProcessBasics` keeps an existing `env`.
+fn node_env_source(env: ts::NodeEnv) -> String {
+    format!(
+        r#"(() => {{
+  let processObject = globalThis.process;
+  if (processObject === undefined || processObject === null || (typeof processObject !== "object" && typeof processObject !== "function")) {{
+    processObject = {{}};
+    Object.defineProperty(globalThis, "process", {{ value: processObject, writable: true, enumerable: true, configurable: true }});
+  }}
+  let env = processObject.env;
+  if (env === undefined || env === null || typeof env !== "object") {{
+    env = {{}};
+    Object.defineProperty(processObject, "env", {{ value: env, writable: true, enumerable: true, configurable: true }});
+  }}
+  Object.defineProperty(env, "NODE_ENV", {{ value: "{}", writable: true, enumerable: true, configurable: true }});
+}})();"#,
+        env.as_str()
+    )
+}
+
 /// Plain-JS console/timer stubs for module evaluation. Development libraries
 /// (React's development build reads `console.createTask` while it initializes,
 /// and the development scheduler captures `setTimeout`) probe host globals even
@@ -241,6 +263,10 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     context
         .eval(BUILD_HOST_STUBS)
         .map_err(|error| CompileError::Context(describe_js_error(&mut context, &error, None, None)))?;
+    let node_env = node_env_source(project.node_env);
+    context
+        .eval(&node_env)
+        .map_err(|error| CompileError::Context(describe_js_error(&mut context, &error, None, None)))?;
 
     let prelude = context
         .compile_module("korvid", Some("korvid"), PRELUDE_SOURCE)
@@ -272,7 +298,12 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     for file in &project.files {
         match file.kind {
             FileKind::Js => {
-                let loaded = match module::load(&file.path, &file.bytes, project.file_is_common_js(&file.path)) {
+                let loaded = match module::load(
+                    &file.path,
+                    &file.bytes,
+                    project.file_is_common_js(&file.path),
+                    project.node_env,
+                ) {
                     Ok(loaded) => loaded,
                     Err(SourceError::Utf8(message)) => {
                         return Err(CompileError::Module {

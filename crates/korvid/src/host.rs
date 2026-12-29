@@ -279,7 +279,37 @@ impl HostHooks for ModuleResolver {
 }
 
 /// `.jsx` and `.tsx` modules are parsed with Slag's classic React factory.
-fn jsx_config_for(path: &str) -> Option<JsxConfig> {
+fn node_env_source(env: ts::NodeEnv) -> String {
+    format!(
+        r#"(() => {{
+  let processObject = globalThis.process;
+  if (processObject === undefined || processObject === null || (typeof processObject !== "object" && typeof processObject !== "function")) {{
+    processObject = {{}};
+    Object.defineProperty(globalThis, "process", {{ value: processObject, writable: true, enumerable: true, configurable: true }});
+  }}
+  let env = processObject.env;
+  if (env === undefined || env === null || typeof env !== "object") {{
+    env = {{}};
+    Object.defineProperty(processObject, "env", {{ value: env, writable: true, enumerable: true, configurable: true }});
+  }}
+  Object.defineProperty(env, "NODE_ENV", {{ value: "{}", writable: true, enumerable: true, configurable: true }});
+}})();"#,
+        env.as_str()
+    )
+}
+
+fn install_node_env(context: &mut JsContext, env: ts::NodeEnv) -> Result<(), RunnerError> {
+    let source = node_env_source(env);
+    context.eval(&source).map_err(|error| {
+        RunnerError::Engine(format!(
+            "cannot install process.env.NODE_ENV: {}",
+            describe_js_error(context, &error)
+        ))
+    })?;
+    Ok(())
+}
+
+fn jsx_config_for(path: &str) -> Option<slag::JsxConfig> {
     if path.to_ascii_lowercase().ends_with(".jsx") || ts::is_tsx_path(path) {
         JsxConfig::classic("React.createElement", "React.Fragment").ok()
     } else {
@@ -365,6 +395,7 @@ impl Shared {
         }
         let registered_host_modules = host_modules;
         let launch_hooks = install_host(&mut context, host)?;
+        install_node_env(&mut context, bundle.node_env())?;
         if let Some(program) = bundle.program() {
             let restored = context
                 .read_snapshot_with_modules(program)
@@ -3280,6 +3311,71 @@ mod tests {
     }
 
     #[test]
+    fn prepare_installs_the_bundle_node_env_before_the_prelude() -> Result<(), RunnerError> {
+        let development = Bundle::new("src/main.js").add_source("src/main.js", "export default function main() {}");
+        assert_eq!(development.node_env(), ts::NodeEnv::Development);
+        let (shared, _entry) = Shared::prepare(&development, HostBuilder::new())?;
+        assert_eq!(
+            eval_value(&shared, "process.env.NODE_ENV")?.as_string().as_deref(),
+            Some("development")
+        );
+        assert_eq!(
+            eval_value(
+                &shared,
+                "Object.getOwnPropertyDescriptor(process.env, 'NODE_ENV').writable"
+            )?
+            .as_boolean(),
+            Some(true)
+        );
+        assert_eq!(
+            eval_value(
+                &shared,
+                "Object.getOwnPropertyDescriptor(process.env, 'NODE_ENV').enumerable"
+            )?
+            .as_boolean(),
+            Some(true)
+        );
+        assert_eq!(
+            eval_value(
+                &shared,
+                "Object.getOwnPropertyDescriptor(process.env, 'NODE_ENV').configurable"
+            )?
+            .as_boolean(),
+            Some(true)
+        );
+        let production = Bundle::new("src/main.js")
+            .with_node_env(ts::NodeEnv::Production)
+            .add_source("src/main.js", "export default function main() {}");
+        let (shared, _entry) = Shared::prepare(&production, HostBuilder::new())?;
+        assert_eq!(
+            eval_value(&shared, "process.env.NODE_ENV")?.as_string().as_deref(),
+            Some("production")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disk_commonjs_node_env_selects_branch_and_runtime_env() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write_hot_file(
+            root,
+            "src/main.cjs",
+            "if (process.env.NODE_ENV === \"production\") {\n  module.exports = function main() { globalThis.__korvid_branch = \"production\"; };\n} else {\n  module.exports = function main() { globalThis.__korvid_branch = \"development\"; };\n}\n",
+        );
+        let mut config = hot_config(root);
+        config.entry = "src/main.cjs".to_owned();
+        let development = launch_hot(&config)?;
+        assert_eq!(eval_string(&development, "process.env.NODE_ENV")?, "development");
+        assert_eq!(eval_string(&development, "globalThis.__korvid_branch")?, "development");
+        config.node_env = disk::DiskNodeEnv::Production;
+        let production = launch_hot(&config)?;
+        assert_eq!(eval_string(&production, "process.env.NODE_ENV")?, "production");
+        assert_eq!(eval_string(&production, "globalThis.__korvid_branch")?, "production");
+        Ok(())
+    }
+
+    #[test]
     fn native_window_info_clipboard_and_active_window() -> Result<(), RunnerError> {
         let (shared, _entry) = prepared()?;
         {
@@ -3409,6 +3505,7 @@ mod tests {
             modules: Default::default(),
             resolved_imports: Default::default(),
             package_roots: Vec::new(),
+            node_env: crate::disk::DiskNodeEnv::Development,
             watch: false,
         }
     }

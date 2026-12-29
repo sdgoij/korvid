@@ -51,6 +51,8 @@ const TYPESCRIPT_TSCONFIG: &str = r#"{
 const REACT_MAIN: &str = include_str!("../templates/react/src/main.js");
 const REACT_APP_JSX: &str = include_str!("../templates/react/src/app.jsx");
 const REACT_RENDERER_JS: &str = include_str!("../templates/react/src/renderer.js");
+const REACT_REFRESH_JS: &str = include_str!("../templates/react/src/refresh.js");
+const REACT_REFRESH_PROD_JS: &str = include_str!("../templates/react/src/refresh.prod.js");
 const REACT_COMPONENTS_JSX: &str = include_str!("../templates/react/src/components.jsx");
 const REACT_LOCKFILE: &str = include_str!("../templates/react/korvid.lock");
 const REACT_TESTS: &str = include_str!("../templates/react/tests/app.test.js");
@@ -153,7 +155,7 @@ pub fn init_with_template(target: &Path, template: InitTemplate) -> Result<Vec<P
         manifest::DEFAULT_VERSION
     );
     let react_manifest = format!(
-        "[package]\nname = \"{name}\"\nversion = \"{}\"\nentry = \"{}\"\n\n[build]\ninclude = [\"src/**\", \"assets/**\"]\n\n[capabilities]\nfs = true\n\n[dependencies]\nreact = \"19.3.1\"\nreact-reconciler = \"0.34.0\"\nreact-refresh = \"0.17.0\"\nscheduler = \"0.28.0\"\n",
+        "[package]\nname = \"{name}\"\nversion = \"{}\"\nentry = \"{}\"\n\n[build]\ninclude = [\"src/**\", \"assets/**\"]\n\n[modules]\n\"korvid-refresh\" = \"src/refresh.prod.js\"\n\n[dev.modules]\n\"korvid-refresh\" = \"src/refresh.js\"\n\n[capabilities]\nfs = true\n\n[dependencies]\nreact = \"19.3.1\"\nreact-reconciler = \"0.34.0\"\nreact-refresh = \"0.17.0\"\nscheduler = \"0.28.0\"\n",
         manifest::DEFAULT_VERSION,
         manifest::DEFAULT_ENTRY
     );
@@ -180,6 +182,8 @@ pub fn init_with_template(target: &Path, template: InitTemplate) -> Result<Vec<P
             ("src/main.js", REACT_MAIN),
             ("src/app.jsx", REACT_APP_JSX),
             ("src/renderer.js", REACT_RENDERER_JS),
+            ("src/refresh.js", REACT_REFRESH_JS),
+            ("src/refresh.prod.js", REACT_REFRESH_PROD_JS),
             ("src/components.jsx", REACT_COMPONENTS_JSX),
             ("tests/app.test.js", REACT_TESTS),
             ("assets/.gitkeep", ""),
@@ -357,6 +361,7 @@ pub(crate) fn disk_config_value(
                 package_type: root.package_type.clone(),
             })
             .collect(),
+        node_env: project.node_env.into(),
         watch,
     }
 }
@@ -847,6 +852,8 @@ mod tests {
                 PathBuf::from("src/main.js"),
                 PathBuf::from("src/app.jsx"),
                 PathBuf::from("src/renderer.js"),
+                PathBuf::from("src/refresh.js"),
+                PathBuf::from("src/refresh.prod.js"),
                 PathBuf::from("src/components.jsx"),
                 PathBuf::from("tests/app.test.js"),
                 PathBuf::from("assets/.gitkeep"),
@@ -873,13 +880,32 @@ mod tests {
                 ("scheduler", "0.28.0")
             ]
         );
-        assert!(manifest.modules.is_empty());
-        assert!(manifest.dev.modules.is_empty());
+        let modules: Vec<(&str, &str)> = manifest
+            .modules
+            .iter()
+            .map(|(name, target)| (name.as_str(), target.as_str()))
+            .collect();
+        assert_eq!(modules, vec![("korvid-refresh", "src/refresh.prod.js")]);
+        let dev_modules: Vec<(&str, &str)> = manifest
+            .dev
+            .modules
+            .iter()
+            .map(|(name, target)| (name.as_str(), target.as_str()))
+            .collect();
+        assert_eq!(dev_modules, vec![("korvid-refresh", "src/refresh.js")]);
         let renderer = std::fs::read_to_string(target.join("src/renderer.js")).map_err(|error| error.to_string())?;
         assert_eq!(renderer, REACT_RENDERER_JS);
+        assert!(renderer.contains("import RefreshRuntime from \"korvid-refresh\";"));
         assert!(renderer.contains("import Reconciler from \"react-reconciler\";"));
         assert!(!renderer.contains("import { Reconciler }"));
-        assert!(renderer.contains("react-refresh/runtime"));
+        assert!(!renderer.contains("react-refresh/runtime"));
+        let refresh = std::fs::read_to_string(target.join("src/refresh.js")).map_err(|error| error.to_string())?;
+        assert_eq!(refresh, REACT_REFRESH_JS);
+        assert!(refresh.contains("react-refresh/runtime"));
+        let refresh_prod =
+            std::fs::read_to_string(target.join("src/refresh.prod.js")).map_err(|error| error.to_string())?;
+        assert_eq!(refresh_prod, REACT_REFRESH_PROD_JS);
+        assert!(refresh_prod.contains("export default null"));
         let lock = std::fs::read_to_string(target.join("korvid.lock")).map_err(|error| error.to_string())?;
         assert_eq!(lock, REACT_LOCKFILE);
         let parsed_lock = deps::Lockfile::parse(&lock).map_err(|error| error.to_string())?;
@@ -907,10 +933,10 @@ mod tests {
         let store = deps::Store::open(cache.path());
         extract_react_npm_fixture(&store)?;
         let report = check::check_with_store(&target, &store).map_err(|error| error.to_string())?;
-        // Five app/asset files plus eight reachable package files: each package's
-        // entry plus its development CJS branch (the statically dead production
+        // Seven app/asset files plus eight reachable package files: each package's
+        // entry plus its production CJS branch (the statically dead development
         // branches are pruned).
-        assert_eq!(report.files, 13);
+        assert_eq!(report.files, 15);
         assert_eq!(report.tests, 1);
         Ok(())
     }
@@ -975,6 +1001,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&config).map_err(|error| error.to_string())?;
         assert_eq!(value["entry"], "src/main.js");
         assert_eq!(value["watch"], true);
+        assert_eq!(value["node_env"], "development");
         assert_eq!(value["fs"], true);
         assert_eq!(value["name"], "demo");
         assert_eq!(value["storage"], true);

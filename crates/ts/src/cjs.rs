@@ -41,9 +41,10 @@
 //! `require` calls are not imported or replaced, dynamic imports and
 //! unsupported-`require` errors inside it are ignored, and the wrapper's
 //! `require` stub remains as a backstop if the branch were ever reached. This
-//! is compile-time reachability reasoning under the passed [`NodeEnv`], not a
-//! runtime environment-probe policy: generated modules have no `NODE_ENV`
-//! switch.
+//! is compile-time reachability reasoning under the passed [`NodeEnv`]; Korvid
+//! also installs the selected value into `process.env.NODE_ENV` at build and
+//! runtime, but the transform itself does not rewrite conditions into a
+//! generated `NODE_ENV` switch.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};

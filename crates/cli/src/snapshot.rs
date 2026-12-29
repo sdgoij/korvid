@@ -106,6 +106,7 @@ pub fn encode_payload(project: &Project, target: &str, program: Option<&[u8]>) -
     // A source payload carries module bytes; TypeScript is stored as its
     // transpiled JavaScript under the original key (ADR 025). Compiled builds
     // drop JS modules and carry only the program snapshot.
+    let node_env = project.node_env;
     let transpiled_project;
     let project = if program.is_none()
         && project
@@ -118,7 +119,7 @@ pub fn encode_payload(project: &Project, target: &str, program: Option<&[u8]>) -
             if file.kind != FileKind::Js || !ts::is_ts_path(&file.path) {
                 continue;
             }
-            let loaded = crate::module::load(&file.path, &file.bytes, false).map_err(|error| {
+            let loaded = crate::module::load(&file.path, &file.bytes, false, node_env).map_err(|error| {
                 let message = match error {
                     crate::module::SourceError::Utf8(message) => message,
                     crate::module::SourceError::Ts(error) => {
@@ -327,6 +328,7 @@ mod tests {
             resolved_imports: Default::default(),
             package_roots: Vec::new(),
             store: None,
+            node_env: ts::NodeEnv::Development,
         }
     }
 

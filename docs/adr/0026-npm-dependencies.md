@@ -160,9 +160,11 @@ dependency model. The key decisions are:
 - **Phase 3 acceptance target is React from npm:** `react@19.3.1`,
   `react-reconciler@0.34.0` and `scheduler@0.28.x` declared in
   `[dependencies]` and run through the existing `"korvid/react"` adapter, after
-  which the template may drop its committed vendor files. The Node environment
-  probe policy (`process.env.NODE_ENV`) is a follow-up; `import.meta.resolve`,
-  `createRequire` and Node loader hooks are out of scope with named errors.
+  which the template drops its committed vendor files. The Node environment
+  probe policy (`process.env.NODE_ENV`) selects development for `dev`/`run`/
+  `test` and production for `build`/`check` and compiled snapshots (see the
+  amendment log below); `import.meta.resolve`, `createRequire` and Node loader
+  hooks are out of scope with named errors.
 
 ## Consequences
 
@@ -252,3 +254,29 @@ dependency model. The key decisions are:
   `src/renderer.js`; the previous amendment's "ships no react-refresh runtime"
   follow-up is resolved. `examples/react` keeps its vendored dev bundle and
   alias setup.
+- 2026-12-29: The `process.env.NODE_ENV` build/run policy is implemented end to
+  end. `korvid dev`, `korvid run` and `korvid test` load projects in
+  development mode (`process.env.NODE_ENV = "development"`, development CJS
+  dead-branch selection, `[dev.modules]` aliases), while `korvid build` and
+  `korvid check`/`check_with_store` load in production mode
+  (`process.env.NODE_ENV = "production"`, production CJS branch selection and
+  production module aliases). `Project::load`/`load_with_store` keep the
+  Development default and `load_with_env`/`load_with_store_env` select a mode
+  explicitly; `Project.node_env` is preserved through `with_test_files`. The
+  compile step installs `process.env.NODE_ENV` before the prelude evaluates so
+  production React/react-reconciler/react-refresh files run their guarded
+  build-time bodies, and disk configs carry `node_env` (`DiskNodeEnv`) into
+  `Bundle`; `Shared::prepare` installs the selected value before prelude
+  evaluation or compiled-snapshot restore, and compiled snapshots use
+  Production. `korvid test` uses development module aliases. This resolves the
+  previous amendments' open "runtime `NODE_ENV` environment policy" and
+  "production selection follow-up" items; `process.env.NODE_ENV` remains fixed
+  by mode (no arbitrary env map/override and no `NODE_ENV=test`), and the
+  template's Fast Refresh is now dev-only: its manifest maps
+  `[modules] "korvid-refresh" = "src/refresh.prod.js"` and
+  `[dev.modules] "korvid-refresh" = "src/refresh.js"`, `src/renderer.js`
+  imports that alias and wires the runtime only when non-null, and production
+  builds never evaluate `react-refresh`'s throwing production runtime (though
+  the reachable production branch file stays in the checked/bundled file graph
+  because `src/refresh.js` is still scanned). The React template therefore has
+  15 project files in both Development and Production graphs.

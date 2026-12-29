@@ -40,9 +40,11 @@ hover, focus/blur bubbling, and ARIA-to-descriptor accessibility mapping. Step
 `korvid init --template react` scaffold with TypeScript `jsx: react-jsx`
 configuration. The template originally committed esbuild-built vendor bundles
 and now declares `react`, `react-reconciler`, `react-refresh` and `scheduler` as
-npm `[dependencies]` with a pinned `korvid.lock` and wires Fast Refresh through
-`react-refresh/runtime` (ADR 026, phase 3); `examples/react` keeps the vendored
-setup.
+npm `[dependencies]` with a pinned `korvid.lock` and wires Fast Refresh through a
+dev-only `korvid-refresh` alias (`src/refresh.js` in `[dev.modules]`,
+`src/refresh.prod.js` in `[modules]`) so production builds never evaluate the
+throwing `react-refresh` production runtime (ADR 026, phase 3); `examples/react`
+keeps the vendored setup.
 
 Two things this document is careful about:
 
@@ -567,9 +569,11 @@ safer first cut.
   hot replacement, Korvid's planner, the adapter's `{ fastRefresh }` option and
   the Node-free dev pipeline are in place (ADR 022). `examples/react` wires Fast
   Refresh through its vendored development module selected by `[dev.modules]`
-  (production builds use `[modules]`); the npm-based React template wires the
-  npm `react-refresh/runtime` in `src/renderer.js` (its throwing production
-  branch is statically pruned under the development policy, see "Using React
+  (production builds use `[modules]`); the npm-based React template imports the
+  `korvid-refresh` alias in `src/renderer.js`, which `[dev.modules]` maps to
+  `src/refresh.js` (`react-refresh/runtime`) and `[modules]` maps to
+  `src/refresh.prod.js` (`export default null`), so production builds never
+  evaluate `react-refresh`'s throwing production runtime (see "Using React
   from npm"). Korvid instruments disk-loaded `.jsx` modules in
   Rust. When a hot update is not safe, dev reload falls back to the realm swap:
   Korvid hook slots, keyed entities, input and focus are preserved (ADR 019),
@@ -648,11 +652,13 @@ and imported with default imports (`import React from "react"`,
 `korvid init --template react <dir>` scaffolds:
 
 ```text
-korvid.toml            # entry src/main.js; [dependencies] react/react-reconciler/react-refresh/scheduler
+korvid.toml            # entry src/main.js; [dependencies] react/react-reconciler/react-refresh/scheduler; korvid-refresh aliases
 korvid.lock            # pinned resolved versions and integrities for the template
 src/main.js            # opens a Korvid window with the React app
 src/app.jsx            # app entry re-exporting renderer + components
-src/renderer.js        # createReactRenderer + react-refresh/runtime wiring
+src/renderer.js        # createReactRenderer + korvid-refresh fast-refresh wiring
+src/refresh.js         # dev alias target: react-refresh/runtime
+src/refresh.prod.js    # production alias target: export default null
 src/components.jsx     # editable JSX components
 tests/app.test.js      # two headless tests via korvid test
 assets/.gitkeep
@@ -671,16 +677,24 @@ under their source path. The template declares `[dependencies]`
 `react-refresh = "0.17.0"`, `scheduler = "0.28.0"`) and ships a matching
 `korvid.lock`; run `korvid install` once to populate the global store (one
 network step), then `korvid check`, `korvid test`, `korvid dev` and `korvid
-build` work offline. It imports the CommonJS packages with default imports and
-uses `"korvid/react"` as the adapter; it does not map `[modules]`/
-`[dev.modules]` to vendor files. Fast Refresh is restored through the npm
-`react-refresh/runtime` wired in `src/renderer.js`, which installs the hook,
-`globalThis.__korvid_fast_refresh` and `$RefreshSig$` and passes
-`{ fastRefresh: RefreshRuntime }` to `createReactRenderer`. Under the
-development policy `process.env.NODE_ENV` is treated as unset, so statically
-dead production CJS branches — including react-refresh's throwing production
-runtime — are not bundled; a runtime environment/production selection policy
-remains a follow-up. `examples/react` keeps its vendored
+`build` work offline. It imports the CommonJS packages with default imports and
+uses `"korvid/react"` as the adapter; it maps no React vendor files and ships
+none. Its only module aliases are
+`[modules] "korvid-refresh" = "src/refresh.prod.js"` and
+`[dev.modules] "korvid-refresh" = "src/refresh.js"`: `src/renderer.js` imports
+`RefreshRuntime` from `"korvid-refresh"` and wires it only when non-null,
+installing the hook, `globalThis.__korvid_fast_refresh` and `$RefreshSig$` and
+passing `{ fastRefresh }` to `createReactRenderer`. Development commands
+(`korvid dev`/`run`/`test`) set `process.env.NODE_ENV = "development"` and use
+`[dev.modules]`, so the dev runtime is selected and its development CJS branch
+is loaded; `korvid build` and `korvid check` set `"production"` and use
+`[modules]`, selecting `refresh.prod.js` (`export default null`) so production
+builds never evaluate `react-refresh`'s throwing production runtime even
+though the production branch file remains in the scanned file graph because
+`src/refresh.js` is still bundled. CommonJS dead-branch pruning uses the
+selected mode; compiled snapshots run with production. `process.env.NODE_ENV`
+is fixed by the mode (there is no arbitrary env map/override or `NODE_ENV=test`).
+`examples/react` keeps its vendored
 production/development modules and `[modules]`/`[dev.modules]` aliases, where
 the development module installs the refresh preamble and marks itself stable.
 Korvid's Rust `.jsx` instrumentation appends component registrations (exported
@@ -733,26 +747,33 @@ scheduler = "0.28.0"
 and ships a matching `korvid.lock`. Run `korvid install` once to verify the
 locked integrities and populate the global store; after that `check`/`test`/
 `dev`/`build` work offline from the store and lockfile. The template creates no
-`src/vendor` files and no React `[modules]`/`[dev.modules]` aliases. It imports
-the CommonJS packages with default imports: `import React from "react"` in
-components, `import RefreshRuntime from "react-refresh/runtime"` and `import
-Reconciler from "react-reconciler"` in `src/renderer.js`. CommonJS exposes only
-a default export, so named imports such as `import { Reconciler }` are not
-synthesized.
+`src/vendor` files and no React vendor aliases; its `korvid-refresh` alias is
+mapped to `src/refresh.js` (`import RefreshRuntime from
+"react-refresh/runtime"`) under `[dev.modules]` and to `src/refresh.prod.js`
+(`export default null`) under `[modules]`. It imports the CommonJS packages
+with default imports: `import React from "react"` in components, `import
+RefreshRuntime from "korvid-refresh"` and `import Reconciler from
+"react-reconciler"` in `src/renderer.js`. CommonJS exposes only a default
+export, so named imports such as `import { Reconciler }` are not synthesized.
 
 `"korvid/react"` stays as the adapter; only where React comes from changes.
-CommonJS analysis treats `process.env.NODE_ENV` as unset (`undefined`, matching
-the current empty `process.env`), so statically dead production branches are
-excluded from the import graph and `require` rewriting while remaining verbatim
-in the emitted wrapper body. Production-only CommonJS files — including
-`react-refresh`'s throwing production runtime — are therefore not bundled, and
-the development branch is the live one. This is compile-time reachability
-reasoning, not a runtime `NODE_ENV` policy; a true environment/production
-selection policy is a follow-up. The template now includes
-`react-refresh = "0.17.0"` and wires Fast Refresh through
-`react-refresh/runtime` in `src/renderer.js`. `examples/react` still keeps its
-committed vendor files and vendored development bundle, and the fixture tarballs
-are otherwise unchanged. The npm path is covered end to end by
+CommonJS analysis and module transforms run under the selected mode:
+`korvid dev`/`run`/`test` use development (`process.env.NODE_ENV =
+"development"`, development CJS branches and `[dev.modules]`), while
+`korvid build` and `korvid check` use production (`"production"`, production
+branches and `[modules]`). Compiled snapshots use production and install
+`process.env.NODE_ENV` in the runtime context; disk configs carry the selected
+mode. Statically dead branches are excluded from the import graph and `require`
+rewriting while remaining verbatim in the emitted wrapper body. The template
+includes `react-refresh = "0.17.0"` and wires Fast Refresh through the
+`korvid-refresh` alias (`src/refresh.js` in development, `src/refresh.prod.js`
+in production), so production builds never evaluate the throwing production
+runtime; the production branch file still enters the production graph because
+`src/refresh.js` is scanned, but it is compiled/checked without being imported
+or evaluated at runtime. `process.env.NODE_ENV` is fixed by the mode (no
+arbitrary env map/override and no `NODE_ENV=test`). `examples/react` still
+keeps its committed vendor files and vendored development bundle, and the
+fixture tarballs are otherwise unchanged. The npm path is covered end to end by
 `react_packages_from_npm_compile_and_pass_the_example_suite` and
 `react_template_scaffolds_and_runs_its_test` in
 `crates/cli/tests/conformance.rs`, which extract the checked-in tarballs in
@@ -841,7 +862,8 @@ headlessly.
    and `scheduler = "0.28.0"`), a matching `korvid.lock`, `src/main.js`,
    editable `src/*.jsx` with Slag's classic JSX lowering, a headless test,
    `tsconfig.json` with `jsx: react-jsx`, `.gitignore`, `korvid.d.ts` and
-   assets. It no longer commits `src/vendor/react.js` or
+   assets, plus `src/refresh.js`/`src/refresh.prod.js` for the dev-only
+   `korvid-refresh` alias. It no longer commits `src/vendor/react.js` or
    `src/vendor/react.dev.js`; `korvid install` populates the store. The
    esbuild-based vendored setup remains documented above and in
    `examples/react`.

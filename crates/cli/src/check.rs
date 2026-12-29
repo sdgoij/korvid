@@ -45,16 +45,18 @@ pub enum CheckError {
 }
 
 /// Validate a project directory (including its test modules) and measure its
-/// snapshot payload.
+/// snapshot payload. `check` validates what `build` ships, so it uses the
+/// production `NODE_ENV` mode.
 pub fn check(root: &Path) -> Result<CheckReport, CheckError> {
-    let project = Project::load(root)?;
+    let project = Project::load_with_env(root, ts::NodeEnv::Production)?;
     check_project(&project)
 }
 
 /// Validate a project directory against an explicit dependency store instead of
-/// the default global cache; used by tests and tooling.
+/// the default global cache in the production `NODE_ENV` mode; used by tests and
+/// tooling.
 pub fn check_with_store(root: &Path, store: &deps::Store) -> Result<CheckReport, CheckError> {
-    let project = Project::load_with_store(root, store)?;
+    let project = Project::load_with_store_env(root, store, ts::NodeEnv::Production)?;
     check_project(&project)
 }
 
@@ -149,7 +151,7 @@ fn verify_js(
     allow_host_modules: bool,
     aliases: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), CheckError> {
-    let loaded = match module::load(path, bytes, project.file_is_common_js(path)) {
+    let loaded = match module::load(path, bytes, project.file_is_common_js(path), project.node_env) {
         Ok(loaded) => loaded,
         Err(SourceError::Utf8(message)) => {
             return Err(CheckError::Utf8 {

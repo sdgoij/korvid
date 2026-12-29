@@ -501,7 +501,8 @@ impl Snapshot {
             .with_fs(fs)
             .with_storage(storage)
             .with_net(net)
-            .with_argv(argv);
+            .with_argv(argv)
+            .with_node_env(ts::NodeEnv::Production);
         for file in self.files {
             bundle = bundle.add_source_file(file);
         }

@@ -17,8 +17,13 @@ pub(crate) struct ModuleSource<'a> {
 }
 
 /// Decode `bytes` and erase TypeScript syntax when `path` is a TS module, or
-/// transform CommonJS to ESM when `common_js` is true.
-pub(crate) fn load<'a>(path: &str, bytes: &'a [u8], common_js: bool) -> Result<ModuleSource<'a>, SourceError> {
+/// transform CommonJS to ESM when `common_js` is true under `env`.
+pub(crate) fn load<'a>(
+    path: &str,
+    bytes: &'a [u8],
+    common_js: bool,
+    env: ts::NodeEnv,
+) -> Result<ModuleSource<'a>, SourceError> {
     let source = std::str::from_utf8(bytes).map_err(|error| SourceError::Utf8(error.to_string()))?;
     if ts::is_ts_path(path) {
         let transpiled = ts::transpile(path, source).map_err(SourceError::Ts)?;
@@ -27,7 +32,7 @@ pub(crate) fn load<'a>(path: &str, bytes: &'a [u8], common_js: bool) -> Result<M
             map: transpiled.map,
         })
     } else if common_js {
-        let transformed = ts::transform_common_js(path, source).map_err(SourceError::Ts)?;
+        let transformed = ts::transform_common_js_with_env(path, source, env).map_err(SourceError::Ts)?;
         Ok(ModuleSource {
             code: Cow::Owned(transformed.code),
             map: None,

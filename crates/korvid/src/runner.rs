@@ -91,6 +91,8 @@ pub struct Bundle {
     source_maps: BTreeMap<String, ts::SourceMap>,
     /// Precomputed bare-specifier targets (ADR 026).
     resolved_imports: ResolvedImports,
+    /// The `process.env.NODE_ENV` mode installed in the JS realm.
+    node_env: ts::NodeEnv,
 }
 
 impl Bundle {
@@ -106,6 +108,7 @@ impl Bundle {
             program: None,
             source_maps: BTreeMap::new(),
             resolved_imports: ResolvedImports::default(),
+            node_env: ts::NodeEnv::Development,
         }
     }
 
@@ -124,6 +127,17 @@ impl Bundle {
     /// The precomputed npm import table (ADR 026).
     pub fn resolved_imports(&self) -> &ResolvedImports {
         &self.resolved_imports
+    }
+
+    /// Set the `process.env.NODE_ENV` mode installed in the JS realm.
+    pub fn with_node_env(mut self, node_env: ts::NodeEnv) -> Self {
+        self.node_env = node_env;
+        self
+    }
+
+    /// The `process.env.NODE_ENV` mode installed in the JS realm.
+    pub fn node_env(&self) -> ts::NodeEnv {
+        self.node_env
     }
 
     /// Attach the compiled Slag snapshot a build embeds (ADR 017): the runtime

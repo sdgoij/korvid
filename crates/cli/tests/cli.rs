@@ -79,6 +79,8 @@ fn init_react_template_scaffolds_a_checkable_project() {
         "created src/main.js",
         "created src/app.jsx",
         "created src/renderer.js",
+        "created src/refresh.js",
+        "created src/refresh.prod.js",
         "created src/components.jsx",
         "created tests/app.test.js",
         "created tsconfig.json",
@@ -113,7 +115,7 @@ fn init_react_template_scaffolds_a_checkable_project() {
     let check = korvid_with_home(&project, cache.path(), &["check"]);
     assert_eq!(code(&check), 0, "check failed: {}", stderr(&check));
     let result = stdout(&check);
-    assert!(result.contains("ok: react-app (13 files"), "{result}");
+    assert!(result.contains("ok: react-app (15 files"), "{result}");
     assert!(result.contains("1 test file"), "{result}");
 }
 

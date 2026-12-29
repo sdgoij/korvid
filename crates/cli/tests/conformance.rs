@@ -466,7 +466,7 @@ fn disk_config(root: &Path, project: &Project) -> korvid::DiskConfig {
         fs: None,
         storage: None,
         net: None,
-        modules: project.manifest.module_aliases(false),
+        modules: project.manifest.module_aliases(true),
         resolved_imports: project.resolved_imports.clone(),
         package_roots: project
             .package_roots
@@ -478,6 +478,7 @@ fn disk_config(root: &Path, project: &Project) -> korvid::DiskConfig {
                 package_type: root.package_type.clone(),
             })
             .collect(),
+        node_env: project.node_env.into(),
         watch: false,
     }
 }
@@ -620,6 +621,8 @@ fn react_template_scaffolds_and_runs_its_test() -> Result<(), String> {
     let created = cli::commands::init_with_template(&root, cli::commands::InitTemplate::React)
         .map_err(|error| error.to_string())?;
     assert!(created.contains(&PathBuf::from("src/app.jsx")));
+    assert!(created.contains(&PathBuf::from("src/refresh.js")));
+    assert!(created.contains(&PathBuf::from("src/refresh.prod.js")));
     assert!(created.contains(&PathBuf::from("korvid.lock")));
     assert!(
         !created.iter().any(|path| path.starts_with("src/vendor")),
@@ -642,21 +645,43 @@ fn react_template_scaffolds_and_runs_its_test() -> Result<(), String> {
             ("scheduler", "0.28.0")
         ]
     );
+    let modules: Vec<(&str, &str)> = manifest
+        .modules
+        .iter()
+        .map(|(name, target)| (name.as_str(), target.as_str()))
+        .collect();
+    assert_eq!(modules, vec![("korvid-refresh", "src/refresh.prod.js")]);
+    let dev_modules: Vec<(&str, &str)> = manifest
+        .dev
+        .modules
+        .iter()
+        .map(|(name, target)| (name.as_str(), target.as_str()))
+        .collect();
+    assert_eq!(dev_modules, vec![("korvid-refresh", "src/refresh.js")]);
     let renderer = std::fs::read_to_string(root.join("src/renderer.js")).map_err(|error| error.to_string())?;
     assert!(renderer.contains(REACT_RECONCILER_DEFAULT_IMPORT), "{renderer}");
     assert!(!renderer.contains(REACT_RECONCILER_NAMED_IMPORT), "{renderer}");
-    assert!(renderer.contains("react-refresh/runtime"), "{renderer}");
+    assert!(
+        renderer.contains("import RefreshRuntime from \"korvid-refresh\";"),
+        "{renderer}"
+    );
+    assert!(!renderer.contains("react-refresh/runtime"), "{renderer}");
+    let refresh = std::fs::read_to_string(root.join("src/refresh.js")).map_err(|error| error.to_string())?;
+    assert!(refresh.contains("react-refresh/runtime"), "{refresh}");
+    let refresh_prod = std::fs::read_to_string(root.join("src/refresh.prod.js")).map_err(|error| error.to_string())?;
+    assert!(refresh_prod.contains("export default null"), "{refresh_prod}");
 
     let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
     let store = deps::Store::open(cache.path());
     extract_react_npm_fixture(&store)?;
     let project = Project::load_with_store(&root, &store).map_err(|error| error.to_string())?;
+    assert_eq!(project.node_env, cli::NodeEnv::Development);
     check::verify_project(&project).map_err(|error| error.to_string())?;
     compile::compile_project(&project).map_err(|error| error.to_string())?;
     let report = check::check_with_store(&root, &store).map_err(|error| error.to_string())?;
-    // Five app/asset files plus eight reachable React package files (entry and
-    // development CJS branch each; dead production branches are pruned).
-    assert_eq!(report.files, 13);
+    // Seven app/asset files plus eight reachable React package files (entry and
+    // production CJS branch each; dead development branches are pruned).
+    assert_eq!(report.files, 15);
     assert_eq!(report.tests, 1);
     let virtual_paths: Vec<&str> = project
         .files
@@ -679,6 +704,29 @@ fn react_template_scaffolds_and_runs_its_test() -> Result<(), String> {
         ),
         "statically dead react-refresh production runtime must not be bundled: {virtual_paths:?}"
     );
+    let production =
+        Project::load_with_store_env(&root, &store, cli::NodeEnv::Production).map_err(|error| error.to_string())?;
+    assert_eq!(production.node_env, cli::NodeEnv::Production);
+    let production_paths: Vec<&str> = production
+        .files
+        .iter()
+        .filter(|file| file.path.starts_with("node_modules/.korvid/"))
+        .map(|file| file.path.as_str())
+        .collect();
+    assert!(
+        production_paths.contains(
+            &"node_modules/.korvid/react-refresh@0.17.0/node_modules/react-refresh/cjs/react-refresh-runtime.production.js"
+        ),
+        "production graph must include react-refresh's production branch: {production_paths:?}"
+    );
+    assert!(
+        !production_paths.contains(
+            &"node_modules/.korvid/react-refresh@0.17.0/node_modules/react-refresh/cjs/react-refresh-runtime.development.js"
+        ),
+        "statically dead react-refresh development runtime must not be bundled in production: {production_paths:?}"
+    );
+    assert!(production.files.iter().any(|file| file.path == "src/refresh.js"));
+    assert!(production.files.iter().any(|file| file.path == "src/refresh.prod.js"));
     let bundle = disk_config(&root, &project)
         .load_bundle(Vec::new())
         .map_err(|error| error.to_string())?;
@@ -905,6 +953,7 @@ pkg = "^1.0.0"
 "#;
 
 const CJS_RENDERED: &str = "5|1.0.0-dev|cjs-require|file.txt";
+const CJS_PRODUCTION_RENDERED: &str = "5|1.0.0-prod|cjs-require|file.txt";
 
 fn write_cjs_package(store: &deps::Store) -> Result<(), String> {
     write_package(
@@ -1107,8 +1156,33 @@ fn commonjs_packages_transform_in_check_compile_and_disk_dev() -> Result<(), Str
     );
 
     check::verify_project(&project).map_err(|error| error.to_string())?;
-    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
-    let snapshot_bytes = snapshot::encode_snapshot(&project, "t", Some(&program)).map_err(|error| error.to_string())?;
+    let disk_bundle = disk_config(dir.path(), &project)
+        .load_bundle(Vec::new())
+        .map_err(|error| error.to_string())?;
+    let disk_app = Headless::launch(&disk_bundle).map_err(|error| error.to_string())?;
+    let window = disk_app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the development disk CJS app must open a window".to_owned())?;
+    let disk_tree = disk_app.render(window).map_err(|error| error.to_string())?;
+    assert!(disk_tree.contains(CJS_RENDERED), "unexpected disk tree: {disk_tree}");
+
+    let production = Project::load_with_store_env(dir.path(), &store, cli::NodeEnv::Production)
+        .map_err(|error| error.to_string())?;
+    let production_paths: Vec<&str> = production.files.iter().map(|file| file.path.as_str()).collect();
+    assert!(
+        production_paths.contains(&"node_modules/.korvid/pkg@1.0.0/node_modules/pkg/cjs/branch.production.js"),
+        "{production_paths:?}"
+    );
+    assert!(
+        !production_paths.contains(&"node_modules/.korvid/pkg@1.0.0/node_modules/pkg/cjs/branch.development.js"),
+        "the statically dead development require branch must not be bundled in production: {production_paths:?}"
+    );
+    check::verify_project(&production).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&production).map_err(|error| error.to_string())?;
+    let snapshot_bytes =
+        snapshot::encode_snapshot(&production, "t", Some(&program)).map_err(|error| error.to_string())?;
     let payload = &snapshot_bytes[..snapshot_bytes.len() - snapshot::FOOTER_LEN];
     let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
     let compiled_bundle = parsed.into_bundle(dir.path(), Vec::new());
@@ -1120,22 +1194,28 @@ fn commonjs_packages_transform_in_check_compile_and_disk_dev() -> Result<(), Str
         .ok_or_else(|| "the compiled CJS app must open a window".to_owned())?;
     let compiled_tree = compiled_app.render(window).map_err(|error| error.to_string())?;
     assert!(
-        compiled_tree.contains(CJS_RENDERED),
+        compiled_tree.contains(CJS_PRODUCTION_RENDERED),
         "unexpected compiled tree: {compiled_tree}"
     );
 
-    let disk_bundle = disk_config(dir.path(), &project)
+    let production_disk_bundle = disk_config(dir.path(), &production)
         .load_bundle(Vec::new())
         .map_err(|error| error.to_string())?;
-    let disk_app = Headless::launch(&disk_bundle).map_err(|error| error.to_string())?;
-    let window = disk_app
+    let production_disk_app = Headless::launch(&production_disk_bundle).map_err(|error| error.to_string())?;
+    let window = production_disk_app
         .window_ids()
         .into_iter()
         .next()
-        .ok_or_else(|| "the disk CJS app must open a window".to_owned())?;
-    let disk_tree = disk_app.render(window).map_err(|error| error.to_string())?;
-    assert!(disk_tree.contains(CJS_RENDERED), "unexpected disk tree: {disk_tree}");
-    assert_eq!(disk_tree, compiled_tree, "disk and compiled trees must match");
+        .ok_or_else(|| "the production disk CJS app must open a window".to_owned())?;
+    let production_disk_tree = production_disk_app.render(window).map_err(|error| error.to_string())?;
+    assert!(
+        production_disk_tree.contains(CJS_PRODUCTION_RENDERED),
+        "unexpected production disk tree: {production_disk_tree}"
+    );
+    assert_eq!(
+        production_disk_tree, compiled_tree,
+        "production disk and compiled trees must match"
+    );
     Ok(())
 }
 

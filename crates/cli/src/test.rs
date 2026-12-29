@@ -74,7 +74,7 @@ pub fn run_tests(root: &Path, quiet: bool, filter: Option<&str>) -> Result<TestO
     if !quiet {
         eprintln!("test: {test_modules} test file(s), in-process host");
     }
-    let config = commands::disk_config_value(&project, false, TEST_INCLUDES, false);
+    let config = commands::disk_config_value(&project, false, TEST_INCLUDES, true);
     let report = korvid::dev::run_tests_with_filter(config, commands::app_argv(&[]), korvid::NullPlugin, filter)?;
     print!("{}", korvid::testing::format_report(&report));
     let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -91,7 +91,7 @@ fn run_plugin_tests(
     if !quiet {
         eprintln!("test: {test_modules} test file(s), host {}", runner_path.display());
     }
-    let config = commands::disk_config(project, false, TEST_INCLUDES, false);
+    let config = commands::disk_config(project, false, TEST_INCLUDES, true);
     let mut command = Command::new(&runner_path);
     command
         .env("KORVID_DISK_CONFIG", &config)
@@ -130,8 +130,9 @@ mod tests {
             resolved_imports: Default::default(),
             package_roots: Vec::new(),
             store: None,
+            node_env: ts::NodeEnv::Development,
         };
-        let config = commands::disk_config(&project, false, TEST_INCLUDES, false);
+        let config = commands::disk_config(&project, false, TEST_INCLUDES, true);
         let value: serde_json::Value = serde_json::from_str(&config).map_err(|error| error.to_string())?;
         let includes: Vec<&str> = value["includes"]
             .as_array()
