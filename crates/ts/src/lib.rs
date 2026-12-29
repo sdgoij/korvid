@@ -7,6 +7,7 @@
 //! preserved in the emitted JavaScript so Slag's existing JSX pipeline lowers
 //! it, and the module key remains the original source path.
 
+mod cjs;
 mod resolve;
 mod scan;
 
@@ -22,6 +23,7 @@ use oxc_span::SourceType;
 use oxc_transformer::{EnvOptions, JsxOptions, Module, TransformOptions, Transformer, TypeScriptOptions};
 use thiserror::Error;
 
+pub use crate::cjs::{CjsScan, CjsTransformed, is_cjs_path, is_common_js_file, scan_common_js, transform_common_js};
 pub use crate::resolve::resolution_candidates;
 pub use crate::scan::{ImportScan, ImportSpecifier, scan_imports};
 
