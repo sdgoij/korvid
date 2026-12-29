@@ -830,6 +830,33 @@ declare module "korvid" {
   export function input(): Input;
 
   /**
+   * Where `scrollListToItem` places the target item in the list viewport.
+   */
+  export type ListScrollStrategy = "top" | "center" | "bottom" | "nearest";
+
+  /**
+   * Options for `window.scrollListToItem`, mirroring GPUI's
+   * `UniformListScrollHandle` methods. `offset` reserves that many items at the
+   * viewport edge when applying the strategy.
+   */
+  export interface ListScrollOptions {
+    /**
+     * Placement of the target item; defaults to `"nearest"`.
+     */
+    strategy?: ListScrollStrategy;
+
+    /**
+     * Number of items kept as a margin at the viewport edge.
+     */
+    offset?: number;
+
+    /**
+     * Always apply the strategy position, even when the item is already visible.
+     */
+    strict?: boolean;
+  }
+
+  /**
    * A virtualized list of uniform-height items, backed by GPUI's
    * `uniform_list`. Only the visible range (plus the item used for measuring)
    * is rendered each frame; give the list a bounded height so GPUI can compute
@@ -1221,6 +1248,19 @@ declare module "korvid" {
      * with the last known bounds (usually `null`).
      */
     measure(elementId: string, callback: (bounds: Bounds | null) => void): void;
+
+    /**
+     * Scroll the `uniformList` with the given element `id` so item
+     * `index` is visible. The list must have been rendered at least once. Uses
+     * the strategy (default `\"nearest\"`), optional item margin and strict mode
+     * from `options`, matching GPUI's `UniformListScrollHandle`. In hosts without
+     * a layout pass (headless tests) the request is a no-op.
+     */
+    scrollListToItem(
+      elementId: string,
+      index: number,
+      options?: ListScrollOptions,
+    ): void;
   }
 
   /**

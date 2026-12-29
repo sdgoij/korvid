@@ -1008,6 +1008,115 @@ export default async function main(app) {
         cx.run_until_parked();
     }
 
+    const SCROLL_LIST_APP: &str = r#"
+import { div, h, uniformList, useWindow } from "korvid";
+
+function Row(props) {
+  return div().id("row-" + props.index).h(20).w(200).child("row " + props.index);
+}
+
+function App() {
+  const win = useWindow();
+  return div()
+    .flex()
+    .flexCol()
+    .size(400, 300)
+    .child(
+      uniformList()
+        .id("rows")
+        .w(200)
+        .h(100)
+        .count(1000)
+        .renderItem((index) => h(Row, { index })),
+    )
+    .child(
+      div()
+        .id("top")
+        .w(200)
+        .h(30)
+        .onClick(() => win.scrollListToItem("rows", 500, { strategy: "top" }))
+        .child("top"),
+    )
+    .child(
+      div()
+        .id("bottom")
+        .w(200)
+        .h(30)
+        .onClick(() => win.scrollListToItem("rows", 999, { strategy: "bottom", offset: 1, strict: true }))
+        .child("bottom"),
+    );
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Scroll list", width: 400, height: 300 }, App);
+}
+"#;
+
+    #[gpui::test]
+    fn programmatic_list_scroll_changes_the_visible_rows(cx: &mut gpui::TestAppContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", SCROLL_LIST_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+
+        for _ in 0..3 {
+            redraw(&mut visual);
+            visual.run_until_parked();
+            cx.run_until_parked();
+        }
+        assert!(
+            shared.element_bounds_json(1, "row-0").is_some(),
+            "initial layout must render the first row"
+        );
+        assert!(
+            shared.element_bounds_json(1, "row-500").is_none(),
+            "the list must not render row 500 initially"
+        );
+
+        visual.simulate_click(point(px(50.0), px(115.0)), Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        for _ in 0..4 {
+            redraw(&mut visual);
+            visual.run_until_parked();
+            cx.run_until_parked();
+        }
+        assert!(
+            shared.element_bounds_json(1, "row-500").is_some(),
+            "scrollListToItem should bring row 500 into view"
+        );
+        assert!(
+            shared.element_bounds_json(1, "row-0").is_none(),
+            "row 0 should unmount after scrolling away"
+        );
+
+        visual.simulate_click(point(px(50.0), px(145.0)), Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        for _ in 0..4 {
+            redraw(&mut visual);
+            visual.run_until_parked();
+            cx.run_until_parked();
+        }
+        assert!(
+            shared.element_bounds_json(1, "row-999").is_some(),
+            "a bottom strategy should bring the last row into view"
+        );
+        assert!(
+            shared.element_bounds_json(1, "row-500").is_none(),
+            "row 500 should unmount after scrolling to the bottom"
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
     const MEASURE_APP: &str = r#"
 import { div, useEffect, useState, useWindow } from "korvid";
 

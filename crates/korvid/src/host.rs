@@ -26,7 +26,9 @@ use crate::hot;
 use crate::input::{InputSpec, TextInputState};
 use crate::net::{self, FetchJob, FetchOutcome, NetTransport};
 use crate::node_modules::NODE_MODULE_SOURCES;
-use crate::options::{AppAction, DEFAULT_HEIGHT, DEFAULT_WIDTH, WindowAction, WindowOptionsSpec};
+use crate::options::{
+    AppAction, DEFAULT_HEIGHT, DEFAULT_WIDTH, ListScrollSpec, ListScrollStrategy, WindowAction, WindowOptionsSpec,
+};
 use crate::paths;
 use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, RunnerError};
 use crate::storage::{StorageArea, StorageState};
@@ -137,6 +139,7 @@ struct HostState {
     focus_used: HashSet<String>,
     inputs: HashMap<u64, HashMap<String, Entity<TextInputState>>>,
     inputs_used: HashSet<String>,
+    list_scroll: HashMap<u64, HashMap<String, gpui::UniformListScrollHandle>>,
     window_closed_subscription: Option<Subscription>,
     /// Windows from the previous realm waiting to be claimed by the new
     /// `main`'s `openWindow` calls in open order (ADR 016).
@@ -787,10 +790,11 @@ impl Shared {
             let state = new_inner.state.borrow();
             state.pending_opens.iter().map(|open| open.window_id).collect()
         };
-        let (carried_focus, carried_inputs, carried_storage, next_fetch_id) = {
+        let (carried_focus, carried_inputs, carried_list_scroll, carried_storage, next_fetch_id) = {
             let mut state = old_state.borrow_mut();
             let mut focus = HashMap::new();
             let mut inputs = HashMap::new();
+            let mut list_scroll = HashMap::new();
             for window_id in &new_window_ids {
                 if let Some(entries) = state.focus.remove(window_id) {
                     focus.insert(*window_id, entries);
@@ -798,10 +802,13 @@ impl Shared {
                 if let Some(entries) = state.inputs.remove(window_id) {
                     inputs.insert(*window_id, entries);
                 }
+                if let Some(entries) = state.list_scroll.remove(window_id) {
+                    list_scroll.insert(*window_id, entries);
+                }
             }
             let storage = std::mem::take(&mut state.storage);
             let next_fetch_id = state.next_fetch_id;
-            (focus, inputs, storage, next_fetch_id)
+            (focus, inputs, list_scroll, storage, next_fetch_id)
         };
         old_assets.replace_from(&new_inner.assets);
         {
@@ -813,6 +820,7 @@ impl Shared {
             state.frame_epoch = old_epoch;
             state.focus = carried_focus;
             state.inputs = carried_inputs;
+            state.list_scroll = carried_list_scroll;
             state.storage = carried_storage;
             // Keep fetch ids unique across the realm swap so a late completion
             // from the old realm cannot settle a new request with the same id.
@@ -1473,6 +1481,7 @@ impl Shared {
             state.windows.remove(&window_id);
             state.focus.remove(&window_id);
             state.inputs.remove(&window_id);
+            state.list_scroll.remove(&window_id);
             state.element_bounds.remove(&window_id);
             state.element_bounds_used.remove(&window_id);
             state.measure_pending.remove(&window_id);
@@ -1544,6 +1553,24 @@ impl Shared {
                     window.focus(&focus_handle, cx);
                 });
             }
+            WindowAction::ScrollListToItem(spec) => {
+                let handle = self
+                    .state()
+                    .borrow()
+                    .list_scroll
+                    .get(&window_id)
+                    .and_then(|entries| entries.get(&spec.element_id))
+                    .cloned();
+                let Some(handle) = handle else {
+                    eprintln!(
+                        "korvid: scroll target `{}` is not a uniformList in window {window_id}",
+                        spec.element_id
+                    );
+                    return;
+                };
+                apply_list_scroll(&handle, &spec);
+                let _ = view.update(cx, |_view, _window, cx| cx.notify());
+            }
         }
     }
 
@@ -1578,6 +1605,7 @@ impl Shared {
             state.windows.remove(&window_id);
             state.focus.remove(&window_id);
             state.inputs.remove(&window_id);
+            state.list_scroll.remove(&window_id);
             state.element_bounds.remove(&window_id);
             state.element_bounds_used.remove(&window_id);
             state.measure_pending.remove(&window_id);
@@ -1613,6 +1641,7 @@ impl Shared {
                 state.windows.remove(&id);
                 state.focus.remove(&id);
                 state.inputs.remove(&id);
+                state.list_scroll.remove(&id);
             }
             found
         };
@@ -1791,6 +1820,18 @@ impl Shared {
     }
 
     /// The reusable focus handle for a focusable element of a window.
+    pub(crate) fn list_scroll_handle(&self, window_id: u64, element_id: &str) -> gpui::UniformListScrollHandle {
+        let state_rc = self.state();
+        let mut state = state_rc.borrow_mut();
+        state
+            .list_scroll
+            .entry(window_id)
+            .or_default()
+            .entry(element_id.to_owned())
+            .or_default()
+            .clone()
+    }
+
     pub(crate) fn focus_handle_for(&self, window_id: u64, element_id: &str, cx: &mut App) -> FocusHandle {
         let state_rc = self.state();
         let mut state = state_rc.borrow_mut();
@@ -2139,7 +2180,7 @@ impl Shared {
                     WindowAction::Close => self.forget_window_headless(window_id)?,
                     // There is no frame loop to invalidate and no focus system
                     // to move; the next explicit render sees the latest state.
-                    WindowAction::Refresh | WindowAction::Focus(_) => {}
+                    WindowAction::Refresh | WindowAction::Focus(_) | WindowAction::ScrollListToItem(_) => {}
                     WindowAction::Activate => {
                         let state_rc = self.state();
                         let mut state = state_rc.borrow_mut();
@@ -2165,8 +2206,10 @@ impl Shared {
             let state_rc = self.state();
             let mut state = state_rc.borrow_mut();
             let was_active = state.windows.remove(&window_id).is_some_and(|slot| slot.info.is_active);
+            state.windows.remove(&window_id);
             state.focus.remove(&window_id);
             state.inputs.remove(&window_id);
+            state.list_scroll.remove(&window_id);
             state.element_bounds.remove(&window_id);
             state.element_bounds_used.remove(&window_id);
             state.measure_pending.remove(&window_id);
@@ -2669,6 +2712,11 @@ fn native_window_action(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVa
         "refresh" => WindowAction::Refresh,
         "activate" => WindowAction::Activate,
         "focus" => WindowAction::Focus(value),
+        "scrollListToItem" => {
+            let spec: ListScrollSpec = serde_json::from_str(&value)
+                .map_err(|error| type_error(format!("windowAction: invalid scrollListToItem payload: {error}")))?;
+            WindowAction::ScrollListToItem(spec)
+        }
         other => {
             return Err(type_error(format!("windowAction: unknown action `{other}`")));
         }
@@ -2680,6 +2728,21 @@ fn native_window_action(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVa
     }
     state.actions.push(Action::Window { window_id, action });
     Ok(JsValue::undefined())
+}
+
+fn apply_list_scroll(handle: &gpui::UniformListScrollHandle, spec: &ListScrollSpec) {
+    let strategy = match spec.strategy {
+        ListScrollStrategy::Top => gpui::ScrollStrategy::Top,
+        ListScrollStrategy::Center => gpui::ScrollStrategy::Center,
+        ListScrollStrategy::Bottom => gpui::ScrollStrategy::Bottom,
+        ListScrollStrategy::Nearest => gpui::ScrollStrategy::Nearest,
+    };
+    match (spec.strict, spec.offset) {
+        (false, 0) => handle.scroll_to_item(spec.index, strategy),
+        (false, offset) => handle.scroll_to_item_with_offset(spec.index, strategy, offset),
+        (true, 0) => handle.scroll_to_item_strict(spec.index, strategy),
+        (true, offset) => handle.scroll_to_item_strict_with_offset(spec.index, strategy, offset),
+    }
 }
 
 fn native_app_action(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
@@ -3161,6 +3224,29 @@ mod tests {
         assert!(matches!(
             state.actions.last(),
             Some(Action::Window { window_id: 1, action: WindowAction::Focus(element) }) if element == "box"
+        ));
+        drop(state);
+        let message = eval_error(&shared, r#"__korvid.windowAction(1, 'scrollListToItem', '{}')"#);
+        assert!(message.contains("invalid scrollListToItem payload"), "{message}");
+        eval_value(
+            &shared,
+            r#"__korvid.windowAction(1, 'scrollListToItem', '{"elementId":"rows","index":5,"strategy":"top","offset":1,"strict":true}')"#,
+        )?;
+        let state_rc = shared.state();
+        let state = state_rc.borrow();
+        assert!(matches!(
+            state.actions.last(),
+            Some(Action::Window {
+                window_id: 1,
+                action: WindowAction::ScrollListToItem(spec)
+            }) if *spec
+                == ListScrollSpec {
+                    element_id: "rows".to_owned(),
+                    index: 5,
+                    strategy: ListScrollStrategy::Top,
+                    offset: 1,
+                    strict: true,
+                }
         ));
         Ok(())
     }

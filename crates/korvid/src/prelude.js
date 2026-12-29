@@ -5052,6 +5052,44 @@ function createWindowHandle(windowId) {
       }
       requestWindowMeasurement(windowId, elementId, callback);
     },
+    scrollListToItem(elementId, index, options) {
+      if (typeof elementId !== "string") {
+        throw new TypeError("korvid: window.scrollListToItem expects an element id string");
+      }
+      requireNonNegativeInteger(index, "window.scrollListToItem index");
+      let strategy = "nearest";
+      let offset = 0;
+      let strict = false;
+      if (options !== undefined && options !== null) {
+        if (typeof options !== "object" || Array.isArray(options)) {
+          throw new TypeError("korvid: window.scrollListToItem options must be an object");
+        }
+        if (options.strategy !== undefined) {
+          if (
+            options.strategy !== "top" &&
+            options.strategy !== "center" &&
+            options.strategy !== "bottom" &&
+            options.strategy !== "nearest"
+          ) {
+            throw new TypeError(
+              'korvid: window.scrollListToItem strategy expects "top", "center", "bottom" or "nearest"',
+            );
+          }
+          strategy = options.strategy;
+        }
+        if (options.offset !== undefined) {
+          offset = requireNonNegativeInteger(options.offset, "window.scrollListToItem offset");
+        }
+        if (options.strict !== undefined) {
+          strict = requireBoolean(options.strict, "window.scrollListToItem strict");
+        }
+      }
+      bridge().windowAction(
+        windowId,
+        "scrollListToItem",
+        JSON.stringify({ elementId, index, strategy, offset, strict }),
+      );
+    },
   };
 }
 

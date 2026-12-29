@@ -101,8 +101,8 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
   prebuilding.
 - **Text input follow-ups**: multi-line (`textarea`), word navigation, undo/redo,
   composition underlines and controlled selection.
-- **List follow-ups**: programmatic list scrolling, list decorations and
-  materializing list items in `korvid test`.
+- **List follow-ups**: list decorations and materializing list items in
+  `korvid test`.
 - **Signing/notarization**: deferred (ADR 005); define before a release needs
   it.
 - **Test runner conveniences**: `korvid test --filter <text>` is implemented;
@@ -222,3 +222,8 @@ gained `onA11yAction(action, handler)` over the 22-name `A11yAction` union,
 converted to `accesskit::Action` and delivered as `{ action, data }` payloads
 (`A11yActionEvent`/`A11yActionData`), with `input()` still defaulting to the
 `textbox` role and an element needing a role to expose actions in the tree.
+Programmatic `uniformList` scrolling is exposed through
+`window.scrollListToItem(elementId, index, options?)`: GPUI's
+`UniformListScrollHandle` supports `strategy`, item `offset` and `strict`
+mode, handles survive re-renders and development realm swaps, and headless
+runs treat the request as a no-op.

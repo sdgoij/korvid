@@ -1052,6 +1052,36 @@ events work as on any interactive element."###,
                     "Input",
                     "A single-line native text input (see `Input`).",
                 ),
+                string_union(
+                    "ListScrollStrategy",
+                    &["top", "center", "bottom", "nearest"],
+                    "Where `scrollListToItem` places the target item in the list viewport.",
+                ),
+                interface(
+                    "ListScrollOptions",
+                    "",
+                    &[],
+                    &[
+                        opt_prop(
+                            "strategy",
+                            "ListScrollStrategy",
+                            "Placement of the target item; defaults to `\"nearest\"`.",
+                        ),
+                        opt_prop(
+                            "offset",
+                            "number",
+                            "Number of items kept as a margin at the viewport edge.",
+                        ),
+                        opt_prop(
+                            "strict",
+                            "boolean",
+                            "Always apply the strategy position, even when the item is already visible.",
+                        ),
+                    ],
+                    r###"Options for `window.scrollListToItem`, mirroring GPUI's
+`UniformListScrollHandle` methods. `offset` reserves that many items at the
+viewport edge when applying the strategy."###,
+                ),
                 interface(
                     "UniformList",
                     "",
@@ -1548,6 +1578,21 @@ is visible after the next frame; use `measure()` for a callback after layout."##
 bounds in window coordinates, or `null` if the element is not laid out. In
 hosts without a layout pass (headless tests) the callback runs immediately
 with the last known bounds (usually `null`)."###,
+                        ),
+                        method(
+                            "scrollListToItem",
+                            "",
+                            &[
+                                param("elementId", "string"),
+                                param("index", "number"),
+                                opt_param("options", "ListScrollOptions"),
+                            ],
+                            "void",
+                            r###"Scroll the `uniformList` with the given element `id` so item
+`index` is visible. The list must have been rendered at least once. Uses
+the strategy (default `\"nearest\"`), optional item margin and strict mode
+from `options`, matching GPUI's `UniformListScrollHandle`. In hosts without
+a layout pass (headless tests) the request is a no-op."###,
                         ),
                     ],
                     r###"A handle to a window, returned by `App.openWindow`. Methods talk to the

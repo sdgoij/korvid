@@ -724,9 +724,11 @@ fn build_uniform_list(
     let props = parse_uniform_list_props(&node.props, &node.path)?;
     let list_shared = shared.clone();
     let handler_id = props.render_item;
+    let scroll_handle = shared.list_scroll_handle(window_id, &node.id);
     let mut element = uniform_list(node.id.clone(), props.count, move |range, window, cx| {
         render_list_items(&list_shared, window_id, handler_id, range, window, cx)
-    });
+    })
+    .track_scroll(&scroll_handle);
     element.style().refine(&style);
     decorate_interactive(element, node, &flags, shared, window_id, window, cx)
 }

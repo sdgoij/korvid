@@ -63,4 +63,12 @@ components' hooks and entity dependencies across frames.
 
 ## Amendment log
 
-None.
+- 2026-12-29: Programmatic scrolling is exposed as
+  `window.scrollListToItem(elementId, index, options?)`. The converter keeps
+  one GPUI `UniformListScrollHandle` per window and list element id, attaches
+  it with `track_scroll`, and carries handles across development realm swaps
+  like input/focus state. Options mirror the handle's methods: `strategy`
+  (`"top" | "center" | "bottom" | "nearest"`, default `"nearest"`), `offset`
+  (item margin) and `strict` (apply even when visible). Headless runs keep the
+  request as a no-op. List decorations and materializing items in `korvid test`
+  remain open.

@@ -220,6 +220,7 @@ void svg().externalPath("icons/check.svg");
 export default async function main(app: App): Promise<void> {
   const win: Window = await app.openWindow({ title: "Counter", width: 400, height: 300 }, Counter);
   win.focus("inc");
+  win.scrollListToItem("rows", 10, { strategy: "top", offset: 1, strict: true });
   app.clipboard.writeText("hi");
   void app.clipboard.readText();
 }

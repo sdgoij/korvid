@@ -1739,6 +1739,7 @@ export default async function main(app) {
   win.focus("box");
   win.setTitle("Renamed");
   win.refresh();
+  win.scrollListToItem("rows", 12, { strategy: "top", offset: 1, strict: true });
   const active = app.activeWindow();
   const handles = {
     before,
@@ -1760,6 +1761,16 @@ export default async function main(app) {
   }
   try {
     app.clipboard.writeText(123);
+  } catch (error) {
+    errors.push(error.message);
+  }
+  try {
+    win.scrollListToItem("rows", -1);
+  } catch (error) {
+    errors.push(error.message);
+  }
+  try {
+    win.scrollListToItem("rows", 0, { strategy: "sideways" });
   } catch (error) {
     errors.push(error.message);
   }
@@ -1798,11 +1809,16 @@ fn window_and_app_handles_match_the_contract() -> Result<(), Box<dyn Error>> {
             [1, "focus", "box"],
             [1, "setTitle", "Renamed"],
             [1, "refresh", ""],
+            [
+                1,
+                "scrollListToItem",
+                "{\"elementId\":\"rows\",\"index\":12,\"strategy\":\"top\",\"offset\":1,\"strict\":true}"
+            ],
         ])
     );
     let errors = global_json(&mut context, "globalThis.__handle_errors")?;
     let errors = errors.as_array().ok_or("errors array")?;
-    assert_eq!(errors.len(), 2);
+    assert_eq!(errors.len(), 4);
     assert!(
         errors[0]
             .as_str()
@@ -1813,6 +1829,12 @@ fn window_and_app_handles_match_the_contract() -> Result<(), Box<dyn Error>> {
             .as_str()
             .is_some_and(|text| text.contains("writeText expects a string"))
     );
+    assert!(
+        errors[2]
+            .as_str()
+            .is_some_and(|text| text.contains("index expects a non-negative integer"))
+    );
+    assert!(errors[3].as_str().is_some_and(|text| text.contains("strategy expects")));
     Ok(())
 }
 

@@ -367,6 +367,13 @@ uniformList()
   item several times per frame.
 - A throwing renderer or invalid item descriptor renders an error element for
   that item and logs `korvid: render error: ...`; the list never panics.
+- `window.scrollListToItem(elementId, index, options?)` scrolls a list by its
+  `id` through GPUI's `UniformListScrollHandle`: `options.strategy` is
+  `"top" | "center" | "bottom" | "nearest"` (default `"nearest"`),
+  `options.offset` keeps that many items of margin, and `options.strict`
+  always applies the strategy. The list must have rendered at least once; the
+  handle survives re-renders and development realm swaps. Headless runs treat
+  the call as a no-op.
 
 ### Host bridge surface
 
@@ -380,7 +387,7 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `notify(windowId)` | Mark a window dirty so the host notifies `JsView`. |
 | `stopPropagation()` | Stop GPUI's native bubbling for the event currently being dispatched (`"korvid/react"` calls it after its own synthetic dispatch). |
 | `requestFrame()` | Request an animation frame for `requestAnimationFrame` callbacks. |
-| `windowAction(windowId, action, value)` | `setTitle`, `close`, `refresh`, `activate`, `focus` (value is the element id). |
+| `windowAction(windowId, action, value)` | `setTitle`, `close`, `refresh`, `activate`, `focus` (value is the element id), `scrollListToItem` (value is a JSON `ListScrollOptions` payload with the list id and index). |
 | `appAction(action, value)` | `quit`, `activate`. |
 | `windowInfo(windowId)` | Cached window JSON (`title`, `bounds`, `viewportSize`, `isActive`) or `null`. |
 | `elementBounds(windowId, elementId)` | Last laid-out bounds JSON (`origin`, `size`) for the element, or `null`. |
@@ -690,9 +697,8 @@ handles as its third argument.
 
 - Multi-line text input (`textarea`), word navigation, undo/redo, composition
   underlines and controlled selection are follow-ups.
-- Programmatic list scrolling (`UniformListScrollHandle`), list decorations
-  and a JS test helper for materializing `uniformList` items in `korvid test`
-  are virtualization follow-ups.
+- List decorations and a JS test helper for materializing `uniformList`
+  items in `korvid test` are virtualization follow-ups.
 - Whether to expose `Application` configuration (quit mode, asset source
   overrides) to JS or only through the full-mode Rust host.
 - When remote image URLs should be supported by `img()`/`svg()` (v1 resolves

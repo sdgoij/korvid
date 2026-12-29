@@ -18,6 +18,32 @@ pub(crate) enum WindowAction {
     Refresh,
     Activate,
     Focus(String),
+    ScrollListToItem(ListScrollSpec),
+}
+
+/// Payload for `window.scrollListToItem`: a `uniformList` element id, the item
+/// index to bring into view, and GPUI's `UniformListScrollHandle` options.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ListScrollSpec {
+    pub(crate) element_id: String,
+    pub(crate) index: usize,
+    #[serde(default)]
+    pub(crate) strategy: ListScrollStrategy,
+    #[serde(default)]
+    pub(crate) offset: usize,
+    #[serde(default)]
+    pub(crate) strict: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ListScrollStrategy {
+    Top,
+    Center,
+    Bottom,
+    #[default]
+    Nearest,
 }
 
 /// A queued application-level command.
