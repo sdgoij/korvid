@@ -85,10 +85,10 @@ and a `tsconfig.json`; Korvid erases types in process, so no Node or `tsc` is
 needed to run or test it (`tsc` can still type-check the project).
 
 For React, `korvid init --template react my-react-app` scaffolds a project with
-the built-in `"korvid/react"` adapter, an editable `vendor-src/app.jsx`, a
-prebuilt `src/vendor/app.js` bundle (React + `react-reconciler`), a `korvid test`
-suite and a `tsconfig.json` with `jsx: react-jsx`. Rebuild the bundle after
-editing JSX with `npm install` (once) and `npm run build:vendor`; see
+the built-in `"korvid/react"` adapter, editable `src/*.jsx`, a pinned
+`korvid.lock` for the npm `react`/`react-reconciler`/`react-refresh`/`scheduler`
+dependencies, a `korvid test` suite and a `tsconfig.json` with `jsx: react-jsx`.
+Run `korvid install` once to populate the dependency store; see
 [`docs/react.md`](docs/react.md).
 
 `korvid dev` reloads JS and assets on save without restarting the window;

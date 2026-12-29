@@ -79,8 +79,8 @@ just types-fix  # regenerate types/korvid.d.ts from crates/contract/src/korvid.r
   long fixtures, cross-runner packaging and measurement cases live here.
 - `just hooks` — enable `.githooks/pre-commit` for this clone. Set
   `KORVID_PRECOMMIT_TESTS=1` to add the suite.
-- `just react` — run `korvid dev` for the Node-free React example; the CLI
-  build compiles and embeds the runner itself (no staging step).
+- `just react` — run `korvid install` then `korvid dev` for the Node-free React
+  example; the CLI build compiles and embeds the runner itself (no staging step).
 
 On Linux the workspace links GPUI, so the build needs its X11, Wayland, font
 and build packages (as GPUI's own CI does): `build-essential`,

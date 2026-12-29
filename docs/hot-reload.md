@@ -306,14 +306,11 @@ implementations, which is what Fast Refresh does. The design is recorded in
   handler that calls `performReactRefresh()`.
 - The Node-free dev path (`examples/react` and `korvid init --template react`)
   keeps JSX sources in `src/`; Korvid compiles `.jsx` with Slag's classic React
-  JSX factory and watches `src/**` itself. `examples/react` maps `react` and
-  `react-reconciler` to a committed production vendor ESM module via
-  `[modules]` while `[dev.modules]` selects the development vendor with
-  `react-refresh/runtime` under `korvid dev`. The React template instead
-  declares `react`, `react-reconciler`, `react-refresh` and `scheduler` as npm
-  `[dependencies]` with a pinned `korvid.lock` (`korvid install` populates the
-  store) and wires Fast Refresh through the `korvid-refresh` alias in
-  `src/renderer.js` (`[dev.modules]` maps it to `src/refresh.js` importing
+  JSX factory and watches `src/**` itself. Both declare `react`,
+  `react-reconciler`, `react-refresh` and `scheduler` as npm `[dependencies]`
+  with pinned `korvid.lock` files (`korvid install` populates the store; no
+  `src/vendor` files) and wire Fast Refresh through the `korvid-refresh` alias
+  in `src/renderer.js` (`[dev.modules]` maps it to `src/refresh.js` importing
   `react-refresh/runtime`; `[modules]` maps it to `src/refresh.prod.js`
   exporting `null`, so production builds never evaluate the throwing production
   runtime). Development commands (`dev`/`run`/`test`) select

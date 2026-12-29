@@ -279,3 +279,10 @@ change.
   `process.env.NODE_ENV` branches under the development policy, so the
   throwing production runtime is not bundled. `examples/react` keeps its
   vendored production/development modules and aliases.
+- 2026-12-29: `examples/react` switched to the same npm dependency setup as
+  the React template: `[dependencies]` `react`/`react-reconciler`/
+  `react-refresh`/`scheduler` with a pinned `korvid.lock`, `src/refresh.js`
+  (`react-refresh/runtime`) in `[dev.modules]` and `src/refresh.prod.js`
+  (`export default null`) in `[modules]` under the `korvid-refresh` alias, and
+  no committed `src/vendor` files. The example's headless suite now has 19
+  tests, including the Fast Refresh runtime wiring assertion.

@@ -280,3 +280,12 @@ dependency model. The key decisions are:
   the reachable production branch file stays in the checked/bundled file graph
   because `src/refresh.js` is still scanned). The React template therefore has
   15 project files in both Development and Production graphs.
+- 2026-12-29: `examples/react` switched from committed vendor modules to npm
+  dependencies with a pinned `korvid.lock` (`react@19.3.1`,
+  `react-reconciler@0.34.0`, `react-refresh@0.17.0`, `scheduler@0.28.0`) and
+  the dev-only `korvid-refresh` alias (`src/refresh.js` in `[dev.modules]`,
+  `src/refresh.prod.js` in `[modules]`); its `src/vendor/` files are removed
+  and its headless suite has 19 tests. `just react` runs `korvid install`
+  before `korvid dev`. The checked-in tarballs under
+  `crates/cli/fixtures/react-npm/` remain only for the offline conformance
+  tests.

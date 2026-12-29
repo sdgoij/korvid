@@ -125,3 +125,7 @@ only for Rust/manifest changes) stands.
   keyed-entity + `useSyncExternalStore` pattern for React application state
   (`PersistentPanel`); arbitrary React component hooks remain on the future
   Fast Refresh/module hot-replacement track.
+- 2026-12-29: `examples/react` (`PersistentPanel` and its keyed-entity test)
+  now runs with npm `react`/`react-reconciler`/`react-refresh`/`scheduler`
+  dependencies and a pinned `korvid.lock` instead of committed vendor bundles;
+  the state-preserving reload behavior is unchanged.

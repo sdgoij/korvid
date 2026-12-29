@@ -107,10 +107,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use crate::disk::{DiskConfig, DiskStorage};
+    use crate::disk::{DiskConfig, DiskFs, DiskNodeEnv, DiskPackageRoot, DiskStorage};
     use crate::host::{ChangeOutcome, Shared};
     use crate::host_builder::{HostBuilder, HostFactory};
     use crate::net::{NetError, NetRequest, NetResponse, NetTransport};
+    use crate::resolved::{ResolvedImports, ResolvedPackageImports};
     use crate::runner::{Bundle, FileKind, NetCapability};
 
     const CLICK_APP: &str = r#"
@@ -1234,15 +1235,61 @@ export default async function main(app) {
 
     #[gpui::test]
     fn react_uniform_list_virtualizes_and_keeps_item_state(cx: &mut gpui::TestAppContext) {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let repository = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
-            .join("..")
-            .join("examples")
-            .join("react");
-        let read = |relative: &str| match std::fs::read_to_string(root.join(relative)) {
-            Ok(source) => source,
-            Err(error) => panic!("read examples/react/{relative}: {error}"),
+            .join("..");
+        let example_src = repository.join("examples").join("react").join("src");
+        let fixture_dir = repository.join("crates").join("cli").join("fixtures").join("react-npm");
+
+        let cache = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("cache temp dir: {error}"),
         };
+        let store = deps::Store::open(cache.path());
+        let extract = |name: &str, version: &str| -> std::path::PathBuf {
+            let key = format!("{name}@{version}");
+            let tarball = fixture_dir.join(format!("{name}-{version}.tgz"));
+            let bytes = match std::fs::read(&tarball) {
+                Ok(bytes) => bytes,
+                Err(error) => panic!("read {}: {error}", tarball.display()),
+            };
+            let integrity = deps::sri_sha512(&bytes);
+            match store.extract_package(&key, &integrity, &bytes) {
+                Ok(dir) => dir,
+                Err(error) => panic!("extract {key}: {error}"),
+            }
+        };
+        let react_dir = extract("react", "19.3.1");
+        let reconciler_dir = extract("react-reconciler", "0.34.0");
+        let refresh_dir = extract("react-refresh", "0.17.0");
+        let scheduler_dir = extract("scheduler", "0.28.0");
+
+        let project = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("project temp dir: {error}"),
+        };
+        let root = project.path();
+        let src_dir = root.join("src");
+        if let Err(error) = std::fs::create_dir_all(&src_dir) {
+            panic!("create src: {error}");
+        }
+        for relative in [
+            "app.jsx",
+            "components.jsx",
+            "elements.jsx",
+            "refresh.js",
+            "refresh.prod.js",
+            "renderer.js",
+            "state.js",
+        ] {
+            let bytes = match std::fs::read(example_src.join(relative)) {
+                Ok(bytes) => bytes,
+                Err(error) => panic!("read examples/react/src/{relative}: {error}"),
+            };
+            if let Err(error) = std::fs::write(src_dir.join(relative), bytes) {
+                panic!("write src/{relative}: {error}");
+            }
+        }
         let main = r#"
 import { react, reactListElement } from "./app.jsx";
 
@@ -1250,18 +1297,80 @@ export default async function main(app) {
   await app.openWindow({ title: "React list", width: 400, height: 300 }, react.component(reactListElement));
 }
 "#;
-        let bundle = Bundle::new("src/main.js")
-            .with_modules(std::collections::BTreeMap::from([
-                ("react".to_owned(), "src/vendor/react.js".to_owned()),
-                ("react-reconciler".to_owned(), "src/vendor/react.js".to_owned()),
-            ]))
-            .add_source("src/main.js", main)
-            .add_source("src/app.jsx", read("src/app.jsx"))
-            .add_source("src/components.jsx", read("src/components.jsx"))
-            .add_source("src/elements.jsx", read("src/elements.jsx"))
-            .add_source("src/renderer.js", read("src/renderer.js"))
-            .add_source("src/state.js", read("src/state.js"))
-            .add_source("src/vendor/react.js", read("src/vendor/react.js"));
+        if let Err(error) = std::fs::write(src_dir.join("main.js"), main) {
+            panic!("write src/main.js: {error}");
+        }
+
+        let react_prefix = "node_modules/.korvid/react@19.3.1/node_modules/react/".to_owned();
+        let reconciler_prefix =
+            "node_modules/.korvid/react-reconciler@0.34.0/node_modules/react-reconciler/".to_owned();
+        let refresh_prefix = "node_modules/.korvid/react-refresh@0.17.0/node_modules/react-refresh/".to_owned();
+        let scheduler_prefix = "node_modules/.korvid/scheduler@0.28.0/node_modules/scheduler/".to_owned();
+        let react_index = format!("{react_prefix}index.js");
+        let reconciler_index = format!("{reconciler_prefix}index.js");
+        let refresh_runtime = format!("{refresh_prefix}runtime.js");
+        let scheduler_index = format!("{scheduler_prefix}index.js");
+
+        let config = DiskConfig {
+            root: root.to_path_buf(),
+            name: "react-demo".to_owned(),
+            entry: "src/main.js".to_owned(),
+            includes: vec!["src/**".to_owned()],
+            fs: Some(DiskFs::Toggle(false)),
+            storage: None,
+            net: None,
+            modules: std::collections::BTreeMap::from([("korvid-refresh".to_owned(), "src/refresh.js".to_owned())]),
+            resolved_imports: ResolvedImports {
+                root: std::collections::BTreeMap::from([
+                    ("react".to_owned(), react_index.clone()),
+                    ("react-reconciler".to_owned(), reconciler_index.clone()),
+                    ("scheduler".to_owned(), scheduler_index.clone()),
+                    ("react-refresh/runtime".to_owned(), refresh_runtime),
+                ]),
+                packages: vec![ResolvedPackageImports {
+                    prefix: reconciler_prefix.clone(),
+                    imports: std::collections::BTreeMap::from([
+                        ("react".to_owned(), react_index),
+                        ("scheduler".to_owned(), scheduler_index),
+                    ]),
+                }],
+            },
+            package_roots: vec![
+                DiskPackageRoot {
+                    prefix: react_prefix,
+                    dir: react_dir,
+                    files: vec!["cjs/react.development.js".to_owned(), "index.js".to_owned()],
+                    package_type: None,
+                },
+                DiskPackageRoot {
+                    prefix: reconciler_prefix,
+                    dir: reconciler_dir,
+                    files: vec!["cjs/react-reconciler.development.js".to_owned(), "index.js".to_owned()],
+                    package_type: None,
+                },
+                DiskPackageRoot {
+                    prefix: refresh_prefix,
+                    dir: refresh_dir,
+                    files: vec![
+                        "cjs/react-refresh-runtime.development.js".to_owned(),
+                        "runtime.js".to_owned(),
+                    ],
+                    package_type: None,
+                },
+                DiskPackageRoot {
+                    prefix: scheduler_prefix,
+                    dir: scheduler_dir,
+                    files: vec!["cjs/scheduler.development.js".to_owned(), "index.js".to_owned()],
+                    package_type: None,
+                },
+            ],
+            node_env: DiskNodeEnv::Development,
+            watch: false,
+        };
+        let bundle = match config.load_bundle(Vec::new()) {
+            Ok(bundle) => bundle,
+            Err(error) => panic!("load react project bundle: {error}"),
+        };
         let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
             Ok(prepared) => prepared,
             Err(error) => panic!("host preparation failed: {error}"),

@@ -325,6 +325,7 @@ fn changing_a_file_changes_the_payload_but_identical_inputs_do_not() -> Result<(
 #[test]
 fn example_projects_check_cleanly() -> Result<(), String> {
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let (_react_cache, react_store) = react_npm_fixture_store()?;
     let expected = [
         ("examples/counter", "counter", 1, FileKind::Js),
         ("examples/assets", "assets", 4, FileKind::Js),
@@ -332,15 +333,29 @@ fn example_projects_check_cleanly() -> Result<(), String> {
         ("examples/input", "input-demo", 1, FileKind::Js),
         ("examples/list", "list-demo", 1, FileKind::Js),
         ("examples/typescript", "typescript-demo", 2, FileKind::Js),
-        ("examples/react", "react-demo", 8, FileKind::Js),
+        // Eight app files (src/*.js/.jsx including refresh.js and
+        // refresh.prod.js) plus eight reachable production package files:
+        // react/react-reconciler/scheduler/react-refresh entries and their
+        // production CJS branches.
+        ("examples/react", "react-demo", 16, FileKind::Js),
     ];
     for (relative, name, file_count, entry_kind) in expected {
         let root = repository.join(relative);
-        let report = check::check(&root).map_err(|error| format!("{relative}: {error}"))?;
+        let (report, project) = if relative == "examples/react" {
+            (
+                check::check_with_store(&root, &react_store).map_err(|error| format!("{relative}: {error}"))?,
+                Project::load_with_store_env(&root, &react_store, cli::NodeEnv::Production)
+                    .map_err(|error| format!("{relative}: {error}"))?,
+            )
+        } else {
+            (
+                check::check(&root).map_err(|error| format!("{relative}: {error}"))?,
+                Project::load(&root).map_err(|error| format!("{relative}: {error}"))?,
+            )
+        };
         assert_eq!(report.name, name, "{relative}");
         assert_eq!(report.files, file_count, "{relative}");
         assert!(report.payload_len > 0, "{relative}");
-        let project = Project::load(&root).map_err(|error| format!("{relative}: {error}"))?;
         let entry = project
             .files
             .iter()
@@ -378,8 +393,10 @@ fn compiled_host_payload_loads_with_host_modules() -> Result<(), String> {
 
 #[test]
 fn compiled_react_example_renders_headlessly() -> Result<(), String> {
+    let (_cache, store) = react_npm_fixture_store()?;
     let root = repository().join("examples").join("react");
-    let project = Project::load(&root).map_err(|error| error.to_string())?;
+    let project =
+        Project::load_with_store_env(&root, &store, cli::NodeEnv::Production).map_err(|error| error.to_string())?;
     let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
     let snapshot = snapshot::encode_snapshot(&project, "x86_64-pc-windows-msvc", Some(&program))
         .map_err(|error| error.to_string())?;
@@ -485,15 +502,21 @@ fn disk_config(root: &Path, project: &Project) -> korvid::DiskConfig {
 
 #[test]
 fn example_tests_run_through_the_headless_test_runner() -> Result<(), String> {
+    let (_react_cache, react_store) = react_npm_fixture_store()?;
     for (relative, expected_passed) in [
         ("examples/counter", 3),
         ("examples/input", 2),
         ("examples/list", 3),
         ("examples/typescript", 2),
-        ("examples/react", 18),
+        ("examples/react", 19),
     ] {
         let root = repository().join(relative);
-        let project = Project::load(&root).map_err(|error| error.to_string())?;
+        let project = if relative == "examples/react" {
+            Project::load_with_store(&root, &react_store)
+        } else {
+            Project::load(&root)
+        }
+        .map_err(|error| format!("{relative}: {error}"))?;
         let tests = cli::project::discover_test_files(&root).map_err(|error| error.to_string())?;
         check::verify_project(&project).map_err(|error| error.to_string())?;
         check::verify_test_files(&project, &tests).map_err(|error| error.to_string())?;
@@ -1573,12 +1596,19 @@ entry = "src/main.js"
 [build]
 include = ["src/**"]
 
+[modules]
+"korvid-refresh" = "src/refresh.prod.js"
+
+[dev.modules]
+"korvid-refresh" = "src/refresh.js"
+
 [capabilities]
 fs = false
 
 [dependencies]
 react = "19.3.1"
 react-reconciler = "0.34.0"
+react-refresh = "0.17.0"
 scheduler = "0.28.0"
 "#;
 
@@ -1586,6 +1616,13 @@ const REACT_RECONCILER_NAMED_IMPORT: &str = "import { Reconciler } from \"react-
 const REACT_RECONCILER_DEFAULT_IMPORT: &str = "import Reconciler from \"react-reconciler\";";
 
 type ReactNpmPackageSpec<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+fn react_npm_fixture_store() -> Result<(tempfile::TempDir, deps::Store), String> {
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let store = deps::Store::open(cache.path());
+    extract_react_npm_fixture(&store)?;
+    Ok((cache, store))
+}
 
 fn extract_react_npm_fixture(store: &deps::Store) -> Result<std::collections::BTreeMap<String, String>, String> {
     let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join("react-npm");
@@ -1622,9 +1659,6 @@ fn copy_react_example_sources(root: &Path) -> Result<(), String> {
                 .file_type()
                 .map_err(|error| format!("file type {}: {error}", path.display()))?;
             if file_type.is_dir() {
-                if path.file_name().and_then(|name| name.to_str()) == Some("vendor") {
-                    continue;
-                }
                 pending.push(path);
             } else if file_type.is_file() {
                 let relative = path
@@ -1636,20 +1670,35 @@ fn copy_react_example_sources(root: &Path) -> Result<(), String> {
         }
     }
     relative_paths.sort();
+    for required in ["refresh.js", "refresh.prod.js", "renderer.js"] {
+        if !relative_paths.iter().any(|path| path == Path::new(required)) {
+            return Err(format!(
+                "examples/react/src/{required} is missing; update the React-from-npm conformance test"
+            ));
+        }
+    }
     for relative in relative_paths {
         let source_path = source_root.join(&relative);
-        let mut bytes =
-            std::fs::read(&source_path).map_err(|error| format!("read {}: {error}", source_path.display()))?;
+        let bytes = std::fs::read(&source_path).map_err(|error| format!("read {}: {error}", source_path.display()))?;
         if relative == Path::new("renderer.js") {
             let source = std::str::from_utf8(&bytes).map_err(|error| format!("{}: {error}", source_path.display()))?;
-            if !source.contains(REACT_RECONCILER_NAMED_IMPORT) {
+            for required in [
+                "import RefreshRuntime from \"korvid-refresh\";",
+                REACT_RECONCILER_DEFAULT_IMPORT,
+            ] {
+                if !source.contains(required) {
+                    return Err(format!(
+                        "{} no longer contains `{required}`; update the React-from-npm conformance test",
+                        source_path.display()
+                    ));
+                }
+            }
+            if source.contains(REACT_RECONCILER_NAMED_IMPORT) {
                 return Err(format!(
-                    "{} no longer contains `{REACT_RECONCILER_NAMED_IMPORT}`; update the React-from-npm conformance test",
+                    "{} uses the named reconciler import; update the React-from-npm conformance test",
                     source_path.display()
                 ));
             }
-            let replaced = source.replace(REACT_RECONCILER_NAMED_IMPORT, REACT_RECONCILER_DEFAULT_IMPORT);
-            bytes = replaced.into_bytes();
         }
         let relative_text = relative
             .to_str()
@@ -1677,9 +1726,10 @@ fn react_packages_from_npm_compile_and_pass_the_example_suite() -> Result<(), St
         std::fs::read(&example_test).map_err(|error| format!("read {}: {error}", example_test.display()))?;
     write(dir.path(), "tests/react.test.js", &test_bytes);
 
-    let packages: [ReactNpmPackageSpec<'_>; 3] = [
+    let packages: [ReactNpmPackageSpec<'_>; 4] = [
         ("react", "19.3.1", &[]),
         ("react-reconciler", "0.34.0", &[("scheduler", "0.28.0")]),
+        ("react-refresh", "0.17.0", &[]),
         ("scheduler", "0.28.0", &[]),
     ];
     let integrities = extract_react_npm_fixture(&store)?;
@@ -1709,6 +1759,7 @@ fn react_packages_from_npm_compile_and_pass_the_example_suite() -> Result<(), St
             dependencies: string_map(&[
                 ("react", "19.3.1"),
                 ("react-reconciler", "0.34.0"),
+                ("react-refresh", "0.17.0"),
                 ("scheduler", "0.28.0"),
             ]),
             dev_dependencies: Default::default(),
@@ -1732,6 +1783,8 @@ fn react_packages_from_npm_compile_and_pass_the_example_suite() -> Result<(), St
         "node_modules/.korvid/react-reconciler@0.34.0/node_modules/react-reconciler/cjs/react-reconciler.development.js",
         "node_modules/.korvid/scheduler@0.28.0/node_modules/scheduler/index.js",
         "node_modules/.korvid/scheduler@0.28.0/node_modules/scheduler/cjs/scheduler.development.js",
+        "node_modules/.korvid/react-refresh@0.17.0/node_modules/react-refresh/runtime.js",
+        "node_modules/.korvid/react-refresh@0.17.0/node_modules/react-refresh/cjs/react-refresh-runtime.development.js",
     ] {
         assert!(
             virtual_paths.contains(&expected),
@@ -1742,6 +1795,7 @@ fn react_packages_from_npm_compile_and_pass_the_example_suite() -> Result<(), St
         "node_modules/.korvid/react@19.3.1/node_modules/react/cjs/react.production.js",
         "node_modules/.korvid/react-reconciler@0.34.0/node_modules/react-reconciler/cjs/react-reconciler.production.js",
         "node_modules/.korvid/scheduler@0.28.0/node_modules/scheduler/cjs/scheduler.production.js",
+        "node_modules/.korvid/react-refresh@0.17.0/node_modules/react-refresh/cjs/react-refresh-runtime.production.js",
     ] {
         assert!(
             !virtual_paths.contains(&pruned),
@@ -1768,7 +1822,7 @@ fn react_packages_from_npm_compile_and_pass_the_example_suite() -> Result<(), St
         korvid::testing::format_report(&report)
     );
     assert!(
-        report.passed() >= 18,
+        report.passed() >= 19,
         "react npm fixture: {}",
         korvid::testing::format_report(&report)
     );

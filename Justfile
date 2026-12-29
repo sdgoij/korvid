@@ -81,6 +81,7 @@ react:
     root="$(pwd)"
     example="$root/examples/react"
     cd "$example"
+    {{cargo}} run -p cli -- install
     {{cargo}} run -p cli -- dev
 
 # Remove build artefacts.

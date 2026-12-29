@@ -3288,6 +3288,7 @@ version = "0.1.0"
 dependencies = [
  "accesskit",
  "contract",
+ "deps",
  "glob",
  "gpui",
  "gpui_platform_linux",

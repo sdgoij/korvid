@@ -7,12 +7,16 @@ entry = "src/main.js"
 include = ["src/**"]
 
 [modules]
-"react" = "src/vendor/react.js"
-"react-reconciler" = "src/vendor/react.js"
+"korvid-refresh" = "src/refresh.prod.js"
 
 [dev.modules]
-"react" = "src/vendor/react.dev.js"
-"react-reconciler" = "src/vendor/react.dev.js"
+"korvid-refresh" = "src/refresh.js"
 
 [capabilities]
 fs = false
+
+[dependencies]
+react = "19.3.1"
+react-reconciler = "0.34.0"
+react-refresh = "0.17.0"
+scheduler = "0.28.0"

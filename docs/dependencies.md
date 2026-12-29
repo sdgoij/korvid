@@ -41,20 +41,22 @@ and `scheduler@0.28.0` tarballs. The React template declares these packages in
 `korvid install` once), and wires Fast Refresh through
 `[dev.modules] "korvid-refresh" = "src/refresh.js"` while
 `[modules] "korvid-refresh" = "src/refresh.prod.js"` keeps production builds
-from loading the throwing runtime; `examples/react` keeps its committed vendor
-files. Named CJS export synthesis, `require` of an ESM module without a
-default export, arbitrary environment maps/overrides (and `NODE_ENV=test`;
-`process.env.NODE_ENV` stays fixed by the mode) and broader Node builtin/CJS
-breadth remain open.
+from loading the throwing runtime; `examples/react` uses the same npm
+dependency setup, pinned `korvid.lock` and dev-only refresh alias, with no
+`src/vendor` files. Checked-in tarballs under `crates/cli/fixtures/react-npm/`
+remain only for the offline conformance tests. Named CJS export synthesis,
+`require` of an ESM module without a default export, arbitrary environment
+maps/overrides (and `NODE_ENV=test`; `process.env.NODE_ENV` stays fixed by the
+mode) and broader Node builtin/CJS breadth remain open.
 
 ## Summary
 
 Korvid originally rejected every bare import except built-ins (`korvid`,
 `korvid/*`, `node:*`) and manifest `[modules]` aliases (ADR 006). Third-party
-code was vendored or pre-bundled into `src/`, and the React template committed
-`react`/`react-reconciler` vendor bundles. That worked, but made ordinary npm
-packages a manual copy-and-bundle step; the template now uses npm dependencies
-and a pinned `korvid.lock` instead.
+code was vendored or pre-bundled into `src/`, and the React template and
+`examples/react` committed `react`/`react-reconciler` vendor bundles. That
+worked, but made ordinary npm packages a manual copy-and-bundle step; both now
+use npm dependencies and a pinned `korvid.lock` instead.
 
 This proposal adds a **first-class dependency installer and package resolver**:
 
@@ -97,10 +99,11 @@ This proposal adds a **first-class dependency installer and package resolver**:
   evaluate dynamic requires or synthesize named exports from CJS; `require` of
   an ESM module without a default export, arbitrary environment overrides
   (`process.env.NODE_ENV` is fixed by mode, with no `NODE_ENV=test`), broader
-  Node builtin/CJS breadth remain open. The React template uses npm
-  dependencies with a pinned `korvid.lock` and no vendor files (`korvid install`
-  is the one network step); `examples/react` keeps its vendored modules for the
-  vendored Fast Refresh demo. The vendor/bundle workflow remains an available
+  Node builtin/CJS breadth remain open. The React template and `examples/react`
+  use npm dependencies with pinned `korvid.lock` files and no vendor files
+  (`korvid install` is the one network step), wiring Fast Refresh through the
+  dev-only `korvid-refresh` alias; the checked-in tarballs remain only for the
+  offline conformance tests. The vendor/bundle workflow remains an available
   escape hatch.
 
 ## Current model
@@ -124,12 +127,12 @@ Relevant existing constraints:
 - **Node built-ins:** a small set of `node:*` shims (`assert`, `buffer`,
   `events`, `fs`, `fs/promises`, `path`, `process`, `url`, `util`) is bundled
   with the runtime; bare `path`/`fs` are not accepted.
-- **React template:** `react`/`react-reconciler`/`react-refresh`/`scheduler`
-  declared in `[dependencies]` with a matching `korvid.lock` and no vendor
-  files; `[modules]` and `[dev.modules]` map the `korvid-refresh` alias to the
-  production (`export default null`) and development (`react-refresh/runtime`)
-  shims (`examples/react` keeps committed `src/vendor/*.js` modules mapped
-  through `[modules]` and `[dev.modules]`).
+- **React template and example:** `react`/`react-reconciler`/`react-refresh`/
+  `scheduler` declared in `[dependencies]` with matching `korvid.lock` files and
+  no vendor files; `[modules]` and `[dev.modules]` map the `korvid-refresh`
+  alias to the production (`export default null`) and development
+  (`react-refresh/runtime`) shims. Neither ships `src/vendor/*.js` modules; the
+  checked-in fixture tarballs exist only for offline conformance tests.
 
 ## Goals
 
@@ -647,20 +650,19 @@ acceptance target are covered):
    conformance tests; Deno's npm/CJS compatibility implementation is the
    reference for edge cases. `require()` of an ESM module without a default
    export is also not supported by this mapping.
-3. **React from npm (acceptance target implemented in the template).**
+3. **React from npm (acceptance target implemented in template and example).**
    `react@19.3.1`, `react-reconciler@0.34.0`, `react-refresh@0.17.0` and
    `scheduler@0.28.0` declared in `[dependencies]` resolve through the CJS
    layer and run the existing `"korvid/react"` adapter; network-free
    conformance tests extract their checked-in tarballs and run the template
-   and React example test suites. The `korvid init --template react` template
-   now uses `[dependencies]` with a pinned `korvid.lock` and no vendor files
-   (`korvid install` populates the store) and wires Fast Refresh through the
-   `korvid-refresh` alias in `src/renderer.js`: `[dev.modules]` maps it to
-   `src/refresh.js` (`import RefreshRuntime from "react-refresh/runtime"`) and
-   `[modules]` maps it to `src/refresh.prod.js` (`export default null`), so
-   production builds never evaluate `react-refresh`'s throwing production
-   runtime; `examples/react` retains its committed vendor files for the
-   vendored demo. CommonJS analysis and runtime execution use the selected
+   and React example test suites. Both the `korvid init --template react`
+   template and `examples/react` use `[dependencies]` with pinned
+   `korvid.lock` files and no vendor files (`korvid install` populates the
+   store) and wire Fast Refresh through the `korvid-refresh` alias in
+   `src/renderer.js`: `[dev.modules]` maps it to `src/refresh.js` (`import
+   RefreshRuntime from "react-refresh/runtime"`) and `[modules]` maps it to
+   `src/refresh.prod.js` (`export default null`), so production builds never
+   evaluate `react-refresh`'s throwing production runtime. CommonJS analysis and runtime execution use the selected
    mode (`dev`/`run`/`test` development, `build`/`check` and compiled snapshots
    production) and install `process.env.NODE_ENV` accordingly. Broader Node
    builtins/CJS breadth and named CJS export synthesis remain open, and
@@ -740,9 +742,9 @@ Implementation should land with tests before feature wiring:
 - **End-to-end fixtures:** a small ESM dependency package fixture with
   transitive deps and conditional exports; a peer-dependency fixture; a
   workspace-style test that `korvid test` can import test-only dev dependencies
-  while `korvid build` rejects app imports of them. After CJS support, run the
-  React template and fixture now run from npm rather than committed vendor
-  files.
+  while `korvid build` rejects app imports of them. The React template and
+  `examples/react` now run from npm rather than committed vendor files; the
+  checked-in fixture tarballs are used only by these offline tests.
 
 ## Alternatives considered
 
@@ -826,7 +828,8 @@ Implementation should land with tests before feature wiring:
    template now declares these packages (including `react-refresh@0.17.0`) in
    `[dependencies]` with a pinned `korvid.lock`, wires Fast Refresh through the
    dev-only `korvid-refresh` alias (`src/refresh.js` vs `src/refresh.prod.js`),
-   and has no vendor files; `examples/react` keeps its vendored files.
+   and has no vendor files; `examples/react` uses the same npm setup and pinned
+   lockfile with no vendor files.
 5. **Broader Node compatibility:** additional builtins/polyfills as real
    packages require them, package fields (`imports`, `browser`), workspace
    packages, private registry/auth, and editor link-farm support.

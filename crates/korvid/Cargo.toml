@@ -58,3 +58,6 @@ contract.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 # Snapshot loader tests write artifacts to a private temp directory.
 tempfile.workspace = true
+# The React GPUI view test extracts the checked-in npm fixture tarballs into a
+# private store; dev-only so the runner binary stays dependency-free.
+deps.workspace = true

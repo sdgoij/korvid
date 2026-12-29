@@ -125,7 +125,8 @@ The manifest maps `[modules] "korvid-refresh" = "src/refresh.prod.js"`
 "src/refresh.js"` (`react-refresh/runtime`), so production builds never
 load/evaluate the throwing production runtime while development runs wire Fast
 Refresh. The template does not map React vendor files and ships no `src/vendor`
-files; `examples/react` still uses vendored modules for its demo. `korvid dev`,
+files; `examples/react` uses the same npm dependency setup, pinned `korvid.lock`
+and `korvid-refresh` alias, with no `src/vendor` files. `korvid dev`,
 `run` and `test` run in development mode (`process.env.NODE_ENV =
 "development"`, development CJS branches, `[dev.modules]`), while `korvid
 build` and `korvid check` run in production mode (`"production"`, production
@@ -288,9 +289,10 @@ Rules:
   production (`"production"`, production branches, `[modules]`); the runtime
   installs the selected value before modules evaluate and compiled snapshots
   use production. The vendor/bundle escape hatch remains available and is no
-  longer required for CJS-only packages, and the React template now uses npm
-  dependencies with a pinned `korvid.lock` (phase 3 acceptance). `korvid.lock`
-  changes trigger the same reload/restart path as `korvid.toml`.
+  longer required for CJS-only packages, and the React template and
+  `examples/react` now use npm dependencies with pinned `korvid.lock` files
+  (phase 3 acceptance). `korvid.lock` changes trigger the same reload/restart
+  path as `korvid.toml`.
 - The manifest is strict: unknown keys and capabilities are errors.
 
 ## Snapshot artifact
@@ -419,8 +421,8 @@ through the same path namespace.
   `exports`, `__filename`, `__dirname`, top-level `this`) is emulated, and the
   module exports only a default value. Bundling or vendoring into `src/`
   remains an escape hatch but is no longer required for CJS-only packages;
-  phase 3 React-from-npm acceptance is covered by the React template and its
-  conformance tests.
+  phase 3 React-from-npm acceptance is covered by the React template,
+  `examples/react` and their conformance tests.
 
 ## Runtime loader (`runner` and `dev`)
 

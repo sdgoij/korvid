@@ -49,6 +49,12 @@ import {
   unknownEventElement,
 } from "../src/app.jsx";
 
+test("react refresh runtime is wired", () => {
+  expect(typeof globalThis.__korvid_fast_refresh).toBe("object");
+  expect(typeof globalThis.__korvid_fast_refresh.performReactRefresh).toBe("function");
+  expect(typeof globalThis.$RefreshSig$).toBe("function");
+});
+
 test("react mounts a component tree through the adapter", () => {
   const view = render(react.component(titleElement));
   expect(view.text()).toContain("React on Korvid");
