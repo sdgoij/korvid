@@ -20,7 +20,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use deps::{LockRoot, LockedPackage, Lockfile, Store};
+use deps::{ExportKind, LockRoot, LockedPackage, Lockfile, Store};
 use thiserror::Error;
 
 use crate::install::LOCKFILE_FILE;
@@ -49,6 +49,8 @@ pub struct PackageRoot {
     pub dir: PathBuf,
     /// Selected package-relative POSIX paths, sorted.
     pub files: Vec<String>,
+    /// The package's `package.json` `type` field, when present.
+    pub package_type: Option<String>,
 }
 
 /// The computed package graph for one project mode.
@@ -114,10 +116,6 @@ pub enum PackageError {
     UnsupportedNodeBuiltin { package: String, builtin: String },
     #[error("import `{specifier}` in package `{package}` escapes the package virtual root")]
     RelativeEscape { package: String, specifier: String },
-    #[error(
-        "package `{package}` is CommonJS (`{path}`); CommonJS packages are not supported yet: use an ESM build or bundle the package into `src/`"
-    )]
-    CommonJs { package: String, path: String },
     #[error("package `{package}` file `{path}` is not a canonical project path")]
     InvalidVirtualPath { package: String, path: String },
     #[error("invalid resolved import table: {message}")]
@@ -278,10 +276,14 @@ fn package_file_kind(path: &str) -> FileKind {
     let lower = path.to_ascii_lowercase();
     let name = lower.rsplit('/').next().unwrap_or(&lower);
     match name.rsplit_once('.').map(|(_, extension)| extension) {
-        Some("js" | "mjs" | "jsx") => FileKind::Js,
+        Some("js" | "mjs" | "cjs" | "jsx") => FileKind::Js,
         Some("json") => FileKind::Json,
         _ => FileKind::Bytes,
     }
+}
+
+fn is_common_js(relative_or_virtual: &str, package_type: Option<&str>) -> bool {
+    ts::is_common_js_file(relative_or_virtual, package_type)
 }
 
 fn is_whole_package_file(path: &str) -> bool {
@@ -289,13 +291,10 @@ fn is_whole_package_file(path: &str) -> bool {
         return false;
     }
     let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".cjs") {
-        return false;
-    }
     let name = lower.rsplit('/').next().unwrap_or(&lower);
     matches!(
         name.rsplit_once('.').map(|(_, extension)| extension),
-        Some("js" | "mjs" | "jsx" | "json" | "wasm")
+        Some("js" | "mjs" | "cjs" | "jsx" | "json" | "wasm")
     )
 }
 
@@ -326,7 +325,6 @@ struct QueuedFile {
 
 enum RelativeMatch {
     File(String),
-    CommonJs(String),
     Missing,
 }
 
@@ -435,7 +433,14 @@ impl<'a> GraphBuilder<'a> {
                 None => return Err(PackageError::MissingLockedPackage { package: key.clone() }),
             };
             let exists = |path: &str| package_file_exists(&instance.file_set, path);
-            deps::resolve_package_specifier(&instance.package_json, &name, specifier, conditions, &exists)
+            deps::resolve_package_specifier_for(
+                ExportKind::Import,
+                &instance.package_json,
+                &name,
+                specifier,
+                conditions,
+                &exists,
+            )
         };
         let relative = resolved.map_err(|error| PackageError::Resolution {
             package: key.clone(),
@@ -624,12 +629,6 @@ impl<'a> GraphBuilder<'a> {
                 path: virtual_path,
             });
         }
-        if relative.to_ascii_lowercase().ends_with(".cjs") {
-            return Err(PackageError::CommonJs {
-                package: key.to_owned(),
-                path: virtual_path,
-            });
-        }
         self.include_package_file(key, relative)?;
         Ok(virtual_path)
     }
@@ -709,27 +708,69 @@ impl<'a> GraphBuilder<'a> {
                 column: 1,
                 message: "package file is not valid UTF-8".to_owned(),
             })?;
-            let scan = ts::scan_imports(&item.virtual_path, source).map_err(|error| PackageError::Scan {
-                path: error.path,
-                line: error.line,
-                column: error.column,
-                message: error.message,
-            })?;
-            for import in &scan.imports {
-                if is_relative_specifier(&import.specifier) {
-                    self.resolve_relative_import(&item.key, &item.virtual_path, &import.specifier)?;
-                } else {
-                    self.resolve_package_import(&item.key, &import.specifier)?;
-                }
-            }
-            if scan.has_non_literal_dynamic_import {
-                self.expand_dynamic_import(&item.key)?;
+            let package_type = self
+                .instances
+                .get(&item.key)
+                .and_then(|instance| instance.package_json.package_type.clone());
+            if is_common_js(&item.virtual_path, package_type.as_deref()) {
+                self.scan_common_js_package_file(&item.key, &item.virtual_path, source)?;
+            } else {
+                self.scan_esm_package_file(&item.key, &item.virtual_path, source)?;
             }
         }
         Ok(())
     }
 
-    fn resolve_package_import(&mut self, key: &str, specifier: &str) -> Result<(), PackageError> {
+    fn scan_esm_package_file(&mut self, key: &str, virtual_path: &str, source: &str) -> Result<(), PackageError> {
+        let scan = ts::scan_imports(virtual_path, source).map_err(|error| PackageError::Scan {
+            path: error.path,
+            line: error.line,
+            column: error.column,
+            message: error.message,
+        })?;
+        for import in &scan.imports {
+            if is_relative_specifier(&import.specifier) {
+                self.resolve_relative_import(key, virtual_path, &import.specifier)?;
+            } else {
+                self.resolve_package_import(key, &import.specifier, ExportKind::Import)?;
+            }
+        }
+        if scan.has_non_literal_dynamic_import {
+            self.expand_dynamic_import(key)?;
+        }
+        Ok(())
+    }
+
+    fn scan_common_js_package_file(&mut self, key: &str, virtual_path: &str, source: &str) -> Result<(), PackageError> {
+        let scan = ts::scan_common_js(virtual_path, source).map_err(|error| PackageError::Scan {
+            path: error.path,
+            line: error.line,
+            column: error.column,
+            message: error.message,
+        })?;
+        for specifier in &scan.requires {
+            if is_relative_specifier(specifier) {
+                let target = self.resolve_relative_import(key, virtual_path, specifier)?;
+                self.record_package_import(key, specifier, &target)?;
+            } else {
+                self.resolve_package_import(key, specifier, ExportKind::Require)?;
+            }
+        }
+        for specifier in &scan.dynamic_imports {
+            if is_relative_specifier(specifier) {
+                let target = self.resolve_relative_import(key, virtual_path, specifier)?;
+                self.record_package_import(key, specifier, &target)?;
+            } else {
+                self.resolve_package_import(key, specifier, ExportKind::Import)?;
+            }
+        }
+        if scan.has_non_literal_dynamic_import {
+            self.expand_dynamic_import(key)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_package_import(&mut self, key: &str, specifier: &str, kind: ExportKind) -> Result<(), PackageError> {
         if specifier.starts_with("node:") {
             if crate::paths::is_node_builtin(specifier) {
                 return self.record_package_import(key, specifier, specifier);
@@ -748,7 +789,7 @@ impl<'a> GraphBuilder<'a> {
                 builtin: specifier.to_owned(),
             });
         }
-        let target = self.resolve_package_bare_import(key, specifier)?;
+        let target = self.resolve_package_bare_import(key, specifier, kind)?;
         self.record_package_import(key, specifier, &target)
     }
 
@@ -774,7 +815,12 @@ impl<'a> GraphBuilder<'a> {
         Ok(())
     }
 
-    fn resolve_package_bare_import(&mut self, key: &str, specifier: &str) -> Result<String, PackageError> {
+    fn resolve_package_bare_import(
+        &mut self,
+        key: &str,
+        specifier: &str,
+        kind: ExportKind,
+    ) -> Result<String, PackageError> {
         let Some((name, _)) = deps::split_package_specifier(specifier) else {
             return Err(PackageError::Resolution {
                 package: key.to_owned(),
@@ -825,7 +871,7 @@ impl<'a> GraphBuilder<'a> {
                 }
             };
             let exists = |path: &str| package_file_exists(&target.file_set, path);
-            deps::resolve_package_specifier(&target.package_json, &name, specifier, conditions, &exists)
+            deps::resolve_package_specifier_for(kind, &target.package_json, &name, specifier, conditions, &exists)
         };
         let relative = resolved.map_err(|error| PackageError::Resolution {
             package: key.to_owned(),
@@ -900,7 +946,7 @@ impl<'a> GraphBuilder<'a> {
         key: &str,
         importer_virtual: &str,
         specifier: &str,
-    ) -> Result<(), PackageError> {
+    ) -> Result<String, PackageError> {
         if specifier.contains('\\') || specifier.starts_with('/') {
             return Err(PackageError::Resolution {
                 package: key.to_owned(),
@@ -966,14 +1012,7 @@ impl<'a> GraphBuilder<'a> {
             }
         };
         match found {
-            RelativeMatch::File(relative) => {
-                self.include_entry_file(key, &relative)?;
-                Ok(())
-            }
-            RelativeMatch::CommonJs(relative) => Err(PackageError::CommonJs {
-                package: key.to_owned(),
-                path: format!("{prefix}{relative}"),
-            }),
+            RelativeMatch::File(relative) => self.include_entry_file(key, &relative),
             RelativeMatch::Missing => Err(PackageError::Resolution {
                 package: key.to_owned(),
                 specifier: specifier.to_owned(),
@@ -995,6 +1034,7 @@ impl<'a> GraphBuilder<'a> {
                 prefix: instance.prefix.clone(),
                 dir: instance.dir.clone(),
                 files: relative_files.iter().cloned().collect(),
+                package_type: instance.package_json.package_type.clone(),
             });
         }
         roots.sort_by(|left, right| left.prefix.cmp(&right.prefix));
@@ -1036,21 +1076,18 @@ fn find_relative_candidate(file_set: &BTreeSet<String>, base: &str) -> RelativeM
     }
     for candidate in candidates {
         if package_file_exists(file_set, &candidate) {
-            if candidate.to_ascii_lowercase().ends_with(".cjs") {
-                return RelativeMatch::CommonJs(candidate);
-            }
             return RelativeMatch::File(candidate);
         }
     }
     if extensionless {
         let common_js = format!("{base}.cjs");
         if package_file_exists(file_set, &common_js) {
-            return RelativeMatch::CommonJs(common_js);
+            return RelativeMatch::File(common_js);
         }
     }
     let index_common_js = format!("{base}/index.cjs");
     if package_file_exists(file_set, &index_common_js) {
-        return RelativeMatch::CommonJs(index_common_js);
+        return RelativeMatch::File(index_common_js);
     }
     RelativeMatch::Missing
 }
@@ -1238,6 +1275,7 @@ conditions = ["browser"]
                     br#"{
                         "name": "zustand",
                         "version": "5.0.0",
+                        "type": "module",
                         "exports": {
                             ".": { "require": "./cjs/index.cjs", "import": "./esm/index.mjs" },
                             "./sub": "./esm/sub.js",
@@ -1269,6 +1307,7 @@ conditions = ["browser"]
                     br#"{
                         "name": "use-sync-external-store",
                         "version": "1.2.0",
+                        "type": "module",
                         "exports": { ".": "./index.js", "./shim": "./shim/index.js" }
                     }"#,
                 ),
@@ -1365,6 +1404,7 @@ conditions = ["browser"]
                         "use-sync package dir",
                     ),
                     files: vec!["shim/index.js".to_owned()],
+                    package_type: Some("module".to_owned()),
                 },
                 PackageRoot {
                     prefix: zustand_prefix,
@@ -1379,6 +1419,7 @@ conditions = ["browser"]
                         "esm/leaf.js".to_owned(),
                         "esm/sub.js".to_owned(),
                     ],
+                    package_type: Some("module".to_owned()),
                 },
             ]
         );
@@ -1409,7 +1450,10 @@ dynamic-pkg = "^1.0.0"
             "dynamic-pkg",
             "1.0.0",
             &[
-                ("package.json", br#"{"name":"dynamic-pkg","version":"1.0.0"}"#),
+                (
+                    "package.json",
+                    br#"{"name":"dynamic-pkg","version":"1.0.0","type":"module"}"#,
+                ),
                 (
                     "index.js",
                     b"const target = './extra.js';\nexport const load = () => import(target);\n",
@@ -1441,6 +1485,7 @@ dynamic-pkg = "^1.0.0"
                 virtual_path(key, "dynamic-pkg", "extra.js"),
                 virtual_path(key, "dynamic-pkg", "image.wasm"),
                 virtual_path(key, "dynamic-pkg", "index.js"),
+                virtual_path(key, "dynamic-pkg", "legacy.cjs"),
                 virtual_path(key, "dynamic-pkg", "package.json"),
             ]
         );
@@ -1453,6 +1498,7 @@ dynamic-pkg = "^1.0.0"
                 FileKind::Js,
                 FileKind::Bytes,
                 FileKind::Js,
+                FileKind::Js,
                 FileKind::Json,
             ]
         );
@@ -1463,7 +1509,7 @@ dynamic-pkg = "^1.0.0"
     }
 
     #[test]
-    fn include_whole_includes_all_supported_files_and_skips_declarations_and_commonjs() {
+    fn include_whole_includes_all_supported_files_and_skips_declarations() {
         let (_dir, root, store, manifest) = root_with_manifest(
             r#"[package]
 name = "demo"
@@ -1486,7 +1532,10 @@ include_whole = ["whole-pkg"]
             "whole-pkg",
             "1.0.0",
             &[
-                ("package.json", br#"{"name":"whole-pkg","version":"1.0.0"}"#),
+                (
+                    "package.json",
+                    br#"{"name":"whole-pkg","version":"1.0.0","type":"module"}"#,
+                ),
                 ("index.js", b"export const main = 1;\n"),
                 ("src/extra.mjs", b"export const extra = 2;\n"),
                 (
@@ -1513,6 +1562,7 @@ include_whole = ["whole-pkg"]
                 virtual_path(key, "whole-pkg", "data.json"),
                 virtual_path(key, "whole-pkg", "image.wasm"),
                 virtual_path(key, "whole-pkg", "index.js"),
+                virtual_path(key, "whole-pkg", "legacy.cjs"),
                 virtual_path(key, "whole-pkg", "package.json"),
                 virtual_path(key, "whole-pkg", "src/extra.mjs"),
                 virtual_path(key, "whole-pkg", "ui/Component.jsx"),
@@ -1526,14 +1576,23 @@ include_whole = ["whole-pkg"]
         assert!(
             !file_paths
                 .iter()
-                .any(|path| path.ends_with(".d.ts") || path.ends_with(".cjs") || path.ends_with(".txt")),
+                .any(|path| path.ends_with(".d.ts") || path.ends_with(".txt")),
             "{file_paths:?}"
         );
+        assert!(
+            file_paths.iter().any(|path| path.ends_with("legacy.cjs")),
+            "{file_paths:?}"
+        );
+        let legacy = match graph.files.iter().find(|file| file.path.ends_with("legacy.cjs")) {
+            Some(file) => file,
+            None => panic!("legacy.cjs should be included"),
+        };
+        assert_eq!(legacy.kind, FileKind::Js);
         assert_eq!(graph.warnings.len(), 1);
         let warning = &graph.warnings[0];
         assert!(warning.contains("[npm].include_whole"), "{warning}");
         assert!(warning.contains("whole-pkg@1.0.0"), "{warning}");
-        assert!(warning.contains('6'), "{warning}");
+        assert!(warning.contains('7'), "{warning}");
     }
 
     #[test]
@@ -1557,7 +1616,10 @@ builtin-pkg = "^1.0.0"
             "builtin-pkg",
             "1.0.0",
             &[
-                ("package.json", br#"{"name":"builtin-pkg","version":"1.0.0"}"#),
+                (
+                    "package.json",
+                    br#"{"name":"builtin-pkg","version":"1.0.0","type":"module"}"#,
+                ),
                 (
                     "index.js",
                     b"import path from 'path';\nimport { promises } from 'fs/promises';\nimport url from 'node:url';\nexport const value = path + promises + url;\n",
@@ -1605,7 +1667,10 @@ bad-builtin-pkg = "^1.0.0"
                 "bad-builtin-pkg",
                 "1.0.0",
                 &[
-                    ("package.json", br#"{"name":"bad-builtin-pkg","version":"1.0.0"}"#),
+                    (
+                        "package.json",
+                        br#"{"name":"bad-builtin-pkg","version":"1.0.0","type":"module"}"#,
+                    ),
                     (
                         "index.js",
                         format!("import value from '{specifier}';\nexport default value;\n").as_bytes(),
@@ -1653,7 +1718,10 @@ test-pkg = "^1.0.0"
             "test-pkg",
             "1.0.0",
             &[
-                ("package.json", br#"{"name":"test-pkg","version":"1.0.0"}"#),
+                (
+                    "package.json",
+                    br#"{"name":"test-pkg","version":"1.0.0","type":"module"}"#,
+                ),
                 ("index.js", b"export const helper = 1;\n"),
             ],
         );
@@ -1716,7 +1784,10 @@ shared = "^2.0.0"
             "shared",
             "1.0.0",
             &[
-                ("package.json", br#"{"name":"shared","version":"1.0.0"}"#),
+                (
+                    "package.json",
+                    br#"{"name":"shared","version":"1.0.0","type":"module"}"#,
+                ),
                 ("index.js", b"export const value = 1;\n"),
             ],
         );
@@ -1725,7 +1796,10 @@ shared = "^2.0.0"
             "shared",
             "2.0.0",
             &[
-                ("package.json", br#"{"name":"shared","version":"2.0.0"}"#),
+                (
+                    "package.json",
+                    br#"{"name":"shared","version":"2.0.0","type":"module"}"#,
+                ),
                 ("index.js", b"export const value = 2;\n"),
             ],
         );
@@ -1898,7 +1972,10 @@ escape-pkg = "^1.0.0"
             "escape-pkg",
             "1.0.0",
             &[
-                ("package.json", br#"{"name":"escape-pkg","version":"1.0.0"}"#),
+                (
+                    "package.json",
+                    br#"{"name":"escape-pkg","version":"1.0.0","type":"module"}"#,
+                ),
                 ("index.js", b"import '../outside.js';\nexport default 1;\n"),
             ],
         );
@@ -1920,7 +1997,7 @@ escape-pkg = "^1.0.0"
     }
 
     #[test]
-    fn commonjs_entries_and_targets_fail_with_a_clear_diagnostic() {
+    fn commonjs_package_entry_scans_requires_and_records_mappings() {
         let (_dir, root, store, manifest) = root_with_manifest(
             r#"[package]
 name = "demo"
@@ -1944,46 +2021,554 @@ cjs-pkg = "^1.0.0"
                     "package.json",
                     br#"{"name":"cjs-pkg","version":"1.0.0","main":"index.cjs"}"#,
                 ),
-                ("index.cjs", b"module.exports = 1;\n"),
+                ("index.cjs", b"module.exports = require(\"./impl.js\");\n"),
+                (
+                    "impl.js",
+                    b"const leaf = require(\"./leaf.cjs\");\nmodule.exports = leaf;\n",
+                ),
+                ("leaf.cjs", b"module.exports = 42;\n"),
             ],
         );
         let app_files = vec![file_entry("src/main.js", "import 'cjs-pkg';\n")];
-        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
-            Ok(_) => panic!("CommonJS entry should fail"),
-            Err(error) => error,
-        };
-        match &error {
-            PackageError::CommonJs { package, path } => {
-                assert_eq!(package, "cjs-pkg@1.0.0");
-                assert!(path.ends_with("index.cjs"), "{path}");
-            }
-            other => panic!("unexpected error variant: {other}"),
-        }
-        let message = error.to_string();
-        assert!(message.contains("CommonJS"), "{message}");
-        assert!(message.contains("cjs-pkg@1.0.0"), "{message}");
+        let graph = must(
+            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            "build graph",
+        );
+        let key = "cjs-pkg@1.0.0";
+        let prefix = package_prefix(key, "cjs-pkg");
+        assert_eq!(
+            graph.resolved_imports.root.get("cjs-pkg").map(String::as_str),
+            Some(virtual_path(key, "cjs-pkg", "index.cjs").as_str())
+        );
+        assert_eq!(
+            graph.resolved_imports.packages,
+            vec![korvid::ResolvedPackageImports {
+                prefix: prefix.clone(),
+                imports: BTreeMap::from([
+                    ("./impl.js".to_owned(), virtual_path(key, "cjs-pkg", "impl.js"),),
+                    ("./leaf.cjs".to_owned(), virtual_path(key, "cjs-pkg", "leaf.cjs"),),
+                ]),
+            }]
+        );
+        assert!(graph.resolved_imports.validate().is_ok());
+        let file_paths: Vec<String> = graph.files.iter().map(|file| file.path.clone()).collect();
+        assert_eq!(
+            file_paths,
+            vec![
+                virtual_path(key, "cjs-pkg", "impl.js"),
+                virtual_path(key, "cjs-pkg", "index.cjs"),
+                virtual_path(key, "cjs-pkg", "leaf.cjs"),
+            ]
+        );
+        assert!(graph.files.iter().all(|file| file.kind == FileKind::Js));
+        assert_eq!(
+            graph.roots,
+            vec![PackageRoot {
+                prefix,
+                dir: must(
+                    store.package_dir(key, &package_integrity("cjs-pkg", "1.0.0")),
+                    "cjs package dir",
+                ),
+                files: vec!["impl.js".to_owned(), "index.cjs".to_owned(), "leaf.cjs".to_owned(),],
+                package_type: None,
+            }]
+        );
+    }
 
+    #[test]
+    fn esm_and_mjs_package_files_stay_esm() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+esm-pkg = "^1.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("esm-pkg", "^1.0.0")],
+            &[],
+            vec![locked_package("esm-pkg", "1.0.0", &[])],
+        );
         write_package(
             &store,
-            "cjs-pkg",
+            "esm-pkg",
             "1.0.0",
             &[
-                ("package.json", br#"{"name":"cjs-pkg","version":"1.0.0"}"#),
-                ("index.js", b"import './legacy.cjs';\nexport default 1;\n"),
-                ("legacy.cjs", b"module.exports = 1;\n"),
+                (
+                    "package.json",
+                    br#"{"name":"esm-pkg","version":"1.0.0","type":"module","main":"index.js"}"#,
+                ),
+                (
+                    "index.js",
+                    b"import { a } from \"./dep.js\";\nimport { b } from \"./other.mjs\";\nexport const value = a + b;\n",
+                ),
+                ("dep.js", b"export const a = 1;\n"),
+                ("other.mjs", b"export const b = 2;\n"),
             ],
         );
-        let relative_error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
-            Ok(_) => panic!("relative CommonJS target should fail"),
+        let app_files = vec![file_entry("src/main.js", "import 'esm-pkg';\n")];
+        let graph = must(
+            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            "build graph",
+        );
+        let key = "esm-pkg@1.0.0";
+        let paths: Vec<&str> = graph.files.iter().map(|file| file.path.as_str()).collect();
+        for expected in [
+            virtual_path(key, "esm-pkg", "dep.js"),
+            virtual_path(key, "esm-pkg", "index.js"),
+            virtual_path(key, "esm-pkg", "other.mjs"),
+        ] {
+            assert!(paths.contains(&expected.as_str()), "{paths:?}");
+        }
+        assert!(graph.resolved_imports.packages.is_empty());
+        assert_eq!(
+            graph.roots,
+            vec![PackageRoot {
+                prefix: package_prefix(key, "esm-pkg"),
+                dir: must(
+                    store.package_dir(key, &package_integrity("esm-pkg", "1.0.0")),
+                    "esm package dir",
+                ),
+                files: vec!["dep.js".to_owned(), "index.js".to_owned(), "other.mjs".to_owned(),],
+                package_type: Some("module".to_owned()),
+            }]
+        );
+    }
+
+    #[test]
+    fn cjs_extension_in_esm_typed_package_is_still_commonjs() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+esm-cjs-pkg = "^1.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("esm-cjs-pkg", "^1.0.0")],
+            &[],
+            vec![locked_package("esm-cjs-pkg", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "esm-cjs-pkg",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"esm-cjs-pkg","version":"1.0.0","type":"module","main":"index.cjs"}"#,
+                ),
+                ("index.cjs", b"export const value = 1;\n"),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import 'esm-cjs-pkg';\n")];
+        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+            Ok(_) => panic!("ESM syntax in a .cjs file should be a scan error"),
             Err(error) => error,
         };
-        match &relative_error {
-            PackageError::CommonJs { package, path } => {
-                assert_eq!(package, "cjs-pkg@1.0.0");
-                assert!(path.ends_with("legacy.cjs"), "{path}");
+        let expected_path = virtual_path("esm-cjs-pkg@1.0.0", "esm-cjs-pkg", "index.cjs");
+        match &error {
+            PackageError::Scan { path, line, .. } => {
+                assert_eq!(path, &expected_path);
+                assert_eq!(*line, 1);
             }
             other => panic!("unexpected error variant: {other}"),
         }
+    }
+
+    #[test]
+    fn require_resolves_require_condition_while_root_import_resolves_import_condition() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+target-pkg = "^1.0.0"
+wrapper-pkg = "^1.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("target-pkg", "^1.0.0"), ("wrapper-pkg", "^1.0.0")],
+            &[],
+            vec![
+                locked_package("target-pkg", "1.0.0", &[]),
+                locked_package("wrapper-pkg", "1.0.0", &[("target-pkg", "1.0.0")]),
+            ],
+        );
+        write_package(
+            &store,
+            "target-pkg",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"target-pkg","version":"1.0.0","exports":{".":{"import":"./esm.mjs","require":"./cjs.cjs"}}}"#,
+                ),
+                ("esm.mjs", b"export const kind = 'esm';\n"),
+                ("cjs.cjs", b"module.exports = 'cjs';\n"),
+            ],
+        );
+        write_package(
+            &store,
+            "wrapper-pkg",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"wrapper-pkg","version":"1.0.0","main":"index.cjs","dependencies":{"target-pkg":"1.0.0"}}"#,
+                ),
+                ("index.cjs", b"module.exports = require(\"target-pkg\");\n"),
+            ],
+        );
+        let app_files = vec![file_entry(
+            "src/main.js",
+            "import 'target-pkg';\nimport 'wrapper-pkg';\n",
+        )];
+        let graph = must(
+            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            "build graph",
+        );
+        assert_eq!(
+            graph.resolved_imports.root.get("target-pkg").map(String::as_str),
+            Some(virtual_path("target-pkg@1.0.0", "target-pkg", "esm.mjs").as_str())
+        );
+        assert_eq!(
+            graph.resolved_imports.packages,
+            vec![korvid::ResolvedPackageImports {
+                prefix: package_prefix("wrapper-pkg@1.0.0", "wrapper-pkg"),
+                imports: BTreeMap::from([(
+                    "target-pkg".to_owned(),
+                    virtual_path("target-pkg@1.0.0", "target-pkg", "cjs.cjs"),
+                )]),
+            }]
+        );
+        let paths: Vec<&str> = graph.files.iter().map(|file| file.path.as_str()).collect();
+        assert!(
+            paths.contains(&virtual_path("target-pkg@1.0.0", "target-pkg", "cjs.cjs").as_str()),
+            "{paths:?}"
+        );
+        assert!(
+            paths.contains(&virtual_path("target-pkg@1.0.0", "target-pkg", "esm.mjs").as_str()),
+            "{paths:?}"
+        );
+        assert!(
+            paths.contains(&virtual_path("wrapper-pkg@1.0.0", "wrapper-pkg", "index.cjs").as_str()),
+            "{paths:?}"
+        );
+    }
+
+    #[test]
+    fn commonjs_require_maps_supported_node_builtins() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+cjs-builtin = "^1.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("cjs-builtin", "^1.0.0")],
+            &[],
+            vec![locked_package("cjs-builtin", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "cjs-builtin",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"cjs-builtin","version":"1.0.0","main":"index.cjs"}"#,
+                ),
+                (
+                    "index.cjs",
+                    b"const path = require(\"path\");\nconst fs = require(\"fs/promises\");\nconst url = require(\"node:url\");\nmodule.exports = { path, fs, url };\n",
+                ),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import 'cjs-builtin';\n")];
+        let graph = must(
+            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            "build graph",
+        );
+        assert_eq!(
+            graph.resolved_imports.packages,
+            vec![korvid::ResolvedPackageImports {
+                prefix: package_prefix("cjs-builtin@1.0.0", "cjs-builtin"),
+                imports: BTreeMap::from([
+                    ("path".to_owned(), "node:path".to_owned()),
+                    ("fs/promises".to_owned(), "node:fs/promises".to_owned()),
+                    ("node:url".to_owned(), "node:url".to_owned()),
+                ]),
+            }]
+        );
+        assert!(graph.resolved_imports.validate().is_ok());
+    }
+
+    #[test]
+    fn commonjs_require_rejects_unsupported_node_builtins() {
+        for (specifier, expected_builtin) in [("crypto", "crypto"), ("node:unknown", "node:unknown")] {
+            let (_dir, root, store, manifest) = root_with_manifest(
+                r#"[package]
+name = "demo"
+
+[dependencies]
+bad-cjs-builtin = "^1.0.0"
+"#,
+            );
+            write_lockfile(
+                &root,
+                &[("bad-cjs-builtin", "^1.0.0")],
+                &[],
+                vec![locked_package("bad-cjs-builtin", "1.0.0", &[])],
+            );
+            write_package(
+                &store,
+                "bad-cjs-builtin",
+                "1.0.0",
+                &[
+                    (
+                        "package.json",
+                        br#"{"name":"bad-cjs-builtin","version":"1.0.0","main":"index.cjs"}"#,
+                    ),
+                    (
+                        "index.cjs",
+                        format!("module.exports = require(\"{specifier}\");\n").as_bytes(),
+                    ),
+                ],
+            );
+            let app_files = vec![file_entry("src/main.js", "import 'bad-cjs-builtin';\n")];
+            let error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+                Ok(_) => panic!("unsupported builtin `{specifier}` should fail"),
+                Err(error) => error,
+            };
+            match &error {
+                PackageError::UnsupportedNodeBuiltin { package, builtin } => {
+                    assert_eq!(package, "bad-cjs-builtin@1.0.0");
+                    assert_eq!(builtin, expected_builtin);
+                }
+                other => panic!("unexpected error variant: {other}"),
+            }
+            let message = error.to_string();
+            assert!(message.contains("bad-cjs-builtin@1.0.0"), "{message}");
+            assert!(message.contains(expected_builtin), "{message}");
+        }
+    }
+
+    #[test]
+    fn commonjs_unsupported_require_patterns_report_virtual_file_location() {
+        for (source, expected_line, expected_message) in [
+            (
+                "const name = \"./impl.js\";\nmodule.exports = require(name);\n",
+                2,
+                "non-literal `require(...)`",
+            ),
+            (
+                "const path = require.resolve(\"x\");\n",
+                1,
+                "unsupported use of `require`",
+            ),
+        ] {
+            let (_dir, root, store, manifest) = root_with_manifest(
+                r#"[package]
+name = "demo"
+
+[dependencies]
+bad-require = "^1.0.0"
+"#,
+            );
+            write_lockfile(
+                &root,
+                &[("bad-require", "^1.0.0")],
+                &[],
+                vec![locked_package("bad-require", "1.0.0", &[])],
+            );
+            write_package(
+                &store,
+                "bad-require",
+                "1.0.0",
+                &[
+                    (
+                        "package.json",
+                        br#"{"name":"bad-require","version":"1.0.0","main":"index.cjs"}"#,
+                    ),
+                    ("index.cjs", source.as_bytes()),
+                ],
+            );
+            let app_files = vec![file_entry("src/main.js", "import 'bad-require';\n")];
+            let error = match build_package_graph(&root, &manifest, &app_files, &[], &store) {
+                Ok(_) => panic!("unsupported require pattern should fail"),
+                Err(error) => error,
+            };
+            let expected_path = virtual_path("bad-require@1.0.0", "bad-require", "index.cjs");
+            match &error {
+                PackageError::Scan {
+                    path,
+                    line,
+                    column,
+                    message,
+                } => {
+                    assert_eq!(path, &expected_path);
+                    assert_eq!(*line, expected_line);
+                    assert!(*column > 1);
+                    assert!(message.contains(expected_message), "{message}");
+                }
+                other => panic!("unexpected error variant: {other}"),
+            }
+            let display = error.to_string();
+            assert!(display.contains(&expected_path), "{display}");
+            assert!(display.contains(expected_message), "{display}");
+        }
+    }
+
+    #[test]
+    fn commonjs_literal_dynamic_import_is_followed_with_import_condition() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+dynamic-cjs = "^1.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("dynamic-cjs", "^1.0.0")],
+            &[],
+            vec![
+                locked_package("dynamic-cjs", "1.0.0", &[("dual-pkg", "1.0.0")]),
+                locked_package("dual-pkg", "1.0.0", &[]),
+            ],
+        );
+        write_package(
+            &store,
+            "dual-pkg",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"dual-pkg","version":"1.0.0","exports":{".":{"import":"./esm.mjs","require":"./cjs.cjs"}}}"#,
+                ),
+                ("esm.mjs", b"export const kind = 'esm';\n"),
+                ("cjs.cjs", b"module.exports = 'cjs';\n"),
+            ],
+        );
+        write_package(
+            &store,
+            "dynamic-cjs",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"dynamic-cjs","version":"1.0.0","main":"index.cjs","dependencies":{"dual-pkg":"1.0.0"}}"#,
+                ),
+                (
+                    "index.cjs",
+                    b"module.exports = () => Promise.all([import(\"./lazy.cjs\"), import(\"dual-pkg\")]);\n",
+                ),
+                ("lazy.cjs", b"module.exports = 1;\n"),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import 'dynamic-cjs';\n")];
+        let graph = must(
+            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            "build graph",
+        );
+        assert_eq!(
+            graph.resolved_imports.packages,
+            vec![korvid::ResolvedPackageImports {
+                prefix: package_prefix("dynamic-cjs@1.0.0", "dynamic-cjs"),
+                imports: BTreeMap::from([
+                    (
+                        "./lazy.cjs".to_owned(),
+                        virtual_path("dynamic-cjs@1.0.0", "dynamic-cjs", "lazy.cjs"),
+                    ),
+                    (
+                        "dual-pkg".to_owned(),
+                        virtual_path("dual-pkg@1.0.0", "dual-pkg", "esm.mjs"),
+                    ),
+                ]),
+            }]
+        );
+        let paths: Vec<&str> = graph.files.iter().map(|file| file.path.as_str()).collect();
+        assert!(
+            paths.contains(&virtual_path("dynamic-cjs@1.0.0", "dynamic-cjs", "lazy.cjs").as_str()),
+            "{paths:?}"
+        );
+        assert!(
+            paths.contains(&virtual_path("dual-pkg@1.0.0", "dual-pkg", "esm.mjs").as_str()),
+            "{paths:?}"
+        );
+        assert!(
+            !paths.contains(&virtual_path("dual-pkg@1.0.0", "dual-pkg", "cjs.cjs").as_str()),
+            "{paths:?}"
+        );
+    }
+
+    #[test]
+    fn commonjs_non_literal_dynamic_import_expands_package_files_with_warning() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+dynamic-cjs = "^1.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("dynamic-cjs", "^1.0.0")],
+            &[],
+            vec![locked_package("dynamic-cjs", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "dynamic-cjs",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"dynamic-cjs","version":"1.0.0","main":"index.cjs"}"#,
+                ),
+                (
+                    "index.cjs",
+                    b"const target = './extra.js';\nmodule.exports = () => import(target);\n",
+                ),
+                ("extra.js", b"module.exports = 1;\n"),
+                ("legacy.cjs", b"module.exports = 2;\n"),
+                ("data.json", b"{\"ok\":true}\n"),
+                ("style.css", b"body {}\n"),
+                ("types.d.ts", b"export declare const x: number;\n"),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import 'dynamic-cjs';\n")];
+        let graph = must(
+            build_package_graph(&root, &manifest, &app_files, &[], &store),
+            "build graph",
+        );
+        let key = "dynamic-cjs@1.0.0";
+        let paths: Vec<&str> = graph.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                virtual_path(key, "dynamic-cjs", "data.json").as_str(),
+                virtual_path(key, "dynamic-cjs", "extra.js").as_str(),
+                virtual_path(key, "dynamic-cjs", "index.cjs").as_str(),
+                virtual_path(key, "dynamic-cjs", "legacy.cjs").as_str(),
+                virtual_path(key, "dynamic-cjs", "package.json").as_str(),
+            ]
+        );
+        assert_eq!(graph.warnings.len(), 1);
+        let warning = &graph.warnings[0];
+        assert!(warning.contains("dynamic-cjs@1.0.0"), "{warning}");
+        assert!(warning.contains("non-literal dynamic import"), "{warning}");
     }
 
     #[test]
@@ -2013,7 +2598,7 @@ parent-pkg = "^1.0.0"
             &[
                 (
                     "package.json",
-                    br#"{"name":"parent-pkg","version":"1.0.0","peerDependencies":{"peer-pkg":"^2.0.0"}}"#,
+                    br#"{"name":"parent-pkg","version":"1.0.0","type":"module","peerDependencies":{"peer-pkg":"^2.0.0"}}"#,
                 ),
                 (
                     "index.js",
@@ -2026,7 +2611,10 @@ parent-pkg = "^1.0.0"
             "peer-pkg",
             "1.0.0",
             &[
-                ("package.json", br#"{"name":"peer-pkg","version":"1.0.0"}"#),
+                (
+                    "package.json",
+                    br#"{"name":"peer-pkg","version":"1.0.0","type":"module"}"#,
+                ),
                 ("index.js", b"export const peer = 1;\n"),
             ],
         );
@@ -2035,7 +2623,10 @@ parent-pkg = "^1.0.0"
             "peer-pkg",
             "2.0.0",
             &[
-                ("package.json", br#"{"name":"peer-pkg","version":"2.0.0"}"#),
+                (
+                    "package.json",
+                    br#"{"name":"peer-pkg","version":"2.0.0","type":"module"}"#,
+                ),
                 ("index.js", b"export const peer = 2;\n"),
             ],
         );
@@ -2080,7 +2671,10 @@ lonely-pkg = "^1.0.0"
             "lonely-pkg",
             "1.0.0",
             &[
-                ("package.json", br#"{"name":"lonely-pkg","version":"1.0.0"}"#),
+                (
+                    "package.json",
+                    br#"{"name":"lonely-pkg","version":"1.0.0","type":"module"}"#,
+                ),
                 (
                     "index.js",
                     b"import { missing } from 'not-declared';\nexport default missing;\n",
@@ -2165,7 +2759,10 @@ broken-pkg = "^1.0.0"
             "broken-pkg",
             "1.0.0",
             &[
-                ("package.json", br#"{"name":"broken-pkg","version":"1.0.0"}"#),
+                (
+                    "package.json",
+                    br#"{"name":"broken-pkg","version":"1.0.0","type":"module"}"#,
+                ),
                 ("index.js", b"export const ok = 1;\nexport const broken = ;\n"),
             ],
         );

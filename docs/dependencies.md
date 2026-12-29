@@ -17,8 +17,11 @@ Implemented so far: the `korvid.toml` dependency sections (`[dependencies]`,
 with `korvid.lock` and the global dependency store, package `exports`/entry
 resolution, the resolved import table, the reachable package-file graph, the
 read-only pnpm store importer (`v10` layout), and CLI `check`/`compile`/`build`
-plus disk `dev`/`run`/`test` wiring. The CommonJS layer (phase 2) remains
-planned.
+plus disk `dev`/`run`/`test` wiring. The package graph now classifies
+CommonJS package files by Node rules, resolves `require()` and literal
+`import()` edges through `ExportKind::Require`/`ExportKind::Import`, records
+their resolved-import mappings, and scans literal `require("...")` calls; the
+runtime/compile CJS transform wiring remains planned.
 
 ## Summary
 
@@ -49,10 +52,11 @@ This proposal adds a **first-class dependency installer and package resolver**:
   (root and per-package-instance), which is fed to disk execution and the
   compiled-build resolver. Snapshot paths use a pnpm-like virtual layout so
   two versions of a package can coexist without symlinks or `node_modules`.
-- **ESM packages are phase 1.** CommonJS packages (including React 19) are
-  handled in a later phase by an explicit in-process CJS compatibility layer;
-  until then the existing vendor/bundle workflow remains the supported path
-  for CJS-only packages.
+- **ESM packages are phase 1; CommonJS packages are phase 2.** The package
+  graph accepts CommonJS package files and `require()` edges, while the runtime
+  and compile CJS transform wiring remains a follow-up; until it lands the
+  existing vendor/bundle workflow remains the supported path for CJS-only
+  packages.
 
 ## Current model
 
@@ -364,7 +368,9 @@ Package resolution follows an npm-compatible subset, evaluated once by
    subpath keys, `*` patterns, condition objects, array fallbacks and `null`
    exclusions are supported. Conditions are `korvid`, `import`, configured
    `[npm].conditions`, then `default`. `"types"` is not a runtime condition.
-   `"require"` is only considered in the CJS layer (phase 2).
+   The active module condition follows the referrer: app and package ESM
+   imports and literal `import()` use `import`, while CommonJS `require()`
+   edges use `require` (with `main`/`module` fallback per mode).
 5. Without `exports`, fall back to `main` (and `module` as an opt-in bundler
    convention before `main` if needed), then `index.js`; extensionless and
    directory-index resolution follow npm rules for package files.
@@ -567,21 +573,25 @@ interop.
 
 Proposed phases:
 
-1. **ESM packages only (initial implementation).** Detect CJS by Node rules
-   (`.cjs`; `.js` in a package without `"type": "module"`; entry selected via
-   `require` condition) and fail with a message naming the package and
-   suggesting either an ESM build of the package or the existing vendor/
-   bundle workflow. ESM packages with `exports.import`/`default` and `.mjs`
-   work directly, including Node builtins through the shim table.
-2. **Static CJS compatibility layer (next).** Using OXC (already in `crates/ts`),
-   parse CJS packages and generate ESM wrappers: `module.exports`/`exports`
-   assignments to the default export, literal `require("x")` to module
-   imports linked through the same package resolver, `__filename`/`__dirname`
-   as virtual paths, and top-level `this`. Dynamic `require(expr)` and
-   unsupported patterns fail at `check` with a package-file location. Circular
-   dependency semantics and conditional exports/`require.resolve` need
-   conformance tests; Deno's npm/CJS compatibility implementation is the
-   reference for edge cases.
+1. **ESM packages first.** ESM packages with `exports.import`/`default` and
+   `.mjs` work directly, including Node builtins through the shim table.
+   Package files are classified by Node rules: `.cjs` is always CommonJS,
+   `.mjs` is always ESM, and `.js` is CommonJS unless the owning
+   `package.json` has `"type": "module"`.
+2. **Static CJS compatibility layer (implemented in the package graph).** Using
+   OXC (already in `crates/ts`), the package graph scans CommonJS package files:
+   literal `require("x")` edges resolve through the same package resolver with
+   the `require` export condition (relative requires resolve within the package
+   virtual root; Node builtins map to `node:*` shims), and their resolved
+   specifiers are recorded in the resolved import table. Literal `import()`
+   edges use the ESM `import` condition; a non-literal `import(expr)` still
+   includes the package's remaining supported files with a warning. Dynamic
+   `require(expr)`, `require.resolve` and other unsupported `require` patterns
+   fail at `check` with the package virtual-file location. The OXC-to-ESM
+   transform (`module.exports`/`exports`, `__filename`/`__dirname`, top-level
+   `this`) and runtime/compile wiring follow; circular dependency semantics
+   and conditional exports need conformance tests; Deno's npm/CJS compatibility
+   implementation is the reference for edge cases.
 3. **React from npm (acceptance target for the CJS phase).** `react@19.3.1`,
    `react-reconciler@0.34.0` and `scheduler@0.28.x` declared in `[dependencies]`,
    resolve through the CJS layer, and run the existing

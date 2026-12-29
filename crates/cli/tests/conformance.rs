@@ -785,6 +785,7 @@ fn write_main_package(store: &deps::Store) -> Result<(), String> {
                 br#"{
                     "name": "pkg",
                     "version": "1.0.0",
+                    "type": "module",
                     "exports": {
                         ".": { "import": "./esm/index.js", "default": "./esm/fallback.js" },
                         "./sub": "./esm/sub.js",
@@ -817,7 +818,7 @@ fn write_main_package(store: &deps::Store) -> Result<(), String> {
         &[
             (
                 "package.json",
-                br#"{ "name": "dep", "version": "2.0.0", "exports": { ".": "./index.js" } }"#,
+                br#"{ "name": "dep", "version": "2.0.0", "type": "module", "exports": { ".": "./index.js" } }"#,
             ),
             ("index.js", b"export const dep = \"dep\";\n"),
         ],
@@ -924,7 +925,7 @@ fn dev_only_dependencies_are_rejected_from_app_code_and_allowed_in_tests() -> Re
         &[
             (
                 "package.json",
-                br#"{ "name": "pkg", "version": "1.0.0", "exports": { ".": "./index.js" } }"#,
+                br#"{ "name": "pkg", "version": "1.0.0", "type": "module", "exports": { ".": "./index.js" } }"#,
             ),
             ("index.js", b"export const value = \"pkg-value\";\n"),
         ],
@@ -936,7 +937,7 @@ fn dev_only_dependencies_are_rejected_from_app_code_and_allowed_in_tests() -> Re
         &[
             (
                 "package.json",
-                br#"{ "name": "dev-pkg", "version": "1.0.0", "exports": { ".": "./index.js" } }"#,
+                br#"{ "name": "dev-pkg", "version": "1.0.0", "type": "module", "exports": { ".": "./index.js" } }"#,
             ),
             ("index.js", b"export const helper = \"dev-helper\";\n"),
         ],
