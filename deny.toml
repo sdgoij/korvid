@@ -23,11 +23,6 @@ yanked = "deny"
 # under the Linux backends. Re-check this list when the dependency graph is
 # locked or GPUI moves.
 ignore = [
-    # zbus 5.19 is what gpui_platform_linux 0.3.0's accesskit_unix/ashpd stack
-    # resolves; the fix (zbus >= 6.9) is outside their `^5` requirement. It is
-    # reachable only on the Linux backends and must be re-checked when GPUI
-    # updates them.
-    "RUSTSEC-2026-0724",
     "RUSTSEC-2026-0192", # ttf-parser: unmaintained, via gpui's font loading
     "RUSTSEC-2026-0370", # zvariant: unmaintained, via gpui's Linux backends
     "RUSTSEC-2026-0371", # zbus_names: unmaintained, via gpui's Linux backends
