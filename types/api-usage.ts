@@ -290,6 +290,10 @@ function KitDemo() {
         .onClick(() => setClicked(true))
         .onClose(() => setClicked(false)),
     )
+    .child(
+      kit("Markdown", { text: "# Title\n\nSee [docs](https://example.com)", selectable: true, scrollable: false })
+        .id("md"),
+    )
     .child(`checked=${checked} clicked=${clicked} name=${name} submitted=${submitted} selected=${selected}`);
 }
 

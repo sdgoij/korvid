@@ -1722,6 +1722,37 @@ fn kit_overlays_serialize_trigger_props_and_dispatch_events() -> Result<(), Box<
     Ok(())
 }
 
+const KIT_MARKDOWN_APP: &str = r##"
+import { div, kit } from "korvid";
+
+function App() {
+  return div()
+    .id("root")
+    .child(
+      kit("Markdown", { text: "# Hello\n\n**bold**", selectable: false, scrollable: true }).id("md"),
+    );
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"##;
+
+#[test]
+fn kit_markdown_serializes_props() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, KIT_MARKDOWN_APP)?;
+    resolve_open(&mut context, 1)?;
+    let tree = render(&mut context, 1)?;
+    let markdown = &tree["children"][0];
+    assert_eq!(markdown["type"], "kit");
+    assert_eq!(markdown["props"]["component"], "Markdown");
+    assert_eq!(markdown["props"]["text"], "# Hello\n\n**bold**");
+    assert_eq!(markdown["props"]["selectable"], false);
+    assert_eq!(markdown["props"]["scrollable"], true);
+    Ok(())
+}
+
 const STYLED_EVENTS_APP: &str = r#"
 import { div, red, blue, green, hsla } from "korvid";
 

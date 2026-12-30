@@ -1068,6 +1068,7 @@ events work as on any interactive element."###,
                         "Popover",
                         "Dialog",
                         "Notification",
+                        "Markdown",
                     ],
                     "The gpui-kit component a `kit()` element names.",
                 ),
@@ -1156,7 +1157,7 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                         opt_prop(
                             "text",
                             "string",
-                            "Label text (Label, required), tooltip text (Tooltip, required), dialog body (Dialog) or popover content fallback (Popover).",
+                            "Label text (Label, required), tooltip text (Tooltip, required), dialog body (Dialog), popover content fallback (Popover), or Markdown source (Markdown, required).",
                         ),
                         opt_prop("title", "string", "Dialog or Notification title."),
                         opt_prop("message", "string", "Notification body text (Notification, required)."),
@@ -1204,7 +1205,12 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                         opt_prop(
                             "selectable",
                             "boolean",
-                            "Let the label join window text selection (Label).",
+                            "Let the text join window text selection (Label, or Markdown; Markdown defaults to `true`).",
+                        ),
+                        opt_prop(
+                            "scrollable",
+                            "boolean",
+                            "Let the Markdown view scroll its own overflow (Markdown; defaults to `false`).",
                         ),
                         opt_prop(
                             "path",

@@ -894,6 +894,63 @@ export default async function main(app) {
         cx.run_until_parked();
     }
 
+    #[cfg(feature = "kit")]
+    const KIT_MARKDOWN_VIEW_APP: &str = r##"
+import { div, kit } from "korvid";
+
+function App() {
+  return div()
+    .flex()
+    .flexCol()
+    .size(400, 300)
+    .child(
+      kit("Markdown", {
+        text: "# Heading\n\nSome **bold** and [a link](https://example.com).\n\n- one\n- two",
+        selectable: true,
+      })
+        .id("md"),
+    );
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Kit markdown", width: 400, height: 300 }, App);
+}
+"##;
+
+    #[cfg(feature = "kit")]
+    #[gpui::test]
+    fn kit_markdown_renders_rich_text(cx: &mut gpui::TestAppContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", KIT_MARKDOWN_VIEW_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+        redraw(&mut visual);
+
+        let rendered = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed: {error}"),
+        };
+        assert!(
+            rendered.contains("\"component\":\"Markdown\""),
+            "unexpected render: {rendered}"
+        );
+        assert!(!rendered.contains("korvid:"), "unexpected error render: {rendered}");
+        assert!(
+            shared.element_bounds_json(1, "md").is_some(),
+            "the markdown view was not measured"
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
     const OVERFLOW_APP: &str = r#"
 import { div } from "korvid";
 

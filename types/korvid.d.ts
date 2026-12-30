@@ -845,7 +845,8 @@ declare module "korvid" {
     | "Tooltip"
     | "Popover"
     | "Dialog"
-    | "Notification";
+    | "Notification"
+    | "Markdown";
 
   /**
    * Visual variant of a kit `Button`.
@@ -944,7 +945,7 @@ declare module "korvid" {
     label?: string;
 
     /**
-     * Label text (Label, required), tooltip text (Tooltip, required), dialog body (Dialog) or popover content fallback (Popover).
+     * Label text (Label, required), tooltip text (Tooltip, required), dialog body (Dialog), popover content fallback (Popover), or Markdown source (Markdown, required).
      */
     text?: string;
 
@@ -1004,9 +1005,14 @@ declare module "korvid" {
     searchable?: boolean;
 
     /**
-     * Let the label join window text selection (Label).
+     * Let the text join window text selection (Label, or Markdown; Markdown defaults to `true`).
      */
     selectable?: boolean;
+
+    /**
+     * Let the Markdown view scroll its own overflow (Markdown; defaults to `false`).
+     */
+    scrollable?: boolean;
 
     /**
      * Bundled icon asset path, for example `icons/search.svg` (Icon).

@@ -431,11 +431,14 @@ feature by default.
   reports `change` `{ open }`); `Dialog` takes `title`, `text`, `confirm`,
   `okText`, `cancelText` and dispatches `confirm`/`cancel`/`close`; `Notification`
   pushes a toast with `message`, `title`, `kind` (`info`/`success`/`warning`/
-  `error`), `placement` and `autohide`, dispatching `click`/`close`.
+  `error`), `placement` and `autohide`, dispatching `click`/`close`. `Markdown`
+  renders `text` as Markdown (`.selectable()` default `true`, `.scrollable()`
+  default `false`); links open through `App::open_url` by default.
   Style and interaction methods (focus, states,
   generic events, accessibility) work like any other element; `onClick` /
-  `onChange` / `onInput` / `onSubmit` / `onHover` / `onKeyDown` / `onKeyUp` /
-  `onFocus` / `onBlur` may also be passed in the props object.
+  `onChange` / `onConfirm` / `onCancel` / `onClose` / `onInput` / `onSubmit` /
+  `onHover` / `onKeyDown` / `onKeyUp` / `onFocus` / `onBlur` may also be passed
+  in the props object.
   Checkbox and Switch are controlled: clicking dispatches `change` with
   `{ checked }` and the widget only changes once JS writes the new `checked`
   prop and re-renders. Input and Textarea keep a per-element entity in

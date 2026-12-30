@@ -20,6 +20,7 @@ use gpui_component::notification::{Notification, NotificationType};
 use gpui_component::popover::{Popover, PopoverState};
 use gpui_component::select::Select;
 use gpui_component::switch::Switch;
+use gpui_component::text::TextView;
 use gpui_component::{Disableable, Icon, Sizable, Size};
 use serde_json::Value;
 
@@ -95,6 +96,7 @@ pub(crate) fn build(
         "Popover" => build_popover(node, style, flags, shared, window_id, window, cx),
         "Dialog" => build_dialog(node, style, flags, shared, window_id, window, cx),
         "Notification" => build_notification(node, style, flags, shared, window_id, window, cx),
+        "Markdown" => build_markdown(node, style, flags, shared, window_id, window, cx),
         other => Err(ConvertError::new(
             &node.path,
             "component",
@@ -1170,4 +1172,27 @@ fn build_notification(
         window,
         cx,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_markdown(
+    node: &NodeDesc,
+    style: gpui::StyleRefinement,
+    flags: &StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    check_props(node, "Markdown", &["text", "selectable", "scrollable"])?;
+    let Some(text) = string_prop(node, "text")? else {
+        return Err(ConvertError::new(&node.path, "text", "Markdown requires `text`"));
+    };
+    let selectable = bool_prop(node, "selectable")?.unwrap_or(true);
+    let scrollable = bool_prop(node, "scrollable")?.unwrap_or(false);
+    let mut view = TextView::markdown(node.id.clone(), SharedString::from(text))
+        .selectable(selectable)
+        .scrollable(scrollable);
+    gpui::Styled::style(&mut view).refine(&style);
+    wrap_with_interactivity(view.into_any_element(), node, flags, shared, window_id, window, cx)
 }
