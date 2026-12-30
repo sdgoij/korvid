@@ -573,7 +573,8 @@ Status:
    the current JS child subtree after drag/reopen and how closed panels report
    back) that is larger than a registry entry. Resizable and Grid already cover
    the static split/grid layouts; Dock stays out of scope until that ownership
-   design is written.
+   design is written. The proposed ownership model is in
+   [`docs/dock.md`](dock.md).
 
 ## Risks and open questions
 

@@ -1,0 +1,10 @@
+[package]
+name = "kit-demo"
+version = "0.1.0"
+entry = "src/main.js"
+
+[build]
+include = ["src/**"]
+
+[capabilities]
+fs = true

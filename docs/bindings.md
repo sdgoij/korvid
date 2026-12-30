@@ -794,10 +794,11 @@ handles as its third argument.
 5. **Example apps**: `examples/counter`, `examples/typescript` (typed counter
    with a `.test.ts` suite), `examples/assets` (images, SVG,
    `assets.readText` and canvas painting), `examples/input` (controlled text
-   input and submit) and `examples/list` (virtualized `uniformList` with
-   accessibility) are built by CI in both CLI modes; the assets fixture is
-   also rendered and clicked through `Headless`, and the counter, input, list
-   and host fixtures carry `korvid test` suites (`tests/*.test.js`). The input,
+   input and submit), `examples/list` (virtualized `uniformList` with
+   accessibility) and `examples/kit` (Chart, Table, Tree and CodeEditor kit
+   components) are built by CI in both CLI modes; the assets fixture is
+   also rendered and clicked through `Headless`, and the counter, input, list,
+   kit and host fixtures carry `korvid test` suites (`tests/*.test.js`). The input,
    list and assets/interaction paths are driven through real GPUI test windows
    (`text_input_focuses_edits_and_submits`,
    `text_input_handles_uncontrolled_selection_and_disabled_fields`,
