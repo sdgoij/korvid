@@ -20,12 +20,12 @@ expect_used = "warn"
 [features]
 # Dev-only dynamic plugin loading (ADR 024). Enabled by the CLI; never enabled
 # by the generated packaged host or the stock runner. The static plugin bridge
-# (`plugin_bridge`) is always compiled; this feature only adds the `libloading`
-# loader in `dynamic`.
-dynamic-plugin = ["dep:libloading"]
+# (`plugin_bridge`) is always compiled; this feature only adds the
+# `libloading` loader in `dynamic`.
+dynamic-plugin = []
 # Node-API bridge feature ladder (ADR 027). `napi8` is the baseline; `napi9`
 # and `napi10` are additive ladders that imply the lower levels.
-napi8 = ["dep:libloading"]
+napi8 = []
 napi9 = ["napi8"]
 napi10 = ["napi9"]
 
@@ -45,7 +45,7 @@ ureq.workspace = true
 url.workspace = true
 
 korvid-plugin.workspace = true
-libloading = { workspace = true, optional = true }
+libloading.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 gpui_platform_windows.workspace = true

@@ -19,7 +19,7 @@ use std::ffi::c_void;
 
 /// The plugin ABI version. Bump when any `#[repr(C)]` layout or operation
 /// signature in this module changes incompatibly.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 /// Value kind tags returned by [`HostOps::value_kind`].
 pub const KIND_UNDEFINED: u32 = 0;
@@ -116,6 +116,62 @@ unsafe extern "C" fn free_bytes(ptr: *const u8, len: usize) {
     unsafe {
         let raw = std::ptr::slice_from_raw_parts_mut(ptr as *mut u8, len);
         drop(Box::from_raw(raw));
+    }
+}
+
+/// A borrowed or owned byte buffer crossing the ABI. Ownership rules match
+/// [`AbiString`]: `free` is `Some` for allocations the receiving side must
+/// release.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AbiBytes {
+    pub ptr: *const u8,
+    pub len: usize,
+    pub free: Option<unsafe extern "C" fn(*const u8, usize)>,
+}
+
+impl AbiBytes {
+    /// An empty buffer with no allocation.
+    pub const EMPTY: Self = Self {
+        ptr: std::ptr::null(),
+        len: 0,
+        free: None,
+    };
+
+    /// Copy `bytes` into a heap allocation the receiving side must free.
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        if bytes.is_empty() {
+            return Self::EMPTY;
+        }
+        let boxed: Box<[u8]> = bytes.to_vec().into_boxed_slice();
+        let len = boxed.len();
+        let ptr = Box::into_raw(boxed) as *const u8;
+        Self {
+            ptr,
+            len,
+            free: Some(free_bytes),
+        }
+    }
+
+    /// Whether this is the empty representation.
+    pub fn is_null(&self) -> bool {
+        self.ptr.is_null() || self.len == 0
+    }
+
+    /// Copy into an owned `Vec` and release the allocation, if any.
+    pub fn into_vec(self) -> Vec<u8> {
+        if self.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: the originating side guarantees `ptr`/`len` describe an
+        // initialized byte slice that stays valid for this call.
+        let bytes = unsafe { std::slice::from_raw_parts(self.ptr, self.len) }.to_vec();
+        if let Some(free) = self.free {
+            // SAFETY: `free` is the paired destructor for this allocation and
+            // is called exactly once on this consuming path.
+            unsafe { free(self.ptr, self.len) };
+        }
+        bytes
     }
 }
 
@@ -239,7 +295,35 @@ pub struct ModuleBeginResult {
     pub status: AbiStatus,
 }
 
-/// Host-owned registration operations the plugin calls to install its surface.
+/// Host-owned operations for the bundle's admitted native assets (ADR 027).
+/// The handle is valid only for the duration of the `on_native_assets` hook.
+#[repr(C)]
+pub struct NativeAssetOps {
+    pub version: u32,
+    /// Returns newline-delimited `kind<TAB>package<TAB>path` entries; kind is
+    /// the numeric `NativeAssetKind` code (1 node-addon, 2 dynamic-library,
+    /// 3 executable, 4 data, 5 wasm). The returned string is caller-freed.
+    pub list: extern "C" fn(*mut c_void) -> AbiString,
+    /// Reads an admitted asset's bytes; `out` is set to EMPTY when `path` is
+    /// not in the bundle or the non-empty buffer on success.
+    pub read: extern "C" fn(*mut c_void, *const u8, usize, *mut AbiBytes) -> AbiStatus,
+    /// Materializes an admitted asset into the private cache and returns its
+    /// absolute path, or EMPTY when `path` is not in the bundle.
+    pub materialize: extern "C" fn(*mut c_void, *const u8, usize, *mut AbiString) -> AbiStatus,
+}
+
+pub type NativeAssetsCallbackFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const NativeAssetOps) -> AbiStatus;
+
+/// A registered native-assets hook; same ownership rule as [`Callback`].
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativeAssetsCallback {
+    pub function: NativeAssetsCallbackFn,
+    pub userdata: *mut c_void,
+    pub drop_userdata: Option<UserdataDropFn>,
+}
+
+/// Host-owned operations the plugin calls to install its surface.
 #[repr(C)]
 pub struct RegisterTable {
     pub version: u32,
@@ -249,6 +333,7 @@ pub struct RegisterTable {
     pub module_commit: extern "C" fn(*mut c_void, u64) -> AbiStatus,
     pub module_abort: extern "C" fn(*mut c_void, u64),
     pub on_launch: extern "C" fn(*mut c_void, LaunchCallback) -> AbiStatus,
+    pub on_native_assets: extern "C" fn(*mut c_void, NativeAssetsCallback) -> AbiStatus,
 }
 
 /// The metadata a plugin dylib exports for the host fingerprint check.

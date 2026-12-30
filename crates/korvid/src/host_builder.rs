@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use slag::{Context, FunctionCall, HostFn, JsError, JsValue};
 
+use crate::native::NativeAssets;
 use crate::net::NetTransport;
 
 /// The result of a host registration call: an error message for diagnostics.
@@ -88,12 +89,16 @@ impl HostModule {
 /// A callback run against the Slag context after the JS prelude loads.
 pub(crate) type LaunchHook = Box<dyn FnOnce(&mut Context) -> HostResult>;
 
+/// A callback receiving the bundle's admitted native assets before JS runs.
+pub(crate) type NativeAssetsHook = Box<dyn FnOnce(NativeAssets) -> HostResult>;
+
 /// Collects a host crate's native surface for one app run.
 #[derive(Default)]
 pub struct HostBuilder {
     pub(crate) globals: Vec<HostFnDef>,
     pub(crate) modules: Vec<HostModule>,
     pub(crate) launch_hooks: Vec<LaunchHook>,
+    pub(crate) native_assets_hooks: Vec<NativeAssetsHook>,
     pub(crate) net_transport: Option<Arc<dyn NetTransport>>,
 }
 
@@ -182,6 +187,17 @@ impl HostBuilder {
         Ok(())
     }
 
+    /// Install a hook that runs once per realm with the bundle's admitted
+    /// native assets before JS evaluation (ADR 027). Adapters use it to locate
+    /// and materialize packaged shared libraries for their host functions.
+    pub fn on_native_assets<F>(&mut self, hook: F) -> HostResult
+    where
+        F: FnOnce(NativeAssets) -> HostResult + 'static,
+    {
+        self.native_assets_hooks.push(Box::new(hook));
+        Ok(())
+    }
+
     pub(crate) fn module_specifiers(&self) -> HashSet<String> {
         self.modules.iter().map(|module| module.specifier.clone()).collect()
     }
@@ -193,6 +209,7 @@ impl HostBuilder {
             globals,
             modules,
             launch_hooks,
+            native_assets_hooks,
             net_transport,
         } = other;
         for global in globals {
@@ -207,6 +224,7 @@ impl HostBuilder {
             self.net_transport(transport)?;
         }
         self.launch_hooks.extend(launch_hooks);
+        self.native_assets_hooks.extend(native_assets_hooks);
         Ok(())
     }
 }

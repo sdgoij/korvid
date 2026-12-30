@@ -37,6 +37,7 @@ toml_edit.workspace = true
 # reads it back; host-plugin tests register the example host's surface through
 # a test builder rather than linking the example plugin crate.
 korvid.workspace = true
+korvid-plugin.workspace = true
 tempfile.workspace = true
 # Build package tarball fixtures for `install` tests without network access.
 flate2.workspace = true

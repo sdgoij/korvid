@@ -57,6 +57,7 @@ test-crate crate:
 test-napi:
     {{cargo}} test -p cli --test conformance napi_addon_loads_in_disk_and_compiled_builds
     {{cargo}} test -p cli --test conformance bindings_shim_loads_admitted_addon_in_disk_and_compiled_builds
+    {{cargo}} test -p cli --test conformance native_asset_plugin_loads_shared_library_in_disk_and_compiled_builds
 
 # Opt-in real-package compatibility matrix. Downloads pinned tarballs into
 # `crates/cli/fixtures/napi-npm/cache/` (ignored) when missing; not part of the

@@ -8,9 +8,10 @@ use std::any::Any;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::call::{PluginCall, PluginContext, PluginValue, launch_parts, raw_call_parts};
+use crate::call::{PluginCall, PluginContext, PluginNativeAssets, PluginValue, launch_parts, raw_call_parts};
 use crate::ffi::{
-    ABI_VERSION, AbiStatus, AbiString, Callback, LaunchCallback, RawCall, RawLaunchContext, RawResult, RegisterTable,
+    ABI_VERSION, AbiStatus, AbiString, Callback, LaunchCallback, NativeAssetOps, NativeAssetsCallback, RawCall,
+    RawLaunchContext, RawResult, RegisterTable,
 };
 
 /// What a dynamic plugin implements; mirrors `korvid::HostPlugin` without
@@ -118,6 +119,21 @@ impl PluginHost {
             drop_userdata: Some(drop_box::<Option<F>>),
         };
         (self.table().on_launch)(self.host, raw_callback).into_result()
+    }
+
+    /// Install a hook that receives the bundle's admitted native assets before
+    /// the app runs. The view is only valid inside the hook.
+    pub fn on_native_assets<F>(&mut self, hook: F) -> Result<(), String>
+    where
+        F: FnOnce(&PluginNativeAssets<'_>) -> Result<(), String> + 'static,
+    {
+        let boxed = Box::into_raw(Box::new(Some(hook)));
+        let raw_callback = NativeAssetsCallback {
+            function: native_assets_trampoline::<F>,
+            userdata: boxed.cast::<c_void>(),
+            drop_userdata: Some(drop_box::<Option<F>>),
+        };
+        (self.table().on_native_assets)(self.host, raw_callback).into_result()
     }
 }
 
@@ -245,6 +261,37 @@ where
     }
 }
 
+unsafe extern "C" fn native_assets_trampoline<F>(
+    userdata: *mut c_void,
+    handle: *mut c_void,
+    ops: *const NativeAssetOps,
+) -> AbiStatus
+where
+    F: FnOnce(&PluginNativeAssets<'_>) -> Result<(), String> + 'static,
+{
+    if userdata.is_null() {
+        return AbiStatus::from_result(Err("native assets hook userdata is null".to_owned()));
+    }
+    if ops.is_null() {
+        return AbiStatus::from_result(Err("native assets hook ops table is null".to_owned()));
+    }
+    // SAFETY: `userdata` is the Box<Option<F>> created by
+    // `PluginHost::on_native_assets`.
+    let slot = unsafe { &mut *(userdata as *mut Option<F>) };
+    let Some(hook) = slot.take() else {
+        return AbiStatus::from_result(Err("native assets hook was called twice".to_owned()));
+    };
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: the host passes a valid ops table for the hook duration.
+        let assets = PluginNativeAssets::new(handle, unsafe { &*ops })?;
+        hook(&assets)
+    }));
+    match outcome {
+        Ok(result) => AbiStatus::from_result(result),
+        Err(payload) => AbiStatus::from_result(Err(panic_message(payload))),
+    }
+}
+
 /// Called by the generated `__korvid_plugin_register` function (and by the
 /// static host adapter) to run a plugin's registration against a host table.
 pub fn register_plugin<T: Plugin>(plugin: T, table: *const RegisterTable, host: *mut c_void) -> AbiStatus {
@@ -356,6 +403,10 @@ mod tests {
         AbiStatus::OK
     }
 
+    extern "C" fn dummy_on_native_assets(_: *mut c_void, _: NativeAssetsCallback) -> AbiStatus {
+        AbiStatus::OK
+    }
+
     static DUMMY_TABLE: RegisterTable = RegisterTable {
         version: ABI_VERSION,
         register_fn: dummy_register,
@@ -364,6 +415,7 @@ mod tests {
         module_commit: dummy_module_commit,
         module_abort: dummy_module_abort,
         on_launch: dummy_on_launch,
+        on_native_assets: dummy_on_native_assets,
     };
 
     extern "C" fn dummy_undefined() -> u64 {

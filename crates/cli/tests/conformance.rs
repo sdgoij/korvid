@@ -10,7 +10,7 @@ use cli::project::{FileKind, Project};
 use cli::snapshot;
 use korvid::slag::JsValue;
 use korvid::snapshot::{Snapshot, SnapshotFs, SnapshotNet, SnapshotStorage};
-use korvid::{Bundle, Headless, HostBuilder};
+use korvid::{Bundle, Headless, HostBuilder, HostPlugin, NativeAssetKind, NativeLibrary};
 
 /// A test builder with the example host plugin's surface (the plugin crate is
 /// a standalone workspace since ADR 015, so tests do not link it directly).
@@ -2030,6 +2030,215 @@ fn native_matrix_shared_library_package_runs() -> Result<(), String> {
     assert_eq!(project.native_assets.len(), 2, "{:?}", project.native_assets);
     check::verify_project(&project).map_err(|error| error.to_string())?;
     run_native_matrix_disk_and_compiled(root, &project, app_name, "piper-1.6.1")
+}
+
+const SHARED_LIBRARY_SOURCE: &str = r##"
+#ifdef _WIN32
+#define KORVID_EXPORT __declspec(dllexport)
+#else
+#define KORVID_EXPORT __attribute__((visibility("default")))
+#endif
+KORVID_EXPORT const char *korvid_shared_probe(void) { return "shared-from-asset"; }
+"##;
+
+fn compile_fixture_shared_library(target: &Path) -> Result<bool, String> {
+    let source = target.with_extension("c");
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("create {}: {error}", parent.display()))?;
+    }
+    std::fs::write(&source, SHARED_LIBRARY_SOURCE).map_err(|error| format!("write shared library source: {error}"))?;
+    #[cfg(windows)]
+    if compile_fixture_addon_msvc(&source, target)? {
+        return Ok(true);
+    }
+    let candidates: &[(&str, &[&str])] = if cfg!(windows) {
+        &[("gcc", &["-shared", "-O2"]), ("clang", &["-shared", "-O2"])]
+    } else if cfg!(target_os = "macos") {
+        &[
+            ("cc", &["-dynamiclib", "-fPIC", "-O2"]),
+            ("clang", &["-dynamiclib", "-fPIC", "-O2"]),
+        ]
+    } else {
+        &[
+            ("cc", &["-shared", "-fPIC", "-O2"]),
+            ("gcc", &["-shared", "-fPIC", "-O2"]),
+        ]
+    };
+    for (compiler, flags) in candidates {
+        let output = std::process::Command::new(compiler)
+            .args(*flags)
+            .arg("-o")
+            .arg(target)
+            .arg(&source)
+            .output();
+        match output {
+            Ok(output) if output.status.success() => return Ok(true),
+            Ok(_) => continue,
+            Err(_) => continue,
+        }
+    }
+    if std::env::var_os("KORVID_REQUIRE_C_COMPILER").is_some() {
+        return Err(format!(
+            "no C compiler available to build the shared library fixture at {}",
+            source.display()
+        ));
+    }
+    Ok(false)
+}
+
+struct AssetPlugin {
+    materialized: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl korvid_plugin::Plugin for AssetPlugin {
+    fn register(&self, host: &mut korvid_plugin::PluginHost) -> Result<(), String> {
+        let slot = std::sync::Arc::clone(&self.materialized);
+        host.on_native_assets(move |assets| {
+            let entries = assets.list()?;
+            let library = entries
+                .iter()
+                .find(|entry| entry.kind == korvid_plugin::PluginNativeAssetKind::DynamicLibrary)
+                .ok_or_else(|| "no dynamic-library asset was exposed to the plugin".to_owned())?;
+            let bytes = assets
+                .read(&library.path)?
+                .ok_or_else(|| "asset read returned no bytes".to_owned())?;
+            if bytes.is_empty() {
+                return Err("shared library asset is empty".to_owned());
+            }
+            let materialized = assets
+                .materialize(&library.path)?
+                .ok_or_else(|| "asset materialize returned no path".to_owned())?;
+            *slot.lock().map_err(|_| "materialized path lock poisoned".to_owned())? = Some(materialized);
+            Ok(())
+        })?;
+        let slot = std::sync::Arc::clone(&self.materialized);
+        host.register_fn("shared_probe", 0, move |call| {
+            let path = slot
+                .lock()
+                .map_err(|_| "materialized path lock poisoned".to_owned())?
+                .clone()
+                .ok_or_else(|| "the native assets hook did not run".to_owned())?;
+            let library = NativeLibrary::load(Path::new(&path))?;
+            let text = library.call_c_string(b"korvid_shared_probe\0")?;
+            Ok(call.value_string(&text))
+        })?;
+        Ok(())
+    }
+}
+
+fn launch_with_asset_plugin(bundle: &Bundle) -> Result<Headless, String> {
+    let plugin = AssetPlugin {
+        materialized: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    };
+    let mut host = HostBuilder::new();
+    <AssetPlugin as HostPlugin>::register(&plugin, &mut host)?;
+    Headless::launch_with_host(bundle, host).map_err(|error| format!("asset plugin run failed: {error}"))
+}
+
+#[test]
+fn native_asset_plugin_loads_shared_library_in_disk_and_compiled_builds() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let root = dir.path();
+    let store = deps::Store::open(cache.path());
+    let extension = if cfg!(windows) {
+        "dll"
+    } else if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    };
+    let file_name = format!("korvid-probe.{extension}");
+    let library_path = cache.path().join(&file_name);
+    if !compile_fixture_shared_library(&library_path)? {
+        eprintln!("skipping native asset adapter test: no C compiler available");
+        return Ok(());
+    }
+    let library_bytes = std::fs::read(&library_path).map_err(|error| format!("read shared library: {error}"))?;
+    write(
+        root,
+        "korvid.toml",
+        br#"[package]
+name = "native-asset-adapter"
+entry = "src/main.js"
+
+[build]
+include = ["src/**"]
+
+[capabilities]
+fs = false
+
+[dependencies]
+asset-pkg = "1.0.0"
+
+[native.packages.asset-pkg]
+include = ["lib/**"]
+"#,
+    );
+    write(
+        root,
+        "src/main.js",
+        br#"import { div } from "korvid";
+
+export default async function main(app) {
+  await app.openWindow({}, () => div().child(shared_probe()));
+}
+"#,
+    );
+    write_package(
+        &store,
+        "asset-pkg",
+        "1.0.0",
+        &[
+            (
+                "package.json",
+                br#"{"name":"asset-pkg","version":"1.0.0","main":"index.js"}"#,
+            ),
+            ("index.js", b"module.exports = {};\n"),
+            (&format!("lib/{file_name}"), &library_bytes),
+        ],
+    )?;
+    write_lockfile(
+        root,
+        &[("asset-pkg", "1.0.0")],
+        &[],
+        vec![locked_package("asset-pkg", "1.0.0", &[], false)],
+    )?;
+    let project =
+        Project::load_with_store_env(root, &store, cli::NodeEnv::Production).map_err(|error| error.to_string())?;
+    assert_eq!(project.native_assets.len(), 1, "{:?}", project.native_assets);
+    assert_eq!(project.native_assets[0].asset.kind, NativeAssetKind::DynamicLibrary);
+    check::verify_project(&project).map_err(|error| error.to_string())?;
+
+    let disk_bundle = disk_config(root, &project)
+        .load_bundle(Vec::new())
+        .map_err(|error| error.to_string())?;
+    let disk_app = launch_with_asset_plugin(&disk_bundle)?;
+    let disk_window = disk_app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the asset plugin app must open a window".to_owned())?;
+    let tree = wait_for_tree(&disk_app, disk_window, "shared-from-asset")?;
+    assert!(tree.contains("shared-from-asset"), "unexpected disk tree: {tree}");
+    drop(disk_app);
+
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot_bytes = snapshot::encode_snapshot(&project, cli::runners::host_target(), Some(&program))
+        .map_err(|error| error.to_string())?;
+    let payload = &snapshot_bytes[..snapshot_bytes.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    assert_eq!(parsed.native_assets.len(), 1);
+    let compiled_bundle = parsed.into_bundle(root, Vec::new());
+    let compiled_app = launch_with_asset_plugin(&compiled_bundle)?;
+    let compiled_window = compiled_app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the compiled asset plugin app must open a window".to_owned())?;
+    let tree = wait_for_tree(&compiled_app, compiled_window, "shared-from-asset")?;
+    assert!(tree.contains("shared-from-asset"), "unexpected compiled tree: {tree}");
+    Ok(())
 }
 
 fn wait_for_tree(app: &Headless, window: u64, needle: &str) -> Result<String, String> {

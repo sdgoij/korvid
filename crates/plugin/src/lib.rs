@@ -13,10 +13,11 @@ mod ffi;
 mod metadata;
 
 pub use builder::{Plugin, PluginHost, PluginModule, register_plugin, register_plugin_ref};
-pub use call::{PluginCall, PluginContext, PluginValue};
+pub use call::{NativeAssetInfo, PluginCall, PluginContext, PluginNativeAssetKind, PluginNativeAssets, PluginValue};
 pub use ffi::{
-    ABI_VERSION, AbiStatus, AbiString, Callback, CallbackFn, HostOps, KIND_BOOLEAN, KIND_NULL, KIND_NUMBER,
+    ABI_VERSION, AbiBytes, AbiStatus, AbiString, Callback, CallbackFn, HostOps, KIND_BOOLEAN, KIND_NULL, KIND_NUMBER,
     KIND_OBJECT, KIND_OTHER, KIND_STRING, KIND_UNDEFINED, LaunchCallback, LaunchCallbackFn, LaunchOps,
-    ModuleBeginResult, PluginMetadata, RawCall, RawLaunchContext, RawResult, RegisterTable, UserdataDropFn,
+    ModuleBeginResult, NativeAssetOps, NativeAssetsCallback, NativeAssetsCallbackFn, PluginMetadata, RawCall,
+    RawLaunchContext, RawResult, RegisterTable, UserdataDropFn,
 };
 pub use metadata::{Fingerprint, PLUGIN_API_VERSION, RUSTC_VERSION, TARGET_TRIPLE, host_fingerprint, metadata_pointer};

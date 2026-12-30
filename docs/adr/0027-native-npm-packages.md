@@ -135,8 +135,12 @@ library (`piper-phonemize`) loaders in disk and compiled builds. Legacy
 the same process can call their init function again; `bindings` stays covered
 by the compiled C fixture because those packages ship no prebuilds. Sibling
 shared libraries selected with `include` are staged into the addon's cache
-directory with package-relative paths preserved. The rest of phase 4 (the
-public adapter/plugin API for packaged shared libraries and signing) stays
+directory with package-relative paths preserved. Host adapters and plugins get
+the admitted assets through `HostBuilder::on_native_assets` and
+`korvid_plugin::PluginHost::on_native_assets` (plugin ABI v2), using the public
+`NativeAssets` view and the audited `NativeLibrary` loader; a compiled C
+shared-library fixture verifies plugin registration, materialization and
+loading in disk and compiled builds. Of phase 4 only platform signing remains
 open.
 
 ## Alternatives considered

@@ -6,7 +6,9 @@
 
 use std::ffi::c_void;
 
-use crate::ffi::{HostOps, KIND_STRING, LaunchOps, RawCall, RawLaunchContext};
+use crate::ffi::{
+    ABI_VERSION, AbiBytes, AbiString, HostOps, KIND_STRING, LaunchOps, NativeAssetOps, RawCall, RawLaunchContext,
+};
 
 /// An opaque JavaScript value owned by the host call scope. Only the host ops
 /// that produced it can interpret it; it must be returned before the call
@@ -153,6 +155,117 @@ impl<'a> PluginCall<'a> {
 
     pub fn type_name_of(&self, value: PluginValue) -> String {
         type_name_of(self.ops, value)
+    }
+}
+
+/// The kind of an admitted native asset (ADR 027).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginNativeAssetKind {
+    NodeAddon,
+    DynamicLibrary,
+    Executable,
+    Data,
+    Wasm,
+}
+
+impl PluginNativeAssetKind {
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code {
+            1 => Some(Self::NodeAddon),
+            2 => Some(Self::DynamicLibrary),
+            3 => Some(Self::Executable),
+            4 => Some(Self::Data),
+            5 => Some(Self::Wasm),
+            _ => None,
+        }
+    }
+
+    pub fn code(self) -> u32 {
+        match self {
+            Self::NodeAddon => 1,
+            Self::DynamicLibrary => 2,
+            Self::Executable => 3,
+            Self::Data => 4,
+            Self::Wasm => 5,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NodeAddon => "node-addon",
+            Self::DynamicLibrary => "dynamic-library",
+            Self::Executable => "executable",
+            Self::Data => "data",
+            Self::Wasm => "wasm",
+        }
+    }
+}
+
+/// One admitted native asset reported by [`PluginNativeAssets::list`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeAssetInfo {
+    pub kind: PluginNativeAssetKind,
+    pub package: String,
+    pub path: String,
+}
+
+/// The host's admitted native assets during an `on_native_assets` hook. The
+/// handle is only valid for the hook call; materialize or read what the plugin
+/// needs before returning.
+pub struct PluginNativeAssets<'a> {
+    handle: *mut c_void,
+    ops: &'a NativeAssetOps,
+}
+
+impl<'a> PluginNativeAssets<'a> {
+    pub(crate) fn new(handle: *mut c_void, ops: &'a NativeAssetOps) -> Result<Self, String> {
+        if handle.is_null() || ops.version != ABI_VERSION {
+            return Err("native assets hook received an invalid handle or ops version".to_owned());
+        }
+        Ok(Self { handle, ops })
+    }
+
+    /// Every admitted asset (kind, package key and virtual path).
+    pub fn list(&self) -> Result<Vec<NativeAssetInfo>, String> {
+        let text = (self.ops.list)(self.handle).into_string();
+        let mut entries = Vec::new();
+        for line in text.lines().filter(|line| !line.is_empty()) {
+            let mut parts = line.splitn(3, '\t');
+            let kind = parts
+                .next()
+                .and_then(|code| code.parse::<u32>().ok())
+                .and_then(PluginNativeAssetKind::from_code)
+                .ok_or_else(|| format!("native assets list entry has an invalid kind: `{line}`"))?;
+            let package = parts
+                .next()
+                .ok_or_else(|| format!("native assets list entry has no package: `{line}`"))?
+                .to_owned();
+            let path = parts
+                .next()
+                .ok_or_else(|| format!("native assets list entry has no path: `{line}`"))?
+                .to_owned();
+            entries.push(NativeAssetInfo { kind, package, path });
+        }
+        Ok(entries)
+    }
+
+    /// Read the verified bytes of an admitted asset, or `None` when missing.
+    pub fn read(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        let mut out = AbiBytes::EMPTY;
+        let status = (self.ops.read)(self.handle, path.as_ptr(), path.len(), &mut out);
+        status.into_result()?;
+        Ok(if out.is_null() { None } else { Some(out.into_vec()) })
+    }
+
+    /// Materialize an admitted asset into the private cache, preserving sibling
+    /// package assets, and return its absolute path.
+    pub fn materialize(&self, path: &str) -> Result<Option<String>, String> {
+        let mut out = AbiString::EMPTY;
+        let status = (self.ops.materialize)(self.handle, path.as_ptr(), path.len(), &mut out);
+        status.into_result()?;
+        let empty = out.is_null();
+        let text = out.into_string();
+        Ok(if empty { None } else { Some(text) })
     }
 }
 

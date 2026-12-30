@@ -1,7 +1,10 @@
 //! Native asset descriptors shared by disk configs, compiled snapshots and the
 //! runtime (ADR 027, docs/native-packages.md).
 
+#![allow(unsafe_code)]
+
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -216,6 +219,160 @@ pub fn select_addon_for_directory(assets: &[NativeAsset], directory: &str) -> Re
 pub struct NativeAssetFile {
     pub asset: NativeAsset,
     pub bytes: Vec<u8>,
+}
+
+/// A host-side view over a bundle's admitted native assets, handed to host
+/// plugins and adapters (ADR 027). Every read and materialization verifies the
+/// recorded digest and target checks happened at bundle validation.
+#[derive(Clone)]
+pub struct NativeAssets {
+    inner: Arc<NativeAssetsInner>,
+}
+
+struct NativeAssetsInner {
+    app_name: String,
+    assets: Vec<NativeAssetFile>,
+}
+
+impl NativeAssets {
+    pub(crate) fn new(app_name: impl Into<String>, assets: Vec<NativeAssetFile>) -> Self {
+        Self {
+            inner: Arc::new(NativeAssetsInner {
+                app_name: app_name.into(),
+                assets,
+            }),
+        }
+    }
+
+    /// The app identity used for the private native cache.
+    pub fn app_name(&self) -> &str {
+        &self.inner.app_name
+    }
+
+    /// Every admitted native asset descriptor, in bundle order.
+    pub fn list(&self) -> Vec<NativeAsset> {
+        self.inner.assets.iter().map(|file| file.asset.clone()).collect()
+    }
+
+    /// Whether `path` names an admitted native asset.
+    pub fn has(&self, path: &str) -> bool {
+        self.file(path).is_some()
+    }
+
+    /// The verified bytes of the asset at `path`, or `None` when it is not in
+    /// the bundle.
+    pub fn read(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        let Some(file) = self.file(path) else {
+            return Ok(None);
+        };
+        validate_asset(file)?;
+        Ok(Some(file.bytes.clone()))
+    }
+
+    /// Materialize the asset at `path` into the private app cache and return
+    /// the absolute file path, or `None` when it is not in the bundle. Package
+    /// siblings are staged together so shared libraries sit beside the asset.
+    pub fn materialize(&self, path: &str) -> Result<Option<PathBuf>, String> {
+        let Some(file) = self.file(path) else {
+            return Ok(None);
+        };
+        file.materialize_with_package(&self.inner.app_name, &self.inner.assets)
+            .map(Some)
+    }
+
+    fn file(&self, path: &str) -> Option<&NativeAssetFile> {
+        self.inner.assets.iter().find(|file| file.asset.path == path)
+    }
+}
+
+/// An audited loader for shared libraries materialized from native assets.
+/// Like the Node-API loader boundary, the path must be absolute; Windows uses
+/// the addon directory plus System32 and Unix opens the exact path.
+pub struct NativeLibrary {
+    library: libloading::Library,
+    path: PathBuf,
+}
+
+impl NativeLibrary {
+    /// Load the shared library at `path`.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        if !path.is_absolute() {
+            return Err(format!("native library `{}` must be an absolute path", path.display()));
+        }
+        #[cfg(target_os = "windows")]
+        let library = {
+            use libloading::os::windows::{LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32};
+            // SAFETY: the path is absolute and came from a verified native
+            // asset; the search flags restrict dependency resolution to the
+            // library's directory and System32.
+            let loaded = unsafe {
+                libloading::os::windows::Library::load_with_flags(
+                    path,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            }
+            .map_err(|error| format!("cannot load native library `{}`: {error}", path.display()))?;
+            libloading::Library::from(loaded)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let library = {
+            // SAFETY: the path is absolute and came from a verified native
+            // asset.
+            unsafe { libloading::Library::new(path) }
+                .map_err(|error| format!("cannot load native library `{}`: {error}", path.display()))?
+        };
+        Ok(Self {
+            library,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// The absolute path the library was loaded from.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Resolve a symbol and copy it out. Typical use is a function pointer:
+    /// `library.get::<unsafe extern "C" fn() -> i32>(b"probe\0")`.
+    ///
+    /// # Safety
+    ///
+    /// `symbol` must be NUL-terminated, and the caller must use the resolved
+    /// value only with the ABI and signature the native library actually
+    /// exports, while this library remains loaded.
+    pub unsafe fn get<T: Copy>(&self, symbol: &[u8]) -> Result<T, String> {
+        // SAFETY: the caller guarantees `T` matches the symbol's ABI; the
+        // symbol stays valid while the library is loaded.
+        let resolved: libloading::Symbol<'_, T> = unsafe { self.library.get(symbol) }.map_err(|error| {
+            format!(
+                "cannot resolve symbol `{}` in `{}`: {error}",
+                String::from_utf8_lossy(symbol),
+                self.path.display()
+            )
+        })?;
+        Ok(*resolved)
+    }
+
+    /// Call a nullary C function that returns a NUL-terminated string and copy
+    /// it into an owned `String` (for simple version/probe exports).
+    pub fn call_c_string(&self, symbol: &[u8]) -> Result<String, String> {
+        let function: unsafe extern "C" fn() -> *const std::ffi::c_char = unsafe { self.get(symbol) }?;
+        // SAFETY: the caller asked for a nullary C string function by name,
+        // matching the documented contract of this helper.
+        let pointer = unsafe { function() };
+        if pointer.is_null() {
+            return Err(format!(
+                "native library `{}` symbol `{}` returned a null string",
+                self.path.display(),
+                String::from_utf8_lossy(symbol)
+            ));
+        }
+        // SAFETY: the symbol contract promises a NUL-terminated C string.
+        unsafe { std::ffi::CStr::from_ptr(pointer) }
+            .to_str()
+            .map(str::to_owned)
+            .map_err(|error| format!("native library symbol is not UTF-8: {error}"))
+    }
 }
 
 fn cache_segment(text: &str) -> String {

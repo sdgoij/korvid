@@ -19,9 +19,8 @@ Phases 1–3, the complete Node-API 8 bridge surface, the built-in
 `node-gyp-build` and `bindings` loader shims, `--target` parity for
 `check`/`build`, cross-target hardening, and an initial real-package
 compatibility matrix are implemented, including sibling shared-library staging
-for native packages; the public adapter/plugin API for packaged shared
-libraries and signing remain, and the matrix continues for packages outside the
-N-API bridge.
+and the public adapter/plugin API for packaged shared libraries; signing
+remains, and the matrix continues for packages outside the N-API bridge.
 
 - `crates/deps/src/target.rs` defines `Target` (`triple`, `os`, `cpu`,
   optional `libc`), Rust-triple parsing, and the npm `os`/`cpu`/`libc` list
@@ -57,10 +56,12 @@ N-API bridge.
   sizes; `check` also lists active native packages/adapters and their execution
   mode, and `doctor` reports runner Node-API capabilities.
 - The dedicated `native-fixture` platform CI job compiles the C fixture addon
-  with the platform toolchain (gcc/clang or MSVC) and runs the disk and
-  compiled addon tests through `just test-napi` with
+  and a C shared-library fixture with the platform toolchain (gcc/clang or
+  MSVC) and runs the disk and compiled tests through `just test-napi` with
   `KORVID_REQUIRE_C_COMPILER=1`; a missing compiler fails the job instead of
-  skipping.
+  skipping. The shared-library test registers a `korvid_plugin::Plugin` that
+  uses `PluginHost::on_native_assets` to list/read/materialize an `include`d
+  library and load it through `NativeLibrary::load`.
 - The initial real-package compatibility matrix runs in the `native-matrix`
   CI job via `just test-native-matrix` (opt-in with
   `KORVID_NATIVE_MATRIX=1`; the default gate stays offline). Pinned tarball
@@ -84,11 +85,17 @@ N-API bridge.
   assets share an aggregate-digest directory so `$ORIGIN`/`RPATH` and Windows'
   addon-directory search find the library beside the addon. Single-asset
   packages keep the plain per-asset digest cache.
+- Host plugins and adapters receive the bundle's admitted assets through
+  `HostBuilder::on_native_assets` (Rust) and
+  `korvid_plugin::PluginHost::on_native_assets` (plugin ABI v2). The public
+  `NativeAssets` view exposes `list`, `read`, `has`, and `materialize`;
+  `NativeLibrary` is the audited shared-library loader (`load`, `get`,
+  `call_c_string`). The native-fixture conformance test covers a plugin
+  listing/reading/materializing an included library and loading it in disk and
+  compiled builds.
 
-Still unimplemented: the public adapter/plugin API for loading packaged shared
-libraries and platform signing.
-The existing npm pipeline accepts ESM and a static CommonJS layer and does not
-run lifecycle scripts (ADR 026).
+Still unimplemented: platform signing. The existing npm pipeline accepts ESM
+and a static CommonJS layer and does not run lifecycle scripts (ADR 026).
 
 Phase 2 is also implemented: `[native.packages]` (`adapter`, `node_api`,
 `addons`, `include`) is parsed and validated in `crates/cli/src/manifest.rs`;
@@ -620,14 +627,15 @@ NativeAsset {
   with no native assets.
 - **Startup** checks the asset target against the runner's target. A mismatch
   is a startup error naming the asset and both targets, not a crash.
-- **`NativeAssets`** is a Rust-side view with `list`, `read`, `has`, and
-  `materialize` (where a host adapter needs a filesystem path). It is stored
-  on `Bundle`/`Shared`; a host plugin obtains a handle through `HostBuilder`
-  (or a launch hook) and built-in adapters receive it through the runner's
-  adapter registry. A project JS module does not get raw paths unless an
-  adapter's JS bridge deliberately exposes a narrow, API-specific operation.
-  `node_api` addons use the same descriptor store but are handed to the
-  bridge only after the package/config opt-in is checked.
+- **`NativeAssets`** is the public Rust-side view with `list`, `read`, `has`,
+  and `materialize` (where an adapter needs a filesystem path). It is stored on
+  `Bundle`/`Shared`; host code obtains it in `HostBuilder::on_native_assets`
+  and plugin crates receive `PluginNativeAssets` from
+  `PluginHost::on_native_assets` (the handle is valid for that hook only). A
+  project JS module does not get raw paths unless an adapter's JS bridge
+  deliberately exposes a narrow, API-specific operation. `node_api` addons use
+  the same descriptor store but are handed to the bridge only after the
+  package/config opt-in is checked.
 - **Materialization** writes to a private app cache directory keyed by app
   identity and asset digest, using temporary files and atomic rename. The
   directory is owner-only; files are verified against the digest before use.
@@ -638,8 +646,9 @@ NativeAsset {
   under an aggregate-digest directory so sibling shared libraries are adjacent
   to the addon at the package-relative layout. This loader boundary is a small
   audited module with a scoped `unsafe` allowance, like ADR 024's plugin loader.
+  `NativeLibrary` exposes it to adapters (`load`, `get`, `call_c_string`).
   Adapters implemented as Rust crates linked into the runner do not need it;
-  the N-API bridge and any future shared-library adapter do.
+  the N-API bridge and shared-library adapters do.
 
 ### Adapter contract
 
@@ -667,10 +676,11 @@ adapter path.
 
 Third-party adapters are a `HostPlugin` plus a project JS module mapped with
 `adapter = "module:src/adapters/sqlite.js"`. The plugin registers host
-functions/modules as it already does. Compiled builds keep the existing
-host-module placeholder rule (named exports; no namespace/star host imports
-unless that limitation is addressed separately), and adapter JS should import
-named host functions.
+functions/modules as it already does and can use `on_native_assets` to
+materialize included shared libraries and load them with `NativeLibrary` (or
+its own loader). Compiled builds keep the existing host-module placeholder
+rule (named exports; no namespace/star host imports unless that limitation is
+addressed separately), and adapter JS should import named host functions.
 
 ### Optional Node-API bridge
 
@@ -998,9 +1008,10 @@ All tests must be network-free and must not execute untrusted npm binaries.
   - adapter version outside the declared range;
   - `[modules]` and `[native.packages]` adapter conflict.
 - **Runtime adapter tests**
-  - use a test adapter that consumes bytes from `NativeAssets` (no OS dynamic
-    loading); assert read/list/materialize behavior, digest verification,
-    target checks, and dev/build parity;
+  - the native-fixture conformance test registers a `korvid_plugin::Plugin`
+    that lists/reads/materializes an included shared library through
+    `PluginHost::on_native_assets` and loads it with `NativeLibrary`, in disk
+    and compiled builds;
   - exercise a built-in adapter's JS API against a real Rust implementation
     where practical (for example a SQLite-backed API), without touching npm
     `.node` files.
@@ -1161,9 +1172,10 @@ bridge may add their own vetted Rust crates and audited loader feature.
    Cross-target hardening is implemented (runner capability metadata/checks,
    adapter asset requirement errors, fat Mach-O slice validation, native size
    and diagnostics), as are the compiled fixture and real-package matrix CI
-   jobs, as is sibling shared-library staging for native packages. Remaining:
-   the public adapter/plugin API for packaged shared libraries, signing, and
-   additional compatibility-matrix packages not covered by the N-API bridge.
+   jobs, sibling shared-library staging, and the public adapter/plugin
+   `NativeAssets`/`NativeLibrary` API with its plugin-scripting coverage.
+   Remaining: signing and additional compatibility-matrix packages not covered
+   by the N-API bridge.
 
 ## Research notes
 

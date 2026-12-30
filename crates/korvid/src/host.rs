@@ -21,10 +21,10 @@ use slag::{
 
 use crate::assets::Assets;
 use crate::disk::{self, DiskConfig};
-use crate::host_builder::{HostBuilder, HostFactory, HostResult};
+use crate::host_builder::{HostBuilder, HostFactory, LaunchHook, NativeAssetsHook};
 use crate::hot;
 use crate::input::{InputSpec, TextInputState};
-use crate::native::{NativeAssetFile, NativeAssetKind};
+use crate::native::{NativeAssetKind, NativeAssets};
 use crate::net::{self, FetchJob, FetchOutcome, NetTransport};
 use crate::node_modules::NODE_MODULE_SOURCES;
 use crate::options::{
@@ -83,7 +83,7 @@ struct SharedInner {
     assets: Assets,
     source_maps: BTreeMap<String, ts::SourceMap>,
     name: String,
-    native_assets: Rc<Vec<NativeAssetFile>>,
+    native_assets: NativeAssets,
 }
 
 /// The entry module a prepared host will run: source that must be evaluated,
@@ -406,7 +406,7 @@ impl Shared {
                 assets: Assets::from_bundle(bundle),
                 source_maps,
                 name: bundle.name().to_owned(),
-                native_assets: Rc::new(bundle.native_assets().to_vec()),
+                native_assets: NativeAssets::new(bundle.name(), bundle.native_assets().to_vec()),
             })),
         };
 
@@ -441,7 +441,11 @@ impl Shared {
             context.add_module_source(&specifier, source.as_bytes(), ModuleSourceKind::Js);
         }
         let registered_host_modules = host_modules;
-        let launch_hooks = install_host(&mut context, host)?;
+        let (launch_hooks, native_assets_hooks) = install_host(&mut context, host)?;
+        for hook in native_assets_hooks {
+            hook(shared.native_assets())
+                .map_err(|message| RunnerError::Host(format!("native assets hook failed: {message}")))?;
+        }
         install_node_env(&mut context, bundle.node_env())?;
         if let Some(program) = bundle.program() {
             let restored = context
@@ -1219,22 +1223,8 @@ impl Shared {
         self.inner.borrow().assets.clone()
     }
 
-    fn native_asset(&self, path: &str) -> Option<NativeAssetFile> {
-        self.inner
-            .borrow()
-            .native_assets
-            .iter()
-            .find(|native| native.asset.path == path)
-            .cloned()
-    }
-
-    fn native_assets(&self) -> Rc<Vec<NativeAssetFile>> {
+    fn native_assets(&self) -> NativeAssets {
         self.inner.borrow().native_assets.clone()
-    }
-
-    #[cfg_attr(not(feature = "napi8"), allow(dead_code))]
-    fn app_name(&self) -> String {
-        self.inner.borrow().name.clone()
     }
 
     fn engine(&self) -> Rc<RefCell<JsContext>> {
@@ -2766,15 +2756,17 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     Ok(())
 }
 
-type LaunchHook = Box<dyn FnOnce(&mut JsContext) -> HostResult>;
-
 /// Install the host crate's globals, built-in ES modules and return its launch
 /// hooks (run after the prelude, before the entry module is compiled).
-fn install_host(context: &mut JsContext, host: HostBuilder) -> Result<Vec<LaunchHook>, RunnerError> {
+fn install_host(
+    context: &mut JsContext,
+    host: HostBuilder,
+) -> Result<(Vec<LaunchHook>, Vec<NativeAssetsHook>), RunnerError> {
     let HostBuilder {
         globals,
         modules,
         launch_hooks,
+        native_assets_hooks,
         net_transport: _,
     } = host;
     for global in globals {
@@ -2835,7 +2827,7 @@ fn install_host(context: &mut JsContext, host: HostBuilder) -> Result<Vec<Launch
             .set_global("__korvid_host_modules", modules_object.as_value())
             .map_err(|error| RunnerError::Host(format!("cannot install the host module table: {}", error.message)))?;
     }
-    Ok(launch_hooks)
+    Ok((launch_hooks, native_assets_hooks))
 }
 
 fn type_error(message: impl Into<String>) -> JsError {
@@ -3096,11 +3088,7 @@ fn native_napi_load(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue,
 
 fn native_napi_load_addon(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let directory = asset_path(call, "napiLoadAddon")?;
-    let assets: Vec<crate::native::NativeAsset> = shared
-        .native_assets()
-        .iter()
-        .map(|native| native.asset.clone())
-        .collect();
+    let assets = shared.native_assets().list();
     let selected = crate::native::select_addon_for_directory(&assets, &directory)
         .map_err(|message| JsError::new(ErrorKind::Error, format!("napiLoadAddon: {message}")))?;
     load_native_addon(call, shared, &selected.path)
@@ -3108,16 +3096,19 @@ fn native_napi_load_addon(call: &FunctionCall<'_>, shared: &Shared) -> Result<Js
 
 fn load_native_addon(call: &FunctionCall<'_>, shared: &Shared, path: &str) -> Result<JsValue, JsError> {
     let path = path.to_owned();
-    let native = shared
-        .native_asset(&path)
+    let assets = shared.native_assets();
+    let asset = assets
+        .list()
+        .into_iter()
+        .find(|asset| asset.path == path)
         .ok_or_else(|| JsError::new(ErrorKind::Error, format!("native addon `{path}` is not in this bundle")))?;
-    if native.asset.kind != NativeAssetKind::NodeAddon {
+    if asset.kind != NativeAssetKind::NodeAddon {
         return Err(JsError::new(
             ErrorKind::Error,
             format!("native asset `{path}` is not a Node-API addon"),
         ));
     }
-    if let Some(target) = &native.asset.target
+    if let Some(target) = &asset.target
         && !target.matches_current()
     {
         return Err(JsError::new(
@@ -3131,7 +3122,7 @@ fn load_native_addon(call: &FunctionCall<'_>, shared: &Shared, path: &str) -> Re
     }
     #[cfg(not(feature = "napi8"))]
     {
-        let _ = (call, native);
+        let _ = (call, asset);
         return Err(JsError::new(
             ErrorKind::Error,
             format!("native addon `{path}` cannot be loaded: this runner was built without the `napi8` feature"),
@@ -3139,10 +3130,10 @@ fn load_native_addon(call: &FunctionCall<'_>, shared: &Shared, path: &str) -> Re
     }
     #[cfg(feature = "napi8")]
     {
-        let all_assets = shared.native_assets();
-        let materialized = native
-            .materialize_with_package(&shared.app_name(), &all_assets)
-            .map_err(|message| JsError::new(ErrorKind::Error, format!("native addon `{path}`: {message}")))?;
+        let materialized = assets
+            .materialize(&path)
+            .map_err(|message| JsError::new(ErrorKind::Error, format!("native addon `{path}`: {message}")))?
+            .ok_or_else(|| JsError::new(ErrorKind::Error, format!("native addon `{path}` is not in this bundle")))?;
         let state_rc = shared.state();
         let mut env_slot = state_rc.borrow_mut().napi_env.take();
         let result = crate::napi::load_addon_module(call, &mut env_slot, &materialized);

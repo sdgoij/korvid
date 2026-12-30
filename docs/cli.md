@@ -694,6 +694,10 @@ The stock runner runs `NullPlugin`, which registers nothing.
   prelude is evaluated and before the app's entry module is compiled; it can
   install extra globals/module sources directly. The `fs` capability policy
   and `process.argv` still come from the snapshot manifest.
+- `on_native_assets(|assets| ...)` runs once per realm with the bundle's
+  admitted native assets (`NativeAssets`: `list`, `read`, `has`,
+  `materialize`); adapters use it to locate packaged shared libraries and load
+  them with `NativeLibrary` (ADR 027).
 
 All registrations run on GPUI's UI thread. Invalid or duplicate names and
 specifiers, and failing launch hooks, abort startup with a diagnostic naming
@@ -708,8 +712,10 @@ A plugin can instead implement the `korvid-plugin` `Plugin` trait (see
 `korvid` adapts it to `HostPlugin` with a blanket implementation,
 `korvid_plugin::export_plugin!` also generates the `korvid_plugin()` constructor
 for the static host, and the same implementation serves both the static host
-and the optional dynamic cdylib. The legacy `#[korvid::plugin]`/`HostPlugin`
-contract above remains supported for static-only plugins.
+and the optional dynamic cdylib. `PluginHost::on_native_assets(|assets| ...)`
+exposes `PluginNativeAssets` (`list`, `read`, `materialize`) for adapter code.
+The legacy `#[korvid::plugin]`/`HostPlugin` contract above remains supported
+for static-only plugins.
 
 ### Building a plugin host
 

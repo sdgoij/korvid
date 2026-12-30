@@ -960,6 +960,7 @@ dependencies = [
  "flate2",
  "glob",
  "korvid",
+ "korvid-plugin",
  "notify",
  "serde",
  "serde_json",

@@ -18,9 +18,9 @@ use std::ffi::c_void;
 use std::rc::Rc;
 
 use korvid_plugin::{
-    ABI_VERSION, AbiStatus, Callback, HostOps, KIND_BOOLEAN, KIND_NULL, KIND_NUMBER, KIND_OBJECT, KIND_OTHER,
-    KIND_STRING, KIND_UNDEFINED, LaunchCallback, LaunchOps, ModuleBeginResult, RawCall, RawLaunchContext,
-    RegisterTable,
+    ABI_VERSION, AbiBytes, AbiStatus, AbiString, Callback, HostOps, KIND_BOOLEAN, KIND_NULL, KIND_NUMBER, KIND_OBJECT,
+    KIND_OTHER, KIND_STRING, KIND_UNDEFINED, LaunchCallback, LaunchOps, ModuleBeginResult, NativeAssetOps,
+    NativeAssetsCallback, RawCall, RawLaunchContext, RegisterTable,
 };
 use slag::{Context as JsContext, ErrorKind, FunctionCall, HostFn, JsError, JsValue};
 
@@ -45,6 +45,13 @@ static LAUNCH_OPS: LaunchOps = LaunchOps {
     set_global: launch_set_global,
 };
 
+static NATIVE_ASSET_OPS: NativeAssetOps = NativeAssetOps {
+    version: ABI_VERSION,
+    list: native_assets_list,
+    read: native_assets_read,
+    materialize: native_assets_materialize,
+};
+
 pub(crate) static REGISTER_TABLE: RegisterTable = RegisterTable {
     version: ABI_VERSION,
     register_fn: host_register_fn,
@@ -53,6 +60,7 @@ pub(crate) static REGISTER_TABLE: RegisterTable = RegisterTable {
     module_commit: host_module_commit,
     module_abort: host_module_abort,
     on_launch: host_on_launch,
+    on_native_assets: host_on_native_assets,
 };
 
 fn read_str(ptr: *const u8, len: usize) -> String {
@@ -207,6 +215,21 @@ struct LaunchHandle {
 }
 
 impl Drop for LaunchHandle {
+    fn drop(&mut self) {
+        if let Some(drop_fn) = self.callback.drop_userdata {
+            // SAFETY: `userdata` was allocated by the plugin for this hook and
+            // `_owner` keeps its code loaded until this returns.
+            unsafe { drop_fn(self.callback.userdata) };
+        }
+    }
+}
+
+struct NativeAssetsHandle {
+    callback: NativeAssetsCallback,
+    _owner: Option<Rc<dyn Any>>,
+}
+
+impl Drop for NativeAssetsHandle {
     fn drop(&mut self) {
         if let Some(drop_fn) = self.callback.drop_userdata {
             // SAFETY: `userdata` was allocated by the plugin for this hook and
@@ -371,6 +394,103 @@ extern "C" fn host_on_launch(host: *mut c_void, callback: LaunchCallback) -> Abi
     let hook = move |context: &mut JsContext| invoke_launch(&handle, context);
     match state.host.on_launch(hook) {
         Ok(()) => AbiStatus::OK,
+        Err(message) => AbiStatus::from_result(Err(message)),
+    }
+}
+
+extern "C" fn host_on_native_assets(host: *mut c_void, callback: NativeAssetsCallback) -> AbiStatus {
+    let Some(state) = registration_state(host) else {
+        return AbiStatus::from_result(Err("missing plugin registration host state".to_owned()));
+    };
+    let handle = Rc::new(NativeAssetsHandle {
+        callback,
+        _owner: state.owner.as_ref().map(Rc::clone),
+    });
+    let hook = move |assets: crate::native::NativeAssets| invoke_native_assets(&handle, &assets);
+    match state.host.on_native_assets(hook) {
+        Ok(()) => AbiStatus::OK,
+        Err(message) => AbiStatus::from_result(Err(message)),
+    }
+}
+
+fn invoke_native_assets(handle: &NativeAssetsHandle, assets: &crate::native::NativeAssets) -> HostResult {
+    let raw = assets as *const crate::native::NativeAssets as *mut c_void;
+    // SAFETY: `raw` points to `assets` for the duration of this call and the
+    // ops table is host-owned and static.
+    let status = unsafe { (handle.callback.function)(handle.callback.userdata, raw, &NATIVE_ASSET_OPS) };
+    status.into_result()
+}
+
+unsafe fn native_assets_from_handle<'a>(handle: *mut c_void) -> Option<&'a crate::native::NativeAssets> {
+    if handle.is_null() {
+        None
+    } else {
+        // SAFETY: the handle is the pointer passed by `invoke_native_assets`
+        // and is only used while that hook is on the stack.
+        Some(unsafe { &*(handle as *const crate::native::NativeAssets) })
+    }
+}
+
+extern "C" fn native_assets_list(handle: *mut c_void) -> AbiString {
+    let Some(assets) = (unsafe { native_assets_from_handle(handle) }) else {
+        return AbiString::EMPTY;
+    };
+    let mut text = String::new();
+    for asset in assets.list() {
+        text.push_str(&format!("{}\t{}\t{}\n", asset.kind.code(), asset.package, asset.path));
+    }
+    AbiString::from_text(&text)
+}
+
+extern "C" fn native_assets_read(
+    handle: *mut c_void,
+    path_ptr: *const u8,
+    path_len: usize,
+    out: *mut AbiBytes,
+) -> AbiStatus {
+    let Some(assets) = (unsafe { native_assets_from_handle(handle) }) else {
+        return AbiStatus::from_result(Err("missing native assets handle".to_owned()));
+    };
+    if out.is_null() {
+        return AbiStatus::from_result(Err("native assets read output pointer is null".to_owned()));
+    }
+    let path = read_str(path_ptr, path_len);
+    // SAFETY: `out` is a valid non-null pointer passed by the plugin.
+    unsafe { *out = AbiBytes::EMPTY };
+    match assets.read(&path) {
+        Ok(Some(bytes)) => {
+            // SAFETY: as above.
+            unsafe { *out = AbiBytes::from_bytes(&bytes) };
+            AbiStatus::OK
+        }
+        Ok(None) => AbiStatus::OK,
+        Err(message) => AbiStatus::from_result(Err(message)),
+    }
+}
+
+extern "C" fn native_assets_materialize(
+    handle: *mut c_void,
+    path_ptr: *const u8,
+    path_len: usize,
+    out: *mut AbiString,
+) -> AbiStatus {
+    let Some(assets) = (unsafe { native_assets_from_handle(handle) }) else {
+        return AbiStatus::from_result(Err("missing native assets handle".to_owned()));
+    };
+    if out.is_null() {
+        return AbiStatus::from_result(Err("native assets materialize output pointer is null".to_owned()));
+    }
+    let path = read_str(path_ptr, path_len);
+    // SAFETY: `out` is a valid non-null pointer passed by the plugin.
+    unsafe { *out = AbiString::EMPTY };
+    match assets.materialize(&path) {
+        Ok(Some(materialized)) => {
+            let text = materialized.to_string_lossy().into_owned();
+            // SAFETY: as above.
+            unsafe { *out = AbiString::from_text(&text) };
+            AbiStatus::OK
+        }
+        Ok(None) => AbiStatus::OK,
         Err(message) => AbiStatus::from_result(Err(message)),
     }
 }
