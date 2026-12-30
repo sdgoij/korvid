@@ -11,15 +11,25 @@ pub fn host_target() -> &'static str {
 
 /// The targets with an embedded runner, sorted.
 pub fn embedded_targets() -> Vec<&'static str> {
-    RUNNERS.iter().map(|(target, _)| *target).collect()
+    RUNNERS.iter().map(|(target, _, _)| *target).collect()
 }
 
 /// The embedded runner bytes for a target, if any.
 pub fn runner_for(target: &str) -> Option<&'static [u8]> {
     RUNNERS
         .iter()
-        .find(|(name, _)| *name == target)
-        .map(|(_, bytes)| *bytes)
+        .find(|(name, _, _)| *name == target)
+        .map(|(_, _, bytes)| *bytes)
+}
+
+/// The highest Node-API version the embedded runner for `target` exports, or
+/// `None` when no runner is embedded for it. A runner built without the bridge
+/// reports `Some(0)`.
+pub fn runner_napi_version(target: &str) -> Option<u32> {
+    RUNNERS
+        .iter()
+        .find(|(name, _, _)| *name == target)
+        .map(|(_, napi, _)| *napi)
 }
 
 /// The file name a packaged app gets for a target: `name.exe` on Windows,
@@ -59,7 +69,9 @@ mod tests {
         assert_eq!(targets, sorted);
         for target in targets {
             assert!(runner_for(target).is_some_and(|bytes| !bytes.is_empty()));
+            assert_eq!(runner_napi_version(target), Some(8));
         }
         assert!(runner_for("nonexistent-target").is_none());
+        assert_eq!(runner_napi_version("nonexistent-target"), None);
     }
 }

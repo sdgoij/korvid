@@ -20,6 +20,12 @@ pub struct CheckReport {
     /// Test modules (`*.test.js`, `*.test.ts`, ...) found in the project.
     pub tests: usize,
     pub payload_len: usize,
+    /// Selected native assets and their total byte size.
+    pub native_assets: usize,
+    pub native_bytes: usize,
+    /// Active `[native.packages]` entries with their execution mode, for
+    /// diagnostics.
+    pub native_packages: Vec<String>,
 }
 
 #[derive(Debug, Error)]
@@ -38,6 +44,14 @@ pub enum CheckError {
     WasmInvalid { path: String, message: String },
     #[error("in `{importer}`: {message}")]
     Import { importer: String, message: String },
+    #[error(
+        "package `{package}` requires the `napi{required}` (or later) runner feature; the `{target}` runner was built without it"
+    )]
+    RunnerLacksNapi {
+        package: String,
+        target: String,
+        required: u32,
+    },
     #[error(transparent)]
     Snapshot(#[from] SnapshotError),
     #[error(transparent)]
@@ -83,13 +97,31 @@ fn check_project(project: &Project, target: &str) -> Result<CheckReport, CheckEr
     let tests = discover_test_files(&project.root)?;
     verify_test_files(project, &tests)?;
     let test_count = tests.iter().filter(|file| is_test_module(&file.path)).count();
+    if project.plugin()?.is_none()
+        && let Some((package, required)) = crate::native::required_napi(&project.manifest)
+        && let Some(capability) = runners::runner_napi_version(target)
+        && capability < required
+    {
+        return Err(CheckError::RunnerLacksNapi {
+            package: package.to_owned(),
+            target: target.to_owned(),
+            required,
+        });
+    }
     let program = compile::compile_project(project)?;
     let payload = snapshot::encode_payload(project, target, Some(&program))?;
+    let native_bytes = project
+        .native_assets
+        .iter()
+        .fold(0usize, |total, asset| total.saturating_add(asset.bytes.len()));
     Ok(CheckReport {
         name: project.manifest.package.name.clone(),
         files: project.files.len(),
         tests: test_count,
         payload_len: payload.len(),
+        native_assets: project.native_assets.len(),
+        native_bytes,
+        native_packages: crate::native::active_native_packages(&project.manifest),
     })
 }
 

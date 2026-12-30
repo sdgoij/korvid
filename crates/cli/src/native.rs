@@ -204,6 +204,18 @@ pub(crate) fn select_native_assets(
                 }
             }
 
+            if package_selected.is_empty() && !compiled_patterns.is_empty() {
+                let requirement = match &adapter {
+                    Some(NativeAdapterRef::Builtin(id)) => format!("adapter `builtin:{id}` for `{key}`"),
+                    Some(NativeAdapterRef::Module(path)) => format!("adapter `module:{path}` for `{key}`"),
+                    None => format!("package `{key}`"),
+                };
+                return Err(PackageError::NativeAssetsMissingForTarget {
+                    requirement,
+                    target: target.triple.clone(),
+                    patterns: patterns.join(", "),
+                });
+            }
             for (relative, asset) in package_selected {
                 selected.insert(format!("{prefix}{relative}"), asset);
             }
@@ -250,6 +262,36 @@ fn make_asset(
         },
     );
     Ok(())
+}
+
+/// Human-readable descriptions of the project's active `[native.packages]`
+/// entries, for `check` diagnostics (docs/native-packages.md).
+pub(crate) fn active_native_packages(manifest: &Manifest) -> Vec<String> {
+    manifest
+        .native
+        .packages
+        .iter()
+        .map(|(name, config)| {
+            let mode = match config.adapter_ref() {
+                Ok(Some(NativeAdapterRef::Builtin(id))) => format!("adapter builtin:{id}"),
+                Ok(Some(NativeAdapterRef::Module(path))) => format!("adapter module:{path}"),
+                _ if config.node_api => "node_api".to_owned(),
+                _ => "native".to_owned(),
+            };
+            format!("{name} ({mode})")
+        })
+        .collect()
+}
+
+/// The first `[native.packages]` entry that requires the Node-API bridge and
+/// the baseline runner feature it needs (`napi8`).
+pub(crate) fn required_napi(manifest: &Manifest) -> Option<(&str, u32)> {
+    const BASELINE: u32 = 8;
+    manifest
+        .native
+        .packages
+        .iter()
+        .find_map(|(name, config)| config.node_api.then_some((name.as_str(), BASELINE)))
 }
 
 fn read_package_file(dir: &std::path::Path, relative: &str) -> Result<Vec<u8>, PackageError> {
@@ -364,6 +406,15 @@ fn read_u32(bytes: &[u8], offset: usize, big_endian: bool) -> Option<u32> {
     })
 }
 
+fn read_u64(bytes: &[u8], offset: usize, big_endian: bool) -> Option<u64> {
+    let raw: [u8; 8] = bytes.get(offset..offset + 8)?.try_into().ok()?;
+    Some(if big_endian {
+        u64::from_be_bytes(raw)
+    } else {
+        u64::from_le_bytes(raw)
+    })
+}
+
 fn pe_machine_cpu(machine: u16) -> Option<&'static str> {
     match machine {
         0x8664 => Some("x64"),
@@ -467,22 +518,41 @@ fn inspect_macho(bytes: &[u8]) -> Option<BinaryInfo> {
         let count = read_u32(bytes, 4, true)? as usize;
         let entry_size = if fat64 { 32 } else { 20 };
         let mut cpus = Vec::new();
-        let mut first_kind = NativeAssetKind::DynamicLibrary;
-        let mut first_slice = None;
+        let mut kind = None;
         for index in 0..count {
-            let base = 8 + index * entry_size;
-            if let Some(cputype) = read_u32(bytes, base, true) {
-                let cpu = macho_cpu(cputype).unwrap_or("unknown");
-                cpus.push(cpu);
-                if first_slice.is_none() {
-                    let offset = read_u32(bytes, base + 8, true)? as usize;
-                    if let Some(slice) = bytes.get(offset..) {
-                        if let Some(filetype) = macho_thin_filetype(slice) {
-                            first_kind = macho_file_kind(filetype);
-                        }
-                        first_slice = Some(cpu);
-                    }
-                }
+            let Some(base) = index.checked_mul(entry_size).and_then(|offset| offset.checked_add(8)) else {
+                break;
+            };
+            if base.checked_add(entry_size)? > bytes.len() {
+                break;
+            }
+            let cputype = read_u32(bytes, base, true)?;
+            let (offset, size) = if fat64 {
+                (
+                    usize::try_from(read_u64(bytes, base + 8, true)?).ok()?,
+                    usize::try_from(read_u64(bytes, base + 16, true)?).ok()?,
+                )
+            } else {
+                (
+                    usize::try_from(read_u32(bytes, base + 8, true)?).ok()?,
+                    usize::try_from(read_u32(bytes, base + 12, true)?).ok()?,
+                )
+            };
+            let Some(end) = offset.checked_add(size) else {
+                continue;
+            };
+            let Some(slice) = bytes.get(offset..end) else {
+                continue;
+            };
+            let Some((slice_cpu, filetype)) = macho_thin_header(slice) else {
+                continue;
+            };
+            if slice_cpu != cputype {
+                continue;
+            }
+            cpus.push(macho_cpu(cputype).unwrap_or("unknown"));
+            if kind.is_none() {
+                kind = Some(macho_file_kind(filetype));
             }
         }
         if cpus.is_empty() {
@@ -493,16 +563,10 @@ fn inspect_macho(bytes: &[u8]) -> Option<BinaryInfo> {
             os: Some("darwin"),
             description: format!("Mach-O fat [{}]", cpus.join(", ")),
             cpus,
-            kind: Some(first_kind),
+            kind: Some(kind.unwrap_or(NativeAssetKind::DynamicLibrary)),
         });
     }
-    let (big_endian, filetype_offset) = match magic_be {
-        0xfeed_face | 0xfeed_facf => (true, 12usize),
-        0xcefa_edfe | 0xcffa_edfe => (false, 12usize),
-        _ => return None,
-    };
-    let cputype = read_u32(bytes, 4, big_endian)?;
-    let filetype = read_u32(bytes, filetype_offset, big_endian)?;
+    let (cputype, filetype) = macho_thin_header(bytes)?;
     let cpu = macho_cpu(cputype).unwrap_or("unknown");
     let kind = macho_file_kind(filetype);
     Some(BinaryInfo {
@@ -514,14 +578,16 @@ fn inspect_macho(bytes: &[u8]) -> Option<BinaryInfo> {
     })
 }
 
-fn macho_thin_filetype(slice: &[u8]) -> Option<u32> {
+fn macho_thin_header(slice: &[u8]) -> Option<(u32, u32)> {
     let magic_be = read_u32(slice, 0, true)?;
-    let big_endian = match magic_be {
-        0xfeed_face | 0xfeed_facf => true,
-        0xcefa_edfe | 0xcffa_edfe => false,
+    let (big_endian, filetype_offset) = match magic_be {
+        0xfeed_face | 0xfeed_facf => (true, 12usize),
+        0xcefa_edfe | 0xcffa_edfe => (false, 12usize),
         _ => return None,
     };
-    read_u32(slice, 12, big_endian)
+    let cputype = read_u32(slice, 4, big_endian)?;
+    let filetype = read_u32(slice, filetype_offset, big_endian)?;
+    Some((cputype, filetype))
 }
 
 #[cfg(test)]
@@ -727,6 +793,9 @@ mod tests {
             let report = check::check_with_store_target(root, &store, build_target)
                 .map_err(|error| format!("check for {}: {error}", build_target.triple))?;
             assert!(report.payload_len > 0);
+            assert_eq!(report.native_assets, 1);
+            assert_eq!(report.native_bytes, project.native_assets[0].bytes.len());
+            assert_eq!(report.native_packages, vec!["addon-pkg (node_api)".to_owned()]);
         }
 
         let missing = target("aarch64-apple-darwin");
@@ -978,6 +1047,35 @@ mod tests {
     }
 
     #[test]
+    fn missing_declared_adapter_assets_are_reported_for_the_target() {
+        let (_dir, store) = temp_store();
+        let manifest = manifest(
+            "[package]\nname = \"demo\"\n[dependencies]\naddon-pkg = \"1.0.0\"\n[native.packages.addon-pkg]\nadapter = \"module:src/adapter.js\"\ninclude = [\"native/**\"]\n",
+        );
+        let lockfile = lockfile("addon-pkg", "1.0.0");
+        write_package(
+            &store,
+            "addon-pkg",
+            "1.0.0",
+            &[("package.json", br#"{"name":"addon-pkg","version":"1.0.0"}"#)],
+        );
+        let linux = target("x86_64-unknown-linux-gnu");
+        let error = match select_native_assets(&manifest, &lockfile, &store, &linux) {
+            Ok(_) => panic!("an adapter with no matching assets should fail for the target"),
+            Err(error) => error,
+        };
+        let text = error.to_string();
+        assert!(text.contains("adapter `module:src/adapter.js`"), "{text}");
+        assert!(text.contains("addon-pkg@1.0.0"), "{text}");
+        assert!(text.contains("native/**"), "{text}");
+        assert!(text.contains("x86_64-unknown-linux-gnu"), "{text}");
+        assert!(
+            text.contains("korvid install --target x86_64-unknown-linux-gnu"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn missing_explicit_addon_is_named() {
         let (_dir, store) = temp_store();
         let manifest = manifest(
@@ -1040,6 +1138,12 @@ mod tests {
         assert_eq!(fat.cpus, ["x64", "arm64"]);
         assert_eq!(fat.kind, Some(NativeAssetKind::Executable));
         assert!(fat.description.contains("fat"), "{}", fat.description);
+
+        let mut truncated = macho_fat(&[(0x0100_0007, 2), (0x0100_000c, 2)]);
+        truncated.truncate(0x90);
+        let fat = inspect_binary(&truncated).unwrap_or_else(|| panic!("one intact slice is enough"));
+        assert_eq!(fat.cpus, ["x64"], "a missing slice must not be accepted");
+        assert!(inspect_binary(&macho_fat(&[(0x0100_000c, 2)])[..0x40]).is_none());
 
         let wasm = inspect_binary(b"\0asm\x01\0\0\0").unwrap_or_else(|| panic!("wasm should be detected"));
         assert_eq!(wasm.format, "WebAssembly");

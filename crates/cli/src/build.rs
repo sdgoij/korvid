@@ -25,6 +25,8 @@ pub struct BuiltApp {
     pub host: &'static str,
     pub target: String,
     pub files: usize,
+    pub native_assets: usize,
+    pub native_bytes: usize,
     pub runner_len: usize,
     pub payload_len: usize,
     pub output_len: usize,
@@ -63,6 +65,14 @@ pub enum BuildError {
         "no embedded runner for target `{target}`; embedded runners: {embedded}; build the CLI with that target's cross toolchain or add a host plugin (root Cargo.toml)"
     )]
     MissingRunner { target: String, embedded: String },
+    #[error(
+        "package `{package}` requires the `napi{required}` (or later) runner feature; the `{target}` runner was built without it"
+    )]
+    RunnerLacksNapi {
+        package: String,
+        target: String,
+        required: u32,
+    },
     #[error("cannot create `{path}`: {source}")]
     CreateDir {
         path: PathBuf,
@@ -141,7 +151,24 @@ pub fn build_stock(project: &Project, options: &BuildOptions) -> Result<BuiltApp
         .clone()
         .unwrap_or_else(|| runners::host_target().to_owned());
     let runner = runners::runner_for(&target).ok_or_else(|| BuildError::missing_runner(&target))?;
+    check_runner_napi(project, &target, runners::runner_napi_version(&target).unwrap_or(0))?;
     build_with_runner(project, &target, options.out.as_deref(), runner)
+}
+
+/// Reject a `node_api` project when the selected runner lacks the required
+/// Node-API runner feature (ADR 027).
+pub(crate) fn check_runner_napi(project: &Project, target: &str, capability: u32) -> Result<(), BuildError> {
+    let Some((package, required)) = crate::native::required_napi(&project.manifest) else {
+        return Ok(());
+    };
+    if capability < required {
+        return Err(BuildError::RunnerLacksNapi {
+            package: package.to_owned(),
+            target: target.to_owned(),
+            required,
+        });
+    }
+    Ok(())
 }
 
 /// Build a stock-runner executable with explicit runner bytes (tests and the
@@ -172,11 +199,18 @@ pub fn build_with_runner(
         source,
     })?;
     set_executable(&path)?;
+    let native_assets = project.native_assets.len();
+    let native_bytes = project
+        .native_assets
+        .iter()
+        .fold(0usize, |total, asset| total.saturating_add(asset.bytes.len()));
     Ok(BuiltApp {
         path,
         host: "stock",
         target: target.to_owned(),
         files: project.files.len(),
+        native_assets,
+        native_bytes,
         runner_len: runner.len(),
         payload_len,
         output_len: bytes.len(),
@@ -198,8 +232,13 @@ pub(crate) fn output_path(project: &Project, target: &str, out: Option<&Path>) -
 
 /// The human-readable build summary printed unless `--quiet`.
 pub fn summary(built: &BuiltApp) -> String {
+    let native = if built.native_assets == 0 {
+        String::new()
+    } else {
+        format!(", {} native assets ({} bytes)", built.native_assets, built.native_bytes)
+    };
     format!(
-        "built {} ({}, {})\n  {} files, runner {} bytes, payload {} bytes, output {} bytes",
+        "built {} ({}, {})\n  {} files{native}, runner {} bytes, payload {} bytes, output {} bytes",
         built.path.display(),
         built.host,
         built.target,
@@ -270,6 +309,39 @@ mod tests {
             native_assets: Vec::new(),
             node_env: ts::NodeEnv::Development,
         }
+    }
+
+    #[test]
+    fn runner_napi_capability_is_checked_for_node_api_projects() {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        };
+        let mut project = project(dir.path());
+        let manifest =
+            match Manifest::parse("[package]\nname = \"demo\"\n[native.packages.addon-pkg]\nnode_api = true\n") {
+                Ok(manifest) => manifest,
+                Err(error) => panic!("fixture manifest: {error}"),
+            };
+        project.manifest = manifest;
+        let error = match check_runner_napi(&project, "x86_64-pc-windows-msvc", 0) {
+            Ok(()) => panic!("a runner without the bridge must reject a node_api project"),
+            Err(error) => error,
+        };
+        match &error {
+            BuildError::RunnerLacksNapi {
+                package,
+                target,
+                required,
+            } => {
+                assert_eq!(package, "addon-pkg");
+                assert_eq!(target, "x86_64-pc-windows-msvc");
+                assert_eq!(*required, 8);
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        assert!(error.to_string().contains("napi8"), "{error}");
+        assert!(check_runner_napi(&project, "x86_64-pc-windows-msvc", 8).is_ok());
     }
 
     #[test]

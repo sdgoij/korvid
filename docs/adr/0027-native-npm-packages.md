@@ -118,8 +118,13 @@ finalizers and `napi_add_finalizer` records on reload, headless drop and app
 exit (loaded libraries stay mapped for the process lifetime). The
 `korvid check --target` and `korvid build --target` flags select native assets
 and validate reached packages for the requested target, and snapshot encoding
-rejects a target-specific asset that does not match the build target. The rest
-of phase 4 (cross-target hardening, real-package coverage) stays open.
+rejects a target-specific asset that does not match the build target.
+Cross-target hardening covers embedded runner Node-API capability metadata and
+build/check capability errors, adapter/include asset requirement errors naming
+the target, target-slice validation for fat Mach-O files, and native asset
+size/diagnostics in check, build summaries and doctor. The rest of phase 4
+(adapter-loaded shared libraries, real-package coverage, signing and platform
+CI) stays open.
 
 ## Alternatives considered
 

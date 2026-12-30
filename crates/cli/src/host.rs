@@ -292,11 +292,18 @@ pub fn package(
         source,
     })?;
     build::set_executable(&path)?;
+    let native_assets = project.native_assets.len();
+    let native_bytes = project
+        .native_assets
+        .iter()
+        .fold(0usize, |total, asset| total.saturating_add(asset.bytes.len()));
     Ok(BuiltApp {
         path,
         host: "plugin",
         target: target.to_owned(),
         files: project.files.len(),
+        native_assets,
+        native_bytes,
         runner_len: binary.len(),
         payload_len,
         output_len: bytes.len(),

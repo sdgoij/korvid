@@ -220,10 +220,24 @@ fn command_check(args: &[String]) -> Result<u8, Error> {
     } else {
         format!(", {} test files", report.tests)
     };
+    let native_summary = if report.native_assets == 0 {
+        String::new()
+    } else {
+        format!(
+            ", {} native assets ({} bytes)",
+            report.native_assets, report.native_bytes
+        )
+    };
     println!(
-        "ok: {} ({} files, snapshot payload {} bytes{tests})",
+        "ok: {} ({} files, snapshot payload {} bytes{tests}{native_summary})",
         report.name, report.files, report.payload_len
     );
+    if !report.native_packages.is_empty() {
+        println!(
+            "native: {} (native code runs outside the JS capability policy)",
+            report.native_packages.join(", ")
+        );
+    }
     Ok(0)
 }
 

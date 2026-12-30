@@ -16,9 +16,10 @@
 ## Implementation status
 
 Phases 1–3, the complete Node-API 8 bridge surface, the built-in
-`node-gyp-build` and `bindings` loader shims, and `--target` parity for
-`check`/`build` are implemented; phase 4 cross-target hardening and
-real-package coverage remain.
+`node-gyp-build` and `bindings` loader shims, `--target` parity for
+`check`/`build`, and cross-target hardening are implemented; phase 4
+adapter-loaded shared libraries, real-package coverage, signing and platform
+CI remain.
 
 - `crates/deps/src/target.rs` defines `Target` (`triple`, `os`, `cpu`,
   optional `libc`), Rust-triple parsing, and the npm `os`/`cpu`/`libc` list
@@ -43,9 +44,19 @@ real-package coverage remain.
   target does not match the build target, so a host addon cannot be embedded in
   a cross-target app. The store must already contain the target's packages
   (`korvid install --target <triple>`).
+- Cross-target hardening: embedded runners record their Node-API capability
+  (`napi8`) from the runner crate; `build` (stock runner) and `check` reject a
+  `node_api` project when the selected runner lacks the feature. An adapter or
+  `include` pattern that declares required assets but selects none for the
+  target is a named error with the target and `korvid install --target`
+  guidance. Fat Mach-O files are accepted only for slices that are present and
+  valid (slice headers and CPU types are checked; truncated or mismatched
+  slices are skipped). `check` and `build` report native asset counts and
+  sizes; `check` also lists active native packages/adapters and their execution
+  mode, and `doctor` reports runner Node-API capabilities.
 
-Still unimplemented: adapter-loaded shared libraries, cross-target hardening,
-and real-package coverage. The existing npm pipeline accepts ESM and a static
+Still unimplemented: adapter-loaded shared libraries, real-package coverage,
+and platform signing/CI. The existing npm pipeline accepts ESM and a static
 CommonJS layer and does not run lifecycle scripts (ADR 026).
 
 Phase 2 is also implemented: `[native.packages]` (`adapter`, `node_api`,
@@ -855,9 +866,9 @@ What still matters operationally:
   Korvid; loaded npm addons and third-party plugins are trusted native
   dependencies chosen by the project.
 - **Diagnostics:** active `node_api` packages and adapters are reported by
-  `korvid check`/`doctor`, including the fact that they execute native code
-  outside the JS capability policy. This is informational, not a promise of
-  isolation.
+  `korvid check`, including the fact that they execute native code outside the
+  JS capability policy; `korvid doctor` reports runner Node-API capabilities.
+  This is informational, not a promise of isolation.
 
 ## Cross-platform builds and signing
 
@@ -1105,10 +1116,12 @@ bridge may add their own vetted Rust crates and audited loader feature.
    of pinned real prebuilt packages. Keep v9/v10 and V8/NAN addons as named
    unsupported cases until explicitly added.
 5. **Cross-target hardening and adapter fallback.**
-   Finish `--target` parity, startup target checks, size reporting, signing/
-   loading platform CI, and adapter coverage for packages that are not N-API
-   or need a Korvid-specific API. The adapter and bridge paths can land in
-   parallel after step 2.
+   Cross-target hardening is implemented (runner capability metadata/checks,
+   adapter asset requirement errors, fat Mach-O slice validation, native size
+   and diagnostics). Remaining: adapter-loaded shared libraries, signing/
+   loading platform CI (including the compiled fixture addon job), and a
+   real-package compatibility matrix for packages not covered by the N-API
+   bridge.
 
 ## Research notes
 

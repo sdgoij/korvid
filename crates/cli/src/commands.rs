@@ -290,8 +290,21 @@ pub fn doctor_report() -> String {
     if targets.is_empty() {
         out.push_str("embedded runners: none (build the CLI for a supported target to embed a runner)\n");
     } else {
-        out.push_str(&format!("embedded runners: {}\n", targets.join(", ")));
+        let described: Vec<String> = targets
+            .iter()
+            .map(|target| match runners::runner_napi_version(target) {
+                Some(version) if version > 0 => format!("{target} (napi{version})"),
+                _ => (*target).to_owned(),
+            })
+            .collect();
+        out.push_str(&format!("embedded runners: {}\n", described.join(", ")));
     }
+    out.push_str(&format!(
+        "N-API bridge: {}\n",
+        korvid::napi_version()
+            .map(|version| format!("napi{version}"))
+            .unwrap_or_else(|| "disabled".to_owned())
+    ));
     match tool_version("cargo") {
         Some(version) => out.push_str(&format!("cargo: {version}\n")),
         None => out.push_str("cargo: not found (needed to build a host plugin project)\n"),
@@ -1037,6 +1050,7 @@ mod tests {
         );
         assert!(report.contains(runners::host_target()), "{report}");
         assert!(report.contains("embedded runners:"), "{report}");
+        assert!(report.contains("N-API bridge:"), "{report}");
         assert!(report.contains("cargo:"), "{report}");
         assert!(!report.contains("modes:"), "{report}");
     }

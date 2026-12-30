@@ -114,11 +114,12 @@ fn main() {
         entries.push((target.clone(), artifact.canonicalize().unwrap_or(artifact)));
     }
     entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let napi_version = runner_napi_version(&manifest_dir);
 
-    let mut table = String::from("pub(crate) static RUNNERS: &[(&str, &[u8])] = &[\n");
+    let mut table = String::from("pub(crate) static RUNNERS: &[(&str, u32, &[u8])] = &[\n");
     for (target, path) in &entries {
         table.push_str(&format!(
-            "    ({target:?}, include_bytes!({:?})),\n",
+            "    ({target:?}, {napi_version}, include_bytes!({:?})),\n",
             path.display().to_string()
         ));
     }
@@ -175,4 +176,20 @@ fn runner_artifact(runner_target_dir: &Path, target: &str, profile_dir: &str) ->
         "runner"
     };
     runner_target_dir.join(target).join(profile_dir).join(file)
+}
+
+/// The Node-API version the embedded runners export, read from the runner
+/// crate's `korvid` dependency features (`0` when the bridge is not enabled).
+fn runner_napi_version(manifest_dir: &Path) -> u32 {
+    let path = manifest_dir.join("..").join("runner").join("Cargo.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => panic!("cannot read {}: {error}", path.display()),
+    };
+    for version in [10u32, 9, 8] {
+        if text.contains(&format!("\"napi{version}\"")) {
+            return version;
+        }
+    }
+    0
 }

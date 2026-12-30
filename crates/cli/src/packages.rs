@@ -159,6 +159,12 @@ pub enum PackageError {
     },
     #[error("package `{package}` has no `.node` addon matching target `{target}`")]
     NativeAddonMissingForTarget { package: String, target: String },
+    #[error("{requirement} needs `{patterns}` for target `{target}`; run `korvid install --target {target}`")]
+    NativeAssetsMissingForTarget {
+        requirement: String,
+        target: String,
+        patterns: String,
+    },
     #[error("package `{package}` does not support target `{target}`: {reason}")]
     UnsupportedPlatform {
         package: String,
