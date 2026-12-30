@@ -15,8 +15,9 @@
 
 ## Implementation status
 
-Phases 1–3 and the complete Node-API 8 bridge surface are implemented; phase 4
-loader shims and cross-target hardening remain.
+Phases 1–3, the complete Node-API 8 bridge surface and the built-in
+`node-gyp-build` and `bindings` loader shims are implemented; phase 4
+cross-target hardening and real-package coverage remain.
 
 - `crates/deps/src/target.rs` defines `Target` (`triple`, `os`, `cpu`,
   optional `libc`), Rust-triple parsing, and the npm `os`/`cpu`/`libc` list
@@ -34,10 +35,10 @@ loader shims and cross-target hardening remain.
   branch. A required package that rejects the selected target is an error;
   skipped optional packages are counted and warned. No lifecycle scripts run.
 
-Still unimplemented: adapter-loaded shared libraries, the `bindings`
-per-importer shim (it now reports a named diagnostic), `--target` parity for
-`check`/`build`, and cross-target hardening. The existing npm pipeline accepts
-ESM and a static CommonJS layer and does not run lifecycle scripts (ADR 026).
+Still unimplemented: adapter-loaded shared libraries, `--target` parity for
+`check`/`build`, cross-target hardening, and real-package coverage. The
+existing npm pipeline accepts ESM and a static CommonJS layer and does not run
+lifecycle scripts (ADR 026).
 
 Phase 2 is also implemented: `[native.packages]` (`adapter`, `node_api`,
 `addons`, `include`) is parsed and validated in `crates/cli/src/manifest.rs`;
@@ -84,8 +85,12 @@ Phase 3's first load path is implemented:
   without needing the loader package's JavaScript, selects the package's
   admitted addon from its virtual root (preferring `.napi.` prebuilds, then
   `build/Release/`, and rejecting ambiguity), and loads it through the bridge
-  in both disk and compiled builds. `bindings` reports a named unsupported
-  loader diagnostic, and other packages require `node_api = true` opt-in.
+  in both disk and compiled builds. The built-in `bindings` shim is a generated
+  per-package module (`korvid/napi-bindings/<package virtual root>`) that has
+  the package root baked in because the real loader derives it from a V8 stack
+  trace; its call argument is ignored and selection uses the package's admitted
+  addon. Both shims are registered in `check`, `compile` and disk runs, and
+  packages using either loader require the `node_api = true` opt-in.
 - `node_api = true` packages resolve literal `.node` requires to the selected
   asset's virtual path instead of erroring. `napiLoad` materializes the
   verified bytes into a private digest-keyed cache directory (temporary file +
@@ -445,10 +450,11 @@ Execution choices:
 files and is the explicit fallback when a package's wrapper uses a loader that
 cannot be statically followed. Without `addons`, target-matching `.node` files
 from the package are candidates for direct literal requires and the built-in
-loader shims. The known `node-gyp-build` loader maps to a built-in shim when
-the consuming package opted into `node_api`; `bindings` needs a per-importer
-root shim and lands later. An unknown dynamic loader pattern still fails and
-requires an adapter or a smaller supported package entry point.
+loader shims. The known `node-gyp-build` and `bindings` loaders map to built-in
+shims when the consuming package opted into `node_api`; `bindings` resolves to
+its per-package shim with the package's virtual root baked in. An unknown
+dynamic loader pattern still fails and requires an adapter or a smaller
+supported package entry point.
 
 Rules:
 
@@ -664,11 +670,10 @@ The bridge implements the stable Node-API C ABI for prebuilt addons:
 - **Module mapping:** `napi_register_module_v1` returns the addon's exports
   object. A literal `require("./addon.node")` returns that object as the
   CommonJS default export; ESM default import gets the same value. There is no
-  named-export synthesis from an addon. The `node-gyp-build` shim selects only
-  the package's admitted addon candidates and calls the same loader; `bindings`
-  waits for its per-importer root shim. A wrapper using an unrecognized dynamic
-  loader fails with a diagnostic (use an adapter or a package entry point with a
-  supported loader).
+  named-export synthesis from an addon. The `node-gyp-build` and `bindings`
+  shims select only the package's admitted addon candidates and call the same
+  loader. A wrapper using an unrecognized dynamic loader fails with a diagnostic
+  (use an adapter or a package entry point with a supported loader).
 - **Lifecycle:** native libraries are process-global and are not unloaded
   while the process lives. A realm reload creates a new `napi_env` and runs
   addon initialization again; addons that keep global state across module
@@ -802,11 +807,12 @@ Implementation policy for the v8 baseline:
 by combining `fs.readdirSync`, `path`, `process.versions`, and a dynamic
 `require`. It cannot run through the static CJS layer unchanged; its built-in
 shim does the same selection from the package graph (ignoring ABI-specific
-files when a `napi` tag is present) and calls the bridge. `bindings` is
-harder: it derives its module root from a V8 stack trace, so supporting it
-requires either a per-importer shim with the package root baked in or an
-explicit package entry point; treat it as a phase-2 loader shim rather than a
-prerequisite for literal `.node` requires or `node-gyp-build` packages.
+files when a `napi` tag is present) and calls the bridge. `bindings` derives
+its module root from a V8 stack trace, so Korvid resolves it to a generated
+per-package shim (`korvid/napi-bindings/<package virtual root>`) that has the
+package root baked in and then selects from the same admitted candidates. This
+is a loader shim, not a prerequisite for literal `.node` requires or
+`node-gyp-build` packages.
 
 ## Trust, capabilities, and loading rules
 
@@ -958,10 +964,9 @@ All tests must be network-free and must not execute untrusted npm binaries.
     node-gyp-style delay-load fixture on Windows and a napi-rs-style
     current-image lookup fixture; build them per target rather than committing
     binaries where possible;
-  - test a loader-shim fixture (`node-gyp-build`-style directory layout) and
-    a package with an unrecognized loader; the latter must fail with an
-    actionable diagnostic; include a `bindings` fixture only when the
-    per-importer shim lands;
+  - test loader-shim fixtures (`node-gyp-build`-style directory layout and
+    `bindings`) in disk and compiled builds, and a package with an unrecognized
+    loader; the latter must fail with an actionable diagnostic;
   - negative tests: wrong architecture, missing `napi_*` symbol, V8/NAN-only
     addon, runner without the required `napiN` feature, unsupported cross-thread
     `napi_env` use, and digest/path failures before load.
@@ -1016,10 +1021,10 @@ bridge may add their own vetted Rust crates and audited loader feature.
   `build/Release/*.node` or `prebuilds/<platform>-<arch>` using dynamic
   `require`/filesystem probes; the built-in shim can perform the same selection
   from the package graph and ignore ABI-specific files for `napi` prebuilds.
-  `bindings` derives its module root from a V8 stack trace, so it needs a
-  per-importer shim or an explicit package entry point. Unknown dynamic loaders
-  need an explicit `addons` entry or an adapter; do not widen the CJS layer into
-  arbitrary runtime `require` emulation just to chase loaders.
+  `bindings` derives its module root from a V8 stack trace, so it resolves to a
+  generated per-package shim with the package root baked in. Unknown dynamic
+  loaders need an explicit `addons` entry or an adapter; do not widen the CJS
+  layer into arbitrary runtime `require` emulation just to chase loaders.
 - **N-API addon lifecycle across reloads.** Libraries are process-global, and
   many addons assume one environment/process. The conservative restart rule
   for active `node_api` projects should be the default until an addon is known
@@ -1088,9 +1093,9 @@ bridge may add their own vetted Rust crates and audited loader feature.
    Complete the 145-function v8 surface (promises, async work, threadsafe
    functions, buffers/external memory, environment cleanup, type tags,
    freeze/seal, BigInt/dates, and the unsupported `napi_get_uv_event_loop`
-   policy), add `node-gyp-build` first and `bindings` if demand justifies the
-   per-importer shim, and build a matrix of pinned real prebuilt packages. Keep
-   v9/v10 and V8/NAN addons as named unsupported cases until explicitly added.
+   policy), add `node-gyp-build` and `bindings` loader shims, and build a matrix
+   of pinned real prebuilt packages. Keep v9/v10 and V8/NAN addons as named
+   unsupported cases until explicitly added.
 5. **Cross-target hardening and adapter fallback.**
    Finish `--target` parity, startup target checks, size reporting, signing/
    loading platform CI, and adapter coverage for packages that are not N-API

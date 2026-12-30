@@ -151,10 +151,6 @@ pub enum PackageError {
         "package `{package}` uses the `{loader}` native loader; add `node_api = true` (or an adapter) in `[native.packages]`"
     )]
     NativeLoaderRequiresOptIn { package: String, loader: String },
-    #[error(
-        "package `{package}` uses the `{loader}` native loader, which is not supported; require the `.node` addon directly or add an adapter (ADR 027)"
-    )]
-    UnsupportedNativeLoader { package: String, loader: String },
 }
 
 /// Load and validate `korvid.lock` against the manifest dependency sections.
@@ -974,12 +970,6 @@ impl<'a> GraphBuilder<'a> {
                         .map(|(package, _)| package.to_owned())
                         .unwrap_or_else(|| key.to_owned())
                 });
-            if name == "bindings" {
-                return Err(PackageError::UnsupportedNativeLoader {
-                    package: key.to_owned(),
-                    loader: name,
-                });
-            }
             if !self.node_api_packages.contains(&package_name) {
                 return Err(PackageError::NativeLoaderRequiresOptIn {
                     package: key.to_owned(),
@@ -990,8 +980,19 @@ impl<'a> GraphBuilder<'a> {
                 return Err(PackageError::Resolution {
                     package: key.to_owned(),
                     specifier: specifier.to_owned(),
-                    message: "the built-in `node-gyp-build` shim supports only the package root".to_owned(),
+                    message: format!("the built-in `{name}` shim supports only the package root"),
                 });
+            }
+            if name == "bindings" {
+                let prefix = match self.instances.get(key) {
+                    Some(instance) => instance.prefix.clone(),
+                    None => {
+                        return Err(PackageError::MissingLockedPackage {
+                            package: key.to_owned(),
+                        });
+                    }
+                };
+                return Ok(korvid::adapters::bindings_shim_specifier(prefix.trim_end_matches('/')));
             }
             return Ok("korvid/napi-loader".to_owned());
         }
@@ -3360,7 +3361,7 @@ node_api = true
     }
 
     #[test]
-    fn native_loaders_require_opt_in_and_bindings_has_a_diagnostic() {
+    fn native_loaders_require_opt_in_and_bindings_maps_to_a_per_package_shim() {
         let (_dir, root, store, manifest) = root_with_manifest(
             r#"[package]
 name = "demo"
@@ -3423,17 +3424,30 @@ node_api = true
                     "package.json",
                     br#"{"name":"addon-pkg","version":"1.0.0","main":"index.js"}"#,
                 ),
-                ("index.js", b"module.exports = require('bindings')(__dirname);\n"),
+                ("index.js", b"module.exports = require('bindings')('fixture.node');\n"),
             ],
         );
-        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
-            Ok(_) => panic!("bindings loader should fail"),
-            Err(error) => error,
+        let graph = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
+            Ok(graph) => graph,
+            Err(error) => panic!("bindings package should resolve to its per-package shim: {error}"),
         };
-        assert!(
-            matches!(error, PackageError::UnsupportedNativeLoader { .. }),
-            "unexpected error: {error}"
+        let prefix = "node_modules/.korvid/addon-pkg@1.0.0/node_modules/addon-pkg/";
+        let expected =
+            korvid::adapters::bindings_shim_specifier("node_modules/.korvid/addon-pkg@1.0.0/node_modules/addon-pkg");
+        let Some(package) = graph
+            .resolved_imports
+            .packages
+            .iter()
+            .find(|package| package.prefix == prefix)
+        else {
+            panic!("bindings package import table is missing");
+        };
+        assert_eq!(
+            package.imports.get("bindings").map(String::as_str),
+            Some(expected.as_str())
         );
+        assert!(korvid::adapters::is_loader_module(&expected));
+        assert!(graph.resolved_imports.validate().is_ok());
     }
 
     #[test]

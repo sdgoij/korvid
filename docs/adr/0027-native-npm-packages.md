@@ -110,12 +110,13 @@ require resolution for `node_api = true` packages; asset materialization into
 a digest-keyed private cache; disk and compiled-build loading (holder hydration
 for snapshots); `process.versions.napi`; and a compiled C fixture conformance
 test. The built-in `node-gyp-build` shim selects an admitted addon by package
-virtual root and loads it through the bridge; `bindings` reports a named
-unsupported diagnostic. Realm teardown runs environment and async cleanup
-hooks, the instance finalizer, wrap finalizers and `napi_add_finalizer` records
-on reload, headless drop and app exit (loaded libraries stay mapped for the
-process lifetime). The `bindings` per-importer shim and the rest of phase 4
-stay open.
+virtual root and loads it through the bridge; `bindings` resolves per importer
+package to a generated `korvid/napi-bindings/<package virtual root>` shim with
+the root baked in and selects from the same admitted addon candidates. Realm
+teardown runs environment and async cleanup hooks, the instance finalizer, wrap
+finalizers and `napi_add_finalizer` records on reload, headless drop and app
+exit (loaded libraries stay mapped for the process lifetime). The rest of phase
+4 (`--target` parity, cross-target hardening, real-package coverage) stays open.
 
 ## Alternatives considered
 

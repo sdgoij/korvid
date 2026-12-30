@@ -228,6 +228,7 @@ impl HostHooks for CompileResolver {
             || specifier == "korvid/react"
             || specifier == "korvid/test"
             || korvid::adapters::is_adapter_module(&specifier)
+            || korvid::adapters::is_loader_module(&specifier)
             || paths::is_node_builtin(&specifier)
         {
             return Some(JsString::from_utf8(&specifier));
@@ -335,6 +336,9 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     }
     for (specifier, source) in LOADER_MODULE_SOURCES {
         context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
+    }
+    for (specifier, source) in korvid::adapters::bindings_shim_sources(&project.resolved_imports) {
+        context.add_module_source(&specifier, source.as_bytes(), ModuleSourceKind::Js);
     }
 
     for path in &addon_paths {

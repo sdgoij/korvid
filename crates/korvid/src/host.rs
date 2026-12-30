@@ -437,6 +437,9 @@ impl Shared {
         for (specifier, source) in crate::adapters::LOADER_MODULE_SOURCES {
             context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
         }
+        for (specifier, source) in crate::adapters::bindings_shim_sources(bundle.resolved_imports()) {
+            context.add_module_source(&specifier, source.as_bytes(), ModuleSourceKind::Js);
+        }
         let registered_host_modules = host_modules;
         let launch_hooks = install_host(&mut context, host)?;
         install_node_env(&mut context, bundle.node_env())?;

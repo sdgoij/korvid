@@ -1518,6 +1518,124 @@ node_api = true
     Ok(())
 }
 
+#[test]
+fn bindings_shim_loads_admitted_addon_in_disk_and_compiled_builds() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let root = dir.path();
+    let store = deps::Store::open(cache.path());
+    let addon_path = cache.path().join("bindings-fixture.node");
+    if !compile_fixture_addon(&addon_path)? {
+        eprintln!("skipping bindings shim test: no C compiler available");
+        return Ok(());
+    }
+    let addon_bytes = std::fs::read(&addon_path).map_err(|error| format!("read addon: {error}"))?;
+    write(
+        root,
+        "korvid.toml",
+        br#"[package]
+name = "bindings-demo"
+entry = "src/main.js"
+
+[build]
+include = ["src/**"]
+
+[capabilities]
+fs = false
+
+[dependencies]
+addon-pkg = "1.0.0"
+
+[native.packages.addon-pkg]
+node_api = true
+"#,
+    );
+    write(
+        root,
+        "src/main.js",
+        br#"import { div } from "korvid";
+import addon from "addon-pkg";
+
+export default async function main(app) {
+  await app.openWindow({}, () => div().child(addon.greeting + "|" + addon.add(2, 3) + "|" + addon.selftest));
+}
+"#,
+    );
+    write_package(
+        &store,
+        "addon-pkg",
+        "1.0.0",
+        &[
+            (
+                "package.json",
+                br#"{"name":"addon-pkg","version":"1.0.0","main":"index.js","dependencies":{"bindings":"^1.5.0"}}"#,
+            ),
+            (
+                "index.js",
+                b"const bindings = require('bindings');\nmodule.exports = bindings('fixture.node');\n",
+            ),
+            ("build/Release/abi-only.node", &addon_bytes),
+            ("prebuilds/host/node.napi.node", &addon_bytes),
+        ],
+    )?;
+    write_lockfile(
+        root,
+        &[("addon-pkg", "1.0.0")],
+        &[],
+        vec![
+            locked_package("addon-pkg", "1.0.0", &[("bindings", "1.5.0")], false),
+            locked_package("bindings", "1.5.0", &[], false),
+        ],
+    )?;
+
+    let project =
+        Project::load_with_store_env(root, &store, cli::NodeEnv::Production).map_err(|error| error.to_string())?;
+    let shim = project
+        .resolved_imports
+        .packages
+        .iter()
+        .flat_map(|package| package.imports.values())
+        .find(|target| korvid::adapters::bindings_shim_root(target).is_some())
+        .ok_or_else(|| "the bindings import did not resolve to a per-package shim".to_owned())?;
+    assert_eq!(
+        korvid::adapters::bindings_shim_root(shim),
+        Some("node_modules/.korvid/addon-pkg@1.0.0/node_modules/addon-pkg")
+    );
+    check::verify_project(&project).map_err(|error| error.to_string())?;
+
+    let disk_bundle = disk_config(root, &project)
+        .load_bundle(Vec::new())
+        .map_err(|error| error.to_string())?;
+    let disk_app = Headless::launch(&disk_bundle).map_err(|error| format!("disk bindings run failed: {error}"))?;
+    let disk_window = disk_app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the bindings app must open a window".to_owned())?;
+    let tree = wait_for_tree(&disk_app, disk_window, "hello from addon|5|ok")?;
+    assert!(tree.contains("hello from addon|5|ok"), "unexpected disk tree: {tree}");
+
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot_bytes = snapshot::encode_snapshot(&project, cli::runners::host_target(), Some(&program))
+        .map_err(|error| error.to_string())?;
+    let payload = &snapshot_bytes[..snapshot_bytes.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    let compiled_bundle = parsed.into_bundle(root, Vec::new());
+    let compiled_app =
+        Headless::launch(&compiled_bundle).map_err(|error| format!("compiled bindings run failed: {error}"))?;
+    let compiled_window = compiled_app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the compiled bindings app must open a window".to_owned())?;
+    let tree = wait_for_tree(&compiled_app, compiled_window, "hello from addon|5|ok")?;
+    assert!(
+        tree.contains("hello from addon|5|ok"),
+        "unexpected compiled tree: {tree}"
+    );
+    Ok(())
+}
+
 fn wait_for_tree(app: &Headless, window: u64, needle: &str) -> Result<String, String> {
     let mut tree = String::new();
     for _ in 0..200 {
