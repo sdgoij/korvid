@@ -139,6 +139,76 @@ impl NativeAsset {
                 .bytes()
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     }
+
+    /// The package's virtual-store root prefix (ending in `/`) derived from
+    /// its lock key (`name@version`), e.g.
+    /// `node_modules/.korvid/pkg@1.0.0/node_modules/pkg/`.
+    pub fn package_root(&self) -> Option<String> {
+        let (name, _version) = self.package.rsplit_once('@')?;
+        if name.is_empty() {
+            return None;
+        }
+        Some(format!("node_modules/.korvid/{}/node_modules/{}/", self.package, name))
+    }
+}
+
+/// Select the admitted `.node` addon for a package directory (the argument a
+/// `node-gyp-build` wrapper passes). Candidates must belong to the package whose
+/// virtual root matches `directory`; `.napi.` prebuilds win over ABI-specific
+/// files, then `build/Release/`, and an ambiguous remainder is an error.
+pub fn select_addon_for_directory(assets: &[NativeAsset], directory: &str) -> Result<NativeAsset, String> {
+    let directory = directory.trim_end_matches('/');
+    if directory.is_empty() {
+        return Err("native addon directory is empty".to_owned());
+    }
+    let prefix = format!("{directory}/");
+    let mut candidates: Vec<&NativeAsset> = assets
+        .iter()
+        .filter(|asset| {
+            asset.kind == NativeAssetKind::NodeAddon
+                && asset.path.starts_with(&prefix)
+                && asset
+                    .package_root()
+                    .is_some_and(|root| root.trim_end_matches('/') == directory)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Err(format!(
+            "no admitted .node addon exists for package directory `{directory}`"
+        ));
+    }
+    let napi_candidates: Vec<&NativeAsset> = candidates
+        .iter()
+        .copied()
+        .filter(|asset| {
+            asset
+                .path
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.to_ascii_lowercase().contains(".napi."))
+        })
+        .collect();
+    if !napi_candidates.is_empty() {
+        candidates = napi_candidates;
+    } else {
+        let release: Vec<&NativeAsset> = candidates
+            .iter()
+            .copied()
+            .filter(|asset| asset.path.contains("/build/Release/"))
+            .collect();
+        if !release.is_empty() {
+            candidates = release;
+        }
+    }
+    candidates.sort_by(|left, right| left.path.cmp(&right.path));
+    if candidates.len() > 1 {
+        let names: Vec<&str> = candidates.iter().map(|asset| asset.path.as_str()).collect();
+        return Err(format!(
+            "multiple admitted .node addons exist for package directory `{directory}`: {}",
+            names.join(", ")
+        ));
+    }
+    Ok(candidates[0].clone())
 }
 
 /// A native asset together with its verified bytes, held by a [`Bundle`].
@@ -222,5 +292,59 @@ fn cached_matches(path: &Path, expected: &[u8], digest: &str) -> bool {
     match std::fs::read(path) {
         Ok(bytes) => bytes.len() == expected.len() && sha256_hex(&bytes) == digest,
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addon(package: &str, path: &str) -> NativeAsset {
+        NativeAsset {
+            path: path.to_owned(),
+            package: package.to_owned(),
+            kind: NativeAssetKind::NodeAddon,
+            target: None,
+            digest: String::new(),
+            source: None,
+        }
+    }
+
+    #[test]
+    fn package_root_keeps_scoped_names() {
+        let asset = addon(
+            "@scope/pkg@1.2.3",
+            "node_modules/.korvid/@scope/pkg@1.2.3/node_modules/@scope/pkg/addon.node",
+        );
+        assert_eq!(
+            asset.package_root().as_deref(),
+            Some("node_modules/.korvid/@scope/pkg@1.2.3/node_modules/@scope/pkg/")
+        );
+    }
+
+    #[test]
+    fn addon_selection_prefers_napi_prebuilds_then_release() {
+        let dir = "node_modules/.korvid/pkg@1.0.0/node_modules/pkg";
+        let abi = addon("pkg@1.0.0", &format!("{dir}/build/Release/abi.node"));
+        let napi = addon("pkg@1.0.0", &format!("{dir}/prebuilds/linux-x64/node.napi.node"));
+        let selected = select_addon_for_directory(&[abi.clone(), napi.clone()], dir)
+            .unwrap_or_else(|error| panic!("selection failed: {error}"));
+        assert_eq!(selected.path, napi.path);
+        let nested = addon("pkg@1.0.0", &format!("{dir}/build/Debug/other.node"));
+        let selected = select_addon_for_directory(&[nested, abi.clone()], dir)
+            .unwrap_or_else(|error| panic!("selection failed: {error}"));
+        assert_eq!(selected.path, abi.path);
+    }
+
+    #[test]
+    fn multiple_remaining_addons_are_ambiguous() {
+        let dir = "node_modules/.korvid/pkg@1.0.0/node_modules/pkg";
+        let left = addon("pkg@1.0.0", &format!("{dir}/build/Release/a.node"));
+        let right = addon("pkg@1.0.0", &format!("{dir}/build/Release/b.node"));
+        let error = match select_addon_for_directory(&[left, right], dir) {
+            Ok(selected) => panic!("expected ambiguity, got `{}`", selected.path),
+            Err(error) => error,
+        };
+        assert!(error.contains("multiple admitted"), "{error}");
     }
 }

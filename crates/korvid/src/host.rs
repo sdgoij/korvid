@@ -434,6 +434,9 @@ impl Shared {
         for (specifier, source) in crate::adapters::ADAPTER_MODULE_SOURCES {
             context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
         }
+        for (specifier, source) in crate::adapters::LOADER_MODULE_SOURCES {
+            context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
+        }
         let registered_host_modules = host_modules;
         let launch_hooks = install_host(&mut context, host)?;
         install_node_env(&mut context, bundle.node_env())?;
@@ -1200,6 +1203,10 @@ impl Shared {
             .iter()
             .find(|native| native.asset.path == path)
             .cloned()
+    }
+
+    fn native_assets(&self) -> Vec<NativeAssetFile> {
+        self.inner.borrow().native_assets.clone()
     }
 
     #[cfg_attr(not(feature = "napi8"), allow(dead_code))]
@@ -2629,6 +2636,14 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("napiLoad", napi_load)?;
 
+    let napi_load_addon_shared = shared.clone();
+    let napi_load_addon = context.create_function(
+        "napiLoadAddon",
+        1,
+        Box::new(move |call| native_napi_load_addon(call, &napi_load_addon_shared)),
+    )?;
+    bridge.set("napiLoadAddon", napi_load_addon)?;
+
     let process_pid = context.create_function(
         "processPid",
         0,
@@ -3053,6 +3068,20 @@ fn native_asset_read_text(call: &FunctionCall<'_>, shared: &Shared) -> Result<Js
 
 fn native_napi_load(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let path = asset_path(call, "napiLoad")?;
+    load_native_addon(call, shared, &path)
+}
+
+fn native_napi_load_addon(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let directory = asset_path(call, "napiLoadAddon")?;
+    let assets: Vec<crate::native::NativeAsset> =
+        shared.native_assets().into_iter().map(|native| native.asset).collect();
+    let selected = crate::native::select_addon_for_directory(&assets, &directory)
+        .map_err(|message| JsError::new(ErrorKind::Error, format!("napiLoadAddon: {message}")))?;
+    load_native_addon(call, shared, &selected.path)
+}
+
+fn load_native_addon(call: &FunctionCall<'_>, shared: &Shared, path: &str) -> Result<JsValue, JsError> {
+    let path = path.to_owned();
     let native = shared
         .native_asset(&path)
         .ok_or_else(|| JsError::new(ErrorKind::Error, format!("native addon `{path}` is not in this bundle")))?;

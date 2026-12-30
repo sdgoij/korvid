@@ -1383,22 +1383,29 @@ export default async function main(app) {
         &[
             (
                 "package.json",
-                br#"{"name":"addon-pkg","version":"1.0.0","main":"index.js"}"#,
+                br#"{"name":"addon-pkg","version":"1.0.0","main":"index.js","dependencies":{"node-gyp-build":"^4.8.0"}}"#,
             ),
-            ("index.js", b"module.exports = require('./build/addon.node');\n"),
-            ("build/addon.node", &addon_bytes),
+            (
+                "index.js",
+                b"const nodeGypBuild = require('node-gyp-build');\nmodule.exports = nodeGypBuild(__dirname);\n",
+            ),
+            ("build/Release/abi-only.node", &addon_bytes),
+            ("prebuilds/host/node.napi.node", &addon_bytes),
         ],
     )?;
     write_lockfile(
         root,
         &[("addon-pkg", "1.0.0")],
         &[],
-        vec![locked_package("addon-pkg", "1.0.0", &[], false)],
+        vec![
+            locked_package("addon-pkg", "1.0.0", &[("node-gyp-build", "4.8.0")], false),
+            locked_package("node-gyp-build", "4.8.0", &[], false),
+        ],
     )?;
 
     let project =
         Project::load_with_store_env(root, &store, cli::NodeEnv::Production).map_err(|error| error.to_string())?;
-    assert_eq!(project.native_assets.len(), 1, "{:?}", project.native_assets);
+    assert_eq!(project.native_assets.len(), 2, "{:?}", project.native_assets);
     check::verify_project(&project).map_err(|error| error.to_string())?;
 
     let disk_bundle = disk_config(root, &project)
@@ -1421,7 +1428,7 @@ export default async function main(app) {
         .map_err(|error| error.to_string())?;
     let payload = &snapshot_bytes[..snapshot_bytes.len() - snapshot::FOOTER_LEN];
     let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
-    assert_eq!(parsed.native_assets.len(), 1);
+    assert_eq!(parsed.native_assets.len(), 2);
     let compiled_bundle = parsed.into_bundle(root, Vec::new());
     let compiled_app =
         Headless::launch(&compiled_bundle).map_err(|error| format!("compiled addon run failed: {error}"))?;

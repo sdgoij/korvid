@@ -16,6 +16,8 @@ use crate::project::{FileKind, Project, ProjectError};
 const PRELUDE_SOURCE: &str = include_str!("../../korvid/src/prelude.js");
 const TEST_MODULE_SOURCE: &str = include_str!("../../korvid/src/test_module.js");
 const REACT_MODULE_SOURCE: &str = include_str!("../../korvid/src/react_module.js");
+const LOADER_MODULE_SOURCES: &[(&str, &str)] =
+    &[("korvid/napi-loader", include_str!("../../korvid/src/napi_loader.js"))];
 const NODE_MODULE_SOURCES: &[(&str, &str)] = &[
     ("node:assert", include_str!("../../korvid/src/node/assert.js")),
     ("node:buffer", include_str!("../../korvid/src/node/buffer.js")),
@@ -56,6 +58,7 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     processVersion: "process.versions",
     processNapiVersion: "process.versions.napi",
     napiLoad: "native addon loading",
+    napiLoadAddon: "native addon loading",
     processPid: "process.pid",
     assetList: "assets.list",
     assetHas: "assets.has",
@@ -274,6 +277,30 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     context
         .eval(BUILD_HOST_STUBS)
         .map_err(|error| CompileError::Context(describe_js_error(&mut context, &error, None, None)))?;
+    let all_native_assets: Vec<korvid::NativeAsset> = project
+        .native_assets
+        .iter()
+        .map(|native| native.asset.clone())
+        .collect();
+    let mut addon_directories = BTreeSet::new();
+    for asset in &all_native_assets {
+        if asset.kind == korvid::NativeAssetKind::NodeAddon
+            && let Some(root) = asset.package_root()
+        {
+            addon_directories.insert(root.trim_end_matches('/').to_owned());
+        }
+    }
+    let mut build_addons = BTreeMap::new();
+    for directory in addon_directories {
+        let selected =
+            korvid::select_addon_for_directory(&all_native_assets, &directory).map_err(CompileError::Context)?;
+        build_addons.insert(directory, selected.path);
+    }
+    let build_addon_map = serde_json::to_string(&build_addons)
+        .map_err(|error| CompileError::Context(format!("cannot encode native addon map: {error}")))?;
+    context
+        .eval(&format!("globalThis.__korvid_build_addons = {build_addon_map};"))
+        .map_err(|error| CompileError::Context(describe_js_error(&mut context, &error, None, None)))?;
     let node_env = node_env_source(project.node_env);
     context
         .eval(&node_env)
@@ -304,6 +331,9 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
         context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
     }
     for (specifier, source) in korvid::adapters::ADAPTER_MODULE_SOURCES {
+        context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
+    }
+    for (specifier, source) in LOADER_MODULE_SOURCES {
         context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
     }
 

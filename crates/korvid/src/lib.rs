@@ -44,7 +44,7 @@ pub use headless::Headless;
 pub use host_builder::{HostBuilder, HostModule, HostPlugin, HostResult, NullPlugin};
 /// Mark a host plugin type; see [`HostPlugin`] and `#[korvid::plugin]`.
 pub use macros::plugin;
-pub use native::{NativeAsset, NativeAssetFile, NativeAssetKind, NativeTarget, sha256_hex};
+pub use native::{NativeAsset, NativeAssetFile, NativeAssetKind, NativeTarget, select_addon_for_directory, sha256_hex};
 
 /// The highest Node-API version this runner's bridge implements, if enabled.
 pub fn napi_version() -> Option<u32> {

@@ -147,6 +147,14 @@ pub enum PackageError {
     },
     #[error("package `{package}` has no `.node` addon matching target `{target}`")]
     NativeAddonMissingForTarget { package: String, target: String },
+    #[error(
+        "package `{package}` uses the `{loader}` native loader; add `node_api = true` (or an adapter) in `[native.packages]`"
+    )]
+    NativeLoaderRequiresOptIn { package: String, loader: String },
+    #[error(
+        "package `{package}` uses the `{loader}` native loader, which is not supported; require the `.node` addon directly or add an adapter (ADR 027)"
+    )]
+    UnsupportedNativeLoader { package: String, loader: String },
 }
 
 /// Load and validate `korvid.lock` against the manifest dependency sections.
@@ -948,13 +956,45 @@ impl<'a> GraphBuilder<'a> {
         specifier: &str,
         kind: ExportKind,
     ) -> Result<String, PackageError> {
-        let Some((name, _)) = deps::split_package_specifier(specifier) else {
+        let Some((name, loader_subpath)) = deps::split_package_specifier(specifier) else {
             return Err(PackageError::Resolution {
                 package: key.to_owned(),
                 specifier: specifier.to_owned(),
                 message: "not a valid package specifier".to_owned(),
             });
         };
+        if name == "node-gyp-build" || name == "bindings" {
+            let package_name = self
+                .lockfile
+                .packages
+                .get(key)
+                .map(|package| package.name.clone())
+                .unwrap_or_else(|| {
+                    key.rsplit_once('@')
+                        .map(|(package, _)| package.to_owned())
+                        .unwrap_or_else(|| key.to_owned())
+                });
+            if name == "bindings" {
+                return Err(PackageError::UnsupportedNativeLoader {
+                    package: key.to_owned(),
+                    loader: name,
+                });
+            }
+            if !self.node_api_packages.contains(&package_name) {
+                return Err(PackageError::NativeLoaderRequiresOptIn {
+                    package: key.to_owned(),
+                    loader: name,
+                });
+            }
+            if loader_subpath != "." {
+                return Err(PackageError::Resolution {
+                    package: key.to_owned(),
+                    specifier: specifier.to_owned(),
+                    message: "the built-in `node-gyp-build` shim supports only the package root".to_owned(),
+                });
+            }
+            return Ok("korvid/napi-loader".to_owned());
+        }
         if let Some(target) = self.native_adapters.get(&name).cloned() {
             let Some((_, subpath)) = deps::split_package_specifier(specifier) else {
                 return Err(PackageError::Resolution {
@@ -3261,6 +3301,138 @@ node_api = true
         assert_eq!(
             package.imports.get("./build/addon.node").map(String::as_str),
             Some(virtual_path)
+        );
+    }
+
+    #[test]
+    fn node_gyp_build_maps_to_the_builtin_shim_for_node_api_packages() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+addon-pkg = "1.0.0"
+
+[native.packages.addon-pkg]
+node_api = true
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("addon-pkg", "1.0.0")],
+            &[],
+            vec![locked_package("addon-pkg", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "addon-pkg",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"addon-pkg","version":"1.0.0","main":"index.js"}"#,
+                ),
+                (
+                    "index.js",
+                    b"const load = require('node-gyp-build');\nmodule.exports = load(__dirname);\n",
+                ),
+                ("prebuilds/host/node.napi.node", b"fake"),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import value from 'addon-pkg';\n")];
+        let graph = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
+            Ok(graph) => graph,
+            Err(error) => panic!("node-gyp-build package should resolve: {error}"),
+        };
+        let prefix = "node_modules/.korvid/addon-pkg@1.0.0/node_modules/addon-pkg/";
+        let Some(package) = graph
+            .resolved_imports
+            .packages
+            .iter()
+            .find(|package| package.prefix == prefix)
+        else {
+            panic!("package import table is missing");
+        };
+        assert_eq!(
+            package.imports.get("node-gyp-build").map(String::as_str),
+            Some("korvid/napi-loader")
+        );
+    }
+
+    #[test]
+    fn native_loaders_require_opt_in_and_bindings_has_a_diagnostic() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+addon-pkg = "1.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("addon-pkg", "1.0.0")],
+            &[],
+            vec![locked_package("addon-pkg", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "addon-pkg",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"addon-pkg","version":"1.0.0","main":"index.js"}"#,
+                ),
+                ("index.js", b"module.exports = require('node-gyp-build')(__dirname);\n"),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import value from 'addon-pkg';\n")];
+        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
+            Ok(_) => panic!("node-gyp-build without opt-in should fail"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, PackageError::NativeLoaderRequiresOptIn { .. }),
+            "unexpected error: {error}"
+        );
+
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+addon-pkg = "1.0.0"
+
+[native.packages.addon-pkg]
+node_api = true
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("addon-pkg", "1.0.0")],
+            &[],
+            vec![locked_package("addon-pkg", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "addon-pkg",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"addon-pkg","version":"1.0.0","main":"index.js"}"#,
+                ),
+                ("index.js", b"module.exports = require('bindings')(__dirname);\n"),
+            ],
+        );
+        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
+            Ok(_) => panic!("bindings loader should fail"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, PackageError::UnsupportedNativeLoader { .. }),
+            "unexpected error: {error}"
         );
     }
 

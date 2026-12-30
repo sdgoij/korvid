@@ -19,6 +19,7 @@ pub(crate) fn is_canonical_bundle_path(path: &str) -> bool {
 pub(crate) fn is_builtin_specifier(specifier: &str) -> bool {
     matches!(specifier, "korvid" | "korvid/react" | "korvid/test")
         || crate::adapters::is_adapter_module(specifier)
+        || crate::adapters::is_loader_module(specifier)
         || crate::node_modules::is_node_module(specifier)
 }
 

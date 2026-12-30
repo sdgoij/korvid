@@ -4,6 +4,7 @@
 pub(crate) fn is_builtin_specifier(specifier: &str) -> bool {
     matches!(specifier, "korvid" | "korvid/react" | "korvid/test")
         || korvid::adapters::is_adapter_module(specifier)
+        || korvid::adapters::is_loader_module(specifier)
         || is_node_builtin(specifier)
 }
 

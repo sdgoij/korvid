@@ -35,6 +35,14 @@ pub const ADAPTER_MODULE_SOURCES: &[(&str, &str)] = &[(
     include_str!("adapters/utf8_validate.js"),
 )];
 
+/// Built-in loader shims (ADR 027) keyed by module specifier.
+pub const LOADER_MODULE_SOURCES: &[(&str, &str)] = &[("korvid/napi-loader", include_str!("napi_loader.js"))];
+
+/// Whether `specifier` names a built-in native-loader shim.
+pub fn is_loader_module(specifier: &str) -> bool {
+    LOADER_MODULE_SOURCES.iter().any(|(name, _)| *name == specifier)
+}
+
 /// Look up a built-in adapter by its ID.
 pub fn builtin(id: &str) -> Option<&'static BuiltinAdapter> {
     BUILTIN_ADAPTERS.iter().find(|adapter| adapter.id == id)

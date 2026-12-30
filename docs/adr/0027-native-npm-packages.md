@@ -109,8 +109,11 @@ callback scopes, all 145/145 entries); `.node`
 require resolution for `node_api = true` packages; asset materialization into
 a digest-keyed private cache; disk and compiled-build loading (holder hydration
 for snapshots); `process.versions.napi`; and a compiled C fixture conformance
-test. Environment teardown/finalizers (so cleanup hooks and finalizers run),
-`node-gyp-build`/`bindings` shims and the rest of phase 4 stay open.
+test. The built-in `node-gyp-build` shim selects an admitted addon by package
+virtual root and loads it through the bridge; `bindings` reports a named
+unsupported diagnostic. Environment teardown/finalizers (so cleanup hooks and
+finalizers run), the `bindings` per-importer shim and the rest of phase 4 stay
+open.
 
 ## Alternatives considered
 

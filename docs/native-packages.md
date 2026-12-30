@@ -34,11 +34,11 @@ loader shims and cross-target hardening remain.
   branch. A required package that rejects the selected target is an error;
   skipped optional packages are counted and warned. No lifecycle scripts run.
 
-Still unimplemented: adapter-loaded shared libraries, `node-gyp-build`/`bindings`
-loader shims, `--target` parity for `check`/`build`, cross-target hardening, and
-running finalizers/cleanup hooks at environment teardown. The existing npm
-pipeline accepts ESM and a static CommonJS layer and does not run lifecycle
-scripts (ADR 026).
+Still unimplemented: adapter-loaded shared libraries, the `bindings`
+per-importer shim (it now reports a named diagnostic), `--target` parity for
+`check`/`build`, cross-target hardening, and running finalizers/cleanup hooks at
+environment teardown. The existing npm pipeline accepts ESM and a static
+CommonJS layer and does not run lifecycle scripts (ADR 026).
 
 Phase 2 is also implemented: `[native.packages]` (`adapter`, `node_api`,
 `addons`, `include`) is parsed and validated in `crates/cli/src/manifest.rs`;
@@ -78,6 +78,13 @@ Phase 3's first load path is implemented:
   `napi_get_uv_event_loop` returns `napi_generic_failure` with an explanatory
   message. Environment teardown/finalizers are not run yet, so registered
   cleanup hooks and finalizers are retained but not invoked.
+- The built-in `node-gyp-build` shim (`korvid/napi-loader`) is implemented: a
+  `node_api = true` package's `require('node-gyp-build')` resolves to the shim
+  without needing the loader package's JavaScript, selects the package's
+  admitted addon from its virtual root (preferring `.napi.` prebuilds, then
+  `build/Release/`, and rejecting ambiguity), and loads it through the bridge
+  in both disk and compiled builds. `bindings` reports a named unsupported
+  loader diagnostic, and other packages require `node_api = true` opt-in.
 - `node_api = true` packages resolve literal `.node` requires to the selected
   asset's virtual path instead of erroring. `napiLoad` materializes the
   verified bytes into a private digest-keyed cache directory (temporary file +
