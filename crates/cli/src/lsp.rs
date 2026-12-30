@@ -15,17 +15,23 @@ use std::thread;
 use std::time::Duration;
 
 use lsp_types::{
-    DiagnosticSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    DidSaveTextDocumentParams, LogMessageParams, MessageType, NumberOrString, PositionEncodingKind,
+    CompletionItem, CompletionOptions, CompletionParams, CompletionTextEdit, DiagnosticSeverity,
+    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+    Documentation, GotoDefinitionParams, Hover, HoverContents, HoverParams, HoverProviderCapability, Location,
+    LogMessageParams, MarkupContent, MarkupKind, MessageType, NumberOrString, OneOf, PositionEncodingKind,
     PublishDiagnosticsParams, ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncOptions, TextDocumentSyncSaveOptions,
+    TextDocumentSyncOptions, TextDocumentSyncSaveOptions, TextEdit,
 };
 
 use crate::Error;
-use crate::analysis::{self, Diagnostic, Position, Severity};
+use crate::analysis::{self, Diagnostic, Position, Range, Severity};
 use crate::manifest::MANIFEST_FILE;
-use crate::project::SourceOverlay;
+use crate::packages::VIRTUAL_ROOT;
+use crate::project::{Project, SourceOverlay};
 use crate::snapshot::CLI_VERSION;
+
+mod api;
+mod features;
 
 const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
@@ -69,7 +75,7 @@ pub fn serve() -> Result<u8, Error> {
                 return Ok(if server.shutdown_requested { 0 } else { 1 });
             }
             Event::Analysis(result) => {
-                if let Err(error) = server.apply_analysis(result, &mut writer) {
+                if let Err(error) = server.apply_analysis(*result, &mut writer) {
                     return Err(Error::Failure(format!("cannot write to stdout: {error}")));
                 }
             }
@@ -81,7 +87,7 @@ enum Event {
     Input(serde_json::Value),
     InputError(String),
     EndOfInput,
-    Analysis(WorkerResult),
+    Analysis(Box<WorkerResult>),
 }
 
 fn read_loop(events: Sender<Event>) {
@@ -127,6 +133,7 @@ struct AnalysisJob {
 struct WorkerResult {
     generation: u64,
     diagnostics: Vec<Diagnostic>,
+    project: Option<Project>,
 }
 
 fn spawn_worker(receiver: Receiver<AnalysisJob>, events: Sender<Event>) {
@@ -140,12 +147,13 @@ fn spawn_worker(receiver: Receiver<AnalysisJob>, events: Sender<Event>) {
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
-            let diagnostics = analysis::diagnose_project(&job.root, job.env, &job.overlay);
+            let result = analysis::analyze_project(&job.root, job.env, &job.overlay);
             if events
-                .send(Event::Analysis(WorkerResult {
+                .send(Event::Analysis(Box::new(WorkerResult {
                     generation: job.generation,
-                    diagnostics,
-                }))
+                    diagnostics: result.diagnostics,
+                    project: result.project,
+                })))
                 .is_err()
             {
                 return;
@@ -476,6 +484,7 @@ struct Server {
     local: BTreeMap<PathBuf, Vec<Diagnostic>>,
     workspace: BTreeMap<String, Vec<Diagnostic>>,
     published: BTreeMap<String, Vec<Diagnostic>>,
+    snapshot: Option<Project>,
     generation: u64,
     jobs: Sender<AnalysisJob>,
     manifest_warned: bool,
@@ -492,6 +501,7 @@ impl Server {
             local: BTreeMap::new(),
             workspace: BTreeMap::new(),
             published: BTreeMap::new(),
+            snapshot: None,
             generation: 0,
             jobs,
             manifest_warned: false,
@@ -636,6 +646,42 @@ impl Server {
                     send_result(writer, id, serde_json::Value::Null)?;
                 }
             }
+            "textDocument/completion" => match self.handle_completion(&params) {
+                Ok(result) => {
+                    if let Some(id) = &id {
+                        send_result(writer, id, result)?;
+                    }
+                }
+                Err(message) => {
+                    if let Some(id) = &id {
+                        send_error(writer, id, INVALID_PARAMS, &message)?;
+                    }
+                }
+            },
+            "textDocument/hover" => match self.handle_hover(&params) {
+                Ok(result) => {
+                    if let Some(id) = &id {
+                        send_result(writer, id, result)?;
+                    }
+                }
+                Err(message) => {
+                    if let Some(id) = &id {
+                        send_error(writer, id, INVALID_PARAMS, &message)?;
+                    }
+                }
+            },
+            "textDocument/definition" => match self.handle_definition(&params) {
+                Ok(result) => {
+                    if let Some(id) = &id {
+                        send_result(writer, id, result)?;
+                    }
+                }
+                Err(message) => {
+                    if let Some(id) = &id {
+                        send_error(writer, id, INVALID_PARAMS, &message)?;
+                    }
+                }
+            },
             "$/cancelRequest" | "$/setTrace" | "window/workDoneProgress/cancel" => {
                 if let Some(id) = &id {
                     send_result(writer, id, serde_json::Value::Null)?;
@@ -685,6 +731,12 @@ impl Server {
                 will_save_wait_until: None,
                 save: Some(TextDocumentSyncSaveOptions::Supported(true)),
             })),
+            completion_provider: Some(CompletionOptions {
+                trigger_characters: Some(vec![".".to_owned(), "/".to_owned(), "\"".to_owned(), "'".to_owned()]),
+                ..Default::default()
+            }),
+            hover_provider: Some(HoverProviderCapability::Simple(true)),
+            definition_provider: Some(OneOf::Left(true)),
             ..Default::default()
         };
         let result = serde_json::json!({
@@ -695,6 +747,382 @@ impl Server {
             send_result(writer, id, result)?;
         }
         Ok(Flow::Continue)
+    }
+
+    fn document_source(&self, path: &Path) -> Option<String> {
+        if let Some(document) = self.store.docs.get(path) {
+            return Some(document.text.clone());
+        }
+        std::fs::read_to_string(path).ok()
+    }
+
+    fn relative_path(&self, path: &Path) -> Option<String> {
+        let root = self.root.as_deref()?;
+        let relative = path.strip_prefix(root).ok()?;
+        Some(
+            relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/"),
+        )
+    }
+
+    fn project_for_queries(&self) -> Option<Project> {
+        let root = self.root.as_deref()?;
+        let overlay = self.store.overlay(root);
+        if !root.join(MANIFEST_FILE).is_file() && overlay.get(MANIFEST_FILE).is_none() {
+            return None;
+        }
+        Project::load_with_overlay(root, self.node_env, &overlay).ok()
+    }
+
+    fn known_file(&self, root: &Path, project: Option<&Project>, relative: &str) -> bool {
+        if project.is_some_and(|project| project.files.iter().any(|file| file.path == relative)) {
+            return true;
+        }
+        let absolute = root.join(relative);
+        self.store.docs.contains_key(&absolute) || absolute.is_file()
+    }
+
+    fn korvid_types_path(&self) -> Option<PathBuf> {
+        let root = self.root.as_deref()?;
+        let path = root.join("korvid.d.ts");
+        if path.is_file() || self.store.docs.contains_key(&normalize_path(&path)) {
+            Some(path)
+        } else {
+            None
+        }
+    }
+
+    fn resolve_project_file(&self, root: &Path, project: Option<&Project>, target: &str) -> Option<PathBuf> {
+        if target.starts_with(VIRTUAL_ROOT) {
+            let project = project?;
+            for package_root in &project.package_roots {
+                if let Some(rest) = target.strip_prefix(&package_root.prefix) {
+                    let path = package_root.dir.join(rest);
+                    if path.is_file() || self.store.docs.contains_key(&normalize_path(&path)) {
+                        return Some(path);
+                    }
+                }
+            }
+            return None;
+        }
+        if self.known_file(root, project, target) {
+            Some(root.join(target))
+        } else {
+            None
+        }
+    }
+
+    fn resolve_specifier(
+        &self,
+        specifier: &str,
+        importer_relative: Option<&str>,
+        project: Option<&Project>,
+    ) -> Option<PathBuf> {
+        let root = self.root.as_deref()?;
+        let specifier = specifier.trim();
+        if specifier.is_empty() {
+            return None;
+        }
+        if specifier == "korvid" || specifier.starts_with("korvid/") {
+            return self.korvid_types_path();
+        }
+        if let Some(project) = project {
+            let aliases = project
+                .manifest
+                .module_aliases(project.node_env == ts::NodeEnv::Development);
+            if let Some(target) = aliases.get(specifier) {
+                return self.resolve_project_file(root, Some(project), target);
+            }
+        }
+        if specifier.starts_with("./") || specifier.starts_with("../") {
+            let importer_relative = importer_relative?;
+            for candidate in ts::resolution_candidates(specifier, importer_relative) {
+                if self.known_file(root, project, &candidate) {
+                    return Some(root.join(candidate));
+                }
+            }
+            return None;
+        }
+        if crate::paths::is_node_builtin(specifier) {
+            return None;
+        }
+        let project = project?;
+        let target = project.resolved_imports.resolve(importer_relative, specifier)?;
+        if crate::paths::is_builtin_specifier(target) {
+            return self.resolve_specifier(target, importer_relative, Some(project));
+        }
+        self.resolve_project_file(root, Some(project), target)
+    }
+
+    fn specifier_completions(
+        &self,
+        context: &features::SpecifierContext,
+        importer_relative: Option<&str>,
+        project: Option<&Project>,
+    ) -> Vec<CompletionItem> {
+        const NODE_BUILTINS: &[&str] = &[
+            "node:assert",
+            "node:buffer",
+            "node:events",
+            "node:fs",
+            "node:fs/promises",
+            "node:path",
+            "node:process",
+            "node:url",
+            "node:util",
+        ];
+        let mut candidates: BTreeMap<String, (lsp_types::CompletionItemKind, String)> = BTreeMap::new();
+        let mut add = |label: String, kind: lsp_types::CompletionItemKind, detail: String| {
+            if context.content.is_empty() || label.starts_with(&context.content) {
+                candidates.entry(label).or_insert((kind, detail));
+            }
+        };
+        for module in api::modules() {
+            add(
+                module.to_owned(),
+                lsp_types::CompletionItemKind::MODULE,
+                "Korvid built-in module".to_owned(),
+            );
+        }
+        for builtin in NODE_BUILTINS {
+            add(
+                (*builtin).to_owned(),
+                lsp_types::CompletionItemKind::MODULE,
+                "Node built-in".to_owned(),
+            );
+        }
+        if let Some(project) = project {
+            let aliases = project
+                .manifest
+                .module_aliases(project.node_env == ts::NodeEnv::Development);
+            for (specifier, target) in aliases {
+                add(
+                    specifier,
+                    lsp_types::CompletionItemKind::MODULE,
+                    format!("alias for {target}"),
+                );
+            }
+            for name in project.resolved_imports.root.keys() {
+                add(
+                    name.clone(),
+                    lsp_types::CompletionItemKind::MODULE,
+                    "package".to_owned(),
+                );
+            }
+            for name in project.manifest.dependencies.keys() {
+                add(
+                    name.clone(),
+                    lsp_types::CompletionItemKind::MODULE,
+                    "package".to_owned(),
+                );
+            }
+            if project.node_env == ts::NodeEnv::Development {
+                for name in project.manifest.dev.dependencies.keys() {
+                    add(
+                        name.clone(),
+                        lsp_types::CompletionItemKind::MODULE,
+                        "dev package".to_owned(),
+                    );
+                }
+            }
+        }
+        let root = self.root.as_deref();
+        let mut targets: Vec<String> = Vec::new();
+        if let Some(project) = project {
+            targets.extend(
+                project
+                    .files
+                    .iter()
+                    .filter(|file| !file.path.starts_with(VIRTUAL_ROOT))
+                    .map(|file| file.path.clone()),
+            );
+        }
+        for path in self.store.docs.keys() {
+            if let Some(relative) = self.relative_path(path) {
+                targets.push(relative);
+            }
+        }
+        if let (Some(importer), Some(_)) = (importer_relative, root) {
+            for target in targets {
+                if target == importer {
+                    continue;
+                }
+                for specifier in relative_specifiers(importer, &target) {
+                    add(
+                        specifier,
+                        lsp_types::CompletionItemKind::FILE,
+                        format!("project file {target}"),
+                    );
+                }
+            }
+        }
+        let range = to_lsp_range(context.range);
+        candidates
+            .into_iter()
+            .map(|(label, (kind, detail))| CompletionItem {
+                label: label.clone(),
+                kind: Some(kind),
+                detail: Some(detail),
+                text_edit: Some(CompletionTextEdit::Edit(TextEdit { range, new_text: label })),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn handle_completion(&self, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let params: CompletionParams = parse_params(params)?;
+        let uri = params.text_document_position.text_document.uri.as_str();
+        let path = normalize_path(&uri_to_path(uri)?);
+        let source = self
+            .document_source(&path)
+            .ok_or_else(|| format!("cannot read `{}`", path.display()))?;
+        let offset = offset_at(&source, analysis_position(params.text_document_position.position));
+        let scope = features::ImportScope::from_source(&source);
+        let fallback = if self.snapshot.is_none() {
+            self.project_for_queries()
+        } else {
+            None
+        };
+        let project = self.snapshot.as_ref().or(fallback.as_ref());
+        let importer_relative = self.relative_path(&path);
+
+        if let Some(context) = features::specifier_context(&source, offset) {
+            let items = self.specifier_completions(&context, importer_relative.as_deref(), project);
+            return serde_json::to_value(items).map_err(|error| error.to_string());
+        }
+        if let Some(module) = features::import_braces_module(&source, offset) {
+            let items: Vec<CompletionItem> = if api::modules().contains(&module.as_str()) {
+                api::symbols(&module).iter().map(symbol_completion).collect()
+            } else {
+                Vec::new()
+            };
+            return serde_json::to_value(items).map_err(|error| error.to_string());
+        }
+        let before = &source[..offset];
+        let trimmed = before.trim_end();
+        if trimmed.ends_with('.') {
+            let dot = trimmed.len() - 1;
+            if let Some(receiver) = features::resolve_receiver(&source, dot, &scope) {
+                let items: Vec<CompletionItem> = match receiver {
+                    features::Receiver::Namespace(module) => {
+                        api::symbols(&module).iter().map(symbol_completion).collect()
+                    }
+                    features::Receiver::Type { module, type_name } => api::members(&module, &type_name)
+                        .iter()
+                        .map(member_completion)
+                        .collect(),
+                };
+                return serde_json::to_value(items).map_err(|error| error.to_string());
+            }
+        }
+        let mut items = Vec::new();
+        for module in scope.modules() {
+            for symbol in api::symbols(module) {
+                items.push(symbol_completion(&symbol));
+            }
+        }
+        serde_json::to_value(items).map_err(|error| error.to_string())
+    }
+
+    fn handle_hover(&self, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let params: HoverParams = parse_params(params)?;
+        let uri = params.text_document_position_params.text_document.uri.as_str();
+        let path = normalize_path(&uri_to_path(uri)?);
+        let source = self
+            .document_source(&path)
+            .ok_or_else(|| format!("cannot read `{}`", path.display()))?;
+        let offset = offset_at(
+            &source,
+            analysis_position(params.text_document_position_params.position),
+        );
+        let Some((word, range)) = features::word_at(&source, offset) else {
+            return Ok(serde_json::Value::Null);
+        };
+        let word_start = offset_at(&source, range.start);
+        let before = source[..word_start.min(source.len())].trim_end();
+        let scope = features::ImportScope::from_source(&source);
+        let info = if before.ends_with('.') {
+            let dot = before.len() - 1;
+            match features::resolve_receiver(&source, dot, &scope) {
+                Some(features::Receiver::Namespace(module)) => {
+                    api::lookup_symbol(&module, &word).map(|symbol| (symbol.detail, symbol.docs.to_owned()))
+                }
+                Some(features::Receiver::Type { module, type_name }) => {
+                    api::lookup_member(&module, &type_name, &word).map(|member| (member.detail, member.docs.to_owned()))
+                }
+                None => None,
+            }
+        } else if let Some(binding) = scope.binding(&word) {
+            match binding {
+                features::Binding::Named { module, name } => {
+                    api::lookup_symbol(module, name).map(|symbol| (symbol.detail, symbol.docs.to_owned()))
+                }
+                features::Binding::Namespace { module } => Some((format!("module \"{module}\""), String::new())),
+            }
+        } else {
+            None
+        };
+        let Some((detail, docs)) = info else {
+            return Ok(serde_json::Value::Null);
+        };
+        let hover = Hover {
+            contents: HoverContents::Markup(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: api::markdown(&detail, &docs),
+            }),
+            range: Some(to_lsp_range(range)),
+        };
+        serde_json::to_value(hover).map_err(|error| error.to_string())
+    }
+
+    fn handle_definition(&self, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let params: GotoDefinitionParams = parse_params(params)?;
+        let position = params.text_document_position_params.position;
+        let uri = params.text_document_position_params.text_document.uri.as_str();
+        let path = normalize_path(&uri_to_path(uri)?);
+        let source = self
+            .document_source(&path)
+            .ok_or_else(|| format!("cannot read `{}`", path.display()))?;
+        let offset = offset_at(&source, analysis_position(position));
+        let importer_relative = self.relative_path(&path);
+        let fallback = if self.snapshot.is_none() {
+            self.project_for_queries()
+        } else {
+            None
+        };
+        let project = self.snapshot.as_ref().or(fallback.as_ref());
+
+        let specifier = features::specifier_context(&source, offset)
+            .map(|context| context.content)
+            .or_else(|| {
+                let relative = importer_relative
+                    .as_deref()
+                    .unwrap_or_else(|| path.to_str().unwrap_or(""));
+                specifier_from_scan(&source, relative, offset)
+            });
+        if let Some(specifier) = specifier {
+            return match self.resolve_specifier(&specifier, importer_relative.as_deref(), project) {
+                Some(target) => Ok(location_json(&target)),
+                None => Ok(serde_json::Value::Null),
+            };
+        }
+        if let Some((word, _)) = features::word_at(&source, offset) {
+            let scope = features::ImportScope::from_source(&source);
+            if let Some(binding) = scope.binding(&word) {
+                let module = match binding {
+                    features::Binding::Named { module, .. } | features::Binding::Namespace { module } => module,
+                };
+                if module.starts_with("korvid")
+                    && let Some(target) = self.korvid_types_path()
+                {
+                    return Ok(location_json(&target));
+                }
+            }
+        }
+        Ok(serde_json::Value::Null)
     }
 
     fn update_local(&mut self, path: &Path) {
@@ -724,6 +1152,7 @@ impl Server {
             workspace.entry(diagnostic.path.clone()).or_default().push(diagnostic);
         }
         self.workspace = workspace;
+        self.snapshot = result.project;
         self.publish(writer)
     }
 
@@ -815,6 +1244,7 @@ impl Server {
                 )?;
             }
             self.workspace.clear();
+            self.snapshot = None;
             self.publish(writer)?;
             return Ok(());
         }
@@ -829,6 +1259,129 @@ impl Server {
         let _ = self.jobs.send(job);
         Ok(())
     }
+}
+
+fn parse_params<T: serde::de::DeserializeOwned>(params: &serde_json::Value) -> Result<T, String> {
+    serde_json::from_value(params.clone()).map_err(|error| error.to_string())
+}
+
+fn analysis_position(position: lsp_types::Position) -> Position {
+    Position {
+        line: position.line,
+        character: position.character,
+    }
+}
+
+fn to_lsp_range(range: Range) -> lsp_types::Range {
+    lsp_types::Range::new(
+        lsp_types::Position {
+            line: range.start.line,
+            character: range.start.character,
+        },
+        lsp_types::Position {
+            line: range.end.line,
+            character: range.end.character,
+        },
+    )
+}
+
+fn documentation(docs: &str) -> Option<Documentation> {
+    let docs = docs.trim();
+    if docs.is_empty() {
+        None
+    } else {
+        Some(Documentation::String(docs.to_owned()))
+    }
+}
+
+fn symbol_completion(symbol: &api::SymbolInfo) -> CompletionItem {
+    CompletionItem {
+        label: symbol.name.to_owned(),
+        kind: Some(symbol.kind.completion_kind()),
+        detail: Some(symbol.detail.clone()),
+        documentation: documentation(symbol.docs),
+        ..Default::default()
+    }
+}
+
+fn member_completion(member: &api::MemberInfo) -> CompletionItem {
+    CompletionItem {
+        label: member.name.to_owned(),
+        kind: Some(member.kind.completion_kind()),
+        detail: Some(member.detail.clone()),
+        documentation: documentation(member.docs),
+        ..Default::default()
+    }
+}
+
+fn location_json(path: &Path) -> serde_json::Value {
+    let Ok(uri) = lsp_types::Uri::from_str(&path_to_uri(path)) else {
+        return serde_json::Value::Null;
+    };
+    let range = lsp_types::Range::new(
+        lsp_types::Position { line: 0, character: 0 },
+        lsp_types::Position { line: 0, character: 0 },
+    );
+    serde_json::to_value(Location::new(uri, range)).unwrap_or(serde_json::Value::Null)
+}
+
+fn specifier_from_scan(source: &str, path: &str, offset: usize) -> Option<String> {
+    let scan = ts::scan_imports(path, source).ok()?;
+    let cursor = features::position_at_offset(source, offset);
+    let cursor = (cursor.line + 1, cursor.character + 1);
+    for import in scan.imports {
+        let start = (import.start.line, import.start.column);
+        let end = (import.end.line, import.end.column);
+        if cursor >= start && cursor <= end {
+            return Some(import.specifier);
+        }
+    }
+    None
+}
+
+fn relative_specifiers(importer: &str, target: &str) -> Vec<String> {
+    let importer_dir: Vec<&str> = importer
+        .rsplit_once('/')
+        .map(|(directory, _)| directory.split('/').filter(|segment| !segment.is_empty()).collect())
+        .unwrap_or_default();
+    let target_parts: Vec<&str> = target.split('/').filter(|segment| !segment.is_empty()).collect();
+    let mut common = 0usize;
+    while common < importer_dir.len() && common < target_parts.len() && importer_dir[common] == target_parts[common] {
+        common += 1;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for _ in common..importer_dir.len() {
+        parts.push("..".to_owned());
+    }
+    for part in &target_parts[common..] {
+        parts.push((*part).to_owned());
+    }
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let mut relative = parts.join("/");
+    if !relative.starts_with("./") && !relative.starts_with("../") {
+        relative = format!("./{relative}");
+    }
+    let mut out = vec![relative.clone()];
+    let lower = relative.to_ascii_lowercase();
+    let script = [".js", ".jsx", ".ts", ".tsx", ".mjs", ".mts"]
+        .iter()
+        .any(|extension| lower.ends_with(extension));
+    if script
+        && let Some((stem, _)) = relative.rsplit_once('.')
+        && !stem.ends_with('/')
+    {
+        out.push(stem.to_owned());
+    }
+    if let Some((directory, file)) = relative.rsplit_once('/')
+        && file.to_ascii_lowercase().starts_with("index.")
+    {
+        out.push(directory.to_owned());
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn resolve_root(params: &serde_json::Value) -> Result<PathBuf, String> {
@@ -1065,5 +1618,63 @@ mod tests {
         assert!(error.contains("only file://"), "{error}");
         assert!(uri_to_path("file:///tmp/%zz").is_err());
         assert!(uri_to_path("not a uri").is_err());
+    }
+
+    #[test]
+    fn relative_specifiers_offer_runtime_and_extensionless_spellings() {
+        assert_eq!(
+            relative_specifiers("src/main.js", "src/helper.ts"),
+            vec!["./helper".to_owned(), "./helper.ts".to_owned()]
+        );
+        assert_eq!(
+            relative_specifiers("tests/app.test.js", "src/lib.js"),
+            vec!["../src/lib".to_owned(), "../src/lib.js".to_owned()]
+        );
+        let index = relative_specifiers("src/main.js", "src/ui/index.tsx");
+        assert!(index.contains(&"./ui".to_owned()), "{index:?}");
+        assert!(index.contains(&"./ui/index.tsx".to_owned()), "{index:?}");
+    }
+
+    #[test]
+    fn package_virtual_paths_resolve_into_the_store() {
+        use crate::packages::PackageRoot;
+
+        let dir = must(tempfile::tempdir(), "temp dir");
+        let package_dir = dir.path().join("store/demo");
+        must(std::fs::create_dir_all(&package_dir), "create package dir");
+        must(
+            std::fs::write(package_dir.join("index.js"), "export const demo = 1;\n"),
+            "write package file",
+        );
+        let root = normalize_path(dir.path());
+        let manifest = must(
+            crate::manifest::Manifest::parse("[package]\nname = \"demo\"\nentry = \"src/main.js\"\n"),
+            "parse manifest",
+        );
+        let prefix = "node_modules/.korvid/demo@1.0.0/node_modules/demo/";
+        let mut resolved_imports = korvid::ResolvedImports::default();
+        resolved_imports
+            .root
+            .insert("demo".to_owned(), format!("{prefix}index.js"));
+        let project = Project {
+            root: root.clone(),
+            manifest,
+            files: Vec::new(),
+            resolved_imports,
+            package_roots: vec![PackageRoot {
+                prefix: prefix.to_owned(),
+                dir: package_dir.clone(),
+                files: vec!["index.js".to_owned()],
+                package_type: None,
+            }],
+            store: None,
+            native_assets: Vec::new(),
+            node_env: ts::NodeEnv::Development,
+        };
+        let (jobs, _receiver) = mpsc::channel();
+        let mut server = Server::new(jobs);
+        server.root = Some(root);
+        let target = server.resolve_specifier("demo", Some("src/main.js"), Some(&project));
+        assert_eq!(target, Some(package_dir.join("index.js")));
     }
 }

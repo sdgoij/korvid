@@ -150,6 +150,49 @@ impl Client {
             .unwrap_or_default()
     }
 
+    fn completion(&mut self, id: i64, uri: &str, position: Value) -> Vec<Value> {
+        let response = self.request(
+            id,
+            "textDocument/completion",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": position,
+            }),
+        );
+        assert!(response.get("error").is_none(), "{response}");
+        response
+            .get("result")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn hover(&mut self, id: i64, uri: &str, position: Value) -> Value {
+        let response = self.request(
+            id,
+            "textDocument/hover",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": position,
+            }),
+        );
+        assert!(response.get("error").is_none(), "{response}");
+        response.get("result").cloned().unwrap_or(Value::Null)
+    }
+
+    fn definition(&mut self, id: i64, uri: &str, position: Value) -> Value {
+        let response = self.request(
+            id,
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": position,
+            }),
+        );
+        assert!(response.get("error").is_none(), "{response}");
+        response.get("result").cloned().unwrap_or(Value::Null)
+    }
+
     fn initialize(&mut self, root: &Path) -> Value {
         let response = self.request(
             1,
@@ -220,6 +263,54 @@ fn write_file(root: &Path, relative: &str, text: &str) {
     must(std::fs::write(path, text), "write file");
 }
 
+fn position_of(source: &str, needle: &str) -> Value {
+    let index = must_some(source.find(needle), "needle in source");
+    let before = &source[..index];
+    let line = before.matches('\n').count() as u32;
+    let line_start = before.rfind('\n').map(|position| position + 1).unwrap_or(0);
+    let character = source[line_start..index].encode_utf16().count() as u32;
+    json!({ "line": line, "character": character })
+}
+
+fn position_at_end(source: &str) -> Value {
+    let line = source.matches('\n').count() as u32;
+    let line_start = source.rfind('\n').map(|position| position + 1).unwrap_or(0);
+    let character = source[line_start..].encode_utf16().count() as u32;
+    json!({ "line": line, "character": character })
+}
+
+fn labels(items: &[Value]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| item.get("label").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn open_document(client: &mut Client, uri: &str, language_id: &str, text: &str) {
+    client.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": language_id,
+                "version": 1,
+                "text": text,
+            }
+        }),
+    );
+}
+
+fn change_document(client: &mut Client, uri: &str, version: i32, text: &str) {
+    client.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": uri, "version": version },
+            "contentChanges": [{ "text": text }],
+        }),
+    );
+}
+
 fn minimal_project(root: &Path) {
     write_file(
         root,
@@ -266,7 +357,7 @@ fn exit_before_shutdown_returns_one_and_unknown_methods_are_errors() {
     minimal_project(project.path());
     let mut client = Client::spawn(project.path(), home.path());
     client.initialize(project.path());
-    let unknown = client.request(2, "textDocument/hover", json!({}));
+    let unknown = client.request(2, "textDocument/rename", json!({}));
     assert_eq!(unknown.pointer("/error/code"), Some(&json!(-32601)), "{unknown}");
     client.notify("exit", json!(null));
     let deadline = Instant::now() + TIMEOUT;
@@ -525,5 +616,149 @@ fn closing_a_document_clears_its_unsaved_diagnostics() {
     client.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri } }));
     let cleared = client.wait_diagnostics(&uri, TIMEOUT, |diagnostics| diagnostics.is_empty());
     assert!(cleared.is_empty());
+    assert_eq!(client.shutdown_and_exit(), 0);
+}
+
+#[test]
+fn definition_resolves_relative_alias_and_korvid_modules() {
+    let (project, home) = tempdir();
+    let root = canonical(project.path());
+    write_file(
+        project.path(),
+        "korvid.toml",
+        "[package]\nname = \"demo\"\nentry = \"src/main.js\"\n[build]\ninclude = [\"src/**\"]\n[modules]\n\"alias\" = \"src/lib.js\"\n",
+    );
+    write_file(project.path(), "src/lib.js", "export const helper = 1;\n");
+    write_file(project.path(), "src/main.js", "export const main = 1;\n");
+    write_file(project.path(), "korvid.d.ts", "declare module \"korvid\" {}\n");
+    let source = "import { helper } from \"./lib.js\";\nimport { x } from \"alias\";\nimport { div } from \"korvid\";\nexport const main = 1;\n";
+    let uri = path_to_uri(&root.join("src/main.js"));
+    let mut client = Client::spawn(project.path(), home.path());
+    client.initialize(project.path());
+    open_document(&mut client, &uri, "javascript", source);
+
+    let relative = client.definition(10, &uri, position_of(source, "./lib.js"));
+    assert_eq!(
+        relative.get("uri"),
+        Some(&json!(path_to_uri(&root.join("src/lib.js")))),
+        "{relative}"
+    );
+    let alias = client.definition(11, &uri, position_of(source, "alias\""));
+    assert_eq!(
+        alias.get("uri"),
+        Some(&json!(path_to_uri(&root.join("src/lib.js")))),
+        "{alias}"
+    );
+    let builtin = client.definition(12, &uri, position_of(source, "korvid\""));
+    assert_eq!(
+        builtin.get("uri"),
+        Some(&json!(path_to_uri(&root.join("korvid.d.ts")))),
+        "{builtin}"
+    );
+    assert_eq!(client.shutdown_and_exit(), 0);
+}
+
+#[test]
+fn completion_offers_specifiers_module_exports_and_member_methods() {
+    let (project, home) = tempdir();
+    let root = canonical(project.path());
+    minimal_project(project.path());
+    write_file(project.path(), "src/helper.js", "export const helper = 1;\n");
+    let uri = path_to_uri(&root.join("src/main.js"));
+    let mut client = Client::spawn(project.path(), home.path());
+    client.initialize(project.path());
+
+    let source = "import {  } from \"korvid\";\n";
+    open_document(&mut client, &uri, "javascript", source);
+    let items = client.completion(10, &uri, position_of(source, "  }"));
+    let names = labels(&items);
+    assert!(names.iter().any(|name| name == "div"), "{names:?}");
+    assert!(names.iter().any(|name| name == "rgb"), "{names:?}");
+    assert!(names.iter().any(|name| name == "useState"), "{names:?}");
+
+    let member_source = "import { div, uniformList } from \"korvid\";\nconst el = div().\n";
+    change_document(&mut client, &uri, 2, member_source);
+    let items = client.completion(11, &uri, position_at_end(member_source));
+    let names = labels(&items);
+    assert!(names.iter().any(|name| name == "flex"), "{names:?}");
+    assert!(names.iter().any(|name| name == "child"), "{names:?}");
+    assert!(names.iter().any(|name| name == "onClick"), "{names:?}");
+
+    let list_source = "import { uniformList } from \"korvid\";\nconst el = uniformList().\n";
+    change_document(&mut client, &uri, 3, list_source);
+    let items = client.completion(12, &uri, position_at_end(list_source));
+    let names = labels(&items);
+    assert!(names.iter().any(|name| name == "renderItem"), "{names:?}");
+
+    let relative_source = "import { div } from \"korvid\";\nimport { helper } from \"./";
+    change_document(&mut client, &uri, 4, relative_source);
+    let items = client.completion(13, &uri, position_at_end(relative_source));
+    let names = labels(&items);
+    assert!(names.iter().any(|name| name == "./helper.js"), "{names:?}");
+    assert!(names.iter().any(|name| name == "./helper"), "{names:?}");
+
+    let builtin_source = "import { uniformList } from \"kor";
+    change_document(&mut client, &uri, 5, builtin_source);
+    let items = client.completion(14, &uri, position_at_end(builtin_source));
+    let names = labels(&items);
+    assert!(names.iter().any(|name| name == "korvid/react"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "node:fs"), "{names:?}");
+
+    let module_source = "import { div } from \"korvid\";\n";
+    change_document(&mut client, &uri, 6, module_source);
+    let items = client.completion(15, &uri, position_at_end(module_source));
+    let names = labels(&items);
+    assert!(names.iter().any(|name| name == "uniformList"), "{names:?}");
+
+    assert_eq!(client.shutdown_and_exit(), 0);
+}
+
+#[test]
+fn hover_shows_contract_signatures_and_member_docs() {
+    let (project, home) = tempdir();
+    let root = canonical(project.path());
+    minimal_project(project.path());
+    let uri = path_to_uri(&root.join("src/main.js"));
+    let source =
+        "import { div, useState } from \"korvid\";\nconst el = div().flex().gap(8);\nconst plain = useState(0);\n";
+    let mut client = Client::spawn(project.path(), home.path());
+    client.initialize(project.path());
+    open_document(&mut client, &uri, "javascript", source);
+
+    let div = client.hover(10, &uri, position_of(source, "div"));
+    let div_text = div
+        .pointer("/contents/value")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(div_text.contains("function div(): Div"), "{div}");
+    assert!(div_text.contains("A flex container"), "{div}");
+
+    let flex = client.hover(11, &uri, position_of(source, "flex"));
+    let flex_text = flex
+        .pointer("/contents/value")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(flex_text.contains("flex(): this"), "{flex}");
+
+    let gap = client.hover(12, &uri, position_of(source, "gap"));
+    let gap_text = gap
+        .pointer("/contents/value")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(gap_text.contains("gap(gap: DefiniteLength): this"), "{gap}");
+
+    let state = client.hover(13, &uri, position_of(source, "useState"));
+    let state_text = state
+        .pointer("/contents/value")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        state_text.contains("function useState<T>(initial: T | (() => T)): [T, SetState<T>]"),
+        "{state}"
+    );
+    assert!(state_text.contains("Local component state"), "{state}");
+
+    let plain = client.hover(14, &uri, position_of(source, "plain"));
+    assert_eq!(plain, Value::Null);
     assert_eq!(client.shutdown_and_exit(), 0);
 }

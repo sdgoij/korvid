@@ -33,6 +33,8 @@ toml.workspace = true
 toml_edit.workspace = true
 # Protocol types for `korvid lsp` (MIT, already locked through gpui-base/gpui-component).
 lsp-types.workspace = true
+# The Rust-owned JS API contract backs `korvid lsp` completion and hover.
+contract.workspace = true
 
 [dev-dependencies]
 # Round-trip conformance: the CLI encodes a snapshot and the runner's decoder

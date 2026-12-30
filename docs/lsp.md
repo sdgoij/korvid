@@ -1,7 +1,11 @@
 # LSP server: design proposal
 
-- Status: Phase 1 implemented (`korvid lsp`: lifecycle, incremental document
-  sync over a source overlay, structured diagnostics); phases 2–5 proposed
+- Status: Phases 1–2 implemented (`korvid lsp`: lifecycle, incremental document
+  sync over a source overlay, structured diagnostics, import-specifier
+  completion, contract-backed module/member completion and hover, and
+  go-to-definition for relative, alias, package and `"korvid"` modules;
+  `"korvid"` modules define to the project's `korvid.d.ts` when present);
+  workspace polish and a virtual declaration document are proposed
 - Date: 2026-12-30
 - Related: [ADR 006](adr/0006-js-module-resolution.md),
   [ADR 016](adr/0016-disk-execution-and-live-reload.md),

@@ -184,17 +184,42 @@ pub fn diagnose_document(path: &str, bytes: &[u8], common_js: bool, env: ts::Nod
     out
 }
 
-/// Run the full project check in collect-all mode against the current overlay.
+/// The structured diagnostics plus the loaded project snapshot when the
+/// manifest and package graph were valid. Navigation features reuse the
+/// snapshot without reading or analyzing again.
+pub struct ProjectAnalysis {
+    pub diagnostics: Vec<Diagnostic>,
+    pub project: Option<Project>,
+}
+
+/// Run the full project check in collect-all mode against the current overlay
+/// and keep the loaded project for completion/definition/hover queries.
 /// Never runs `korvid install`, a build, or app code.
-pub fn diagnose_project(root: &Path, env: ts::NodeEnv, overlay: &SourceOverlay) -> Vec<Diagnostic> {
+pub fn analyze_project(root: &Path, env: ts::NodeEnv, overlay: &SourceOverlay) -> ProjectAnalysis {
     let project = match Project::load_with_overlay(root, env, overlay) {
         Ok(project) => project,
-        Err(error) => return vec![diagnose_project_error(&error, root)],
+        Err(error) => {
+            return ProjectAnalysis {
+                diagnostics: vec![diagnose_project_error(&error, root)],
+                project: None,
+            };
+        }
     };
+    // The snapshot must stay usable for navigation even when tests have
+    // errors, so discovery failures only add diagnostics.
     let mut out = Vec::new();
     collect_project_diagnostics(&project, &mut out);
     dedupe(&mut out);
-    out
+    ProjectAnalysis {
+        diagnostics: out,
+        project: Some(project),
+    }
+}
+
+/// Run the full project check in collect-all mode against the current overlay.
+/// Never runs `korvid install`, a build, or app code.
+pub fn diagnose_project(root: &Path, env: ts::NodeEnv, overlay: &SourceOverlay) -> Vec<Diagnostic> {
+    analyze_project(root, env, overlay).diagnostics
 }
 
 fn collect_project_diagnostics(project: &Project, out: &mut Vec<Diagnostic>) {
