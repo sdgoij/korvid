@@ -1055,7 +1055,19 @@ events work as on any interactive element."###,
                 string_union(
                     "KitComponent",
                     &[
-                        "Button", "Label", "Icon", "Checkbox", "Switch", "Input", "Textarea", "Select", "Combobox",
+                        "Button",
+                        "Label",
+                        "Icon",
+                        "Checkbox",
+                        "Switch",
+                        "Input",
+                        "Textarea",
+                        "Select",
+                        "Combobox",
+                        "Tooltip",
+                        "Popover",
+                        "Dialog",
+                        "Notification",
                     ],
                     "The gpui-kit component a `kit()` element names.",
                 ),
@@ -1080,6 +1092,25 @@ events work as on any interactive element."###,
                     &["xs", "sm", "md", "lg"],
                     "Size token shared by kit components.",
                 ),
+                string_union(
+                    "KitAnchor",
+                    &[
+                        "topLeft",
+                        "topCenter",
+                        "topRight",
+                        "bottomLeft",
+                        "bottomCenter",
+                        "bottomRight",
+                        "leftCenter",
+                        "rightCenter",
+                    ],
+                    "Anchor corner for a Popover or Notification placement.",
+                ),
+                string_union(
+                    "KitNotificationKind",
+                    &["info", "success", "warning", "error"],
+                    "Visual kind of a Notification toast.",
+                ),
                 interface(
                     "KitChangeEvent",
                     "",
@@ -1091,10 +1122,11 @@ events work as on any interactive element."###,
                             "string | null",
                             "Selected value requested by a Select or Combobox; `null` clears it.",
                         ),
+                        opt_prop("open", "boolean", "Open state reported by a Popover's `change` event."),
                     ],
                     r###"Payload handed to `Kit.onChange` and the kit `onChange` prop. Checkbox
 and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
-`null` when cleared)."###,
+`null` when cleared); Popover sends `{ open }`."###,
                 ),
                 interface(
                     "KitSelectOption",
@@ -1116,8 +1148,18 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                     "",
                     &[],
                     &[
-                        opt_prop("label", "string", "Text label (Button, Checkbox, Switch)."),
-                        opt_prop("text", "string", "Label text (Label, required)."),
+                        opt_prop(
+                            "label",
+                            "string",
+                            "Text label (Button, Checkbox, Switch) or trigger label (Tooltip, Popover, Dialog, Notification).",
+                        ),
+                        opt_prop(
+                            "text",
+                            "string",
+                            "Label text (Label, required), tooltip text (Tooltip, required), dialog body (Dialog) or popover content fallback (Popover).",
+                        ),
+                        opt_prop("title", "string", "Dialog or Notification title."),
+                        opt_prop("message", "string", "Notification body text (Notification, required)."),
                         opt_prop("secondary", "string", "Secondary muted text (Label)."),
                         opt_prop(
                             "masked",
@@ -1171,7 +1213,11 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                         ),
                         opt_prop("data", "string", "Base64-encoded SVG bytes (Icon)."),
                         opt_prop("color", "Color", "Icon colour."),
-                        opt_prop("icon", "string", "Leading icon asset path (Button)."),
+                        opt_prop(
+                            "icon",
+                            "string",
+                            "Icon asset path (Button, or a trigger when `label` is omitted).",
+                        ),
                         opt_prop("variant", "KitButtonVariant", "Button visual variant."),
                         opt_prop("outline", "boolean", "Draw the outlined button style (Button)."),
                         opt_prop(
@@ -1189,6 +1235,26 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                         opt_prop("indeterminate", "boolean", "Show the mixed state (Checkbox)."),
                         opt_prop("size", "KitSize", "Control size token."),
                         opt_prop(
+                            "anchor",
+                            "KitAnchor",
+                            "Popup anchor corner (Popover; defaults to `topLeft`).",
+                        ),
+                        opt_prop("arrow", "boolean", "Draw an arrow toward the trigger (Popover)."),
+                        opt_prop("confirm", "boolean", "Show the Cancel button as well as OK (Dialog)."),
+                        opt_prop("okText", "string", "Confirm button label (Dialog)."),
+                        opt_prop("cancelText", "string", "Cancel button label (Dialog)."),
+                        opt_prop(
+                            "kind",
+                            "KitNotificationKind",
+                            "Toast kind (Notification; defaults to `info`).",
+                        ),
+                        opt_prop("placement", "KitAnchor", "Toast placement corner (Notification)."),
+                        opt_prop(
+                            "autohide",
+                            "boolean",
+                            "Dismiss the toast automatically (Notification; defaults to `true`).",
+                        ),
+                        opt_prop(
                             "onClick",
                             "(event: ClickEvent, ctx: EventContext) => void",
                             "Click handler prop, equivalent to `.onClick()`.",
@@ -1196,7 +1262,22 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                         opt_prop(
                             "onChange",
                             "(event: KitChangeEvent, ctx: EventContext) => void",
-                            "Change handler prop, equivalent to `.onChange()`. Checkbox and Switch receive `{ checked }`; Select and Combobox receive `{ value }`.",
+                            "Change handler prop, equivalent to `.onChange()`. Checkbox and Switch receive `{ checked }`; Select and Combobox receive `{ value }`; Popover receives `{ open }`.",
+                        ),
+                        opt_prop(
+                            "onConfirm",
+                            "(event: EventContext) => void",
+                            "Confirm handler prop for Dialog, equivalent to `.onConfirm()`.",
+                        ),
+                        opt_prop(
+                            "onCancel",
+                            "(event: EventContext) => void",
+                            "Cancel handler prop for Dialog, equivalent to `.onCancel()`.",
+                        ),
+                        opt_prop(
+                            "onClose",
+                            "(event: EventContext) => void",
+                            "Close handler prop for Dialog or Notification, equivalent to `.onClose()`.",
                         ),
                         opt_prop(
                             "onInput",
@@ -1236,14 +1317,17 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                         opt_prop(
                             "children",
                             "Child | readonly Child[]",
-                            "Children to append, equivalent to `.child(...)`. Kit components are leaves, so supported components reject children at render time.",
+                            "Children to append, equivalent to `.child(...)`. Only `Popover` accepts children (as popup content); other kit components reject them at render time.",
                         ),
                     ],
                     r###"Component props for `kit()`. Only the props the named component
 understands are accepted; unknown component names and props are conversion
 diagnostics. `options` values must be unique; a `Select` or `Combobox` sends
 `{ value }` on `change` and is controlled by its `value` prop (omit it or pass
-`null` for no selection)."###,
+`null` for no selection). Overlay components (Tooltip, Popover, Dialog,
+Notification) render a trigger button configured by `label`/`icon`/`variant`
+etc. and open their overlay on click; only `Popover` accepts children, which
+become its popup content."###,
                 ),
                 interface(
                     "Kit",
@@ -1276,7 +1360,28 @@ diagnostics. `options` values must be unique; a `Select` or `Combobox` sends
                             "",
                             &[param("handler", "(event: KitChangeEvent, ctx: EventContext) => void")],
                             "this",
-                            "Called when a Checkbox or Switch requests a new checked value, or a Select or Combobox requests a new value.",
+                            "Called when a Checkbox, Switch, Select, Combobox or Popover reports a change.",
+                        ),
+                        method(
+                            "onConfirm",
+                            "",
+                            &[param("handler", "(event: EventContext) => void")],
+                            "this",
+                            "Called when a Dialog is confirmed.",
+                        ),
+                        method(
+                            "onCancel",
+                            "",
+                            &[param("handler", "(event: EventContext) => void")],
+                            "this",
+                            "Called when a Dialog is canceled.",
+                        ),
+                        method(
+                            "onClose",
+                            "",
+                            &[param("handler", "(event: EventContext) => void")],
+                            "this",
+                            "Called when a Dialog or Notification closes.",
                         ),
                         method(
                             "onInput",

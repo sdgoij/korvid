@@ -267,6 +267,29 @@ function KitDemo() {
         .id("combo")
         .onChange((event) => setSelected(event.value ?? null)),
     )
+    .child(kit("Tooltip", { label: "Help", text: "Shows help" }).onClick(() => setClicked(true)))
+    .child(
+      kit("Popover", { label: "Details", anchor: "bottomCenter", arrow: true })
+        .child("Popup body")
+        .onChange((event) => setClicked(event.open === true)),
+    )
+    .child(
+      kit("Dialog", { label: "Delete", title: "Confirm", text: "Really?", confirm: true, okText: "Delete" })
+        .onConfirm(() => setSubmitted("confirmed"))
+        .onCancel(() => setSubmitted("canceled"))
+        .onClose(() => setSubmitted("closed")),
+    )
+    .child(
+      kit("Notification", {
+        label: "Notify",
+        message: "Saved",
+        title: "Done",
+        kind: "success",
+        placement: "bottomRight",
+      })
+        .onClick(() => setClicked(true))
+        .onClose(() => setClicked(false)),
+    )
     .child(`checked=${checked} clicked=${clicked} name=${name} submitted=${submitted} selected=${selected}`);
 }
 

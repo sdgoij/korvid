@@ -161,7 +161,7 @@ fn is_input_event(name: &str) -> bool {
 }
 
 fn is_kit_event(name: &str) -> bool {
-    matches!(name, "change" | "input" | "submit")
+    matches!(name, "change" | "input" | "submit" | "confirm" | "cancel" | "close")
 }
 
 /// Build the GPUI element tree for one rendered window from the prelude's
@@ -191,7 +191,7 @@ fn apply_root_defaults(style: &mut StyleRefinement, opaque_background: bool) {
     }
 }
 
-fn build_node(
+pub(crate) fn build_node(
     node: &NodeDesc,
     shared: &Shared,
     window_id: u64,
@@ -274,7 +274,6 @@ fn build_kit(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<AnyElement, ConvertError> {
-    ensure_leaf(node)?;
     crate::kit::components::build(node, style, &flags, shared, window_id, window, cx)
 }
 
@@ -288,7 +287,13 @@ fn build_kit(
     _window: &mut Window,
     _cx: &mut App,
 ) -> Result<AnyElement, ConvertError> {
-    ensure_leaf(node)?;
+    if !node.children.is_empty() {
+        return Err(ConvertError::new(
+            &node.path,
+            "children",
+            "`kit` elements cannot have children",
+        ));
+    }
     Err(ConvertError::new(
         &node.path,
         "type",

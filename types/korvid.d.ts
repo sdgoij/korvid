@@ -841,7 +841,11 @@ declare module "korvid" {
     | "Input"
     | "Textarea"
     | "Select"
-    | "Combobox";
+    | "Combobox"
+    | "Tooltip"
+    | "Popover"
+    | "Dialog"
+    | "Notification";
 
   /**
    * Visual variant of a kit `Button`.
@@ -864,9 +868,27 @@ declare module "korvid" {
   export type KitSize = "xs" | "sm" | "md" | "lg";
 
   /**
+   * Anchor corner for a Popover or Notification placement.
+   */
+  export type KitAnchor =
+    | "topLeft"
+    | "topCenter"
+    | "topRight"
+    | "bottomLeft"
+    | "bottomCenter"
+    | "bottomRight"
+    | "leftCenter"
+    | "rightCenter";
+
+  /**
+   * Visual kind of a Notification toast.
+   */
+  export type KitNotificationKind = "info" | "success" | "warning" | "error";
+
+  /**
    * Payload handed to `Kit.onChange` and the kit `onChange` prop. Checkbox
    * and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
-   * `null` when cleared).
+   * `null` when cleared); Popover sends `{ open }`.
    */
   export interface KitChangeEvent {
     /**
@@ -878,6 +900,11 @@ declare module "korvid" {
      * Selected value requested by a Select or Combobox; `null` clears it.
      */
     value?: string | null;
+
+    /**
+     * Open state reported by a Popover's `change` event.
+     */
+    open?: boolean;
   }
 
   /**
@@ -905,18 +932,31 @@ declare module "korvid" {
    * understands are accepted; unknown component names and props are conversion
    * diagnostics. `options` values must be unique; a `Select` or `Combobox` sends
    * `{ value }` on `change` and is controlled by its `value` prop (omit it or pass
-   * `null` for no selection).
+   * `null` for no selection). Overlay components (Tooltip, Popover, Dialog,
+   * Notification) render a trigger button configured by `label`/`icon`/`variant`
+   * etc. and open their overlay on click; only `Popover` accepts children, which
+   * become its popup content.
    */
   export interface KitProps {
     /**
-     * Text label (Button, Checkbox, Switch).
+     * Text label (Button, Checkbox, Switch) or trigger label (Tooltip, Popover, Dialog, Notification).
      */
     label?: string;
 
     /**
-     * Label text (Label, required).
+     * Label text (Label, required), tooltip text (Tooltip, required), dialog body (Dialog) or popover content fallback (Popover).
      */
     text?: string;
+
+    /**
+     * Dialog or Notification title.
+     */
+    title?: string;
+
+    /**
+     * Notification body text (Notification, required).
+     */
+    message?: string;
 
     /**
      * Secondary muted text (Label).
@@ -984,7 +1024,7 @@ declare module "korvid" {
     color?: Color;
 
     /**
-     * Leading icon asset path (Button).
+     * Icon asset path (Button, or a trigger when `label` is omitted).
      */
     icon?: string;
 
@@ -1029,14 +1069,69 @@ declare module "korvid" {
     size?: KitSize;
 
     /**
+     * Popup anchor corner (Popover; defaults to `topLeft`).
+     */
+    anchor?: KitAnchor;
+
+    /**
+     * Draw an arrow toward the trigger (Popover).
+     */
+    arrow?: boolean;
+
+    /**
+     * Show the Cancel button as well as OK (Dialog).
+     */
+    confirm?: boolean;
+
+    /**
+     * Confirm button label (Dialog).
+     */
+    okText?: string;
+
+    /**
+     * Cancel button label (Dialog).
+     */
+    cancelText?: string;
+
+    /**
+     * Toast kind (Notification; defaults to `info`).
+     */
+    kind?: KitNotificationKind;
+
+    /**
+     * Toast placement corner (Notification).
+     */
+    placement?: KitAnchor;
+
+    /**
+     * Dismiss the toast automatically (Notification; defaults to `true`).
+     */
+    autohide?: boolean;
+
+    /**
      * Click handler prop, equivalent to `.onClick()`.
      */
     onClick?: (event: ClickEvent, ctx: EventContext) => void;
 
     /**
-     * Change handler prop, equivalent to `.onChange()`. Checkbox and Switch receive `{ checked }`; Select and Combobox receive `{ value }`.
+     * Change handler prop, equivalent to `.onChange()`. Checkbox and Switch receive `{ checked }`; Select and Combobox receive `{ value }`; Popover receives `{ open }`.
      */
     onChange?: (event: KitChangeEvent, ctx: EventContext) => void;
+
+    /**
+     * Confirm handler prop for Dialog, equivalent to `.onConfirm()`.
+     */
+    onConfirm?: (event: EventContext) => void;
+
+    /**
+     * Cancel handler prop for Dialog, equivalent to `.onCancel()`.
+     */
+    onCancel?: (event: EventContext) => void;
+
+    /**
+     * Close handler prop for Dialog or Notification, equivalent to `.onClose()`.
+     */
+    onClose?: (event: EventContext) => void;
 
     /**
      * Input handler prop for Input and Textarea, equivalent to `.onInput()`.
@@ -1074,7 +1169,7 @@ declare module "korvid" {
     onBlur?: (ctx: EventContext) => void;
 
     /**
-     * Children to append, equivalent to `.child(...)`. Kit components are leaves, so supported components reject children at render time.
+     * Children to append, equivalent to `.child(...)`. Only `Popover` accepts children (as popup content); other kit components reject them at render time.
      */
     children?: Child | readonly Child[];
   }
@@ -1113,9 +1208,24 @@ declare module "korvid" {
     prop(name: string, value: unknown): this;
 
     /**
-     * Called when a Checkbox or Switch requests a new checked value, or a Select or Combobox requests a new value.
+     * Called when a Checkbox, Switch, Select, Combobox or Popover reports a change.
      */
     onChange(handler: (event: KitChangeEvent, ctx: EventContext) => void): this;
+
+    /**
+     * Called when a Dialog is confirmed.
+     */
+    onConfirm(handler: (event: EventContext) => void): this;
+
+    /**
+     * Called when a Dialog is canceled.
+     */
+    onCancel(handler: (event: EventContext) => void): this;
+
+    /**
+     * Called when a Dialog or Notification closes.
+     */
+    onClose(handler: (event: EventContext) => void): this;
 
     /**
      * Called after user edits in an Input or Textarea.

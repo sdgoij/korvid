@@ -1605,6 +1605,123 @@ fn kit_selectors_serialize_options_and_dispatch_change() -> Result<(), Box<dyn E
     Ok(())
 }
 
+const KIT_OVERLAYS_APP: &str = r#"
+import { div, kit, useState } from "korvid";
+
+function App() {
+  const [log, setLog] = useState("none");
+  return div()
+    .id("root")
+    .child(
+      kit("Tooltip", { label: "Help", text: "Shows help" })
+        .id("tip")
+        .onClick(() => setLog("tip-click")),
+    )
+    .child(
+      kit("Popover", { label: "More", anchor: "bottomCenter", arrow: true })
+        .id("pop")
+        .child("Popup body")
+        .onChange((event) => setLog("pop:" + event.open)),
+    )
+    .child(
+      kit("Dialog", {
+        label: "Delete",
+        title: "Confirm",
+        text: "Really?",
+        confirm: true,
+        okText: "Delete",
+      })
+        .id("dlg")
+        .onConfirm(() => setLog("ok"))
+        .onCancel(() => setLog("cancel"))
+        .onClose(() => setLog("close")),
+    )
+    .child(
+      kit("Notification", {
+        label: "Notify",
+        message: "Saved",
+        title: "Done",
+        kind: "success",
+        placement: "bottomRight",
+      })
+        .id("note")
+        .onClick(() => setLog("note-click"))
+        .onClose(() => setLog("note-close")),
+    )
+    .child("log=" + log);
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn kit_overlays_serialize_trigger_props_and_dispatch_events() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, KIT_OVERLAYS_APP)?;
+    resolve_open(&mut context, 1)?;
+    let tree = render(&mut context, 1)?;
+    let tooltip = &tree["children"][0];
+    assert_eq!(tooltip["type"], "kit");
+    assert_eq!(tooltip["props"]["component"], "Tooltip");
+    assert_eq!(tooltip["props"]["text"], "Shows help");
+    let tip_click = event_id(&tree["children"][0], "click")?;
+    let popover = &tree["children"][1];
+    assert_eq!(popover["props"]["component"], "Popover");
+    assert_eq!(popover["props"]["anchor"], "bottomCenter");
+    assert_eq!(popover["props"]["arrow"], true);
+    assert_eq!(popover["children"][0], "Popup body");
+    assert!(event_id(popover, "change").is_ok(), "popover has a change handler");
+    let dialog = &tree["children"][2];
+    assert_eq!(dialog["props"]["component"], "Dialog");
+    assert_eq!(dialog["props"]["title"], "Confirm");
+    assert_eq!(dialog["props"]["confirm"], true);
+    assert_eq!(dialog["props"]["okText"], "Delete");
+    assert!(event_id(dialog, "confirm").is_ok(), "dialog has a confirm handler");
+    assert!(event_id(dialog, "cancel").is_ok(), "dialog has a cancel handler");
+    assert!(event_id(dialog, "close").is_ok(), "dialog has a close handler");
+    let notification = &tree["children"][3];
+    assert_eq!(notification["props"]["component"], "Notification");
+    assert_eq!(notification["props"]["message"], "Saved");
+    assert_eq!(notification["props"]["kind"], "success");
+    assert_eq!(notification["props"]["placement"], "bottomRight");
+    assert!(
+        event_id(notification, "click").is_ok(),
+        "notification has a click handler"
+    );
+    assert!(
+        event_id(notification, "close").is_ok(),
+        "notification has a close handler"
+    );
+    assert_eq!(tree["children"][4], "log=none");
+
+    dispatch(&mut context, 1, tip_click)?;
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][4], "log=tip-click");
+    let pop_change = event_id(&tree["children"][1], "change")?;
+    dispatch_json(&mut context, 1, pop_change, r#"{"open":true}"#)?;
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][4], "log=pop:true");
+    let dialog_confirm = event_id(&tree["children"][2], "confirm")?;
+    dispatch_json(&mut context, 1, dialog_confirm, "{}")?;
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][4], "log=ok");
+    let dialog_close = event_id(&tree["children"][2], "close")?;
+    dispatch_json(&mut context, 1, dialog_close, "{}")?;
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][4], "log=close");
+    let note_click = event_id(&tree["children"][3], "click")?;
+    dispatch_json(&mut context, 1, note_click, "{}")?;
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][4], "log=note-click");
+    let note_close = event_id(&tree["children"][3], "close")?;
+    dispatch_json(&mut context, 1, note_close, "{}")?;
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][4], "log=note-close");
+    Ok(())
+}
+
 const STYLED_EVENTS_APP: &str = r#"
 import { div, red, blue, green, hsla } from "korvid";
 

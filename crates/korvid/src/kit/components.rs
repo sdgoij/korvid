@@ -9,12 +9,15 @@
 //! payload.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, SharedString, Styled, Window};
+use gpui::{Anchor, AnyElement, App, Context, SharedString, Styled, Window};
+use gpui_component::WindowExt as _;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::combobox::Combobox;
 use gpui_component::input::{Input, Textarea};
 use gpui_component::label::Label;
+use gpui_component::notification::{Notification, NotificationType};
+use gpui_component::popover::{Popover, PopoverState};
 use gpui_component::select::Select;
 use gpui_component::switch::Switch;
 use gpui_component::{Disableable, Icon, Sizable, Size};
@@ -56,18 +59,27 @@ pub(crate) fn build(
         }
     };
     for event in node.events.keys() {
-        match event.as_str() {
-            "change" if matches!(component, "Checkbox" | "Switch" | "Select" | "Combobox") => {}
-            "input" | "submit" if matches!(component, "Input" | "Textarea") => {}
-            "change" | "input" | "submit" => {
-                return Err(ConvertError::new(
-                    &node.path,
-                    "events",
-                    format!("kit component `{component}` does not support `{event}` events"),
-                ));
-            }
-            _ => {}
+        let allowed = match event.as_str() {
+            "change" => matches!(component, "Checkbox" | "Switch" | "Select" | "Combobox" | "Popover"),
+            "input" | "submit" => matches!(component, "Input" | "Textarea"),
+            "confirm" | "cancel" => component == "Dialog",
+            "close" => matches!(component, "Dialog" | "Notification"),
+            _ => true,
+        };
+        if !allowed {
+            return Err(ConvertError::new(
+                &node.path,
+                "events",
+                format!("kit component `{component}` does not support `{event}` events"),
+            ));
         }
+    }
+    if component != "Popover" && !node.children.is_empty() {
+        return Err(ConvertError::new(
+            &node.path,
+            "children",
+            format!("kit component `{component}` cannot have children"),
+        ));
     }
     match component {
         "Button" => build_button(node, style, flags, shared, window_id, window, cx),
@@ -79,6 +91,10 @@ pub(crate) fn build(
         "Textarea" => build_textarea(node, style, flags, shared, window_id, window, cx),
         "Select" => build_select(node, style, flags, shared, window_id, window, cx),
         "Combobox" => build_combobox(node, style, flags, shared, window_id, window, cx),
+        "Tooltip" => build_tooltip(node, style, flags, shared, window_id, window, cx),
+        "Popover" => build_popover(node, style, flags, shared, window_id, window, cx),
+        "Dialog" => build_dialog(node, style, flags, shared, window_id, window, cx),
+        "Notification" => build_notification(node, style, flags, shared, window_id, window, cx),
         other => Err(ConvertError::new(
             &node.path,
             "component",
@@ -177,24 +193,8 @@ fn wrap_with_interactivity(
     convert::decorate_interactive(wrapper, node, flags, shared, window_id, window, cx)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_button(
-    node: &NodeDesc,
-    style: gpui::StyleRefinement,
-    flags: &StyleFlags,
-    shared: &Shared,
-    window_id: u64,
-    window: &mut Window,
-    cx: &mut App,
-) -> Result<AnyElement, ConvertError> {
-    check_props(
-        node,
-        "Button",
-        &[
-            "label", "icon", "variant", "outline", "disabled", "loading", "compact", "size",
-        ],
-    )?;
-    let mut button = Button::new(node.id.clone());
+fn button_widget(node: &NodeDesc, shared: &Shared, id: String) -> Result<Button, ConvertError> {
+    let mut button = Button::new(id);
     if let Some(label) = string_prop(node, "label")? {
         button = button.label(SharedString::from(label));
     }
@@ -238,6 +238,66 @@ fn build_button(
     if let Some(size) = size_prop(node)? {
         button = button.with_size(size);
     }
+    Ok(button)
+}
+
+fn require_trigger(node: &NodeDesc, component: &str) -> Result<(), ConvertError> {
+    if node.props.contains_key("label") || node.props.contains_key("icon") {
+        Ok(())
+    } else {
+        Err(ConvertError::new(
+            &node.path,
+            "label",
+            format!("{component} requires `label` or `icon` for its trigger"),
+        ))
+    }
+}
+
+fn anchor_prop(node: &NodeDesc, key: &str) -> Result<Option<Anchor>, ConvertError> {
+    let Some(value) = node.props.get(key) else {
+        return Ok(None);
+    };
+    let name = convert::decode_string(value, &node.path, key)?;
+    let anchor = match name.as_str() {
+        "topLeft" => Anchor::TopLeft,
+        "topCenter" => Anchor::TopCenter,
+        "topRight" => Anchor::TopRight,
+        "bottomLeft" => Anchor::BottomLeft,
+        "bottomCenter" => Anchor::BottomCenter,
+        "bottomRight" => Anchor::BottomRight,
+        "leftCenter" => Anchor::LeftCenter,
+        "rightCenter" => Anchor::RightCenter,
+        other => {
+            return Err(ConvertError::new(
+                &node.path,
+                key,
+                format!(
+                    "unknown anchor `{other}`; expected topLeft, topCenter, topRight, bottomLeft, bottomCenter, bottomRight, leftCenter or rightCenter"
+                ),
+            ));
+        }
+    };
+    Ok(Some(anchor))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_button(
+    node: &NodeDesc,
+    style: gpui::StyleRefinement,
+    flags: &StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    check_props(
+        node,
+        "Button",
+        &[
+            "label", "icon", "variant", "outline", "disabled", "loading", "compact", "size",
+        ],
+    )?;
+    let mut button = button_widget(node, shared, node.id.clone())?;
     if let Some(&handler_id) = node.events.get("click") {
         let shared = shared.clone();
         button = button.on_click(move |event, _window, cx| {
@@ -771,6 +831,338 @@ fn build_textarea(
     decoration.events.remove("submit");
     wrap_with_interactivity(
         textarea.into_any_element(),
+        &decoration,
+        flags,
+        shared,
+        window_id,
+        window,
+        cx,
+    )
+}
+
+fn notification_kind(node: &NodeDesc) -> Result<Option<NotificationType>, ConvertError> {
+    let Some(value) = node.props.get("kind") else {
+        return Ok(None);
+    };
+    let name = convert::decode_string(value, &node.path, "kind")?;
+    let kind = match name.as_str() {
+        "info" => NotificationType::Info,
+        "success" => NotificationType::Success,
+        "warning" => NotificationType::Warning,
+        "error" => NotificationType::Error,
+        other => {
+            return Err(ConvertError::new(
+                &node.path,
+                "kind",
+                format!("unknown notification kind `{other}`; expected info, success, warning or error"),
+            ));
+        }
+    };
+    Ok(Some(kind))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tooltip(
+    node: &NodeDesc,
+    style: gpui::StyleRefinement,
+    flags: &StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    check_props(
+        node,
+        "Tooltip",
+        &[
+            "text", "label", "icon", "variant", "outline", "disabled", "loading", "compact", "size",
+        ],
+    )?;
+    require_trigger(node, "Tooltip")?;
+    let Some(text) = string_prop(node, "text")? else {
+        return Err(ConvertError::new(&node.path, "text", "Tooltip requires `text`"));
+    };
+    let mut button = button_widget(node, shared, format!("{}::trigger", node.id))?;
+    button = button.tooltip(SharedString::from(text));
+    if let Some(&handler_id) = node.events.get("click") {
+        let shared = shared.clone();
+        button = button.on_click(move |event, _window, cx| {
+            let payload = convert::click_event_json(event);
+            shared.dispatch(window_id, handler_id, &payload, cx);
+        });
+    }
+    button.style().refine(&style);
+    let mut decoration = node.clone();
+    decoration.events.remove("click");
+    wrap_with_interactivity(
+        button.into_any_element(),
+        &decoration,
+        flags,
+        shared,
+        window_id,
+        window,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_popover(
+    node: &NodeDesc,
+    style: gpui::StyleRefinement,
+    flags: &StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    check_props(
+        node,
+        "Popover",
+        &[
+            "label", "icon", "variant", "outline", "disabled", "loading", "compact", "size", "text", "anchor", "arrow",
+        ],
+    )?;
+    require_trigger(node, "Popover")?;
+    let trigger = button_widget(node, shared, format!("{}::trigger", node.id))?;
+    let anchor = anchor_prop(node, "anchor")?;
+    let arrow = bool_prop(node, "arrow")?.unwrap_or(false);
+    let fallback_text = nullable_string_prop(node, "text")?;
+    let children = node.children.clone();
+    let content_shared = shared.clone();
+    let mut popover = Popover::new(node.id.clone()).trigger(trigger).arrow(arrow).content(
+        move |_state: &mut PopoverState, window: &mut Window, cx: &mut Context<PopoverState>| {
+            let mut container = gpui::div().flex().flex_col();
+            if children.is_empty() {
+                if let Some(text) = &fallback_text {
+                    container = container.child(text.clone());
+                }
+            } else {
+                for child in &children {
+                    match child {
+                        crate::convert::ChildDesc::Text(text) => {
+                            container = container.child(text.clone());
+                        }
+                        crate::convert::ChildDesc::Element(child) => {
+                            match crate::convert::build_node(child, &content_shared, window_id, window, cx, None) {
+                                Ok(element) => container = container.child(element),
+                                Err(error) => container = container.child(error.to_string()),
+                            }
+                        }
+                    }
+                }
+            }
+            container.into_any_element()
+        },
+    );
+    if let Some(anchor) = anchor {
+        popover = popover.anchor(anchor);
+    }
+    if let Some(&handler_id) = node.events.get("change") {
+        let shared = shared.clone();
+        popover = popover.on_open_change(move |open, _window, cx| {
+            let payload = format!("{{\"open\":{open}}}");
+            shared.dispatch(window_id, handler_id, &payload, cx);
+        });
+    }
+    popover.style().refine(&style);
+    let mut decoration = node.clone();
+    decoration.events.remove("change");
+    decoration.children.clear();
+    wrap_with_interactivity(
+        popover.into_any_element(),
+        &decoration,
+        flags,
+        shared,
+        window_id,
+        window,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dialog(
+    node: &NodeDesc,
+    style: gpui::StyleRefinement,
+    flags: &StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    check_props(
+        node,
+        "Dialog",
+        &[
+            "label",
+            "icon",
+            "variant",
+            "outline",
+            "disabled",
+            "loading",
+            "compact",
+            "size",
+            "title",
+            "text",
+            "confirm",
+            "okText",
+            "cancelText",
+        ],
+    )?;
+    require_trigger(node, "Dialog")?;
+    let title = nullable_string_prop(node, "title")?;
+    let text = nullable_string_prop(node, "text")?;
+    let confirm = bool_prop(node, "confirm")?.unwrap_or(false);
+    let ok_text = nullable_string_prop(node, "okText")?;
+    let cancel_text = nullable_string_prop(node, "cancelText")?;
+    let click_handler = node.events.get("click").copied();
+    let confirm_handler = node.events.get("confirm").copied();
+    let cancel_handler = node.events.get("cancel").copied();
+    let close_handler = node.events.get("close").copied();
+    let mut button = button_widget(node, shared, format!("{}::trigger", node.id))?;
+    let trigger_shared = shared.clone();
+    button = button.on_click(move |event, window, cx| {
+        if let Some(handler_id) = click_handler {
+            let payload = convert::click_event_json(event);
+            trigger_shared.dispatch(window_id, handler_id, &payload, cx);
+        }
+        let shared = trigger_shared.clone();
+        let title = title.clone();
+        let text = text.clone();
+        let ok_text = ok_text.clone();
+        let cancel_text = cancel_text.clone();
+        window.open_alert_dialog(cx, move |alert, _window, _cx| {
+            let mut alert = alert;
+            if confirm {
+                alert = alert.confirm();
+            }
+            if let Some(title) = title.clone() {
+                alert = alert.title(title);
+            }
+            if let Some(text) = text.clone() {
+                alert = alert.description(text);
+            }
+            if let Some(text) = ok_text.clone() {
+                alert = alert.ok_text(text);
+            }
+            if let Some(text) = cancel_text.clone() {
+                alert = alert.cancel_text(text);
+            }
+            let shared_ok = shared.clone();
+            alert = alert.on_ok(move |_event, _window, cx| {
+                if let Some(handler_id) = confirm_handler {
+                    shared_ok.dispatch(window_id, handler_id, "{}", cx);
+                }
+                true
+            });
+            let shared_cancel = shared.clone();
+            alert = alert.on_cancel(move |_event, _window, cx| {
+                if let Some(handler_id) = cancel_handler {
+                    shared_cancel.dispatch(window_id, handler_id, "{}", cx);
+                }
+                true
+            });
+            if let Some(handler_id) = close_handler {
+                let shared_close = shared.clone();
+                alert = alert.on_close(move |_event, _window, cx| {
+                    shared_close.dispatch(window_id, handler_id, "{}", cx);
+                });
+            }
+            alert
+        });
+    });
+    button.style().refine(&style);
+    let mut decoration = node.clone();
+    decoration.events.remove("click");
+    decoration.events.remove("confirm");
+    decoration.events.remove("cancel");
+    decoration.events.remove("close");
+    wrap_with_interactivity(
+        button.into_any_element(),
+        &decoration,
+        flags,
+        shared,
+        window_id,
+        window,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_notification(
+    node: &NodeDesc,
+    style: gpui::StyleRefinement,
+    flags: &StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    check_props(
+        node,
+        "Notification",
+        &[
+            "label",
+            "icon",
+            "variant",
+            "outline",
+            "disabled",
+            "loading",
+            "compact",
+            "size",
+            "message",
+            "title",
+            "kind",
+            "placement",
+            "autohide",
+        ],
+    )?;
+    require_trigger(node, "Notification")?;
+    let Some(message) = string_prop(node, "message")? else {
+        return Err(ConvertError::new(
+            &node.path,
+            "message",
+            "Notification requires `message`",
+        ));
+    };
+    let title = nullable_string_prop(node, "title")?;
+    let kind = notification_kind(node)?;
+    let placement = anchor_prop(node, "placement")?;
+    let autohide = bool_prop(node, "autohide")?.unwrap_or(true);
+    let click_handler = node.events.get("click").copied();
+    let close_handler = node.events.get("close").copied();
+    let mut button = button_widget(node, shared, format!("{}::trigger", node.id))?;
+    let trigger_shared = shared.clone();
+    button = button.on_click(move |_event, window, cx| {
+        let mut note = Notification::new().message(message.clone()).autohide(autohide);
+        if let Some(title) = &title {
+            note = note.title(title.clone());
+        }
+        if let Some(kind) = kind {
+            note = note.with_type(kind);
+        }
+        if let Some(placement) = placement {
+            note = note.placement(placement);
+        }
+        if let Some(handler_id) = click_handler {
+            let shared = trigger_shared.clone();
+            note = note.on_click(move |_event, _window, cx| {
+                shared.dispatch(window_id, handler_id, "{}", cx);
+            });
+        }
+        if let Some(handler_id) = close_handler {
+            let shared = trigger_shared.clone();
+            note = note.on_close(move |_window, cx| {
+                shared.dispatch(window_id, handler_id, "{}", cx);
+            });
+        }
+        window.push_notification(note, cx);
+    });
+    button.style().refine(&style);
+    let mut decoration = node.clone();
+    decoration.events.remove("click");
+    decoration.events.remove("close");
+    wrap_with_interactivity(
+        button.into_any_element(),
         &decoration,
         flags,
         shared,

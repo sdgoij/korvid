@@ -423,7 +423,15 @@ feature by default.
   or `defaultValue`, `placeholder`, `disabled`, `masked`, `readonly`,
   `cleanable`, `size`), `Textarea` (`value` or `defaultValue`, `placeholder`,
   `disabled`, `readonly`, `size`), `Select` and `Combobox` (`options`,
-  `value`, `placeholder`, `disabled`, `searchable`, `cleanable`, `size`).
+  `value`, `placeholder`, `disabled`, `searchable`, `cleanable`, `size`), and the
+  overlay components `Tooltip`, `Popover`, `Dialog` and `Notification`, which
+  render a button trigger (`label`/`icon`/`variant`/`disabled`/`size`) and open
+  their overlay on click. `Tooltip` takes `text`; `Popover` takes `anchor`,
+  `arrow`, optional `text`, and renders children as its popup content (it also
+  reports `change` `{ open }`); `Dialog` takes `title`, `text`, `confirm`,
+  `okText`, `cancelText` and dispatches `confirm`/`cancel`/`close`; `Notification`
+  pushes a toast with `message`, `title`, `kind` (`info`/`success`/`warning`/
+  `error`), `placement` and `autohide`, dispatching `click`/`close`.
   Style and interaction methods (focus, states,
   generic events, accessibility) work like any other element; `onClick` /
   `onChange` / `onInput` / `onSubmit` / `onHover` / `onKeyDown` / `onKeyUp` /
@@ -437,8 +445,9 @@ feature by default.
   by their `value` prop (omit it or pass `null` for no selection); a chosen or
   cleared option dispatches `change` with `{ value }`. Their states are carried
   across reloads and their option lists are synced in place when they change.
-  Unknown component names or props are path-scoped conversion diagnostics. Kit
-  nodes are leaves; child content is rejected.
+  Unknown component names or props are path-scoped conversion diagnostics. Only
+  `Popover` accepts children (as popup content); other kit components reject
+  them.
 
 ### Host bridge surface
 

@@ -787,6 +787,113 @@ export default async function main(app) {
         cx.run_until_parked();
     }
 
+    #[cfg(feature = "kit")]
+    const KIT_OVERLAY_VIEW_APP: &str = r#"
+import { div, kit, useState } from "korvid";
+
+function App() {
+  const [log, setLog] = useState("none");
+  return div()
+    .flex()
+    .flexCol()
+    .gap(8)
+    .size(400, 300)
+    .child(
+      kit("Tooltip", { label: "Help", text: "Shows help" })
+        .id("tip")
+        .onClick(() => setLog("tip")),
+    )
+    .child(
+      kit("Popover", { label: "More", anchor: "bottomCenter" })
+        .id("pop")
+        .child(div().id("popup-body").child("Popup body")),
+    )
+    .child(
+      kit("Dialog", { label: "Delete", title: "Confirm", text: "Really?", confirm: true })
+        .id("dlg")
+        .onConfirm(() => setLog("ok"))
+        .onCancel(() => setLog("cancel")),
+    )
+    .child(
+      kit("Notification", { label: "Notify", message: "Saved", kind: "success" })
+        .id("note")
+        .onClose(() => setLog("closed")),
+    )
+    .child("log=" + log);
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Kit overlays", width: 400, height: 300 }, App);
+}
+"#;
+
+    #[cfg(feature = "kit")]
+    #[gpui::test]
+    fn kit_overlays_render_and_open_their_surfaces(cx: &mut gpui::TestAppContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", KIT_OVERLAY_VIEW_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+        redraw(&mut visual);
+
+        let initial = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed: {error}"),
+        };
+        for component in ["Tooltip", "Popover", "Dialog", "Notification"] {
+            assert!(
+                initial.contains(&format!("\"component\":\"{component}\"")),
+                "missing {component}: {initial}"
+            );
+        }
+        assert!(!initial.contains("korvid:"), "{initial}");
+
+        let tip = element_center(&shared, "tip");
+        visual.simulate_click(tip, Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        let after_tip = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after tooltip click: {error}"),
+        };
+        assert!(after_tip.contains("log=tip"), "{after_tip}");
+
+        redraw(&mut visual);
+        let note = element_center(&shared, "note");
+        visual.simulate_click(note, Modifiers::none());
+        visual.run_until_parked();
+        redraw(&mut visual);
+
+        redraw(&mut visual);
+        let pop = element_center(&shared, "pop");
+        visual.simulate_click(pop, Modifiers::none());
+        visual.run_until_parked();
+        redraw(&mut visual);
+        visual.simulate_click(point(px(380.0), px(285.0)), Modifiers::none());
+        visual.run_until_parked();
+        redraw(&mut visual);
+
+        let dlg = element_center(&shared, "dlg");
+        visual.simulate_click(dlg, Modifiers::none());
+        visual.run_until_parked();
+        redraw(&mut visual);
+        let after_dialog = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after dialog click: {error}"),
+        };
+        assert!(!after_dialog.contains("korvid:"), "{after_dialog}");
+        drop(visual);
+        cx.run_until_parked();
+    }
+
     const OVERFLOW_APP: &str = r#"
 import { div } from "korvid";
 
