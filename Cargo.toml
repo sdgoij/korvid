@@ -80,6 +80,10 @@ accesskit = "0.24"
 # URL parsing for network capability checks (MIT OR Apache-2.0).
 url = "2"
 
+# Language Server Protocol types for `korvid lsp` (MIT; already present via
+# gpui-base/gpui-component). The small stdio framing loop stays in `cli`.
+lsp-types = "0.97"
+
 # Temp directories for tests that write snapshots or build projects.
 tempfile = "3"
 

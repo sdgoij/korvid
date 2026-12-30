@@ -6,7 +6,7 @@ _korvid() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-  local commands="init check build run dev test import install doctor clean completions help version"
+  local commands="init check build run dev test import install completions lsp doctor clean help version"
   local targets="x86_64-pc-windows-msvc x86_64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin"
 
   local cmd=""
@@ -88,6 +88,9 @@ _korvid() {
       ;;
     completions)
       COMPREPLY=($(compgen -W "bash zsh powershell --print" -- "$cur"))
+      ;;
+    lsp)
+      COMPREPLY=($(compgen -W "--stdio" -- "$cur"))
       ;;
     help)
       COMPREPLY=($(compgen -W "$commands" -- "$cur"))

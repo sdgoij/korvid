@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::glob::Pattern;
-use crate::manifest::{FsSetting, Manifest, ManifestError, NativeAdapterRef};
+use crate::manifest::{FsSetting, MANIFEST_FILE, Manifest, ManifestError, NativeAdapterRef};
 use crate::packages::{self, PackageError, PackageRoot};
 use crate::plugin::{self, PluginCrate};
 
@@ -66,6 +66,30 @@ pub struct FileEntry {
     pub path: String,
     pub kind: FileKind,
     pub bytes: Vec<u8>,
+}
+
+/// Unsaved or in-memory file contents keyed by project-relative canonical path.
+#[derive(Debug, Clone, Default)]
+pub struct SourceOverlay {
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl SourceOverlay {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, path: impl Into<String>, bytes: impl Into<Vec<u8>>) {
+        self.files.insert(path.into(), bytes.into());
+    }
+
+    pub fn get(&self, path: &str) -> Option<&[u8]> {
+        self.files.get(path).map(Vec::as_slice)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Vec<u8>)> {
+        self.files.iter()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -130,31 +154,36 @@ impl Project {
     /// Load `korvid.toml`, validate it and collect the included files using the
     /// development `NODE_ENV` mode.
     pub fn load(root: &Path) -> Result<Self, ProjectError> {
-        Self::load_inner(root, None, ts::NodeEnv::Development, None)
+        Self::load_inner(root, None, ts::NodeEnv::Development, None, None)
     }
 
     /// Load `korvid.toml` for an explicit `NODE_ENV` mode.
     pub fn load_with_env(root: &Path, env: ts::NodeEnv) -> Result<Self, ProjectError> {
-        Self::load_inner(root, None, env, None)
+        Self::load_inner(root, None, env, None, None)
+    }
+
+    /// Load a project with unsaved source overrides, as used by editors.
+    pub fn load_with_overlay(root: &Path, env: ts::NodeEnv, overlay: &SourceOverlay) -> Result<Self, ProjectError> {
+        Self::load_inner(root, None, env, None, Some(overlay))
     }
 
     /// Load `korvid.toml` against the default dependency store and select
     /// packages and native assets for an explicit build `target`.
     pub fn load_with_target(root: &Path, env: ts::NodeEnv, target: &deps::Target) -> Result<Self, ProjectError> {
-        Self::load_inner(root, None, env, Some(target))
+        Self::load_inner(root, None, env, Some(target), None)
     }
 
     /// Load a project against an explicit dependency store instead of the
     /// default global cache using the development `NODE_ENV` mode; used by
     /// tests and tooling.
     pub fn load_with_store(root: &Path, store: &deps::Store) -> Result<Self, ProjectError> {
-        Self::load_inner(root, Some(store), ts::NodeEnv::Development, None)
+        Self::load_inner(root, Some(store), ts::NodeEnv::Development, None, None)
     }
 
     /// Load a project against an explicit dependency store and `NODE_ENV` mode;
     /// used by tests and tooling.
     pub fn load_with_store_env(root: &Path, store: &deps::Store, env: ts::NodeEnv) -> Result<Self, ProjectError> {
-        Self::load_inner(root, Some(store), env, None)
+        Self::load_inner(root, Some(store), env, None, None)
     }
 
     /// Load a project against an explicit dependency store, `NODE_ENV` mode and
@@ -165,7 +194,7 @@ impl Project {
         env: ts::NodeEnv,
         target: &deps::Target,
     ) -> Result<Self, ProjectError> {
-        Self::load_inner(root, Some(store), env, Some(target))
+        Self::load_inner(root, Some(store), env, Some(target), None)
     }
 
     fn load_inner(
@@ -173,8 +202,24 @@ impl Project {
         store: Option<&deps::Store>,
         env: ts::NodeEnv,
         target: Option<&deps::Target>,
+        overlay: Option<&SourceOverlay>,
     ) -> Result<Self, ProjectError> {
-        let manifest = Manifest::load(root)?;
+        let manifest = match overlay.and_then(|overlay| overlay.get(MANIFEST_FILE)) {
+            Some(bytes) => {
+                let path = root.join(MANIFEST_FILE);
+                let text = std::str::from_utf8(bytes).map_err(|error| ManifestError::Parse {
+                    path: path.clone(),
+                    message: format!("manifest is not valid UTF-8: {error}"),
+                })?;
+                let manifest = Manifest::parse(text).map_err(|message| ManifestError::Parse {
+                    path: path.clone(),
+                    message,
+                })?;
+                manifest.validate()?;
+                manifest
+            }
+            None => Manifest::load(root)?,
+        };
         if let Some(package) = manifest
             .native
             .packages
@@ -185,7 +230,7 @@ impl Project {
         {
             return Err(ProjectError::MissingNapiFeature { package });
         }
-        let app_files = collect_files(root, &manifest)?;
+        let app_files = collect_files(root, &manifest, overlay)?;
         match app_files.iter().find(|file| file.path == manifest.package.entry) {
             None => {
                 return Err(ProjectError::MissingEntry {
@@ -455,11 +500,15 @@ pub fn discover_test_files(root: &Path) -> Result<Vec<FileEntry>, ProjectError> 
         .map_err(|error| ProjectError::Manifest(ManifestError::Invalid(error.to_string())))?;
     let mut matched = vec![false; patterns.len()];
     let mut files = BTreeMap::new();
-    walk(root, &mut Vec::new(), &patterns, &mut matched, &mut files)?;
+    walk(root, &mut Vec::new(), &patterns, &mut matched, &mut files, None)?;
     Ok(files.into_values().collect())
 }
 
-fn collect_files(root: &Path, manifest: &Manifest) -> Result<Vec<FileEntry>, ProjectError> {
+fn collect_files(
+    root: &Path,
+    manifest: &Manifest,
+    overlay: Option<&SourceOverlay>,
+) -> Result<Vec<FileEntry>, ProjectError> {
     let patterns: Vec<Pattern> = manifest
         .build
         .include
@@ -470,7 +519,31 @@ fn collect_files(root: &Path, manifest: &Manifest) -> Result<Vec<FileEntry>, Pro
     let mut matched = vec![false; patterns.len()];
     let mut files: BTreeMap<String, FileEntry> = BTreeMap::new();
     let mut prefix: Vec<String> = Vec::new();
-    walk(root, &mut prefix, &patterns, &mut matched, &mut files)?;
+    walk(root, &mut prefix, &patterns, &mut matched, &mut files, overlay)?;
+    if let Some(overlay) = overlay {
+        for (relative, bytes) in overlay.iter() {
+            if files.contains_key(relative) {
+                continue;
+            }
+            let mut any_match = false;
+            for (index, pattern) in patterns.iter().enumerate() {
+                if pattern.matches(relative) {
+                    matched[index] = true;
+                    any_match = true;
+                }
+            }
+            if any_match {
+                files.insert(
+                    relative.clone(),
+                    FileEntry {
+                        path: relative.clone(),
+                        kind: FileKind::from_path(relative),
+                        bytes: bytes.clone(),
+                    },
+                );
+            }
+        }
+    }
     for (index, pattern) in patterns.iter().enumerate() {
         if !matched[index] {
             return Err(ProjectError::EmptyGlob {
@@ -487,6 +560,7 @@ fn walk(
     patterns: &[Pattern],
     matched: &mut [bool],
     files: &mut BTreeMap<String, FileEntry>,
+    overlay: Option<&SourceOverlay>,
 ) -> Result<(), ProjectError> {
     let reader = std::fs::read_dir(directory).map_err(|source| ProjectError::Read {
         path: directory.to_path_buf(),
@@ -525,7 +599,7 @@ fn walk(
             let skip = matches!(prefix.last().map(String::as_str), Some(".git" | "target" | "dist"));
             let segments: Vec<&str> = prefix.iter().map(String::as_str).collect();
             if !skip && patterns.iter().any(|pattern| pattern.may_match_under(&segments)) {
-                walk(&path, prefix, patterns, matched, files)?;
+                walk(&path, prefix, patterns, matched, files, overlay)?;
             }
             prefix.pop();
             continue;
@@ -540,10 +614,13 @@ fn walk(
                 }
             }
             if any_match {
-                let bytes = std::fs::read(&path).map_err(|source| ProjectError::Read {
-                    path: path.clone(),
-                    source,
-                })?;
+                let bytes = match overlay.and_then(|overlay| overlay.get(&relative)) {
+                    Some(bytes) => bytes.to_vec(),
+                    None => std::fs::read(&path).map_err(|source| ProjectError::Read {
+                        path: path.clone(),
+                        source,
+                    })?,
+                };
                 let kind = FileKind::from_path(&relative);
                 files.insert(
                     relative.clone(),
@@ -628,6 +705,36 @@ mod tests {
         assert_eq!(loaded.files[4].kind, FileKind::Js);
         assert_eq!(loaded.files[0].kind, FileKind::Bytes);
         assert_eq!(loaded.files[0].kind.code(), 4);
+    }
+
+    #[test]
+    fn overlay_overrides_disk_files_adds_unsaved_files_and_loads_the_manifest() {
+        let dir = match project(
+            &[("src/main.js", b"export const main = 1;\n"), ("assets/.gitkeep", b"")],
+            MANIFEST,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let mut overlay = SourceOverlay::new();
+        overlay.insert("src/main.js", b"export const main = 2;\n".to_vec());
+        overlay.insert("src/unsaved.js", b"export const unsaved = 1;\n".to_vec());
+        overlay.insert(
+            "korvid.toml",
+            b"[package]\nname = \"overlay\"\nentry = \"src/unsaved.js\"\n".to_vec(),
+        );
+        let loaded = match Project::load_with_overlay(dir.path(), ts::NodeEnv::Development, &overlay) {
+            Ok(project) => project,
+            Err(error) => panic!("load failed: {error}"),
+        };
+        assert_eq!(loaded.manifest.package.name, "overlay");
+        assert_eq!(loaded.entry(), "src/unsaved.js");
+        let main = match loaded.files.iter().find(|file| file.path == "src/main.js") {
+            Some(main) => main,
+            None => panic!("main.js is missing from the snapshot"),
+        };
+        assert_eq!(main.bytes, b"export const main = 2;\n");
+        assert!(loaded.files.iter().any(|file| file.path == "src/unsaved.js"));
     }
 
     #[test]

@@ -252,6 +252,7 @@ fn init_check_doctor_and_stock_build() {
     assert!(help_text.contains("install [--offline]"), "{help_text}");
     assert!(help_text.contains("--all-targets"), "{help_text}");
     assert!(help_text.contains("completions [bash|zsh|powershell]"), "{help_text}");
+    assert!(help_text.contains("lsp [--stdio]"), "{help_text}");
 
     let doctor = korvid(&project, &["doctor"]);
     assert_eq!(code(&doctor), 0, "doctor failed: {}", stderr(&doctor));
@@ -718,6 +719,8 @@ fn usage_errors_exit_two() {
         vec!["completions", "--shell"],
         vec!["completions", "--shell", "fish"],
         vec!["completions", "--shell", "bash", "zsh"],
+        vec!["lsp", "--bogus"],
+        vec!["lsp", "extra"],
     ] {
         let output = korvid(dir.path(), &invocation);
         assert_eq!(code(&output), 2, "{invocation:?}: {}", stderr(&output));

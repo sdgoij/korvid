@@ -1,6 +1,7 @@
 //! The `korvid` CLI library: project manifests and collection, snapshot
 //! encoding, stock and plugin builds, and the command dispatcher.
 
+pub mod analysis;
 pub mod build;
 pub mod check;
 pub mod commands;
@@ -11,6 +12,7 @@ pub mod glob;
 pub mod host;
 pub mod import;
 pub mod install;
+pub mod lsp;
 mod macho;
 pub mod manifest;
 mod module;
@@ -88,6 +90,7 @@ Commands:
                         Resolve dependencies, populate the store and write korvid.lock
   completions [bash|zsh|powershell] [--print]
                         Install shell completions (default: detect from $SHELL; --print prints the script)
+  lsp [--stdio]         Run the read-only Language Server Protocol server over stdio
   doctor                Show versions, host target, embedded runners and Cargo
   clean [--yes]         Remove the target/korvid cache
   help, version
@@ -151,6 +154,7 @@ pub fn run(args: &[String]) -> Result<u8, Error> {
         "import" => command_import(rest),
         "install" => command_install(rest),
         "completions" => command_completions(rest),
+        "lsp" => command_lsp(rest),
         "doctor" => command_doctor(rest),
         "clean" => command_clean(rest),
         other => Err(Error::Usage(format!("unknown command `{other}`; run `korvid --help`"))),
@@ -582,6 +586,16 @@ fn command_completions(args: &[String]) -> Result<u8, Error> {
     Ok(0)
 }
 
+fn command_lsp(args: &[String]) -> Result<u8, Error> {
+    for argument in args {
+        match argument.as_str() {
+            "--stdio" => {}
+            other => return Err(Error::Usage(format!("unknown argument `{other}` for `lsp`"))),
+        }
+    }
+    lsp::serve()
+}
+
 fn command_doctor(args: &[String]) -> Result<u8, Error> {
     if let Some(arg) = args.first() {
         return Err(Error::Usage(format!("unknown argument `{arg}` for `doctor`")));
@@ -668,6 +682,8 @@ mod tests {
             vec!["completions", "--shell"],
             vec!["completions", "--shell", "fish"],
             vec!["completions", "--shell", "bash", "zsh"],
+            vec!["lsp", "--bogus"],
+            vec!["lsp", "extra"],
             vec!["doctor", "extra"],
             vec!["clean", "--bogus"],
             vec!["run", "stray"],

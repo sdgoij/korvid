@@ -214,7 +214,7 @@ fn diagnostic_error(path: &str, source: &str, diagnostic: &OxcDiagnostic) -> TsE
     }
 }
 
-fn position_at_byte(source: &str, offset: u32) -> Position {
+pub(crate) fn position_at_byte(source: &str, offset: u32) -> Position {
     let mut limit = usize::try_from(offset).unwrap_or(source.len()).min(source.len());
     while limit > 0 && !source.is_char_boundary(limit) {
         limit -= 1;

@@ -2,7 +2,7 @@
 
 $script:korvidCommands = @(
   'init', 'check', 'build', 'run', 'dev', 'test', 'import', 'install',
-  'doctor', 'clean', 'completions', 'help', 'version'
+  'completions', 'lsp', 'doctor', 'clean', 'help', 'version'
 )
 $script:korvidTargets = @(
   'x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu',
@@ -75,6 +75,7 @@ Register-ArgumentCompleter -Native -CommandName korvid -ScriptBlock {
       'install' { $candidates = @('--offline', '--target', '--all-targets') }
       'clean' { $candidates = @('--yes', '-y') }
       'completions' { $candidates = @('bash', 'zsh', 'powershell', '--print') }
+      'lsp' { $candidates = @('--stdio') }
       'help' { $candidates = $script:korvidCommands }
       default { $candidates = @() }
     }

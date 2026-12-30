@@ -20,9 +20,9 @@ use oxc_ast::ast::{
 };
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
-use oxc_span::SourceType;
+use oxc_span::{SourceType, Span};
 
-use crate::{TsError, diagnostic_error, is_dts_path};
+use crate::{Position, TsError, diagnostic_error, is_dts_path, position_at_byte};
 
 /// One module specifier found in a source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +32,10 @@ pub struct ImportSpecifier {
     /// `false` for static `import`/`export ... from`; `true` for string-literal
     /// dynamic `import("...")`.
     pub dynamic: bool,
+    /// 1-based line and UTF-16 column of the specifier's opening quote.
+    pub start: Position,
+    /// 1-based line and UTF-16 column just after the specifier's closing quote.
+    pub end: Position,
 }
 
 /// The module specifiers found in a source file, in source order.
@@ -84,33 +88,36 @@ pub fn scan_imports(path: &str, source: &str) -> Result<ImportScan, TsError> {
         match node.kind() {
             AstKind::ImportDeclaration(declaration) => {
                 if !import_is_type_only(declaration) {
-                    imports.push(ImportSpecifier {
-                        specifier: string_literal_value(&declaration.source),
-                        dynamic: false,
-                    });
+                    imports.push(import_specifier(
+                        source,
+                        &declaration.source,
+                        string_literal_value(&declaration.source),
+                        false,
+                    ));
                 }
             }
             AstKind::ExportFromDeclaration(declaration) => {
                 if !export_from_is_type_only(declaration) {
-                    imports.push(ImportSpecifier {
-                        specifier: string_literal_value(&declaration.source),
-                        dynamic: false,
-                    });
+                    imports.push(import_specifier(
+                        source,
+                        &declaration.source,
+                        string_literal_value(&declaration.source),
+                        false,
+                    ));
                 }
             }
             AstKind::ExportAllDeclaration(declaration) => {
                 if declaration.export_kind != ImportOrExportKind::Type {
-                    imports.push(ImportSpecifier {
-                        specifier: string_literal_value(&declaration.source),
-                        dynamic: false,
-                    });
+                    imports.push(import_specifier(
+                        source,
+                        &declaration.source,
+                        string_literal_value(&declaration.source),
+                        false,
+                    ));
                 }
             }
-            AstKind::ImportExpression(expression) => match dynamic_specifier(expression) {
-                Some(specifier) => imports.push(ImportSpecifier {
-                    specifier,
-                    dynamic: true,
-                }),
+            AstKind::ImportExpression(expression) => match dynamic_specifier(source, expression) {
+                Some(specifier) => imports.push(specifier),
                 None => has_non_literal_dynamic_import = true,
             },
             _ => {}
@@ -167,14 +174,32 @@ fn export_from_is_type_only(declaration: &ExportFromDeclaration<'_>) -> bool {
             .all(|specifier| specifier.export_kind == ImportOrExportKind::Type)
 }
 
-fn dynamic_specifier(expression: &ImportExpression<'_>) -> Option<String> {
+fn import_specifier(source: &str, literal: &StringLiteral<'_>, specifier: String, dynamic: bool) -> ImportSpecifier {
+    ImportSpecifier {
+        specifier,
+        dynamic,
+        start: position_at_byte(source, literal.span.start),
+        end: position_at_byte(source, literal.span.end),
+    }
+}
+
+fn dynamic_specifier(source: &str, expression: &ImportExpression<'_>) -> Option<ImportSpecifier> {
     match &expression.source {
-        Expression::StringLiteral(literal) => Some(string_literal_value(literal)),
+        Expression::StringLiteral(literal) => {
+            Some(import_specifier(source, literal, string_literal_value(literal), true))
+        }
         Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
             let cooked = template.quasis.first()?.value.cooked?;
-            Some(match cooked.as_str() {
+            let specifier = match cooked.as_str() {
                 Some(text) => text.to_owned(),
                 None => lossy_utf16(cooked.encode_utf16()),
+            };
+            let span = Span::new(template.span.start, template.span.end);
+            Some(ImportSpecifier {
+                specifier,
+                dynamic: true,
+                start: position_at_byte(source, span.start),
+                end: position_at_byte(source, span.end),
             })
         }
         _ => None,
@@ -395,6 +420,19 @@ export function App(props: Props) {
             vec![("./h", false), ("./lazy", true), ("./click", true),]
         );
         assert!(!scan.has_non_literal_dynamic_import);
+    }
+
+    #[test]
+    fn import_specifiers_carry_one_based_utf16_ranges() {
+        let source = "import x from \"./a.js\";\nconst y = import(\"./b.js\");\nconst z = import(`./c.js`);\n";
+        let scan = scan("src/main.js", source);
+        assert_eq!(scan.imports.len(), 3);
+        assert_eq!(scan.imports[0].start, Position { line: 1, column: 15 });
+        assert_eq!(scan.imports[0].end, Position { line: 1, column: 23 });
+        assert_eq!(scan.imports[1].start, Position { line: 2, column: 18 });
+        assert_eq!(scan.imports[1].end, Position { line: 2, column: 26 });
+        assert_eq!(scan.imports[2].start, Position { line: 3, column: 18 });
+        assert_eq!(scan.imports[2].end, Position { line: 3, column: 26 });
     }
 
     #[test]

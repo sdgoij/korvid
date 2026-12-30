@@ -318,6 +318,7 @@ mod tests {
             "doctor",
             "clean",
             "completions",
+            "lsp",
             "help",
             "version",
         ];

@@ -18,6 +18,7 @@ _korvid() {
     'doctor:Show versions, host target and embedded runners'
     'clean:Remove the target/korvid cache'
     'completions:Install shell completions'
+    'lsp:Run the language server over stdio'
     'help:Show help'
     'version:Show the CLI version'
   )
@@ -95,8 +96,11 @@ _korvid() {
             '--print[Print the completion script instead of installing it]' \
             '1:shell:(bash zsh powershell)'
           ;;
+        lsp)
+          _arguments '--stdio[Communicate over stdin/stdout]'
+          ;;
         help)
-          _values 'command' init check build run dev test import install doctor clean completions help version
+          _values 'command' init check build run dev test import install lsp doctor clean completions help version
           ;;
         version)
           ;;
