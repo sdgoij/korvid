@@ -15,9 +15,10 @@
 
 ## Implementation status
 
-Phases 1–3, the complete Node-API 8 bridge surface and the built-in
-`node-gyp-build` and `bindings` loader shims are implemented; phase 4
-cross-target hardening and real-package coverage remain.
+Phases 1–3, the complete Node-API 8 bridge surface, the built-in
+`node-gyp-build` and `bindings` loader shims, and `--target` parity for
+`check`/`build` are implemented; phase 4 cross-target hardening and
+real-package coverage remain.
 
 - `crates/deps/src/target.rs` defines `Target` (`triple`, `os`, `cpu`,
   optional `libc`), Rust-triple parsing, and the npm `os`/`cpu`/`libc` list
@@ -34,11 +35,18 @@ cross-target hardening and real-package coverage remain.
   packages from the lock for one target (host by default) or every platform
   branch. A required package that rejects the selected target is an error;
   skipped optional packages are counted and warned. No lifecycle scripts run.
+- `--target` parity for `check`/`build`: `korvid check --target <triple>` and
+  `korvid build --target <triple>` parse the triple through `deps::Target`, load
+  the project for that target (reached locked packages must support it, and
+  native assets are selected/validated for it), and encode the snapshot for the
+  same target. Snapshot encoding rejects a target-specific native asset whose
+  target does not match the build target, so a host addon cannot be embedded in
+  a cross-target app. The store must already contain the target's packages
+  (`korvid install --target <triple>`).
 
-Still unimplemented: adapter-loaded shared libraries, `--target` parity for
-`check`/`build`, cross-target hardening, and real-package coverage. The
-existing npm pipeline accepts ESM and a static CommonJS layer and does not run
-lifecycle scripts (ADR 026).
+Still unimplemented: adapter-loaded shared libraries, cross-target hardening,
+and real-package coverage. The existing npm pipeline accepts ESM and a static
+CommonJS layer and does not run lifecycle scripts (ADR 026).
 
 Phase 2 is also implemented: `[native.packages]` (`adapter`, `node_api`,
 `addons`, `include`) is parsed and validated in `crates/cli/src/manifest.rs`;

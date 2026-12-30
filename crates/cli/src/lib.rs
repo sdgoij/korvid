@@ -70,7 +70,8 @@ Usage:
 Commands:
   init [--template name] [dir]
                         Scaffold a project (templates: counter, typescript, react)
-  check                 Validate the project and report the snapshot size
+  check [--target <triple>]
+                        Validate the project and report the snapshot size
   build [options]       Build the app into dist/<name>[.exe]
   run [--quiet] [--dynamic-plugin] [-- app-args...]
                         Run once from source (alias for `dev --no-watch`), forwarding app arguments
@@ -94,6 +95,9 @@ Build options:
   --out <path>            Output path (default: dist/<name>[.exe], project-relative)
   --profile dev|release   Host plugin projects only
   --quiet                 Suppress the build summary
+
+Check options:
+  --target <triple>       Validate packages and native assets for a build target (default: host target)
 
 Install options:
   --offline               Use only cached registry metadata and the local store
@@ -187,11 +191,28 @@ fn command_init(args: &[String]) -> Result<u8, Error> {
 }
 
 fn command_check(args: &[String]) -> Result<u8, Error> {
-    if let Some(arg) = args.first() {
-        return Err(Error::Usage(format!("unknown argument `{arg}` for `check`")));
+    let mut target: Option<deps::Target> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--target" => {
+                let triple = take_value(args, &mut index, "--target")?;
+                let parsed = deps::Target::parse(&triple).map_err(|error| Error::Usage(error.to_string()))?;
+                if target.is_some() {
+                    return Err(Error::Usage("`--target` may be given only once".to_owned()));
+                }
+                target = Some(parsed);
+            }
+            other => return Err(Error::Usage(format!("unknown argument `{other}` for `check`"))),
+        }
+        index += 1;
     }
     let dir = current_dir()?;
-    let report = check::check(&dir).map_err(Error::failure)?;
+    let report = match &target {
+        Some(target) => check::check_for_target(&dir, target),
+        None => check::check(&dir),
+    }
+    .map_err(Error::failure)?;
     let tests = if report.tests == 0 {
         String::new()
     } else if report.tests == 1 {
@@ -249,11 +270,19 @@ fn parse_build_flags(args: &[String], command: &str, allow_app_args: bool) -> Re
 
 fn command_build(args: &[String]) -> Result<u8, Error> {
     let flags = parse_build_flags(args, "build", false)?;
+    let target = match &flags.target {
+        Some(triple) => Some(deps::Target::parse(triple).map_err(|error| Error::Usage(error.to_string()))?),
+        None => None,
+    };
     let dir = current_dir()?;
-    let project = Project::load_with_env(&dir, ts::NodeEnv::Production).map_err(Error::failure)?;
+    let project = match &target {
+        Some(target) => Project::load_with_target(&dir, ts::NodeEnv::Production, target),
+        None => Project::load_with_env(&dir, ts::NodeEnv::Production),
+    }
+    .map_err(Error::failure)?;
     check::verify_project(&project).map_err(Error::failure)?;
     let options = BuildOptions {
-        target: flags.target,
+        target: target.as_ref().map(|target| target.triple.clone()),
         out: flags.out,
         quiet: flags.quiet,
     };
@@ -491,7 +520,17 @@ mod tests {
             vec!["build", "--mode"],
             vec!["build", "--mode", "turbo"],
             vec!["build", "--profile", "fast"],
+            vec!["build", "--target", "not-a-target"],
             vec!["check", "extra"],
+            vec!["check", "--target"],
+            vec!["check", "--target", "not-a-target"],
+            vec![
+                "check",
+                "--target",
+                "x86_64-pc-windows-msvc",
+                "--target",
+                "x86_64-pc-windows-msvc",
+            ],
             vec!["init", "--yes"],
             vec!["init", "--template"],
             vec!["init", "--template", "ember"],

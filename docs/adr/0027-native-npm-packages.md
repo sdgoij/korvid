@@ -115,8 +115,11 @@ package to a generated `korvid/napi-bindings/<package virtual root>` shim with
 the root baked in and selects from the same admitted addon candidates. Realm
 teardown runs environment and async cleanup hooks, the instance finalizer, wrap
 finalizers and `napi_add_finalizer` records on reload, headless drop and app
-exit (loaded libraries stay mapped for the process lifetime). The rest of phase
-4 (`--target` parity, cross-target hardening, real-package coverage) stays open.
+exit (loaded libraries stay mapped for the process lifetime). The
+`korvid check --target` and `korvid build --target` flags select native assets
+and validate reached packages for the requested target, and snapshot encoding
+rejects a target-specific asset that does not match the build target. The rest
+of phase 4 (cross-target hardening, real-package coverage) stays open.
 
 ## Alternatives considered
 

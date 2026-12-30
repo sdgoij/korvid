@@ -46,10 +46,17 @@ pub enum CheckError {
 
 /// Validate a project directory (including its test modules) and measure its
 /// snapshot payload. `check` validates what `build` ships, so it uses the
-/// production `NODE_ENV` mode.
+/// production `NODE_ENV` mode and the host target.
 pub fn check(root: &Path) -> Result<CheckReport, CheckError> {
     let project = Project::load_with_env(root, ts::NodeEnv::Production)?;
-    check_project(&project)
+    check_project(&project, runners::host_target())
+}
+
+/// Validate a project directory for an explicit build target; used by
+/// `korvid check --target`.
+pub fn check_for_target(root: &Path, target: &deps::Target) -> Result<CheckReport, CheckError> {
+    let project = Project::load_with_target(root, ts::NodeEnv::Production, target)?;
+    check_project(&project, &target.triple)
 }
 
 /// Validate a project directory against an explicit dependency store instead of
@@ -57,16 +64,27 @@ pub fn check(root: &Path) -> Result<CheckReport, CheckError> {
 /// tooling.
 pub fn check_with_store(root: &Path, store: &deps::Store) -> Result<CheckReport, CheckError> {
     let project = Project::load_with_store_env(root, store, ts::NodeEnv::Production)?;
-    check_project(&project)
+    check_project(&project, runners::host_target())
 }
 
-fn check_project(project: &Project) -> Result<CheckReport, CheckError> {
+/// Validate a project against an explicit dependency store for a build target;
+/// used by tests and tooling.
+pub fn check_with_store_target(
+    root: &Path,
+    store: &deps::Store,
+    target: &deps::Target,
+) -> Result<CheckReport, CheckError> {
+    let project = Project::load_with_store_target(root, store, ts::NodeEnv::Production, target)?;
+    check_project(&project, &target.triple)
+}
+
+fn check_project(project: &Project, target: &str) -> Result<CheckReport, CheckError> {
     verify_project(project)?;
     let tests = discover_test_files(&project.root)?;
     verify_test_files(project, &tests)?;
     let test_count = tests.iter().filter(|file| is_test_module(&file.path)).count();
     let program = compile::compile_project(project)?;
-    let payload = snapshot::encode_payload(project, runners::host_target(), Some(&program))?;
+    let payload = snapshot::encode_payload(project, target, Some(&program))?;
     Ok(CheckReport {
         name: project.manifest.package.name.clone(),
         files: project.files.len(),

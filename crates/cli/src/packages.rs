@@ -53,6 +53,14 @@ pub struct PackageRoot {
     pub package_type: Option<String>,
 }
 
+impl PackageRoot {
+    /// The locked package key (`name@version`) this virtual root belongs to.
+    pub fn package_key(&self) -> Option<&str> {
+        let rest = self.prefix.strip_prefix(VIRTUAL_ROOT)?;
+        rest.split('/').next().filter(|key| !key.is_empty())
+    }
+}
+
 /// The computed package graph for one project mode.
 #[derive(Debug, Clone)]
 pub struct PackageGraph {
@@ -85,6 +93,10 @@ pub enum PackageError {
     MissingLockedPackage { package: String },
     #[error("package `{package}` is not in the dependency store: run `korvid install`")]
     MissingPackage { package: String },
+    #[error(
+        "package `{package}` for target `{target}` is not in the dependency store: run `korvid install --target {target}`"
+    )]
+    MissingPackageForTarget { package: String, target: String },
     #[error("cannot access package `{package}` in the dependency store: {message}")]
     Store { package: String, message: String },
     #[error("invalid package.json for package `{package}`: {message}")]
@@ -147,6 +159,12 @@ pub enum PackageError {
     },
     #[error("package `{package}` has no `.node` addon matching target `{target}`")]
     NativeAddonMissingForTarget { package: String, target: String },
+    #[error("package `{package}` does not support target `{target}`: {reason}")]
+    UnsupportedPlatform {
+        package: String,
+        target: String,
+        reason: String,
+    },
     #[error(
         "package `{package}` uses the `{loader}` native loader; add `node_api = true` (or an adapter) in `[native.packages]`"
     )]

@@ -70,7 +70,10 @@ pub(crate) fn select_native_assets(
                     message: error.to_string(),
                 })?;
             if !dir.is_dir() {
-                return Err(PackageError::MissingPackage { package: key });
+                return Err(PackageError::MissingPackageForTarget {
+                    package: key,
+                    target: target.triple.clone(),
+                });
             }
             let files = packages::collect_package_files(&dir, &key)?;
             let prefix = format!("{VIRTUAL_ROOT}{key}/node_modules/{name}/");
@@ -588,6 +591,14 @@ mod tests {
         (dir, store)
     }
 
+    fn write_root(root: &std::path::Path, relative: &str, bytes: &[u8]) {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap_or_else(|error| panic!("create {}: {error}", parent.display()));
+        }
+        fs::write(&path, bytes).unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
+    }
+
     fn target(triple: &str) -> Target {
         match Target::parse(triple) {
             Ok(target) => target,
@@ -656,6 +667,131 @@ mod tests {
             bytes[offset..offset + slice.len()].copy_from_slice(&slice);
         }
         bytes
+    }
+
+    #[test]
+    fn project_loading_and_check_follow_the_requested_target() -> Result<(), String> {
+        use crate::check;
+        use crate::project::Project;
+
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        let (_cache, store) = temp_store();
+        let windows_addon = pe(0x8664, true);
+        let linux_addon = elf(2, false, 3, 62);
+        write_package(
+            &store,
+            "addon-pkg",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"addon-pkg","version":"1.0.0","main":"index.js"}"#,
+                ),
+                ("index.js", b"module.exports = {};\n"),
+                ("build/Release/win.node", &windows_addon),
+                ("build/Release/linux.node", &linux_addon),
+            ],
+        );
+        write_root(
+            root,
+            "korvid.toml",
+            b"[package]\nname = \"demo\"\nentry = \"src/main.js\"\n[build]\ninclude = [\"src/**\"]\n[dependencies]\naddon-pkg = \"^1.0.0\"\n[native.packages.addon-pkg]\nnode_api = true\n",
+        );
+        write_root(
+            root,
+            "src/main.js",
+            b"import addon from \"addon-pkg\";\nexport default function main() { return addon; }\n",
+        );
+        write_root(
+            root,
+            "korvid.lock",
+            lockfile("addon-pkg", "1.0.0").to_json_pretty().as_bytes(),
+        );
+
+        let linux = target("x86_64-unknown-linux-gnu");
+        let windows = target("x86_64-pc-windows-msvc");
+        for (build_target, expected_suffix) in [(&linux, "linux.node"), (&windows, "win.node")] {
+            let project = Project::load_with_store_target(root, &store, ts::NodeEnv::Production, build_target)
+                .map_err(|error| format!("load for {}: {error}", build_target.triple))?;
+            assert_eq!(project.native_assets.len(), 1, "{:?}", project.native_assets);
+            assert!(project.native_assets[0].asset.path.ends_with(expected_suffix));
+            assert_eq!(
+                project.native_assets[0]
+                    .asset
+                    .target
+                    .as_ref()
+                    .map(|target| target.triple.as_str()),
+                Some(build_target.triple.as_str())
+            );
+            let report = check::check_with_store_target(root, &store, build_target)
+                .map_err(|error| format!("check for {}: {error}", build_target.triple))?;
+            assert!(report.payload_len > 0);
+        }
+
+        let missing = target("aarch64-apple-darwin");
+        let error = match Project::load_with_store_target(root, &store, ts::NodeEnv::Production, &missing) {
+            Ok(_) => panic!("a macOS target has no matching addon"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(
+                error,
+                crate::project::ProjectError::Packages(PackageError::NativeAddonMissingForTarget { .. })
+            ),
+            "unexpected error: {error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn project_loading_rejects_reached_packages_that_exclude_the_target() -> Result<(), String> {
+        use crate::project::Project;
+
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        let (_cache, store) = temp_store();
+        write_package(
+            &store,
+            "addon-pkg",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"addon-pkg","version":"1.0.0","main":"index.js"}"#,
+                ),
+                ("index.js", b"module.exports = 1;\n"),
+            ],
+        );
+        write_root(
+            root,
+            "korvid.toml",
+            b"[package]\nname = \"demo\"\nentry = \"src/main.js\"\n[build]\ninclude = [\"src/**\"]\n[dependencies]\naddon-pkg = \"^1.0.0\"\n",
+        );
+        write_root(
+            root,
+            "src/main.js",
+            b"import addon from \"addon-pkg\";\nexport default function main() { return addon; }\n",
+        );
+        let mut lock = lockfile("addon-pkg", "1.0.0");
+        if let Some(package) = lock.packages.get_mut("addon-pkg@1.0.0") {
+            package.os = Some(vec!["win32".to_owned()]);
+        }
+        write_root(root, "korvid.lock", lock.to_json_pretty().as_bytes());
+
+        let linux = target("x86_64-unknown-linux-gnu");
+        let error = match Project::load_with_store_target(root, &store, ts::NodeEnv::Production, &linux) {
+            Ok(_) => panic!("a Windows-only package must not be selected for Linux"),
+            Err(error) => error,
+        };
+        match &error {
+            crate::project::ProjectError::Packages(PackageError::UnsupportedPlatform { package, target, .. }) => {
+                assert_eq!(package, "addon-pkg@1.0.0");
+                assert_eq!(target, "x86_64-unknown-linux-gnu");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        Ok(())
     }
 
     #[test]

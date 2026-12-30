@@ -130,28 +130,50 @@ impl Project {
     /// Load `korvid.toml`, validate it and collect the included files using the
     /// development `NODE_ENV` mode.
     pub fn load(root: &Path) -> Result<Self, ProjectError> {
-        Self::load_inner(root, None, ts::NodeEnv::Development)
+        Self::load_inner(root, None, ts::NodeEnv::Development, None)
     }
 
     /// Load `korvid.toml` for an explicit `NODE_ENV` mode.
     pub fn load_with_env(root: &Path, env: ts::NodeEnv) -> Result<Self, ProjectError> {
-        Self::load_inner(root, None, env)
+        Self::load_inner(root, None, env, None)
+    }
+
+    /// Load `korvid.toml` against the default dependency store and select
+    /// packages and native assets for an explicit build `target`.
+    pub fn load_with_target(root: &Path, env: ts::NodeEnv, target: &deps::Target) -> Result<Self, ProjectError> {
+        Self::load_inner(root, None, env, Some(target))
     }
 
     /// Load a project against an explicit dependency store instead of the
     /// default global cache using the development `NODE_ENV` mode; used by
     /// tests and tooling.
     pub fn load_with_store(root: &Path, store: &deps::Store) -> Result<Self, ProjectError> {
-        Self::load_inner(root, Some(store), ts::NodeEnv::Development)
+        Self::load_inner(root, Some(store), ts::NodeEnv::Development, None)
     }
 
     /// Load a project against an explicit dependency store and `NODE_ENV` mode;
     /// used by tests and tooling.
     pub fn load_with_store_env(root: &Path, store: &deps::Store, env: ts::NodeEnv) -> Result<Self, ProjectError> {
-        Self::load_inner(root, Some(store), env)
+        Self::load_inner(root, Some(store), env, None)
     }
 
-    fn load_inner(root: &Path, store: Option<&deps::Store>, env: ts::NodeEnv) -> Result<Self, ProjectError> {
+    /// Load a project against an explicit dependency store, `NODE_ENV` mode and
+    /// build target; used by tests and tooling.
+    pub fn load_with_store_target(
+        root: &Path,
+        store: &deps::Store,
+        env: ts::NodeEnv,
+        target: &deps::Target,
+    ) -> Result<Self, ProjectError> {
+        Self::load_inner(root, Some(store), env, Some(target))
+    }
+
+    fn load_inner(
+        root: &Path,
+        store: Option<&deps::Store>,
+        env: ts::NodeEnv,
+        target: Option<&deps::Target>,
+    ) -> Result<Self, ProjectError> {
         let manifest = Manifest::load(root)?;
         if let Some(package) = manifest
             .native
@@ -224,18 +246,62 @@ impl Project {
                 })
             })?,
         };
-        let graph = packages::build_package_graph(root, &manifest, &app_files, &[], &store, env)?;
-        let files = merge_package_files(app_files, graph.files)?;
-        let native_assets = match packages::load_and_validate_lockfile(root, &manifest)? {
-            Some(lockfile) => {
-                let target = deps::Target::current().map_err(|error| PackageError::InvalidNativeConfig {
+        let lockfile = packages::load_and_validate_lockfile(root, &manifest)?;
+        let resolved_target;
+        let build_target = match (&lockfile, target) {
+            (None, _) => None,
+            (Some(_), Some(target)) => Some(target),
+            (Some(_), None) => {
+                resolved_target = deps::Target::current().map_err(|error| PackageError::InvalidNativeConfig {
                     package: "host target".to_owned(),
                     message: error.to_string(),
                 })?;
-                crate::native::select_native_assets(&manifest, &lockfile, &store, &target)?
+                Some(&resolved_target)
             }
-            None => Vec::new(),
         };
+        let graph = match packages::build_package_graph(root, &manifest, &app_files, &[], &store, env) {
+            Ok(graph) => graph,
+            Err(PackageError::MissingPackage { package }) => {
+                if let (Some(lockfile), Some(build_target)) = (&lockfile, build_target)
+                    && let Some(locked) = lockfile.packages.get(&package)
+                    && let Some(reason) = locked.platform_mismatch(build_target)
+                {
+                    return Err(ProjectError::Packages(PackageError::UnsupportedPlatform {
+                        package,
+                        target: build_target.triple.clone(),
+                        reason,
+                    }));
+                }
+                return Err(ProjectError::Packages(match build_target {
+                    Some(build_target) => PackageError::MissingPackageForTarget {
+                        package,
+                        target: build_target.triple.clone(),
+                    },
+                    None => PackageError::MissingPackage { package },
+                }));
+            }
+            Err(error) => return Err(ProjectError::Packages(error)),
+        };
+        let files = merge_package_files(app_files, graph.files)?;
+        let mut native_assets = Vec::new();
+        if let (Some(lockfile), Some(build_target)) = (&lockfile, build_target) {
+            for package_root in &graph.roots {
+                let Some(key) = package_root.package_key() else {
+                    continue;
+                };
+                let Some(locked) = lockfile.packages.get(key) else {
+                    continue;
+                };
+                if let Some(reason) = locked.platform_mismatch(build_target) {
+                    return Err(ProjectError::Packages(PackageError::UnsupportedPlatform {
+                        package: key.to_owned(),
+                        target: build_target.triple.clone(),
+                        reason,
+                    }));
+                }
+            }
+            native_assets = crate::native::select_native_assets(&manifest, lockfile, &store, build_target)?;
+        }
         Ok(Self {
             root: root.to_path_buf(),
             manifest,

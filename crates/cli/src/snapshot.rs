@@ -202,6 +202,17 @@ pub fn encode_payload(project: &Project, target: &str, program: Option<&[u8]>) -
                 message: "digest is not a lowercase SHA-256 hex string".to_owned(),
             });
         }
+        if let Some(asset_target) = &native.asset.target
+            && asset_target.triple != target
+        {
+            return Err(SnapshotError::InvalidNativeAsset {
+                path: native.asset.path.clone(),
+                message: format!(
+                    "asset targets `{}` but the snapshot is for `{target}`",
+                    asset_target.triple
+                ),
+            });
+        }
     }
     let native_count = u32::try_from(native_assets.len()).map_err(|_| SnapshotError::TooLarge)?;
 
@@ -642,6 +653,14 @@ mod tests {
         };
         assert_eq!(parsed.native_assets.len(), 1);
         assert_eq!(parsed.program.as_deref(), Some(&program[..]));
+
+        let error = match encode_payload(&project, "x86_64-pc-windows-msvc", None) {
+            Ok(_) => panic!("a Linux asset must not enter a Windows snapshot"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(message.contains("x86_64-unknown-linux-gnu"), "{message}");
+        assert!(message.contains("x86_64-pc-windows-msvc"), "{message}");
     }
 
     #[test]
