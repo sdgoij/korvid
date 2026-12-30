@@ -7,7 +7,7 @@ publish = false
 [dependencies]
 # The host runtime pin the CLI mirrors into the generated static host. It is
 # optional because the plugin's one implementation targets `korvid-plugin`.
-korvid = { path = "../../../crates/korvid", optional = true }
+korvid = { path = "../../../crates/korvid", optional = true, features = ["napi8"] }
 korvid-plugin = { path = "../../../crates/plugin" }
 rusqlite = { version = "0.40", features = ["bundled"] }
 base64 = "0.23"

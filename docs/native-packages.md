@@ -151,12 +151,20 @@ Phase 3's first load path is implemented:
   without needing the loader package's JavaScript, selects the package's
   admitted addon from its virtual root (preferring `.napi.` prebuilds, then
   `build/Release/`, and rejecting ambiguity), and loads it through the bridge
-  in both disk and compiled builds. The built-in `bindings` shim is a generated
-  per-package module (`korvid/napi-bindings/<package virtual root>`) that has
-  the package root baked in because the real loader derives it from a V8 stack
-  trace; its call argument is ignored and selection uses the package's admitted
-  addon. Both shims are registered in `check`, `compile` and disk runs, and
-  packages using either loader require the `node_api = true` opt-in.
+  in both disk and compiled builds. The shim also exports
+  `loadPackageAddon(packageName)`, which loads a platform package's admitted
+  addon by npm name (`globalThis.__korvid.napiLoadPackage` at runtime; the
+  build-time stub records the same `package:<name>` entry in `build_addons`).
+  This lets a project adapter for a package whose loader selects an optional
+  platform package at runtime (`@napi-rs/image-*`, `@img/sharp-*`) opt each
+  platform package into `[native.packages]` with `node_api = true` and load
+  the target-matching one through the bridge. The built-in `bindings` shim is
+  a generated per-package module (`korvid/napi-bindings/<package virtual
+  root>`) that has the package root baked in because the real loader derives
+  it from a V8 stack trace; its call argument is ignored and selection uses
+  the package's admitted addon. Both shims are registered in `check`,
+  `compile` and disk runs, and packages using either loader require the
+  `node_api = true` opt-in.
 - `node_api = true` packages resolve literal `.node` requires to the selected
   asset's virtual path instead of erroring. `napiLoad` materializes the
   verified bytes into a private digest-keyed cache directory (temporary file +

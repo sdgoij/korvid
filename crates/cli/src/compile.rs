@@ -59,6 +59,7 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     processNapiVersion: "process.versions.napi",
     napiLoad: "native addon loading",
     napiLoadAddon: "native addon loading",
+    napiLoadPackage: "native addon loading",
     processPid: "process.pid",
     assetList: "assets.list",
     assetHas: "assets.has",
@@ -296,6 +297,18 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
         let selected =
             korvid::select_addon_for_directory(&all_native_assets, &directory).map_err(CompileError::Context)?;
         build_addons.insert(directory, selected.path);
+    }
+    let mut addon_packages = BTreeSet::new();
+    for asset in &all_native_assets {
+        if asset.kind == korvid::NativeAssetKind::NodeAddon
+            && let Some((name, _version)) = asset.package.rsplit_once('@')
+        {
+            addon_packages.insert(name.to_owned());
+        }
+    }
+    for package in addon_packages {
+        let selected = korvid::select_addon_for_package(&all_native_assets, &package).map_err(CompileError::Context)?;
+        build_addons.insert(format!("package:{package}"), selected.path);
     }
     let build_addon_map = serde_json::to_string(&build_addons)
         .map_err(|error| CompileError::Context(format!("cannot encode native addon map: {error}")))?;

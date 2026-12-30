@@ -226,6 +226,13 @@ pub(crate) struct NapiEnv {
     pub(crate) scope_starts: Vec<usize>,
     ref_counts: Vec<u32>,
     next_ref: usize,
+    /// `globalThis.__korvid_napi_handles[id]` / `__korvid_napi_refs[id]`, kept
+    /// as raw handles on the traced globals. Reaching them through a cached
+    /// value instead of an `eval` per handle keeps handle operations from
+    /// running a script boundary (which can collect and reap values a bridge
+    /// call is still holding in Rust locals).
+    handles: JsValue,
+    refs: JsValue,
     wraps: HashMap<u64, WrapRecord>,
     finalizers: Vec<FinalizerRecord>,
     externals: HashMap<u64, *mut c_void>,
@@ -340,12 +347,12 @@ fn eval_js(call: &Api<'_, '_>, env: *mut NapiEnv, expression: &str) -> BResult<J
     call.eval(&source).map_err(BridgeError::Exception)
 }
 
-fn handles_array(call: &Api<'_, '_>, env: *mut NapiEnv) -> BResult<JsValue> {
-    eval_js(call, env, "__h")
+fn handles_array(env: *mut NapiEnv) -> JsValue {
+    unsafe { (*env).handles.clone() }
 }
 
-fn refs_array(call: &Api<'_, '_>, env: *mut NapiEnv) -> BResult<JsValue> {
-    eval_js(call, env, "__r")
+fn refs_array(env: *mut NapiEnv) -> JsValue {
+    unsafe { (*env).refs.clone() }
 }
 
 fn slot_to_handle(slot: usize) -> NapiValue {
@@ -361,7 +368,7 @@ fn handle_slot(handle: NapiValue) -> BResult<usize> {
 
 fn store_handle(call: &Api<'_, '_>, env: *mut NapiEnv, value: JsValue) -> BResult<NapiValue> {
     let slot = unsafe { (*env).next_handle };
-    let array = handles_array(call, env)?;
+    let array = handles_array(env);
     call.set_property(array, JsValue::string(slot.to_string()), value)
         .map_err(BridgeError::Exception)?;
     unsafe {
@@ -372,7 +379,7 @@ fn store_handle(call: &Api<'_, '_>, env: *mut NapiEnv, value: JsValue) -> BResul
 
 fn load_handle(call: &Api<'_, '_>, env: *mut NapiEnv, handle: NapiValue) -> BResult<JsValue> {
     let slot = handle_slot(handle)?;
-    let array = handles_array(call, env)?;
+    let array = handles_array(env);
     call.get_property(array, JsValue::string(slot.to_string()))
         .map_err(BridgeError::Exception)
 }
@@ -399,10 +406,9 @@ fn store_bool_out(out: *mut bool, value: bool) -> BResult<()> {
 }
 
 fn truncate_handles(call: &Api<'_, '_>, env: *mut NapiEnv, start: usize) -> BResult<()> {
-    let id = env_id(env);
-    let source =
-        format!("(() => {{ const __h = (globalThis.__korvid_napi_handles[{id}] ??= []); __h.length = {start}; }})()");
-    call.eval(&source).map_err(BridgeError::Exception)?;
+    let array = handles_array(env);
+    call.set_property(array, JsValue::string("length"), JsValue::number(start as f64))
+        .map_err(BridgeError::Exception)?;
     unsafe {
         (*env).next_handle = start;
     }
@@ -410,13 +416,13 @@ fn truncate_handles(call: &Api<'_, '_>, env: *mut NapiEnv, start: usize) -> BRes
 }
 
 fn store_ref_slot(call: &Api<'_, '_>, env: *mut NapiEnv, slot: usize, value: JsValue) -> BResult<()> {
-    let array = refs_array(call, env)?;
+    let array = refs_array(env);
     call.set_property(array, JsValue::string(slot.to_string()), value)
         .map_err(BridgeError::Exception)
 }
 
 fn load_ref_slot(call: &Api<'_, '_>, env: *mut NapiEnv, slot: usize) -> BResult<JsValue> {
-    let array = refs_array(call, env)?;
+    let array = refs_array(env);
     call.get_property(array, JsValue::string(slot.to_string()))
         .map_err(BridgeError::Exception)
 }
@@ -431,6 +437,12 @@ pub(crate) fn create_env(call: &FunctionCall<'_>) -> BResult<*mut NapiEnv> {
         "(() => {{ globalThis.__korvid_napi_handles ??= {{}}; globalThis.__korvid_napi_handles[{id}] = []; globalThis.__korvid_napi_refs ??= {{}}; globalThis.__korvid_napi_refs[{id}] = []; }})()"
     );
     api.eval(&source).map_err(BridgeError::Exception)?;
+    let handles = api
+        .eval(&format!("globalThis.__korvid_napi_handles[{id}]"))
+        .map_err(BridgeError::Exception)?;
+    let refs = api
+        .eval(&format!("globalThis.__korvid_napi_refs[{id}]"))
+        .map_err(BridgeError::Exception)?;
     let env = Box::new(NapiEnv {
         id,
         last_error: None,
@@ -449,6 +461,8 @@ pub(crate) fn create_env(call: &FunctionCall<'_>) -> BResult<*mut NapiEnv> {
         scope_starts: vec![0],
         ref_counts: Vec::new(),
         next_ref: 0,
+        handles,
+        refs,
         wraps: HashMap::new(),
         finalizers: Vec::new(),
         externals: HashMap::new(),
@@ -2086,7 +2100,11 @@ pub unsafe extern "C" fn napi_call_function(
             args.push(load_handle(call, env, handle)?);
         }
         let value = call.call(&function, &this, &args).map_err(BridgeError::Exception)?;
-        store_out(call, env, result, value)
+        if result.is_null() {
+            Ok(())
+        } else {
+            store_out(call, env, result, value)
+        }
     }))
 }
 
@@ -2129,34 +2147,47 @@ pub unsafe extern "C" fn napi_get_cb_info(
     if env.is_null() || cbinfo.is_null() {
         return NAPI_INVALID_ARG;
     }
-    let info = unsafe { &*(cbinfo as *const CallbackInfo) };
-    let actual = info.args.len();
-    if !argc.is_null() {
-        let requested = unsafe { *argc };
-        if !argv.is_null() {
-            for (index, handle) in info.args.iter().take(requested.min(actual)).enumerate() {
-                unsafe {
-                    *argv.add(index) = *handle;
+    status(with_env(env, |call, env| {
+        let info = unsafe { &*(cbinfo as *const CallbackInfo) };
+        let actual = info.args.len();
+        if !argc.is_null() {
+            let requested = unsafe { *argc };
+            if !argv.is_null() {
+                let copied = requested.min(actual);
+                for (index, handle) in info.args.iter().take(copied).enumerate() {
+                    unsafe {
+                        *argv.add(index) = *handle;
+                    }
+                }
+                if requested > actual {
+                    // Node fills unused argv slots with `undefined`; NAPI-RS and
+                    // node-addon-api rely on that when reading optional args.
+                    let undefined = store_handle(call, env, JsValue::undefined())?;
+                    for index in copied..requested {
+                        unsafe {
+                            *argv.add(index) = undefined;
+                        }
+                    }
                 }
             }
+            unsafe {
+                *argc = actual;
+            }
+        } else if !argv.is_null() {
+            return status_error(NAPI_INVALID_ARG, "argc pointer is null");
         }
-        unsafe {
-            *argc = actual;
+        if !this_arg.is_null() {
+            unsafe {
+                *this_arg = info.this_handle;
+            }
         }
-    } else if !argv.is_null() {
-        return NAPI_INVALID_ARG;
-    }
-    if !this_arg.is_null() {
-        unsafe {
-            *this_arg = info.this_handle;
+        if !data.is_null() {
+            unsafe {
+                *data = info.data;
+            }
         }
-    }
-    if !data.is_null() {
-        unsafe {
-            *data = info.data;
-        }
-    }
-    NAPI_OK
+        Ok(())
+    }))
 }
 
 #[unsafe(no_mangle)]
@@ -3551,7 +3582,7 @@ pub unsafe extern "C" fn napi_create_reference(
 pub unsafe extern "C" fn napi_delete_reference(env: NapiEnvPtr, reference: NapiRef) -> i32 {
     status(with_env(env, |call, env| {
         let slot = ref_slot(reference)?;
-        let array = refs_array(call, env)?;
+        let array = refs_array(env);
         call.set_property(array, JsValue::string(slot.to_string()), JsValue::undefined())
             .map_err(BridgeError::Exception)?;
         let env_ref = unsafe { &mut *env };

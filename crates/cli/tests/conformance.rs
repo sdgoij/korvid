@@ -326,14 +326,16 @@ fn changing_a_file_changes_the_payload_but_identical_inputs_do_not() -> Result<(
 fn example_projects_check_cleanly() -> Result<(), String> {
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let (_react_cache, react_store) = react_npm_fixture_store()?;
+    let (_wiki_cache, wiki_store) = wiki_npm_fixture_store()?;
     let expected = [
         ("examples/counter", "counter", 1, FileKind::Js),
         ("examples/assets", "assets", 4, FileKind::Js),
         ("examples/host", "host-demo", 1, FileKind::Js),
         ("examples/input", "input-demo", 1, FileKind::Js),
         ("examples/list", "list-demo", 1, FileKind::Js),
-        // Four app files: main.js, db.js, markdown.js and wikipedia.js.
-        ("examples/wiki", "wiki-demo", 4, FileKind::Js),
+        // Six app files: main.js, db.js, markdown.js, wikipedia.js, images.js
+        // and image-adapter.js.
+        ("examples/wiki", "wiki-demo", 6, FileKind::Js),
         ("examples/typescript", "typescript-demo", 2, FileKind::Js),
         // Eight app files (src/*.js/.jsx including refresh.js and
         // refresh.prod.js) plus eight reachable production package files:
@@ -343,17 +345,20 @@ fn example_projects_check_cleanly() -> Result<(), String> {
     ];
     for (relative, name, file_count, entry_kind) in expected {
         let root = repository.join(relative);
-        let (report, project) = if relative == "examples/react" {
-            (
+        let (report, project) = match relative {
+            "examples/react" => (
                 check::check_with_store(&root, &react_store).map_err(|error| format!("{relative}: {error}"))?,
                 Project::load_with_store_env(&root, &react_store, cli::NodeEnv::Production)
                     .map_err(|error| format!("{relative}: {error}"))?,
-            )
-        } else {
-            (
+            ),
+            "examples/wiki" => (
+                check::check_with_store(&root, &wiki_store).map_err(|error| format!("{relative}: {error}"))?,
+                Project::load_with_store(&root, &wiki_store).map_err(|error| format!("{relative}: {error}"))?,
+            ),
+            _ => (
                 check::check(&root).map_err(|error| format!("{relative}: {error}"))?,
                 Project::load(&root).map_err(|error| format!("{relative}: {error}"))?,
-            )
+            ),
         };
         assert_eq!(report.name, name, "{relative}");
         assert_eq!(report.files, file_count, "{relative}");
@@ -3041,6 +3046,128 @@ fn react_npm_fixture_store() -> Result<(tempfile::TempDir, deps::Store), String>
     let store = deps::Store::open(cache.path());
     extract_react_npm_fixture(&store)?;
     Ok((cache, store))
+}
+
+/// Platform packages `examples/wiki/korvid.toml` opts into via `node_api = true`.
+const WIKI_NATIVE_PACKAGES: &[&str] = &[
+    "@napi-rs/image-win32-x64-msvc",
+    "@napi-rs/image-win32-arm64-msvc",
+    "@napi-rs/image-win32-ia32-msvc",
+    "@napi-rs/image-linux-x64-gnu",
+    "@napi-rs/image-linux-x64-musl",
+    "@napi-rs/image-linux-arm64-gnu",
+    "@napi-rs/image-linux-arm64-musl",
+    "@napi-rs/image-linux-arm-gnueabihf",
+    "@napi-rs/image-darwin-x64",
+    "@napi-rs/image-darwin-arm64",
+];
+
+/// A synthetic dependency store for `examples/wiki`: the adapted JS package
+/// plus a header-only addon for every platform package the example opts into,
+/// built from the example's own lockfile integrities so the check runs the
+/// same on every host without network access or committed binaries.
+fn wiki_npm_fixture_store() -> Result<(tempfile::TempDir, deps::Store), String> {
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let store = deps::Store::open(cache.path());
+    let lock_path = repository().join("examples").join("wiki").join("korvid.lock");
+    let text = std::fs::read_to_string(&lock_path).map_err(|error| format!("read {}: {error}", lock_path.display()))?;
+    let lockfile: deps::Lockfile =
+        serde_json::from_str(&text).map_err(|error| format!("parse {}: {error}", lock_path.display()))?;
+    let main_key = "@napi-rs/image@1.16.1";
+    let main = lockfile
+        .packages
+        .get(main_key)
+        .ok_or_else(|| format!("{} is missing `{main_key}`", lock_path.display()))?;
+    let main_dir = store
+        .import_extracted_package(main_key, &main.integrity, |dir| {
+            write_store_package(dir, "@napi-rs/image", "1.16.1", &[])
+        })
+        .map_err(|error| format!("import {main_key}: {error}"))?;
+    let _ = main_dir;
+    for name in WIKI_NATIVE_PACKAGES {
+        let key = format!("{name}@1.16.1");
+        let locked = lockfile
+            .packages
+            .get(&key)
+            .ok_or_else(|| format!("{} is missing `{key}`", lock_path.display()))?;
+        let os = locked
+            .os
+            .as_deref()
+            .and_then(|values| values.first())
+            .map(String::as_str);
+        let cpu = locked
+            .cpu
+            .as_deref()
+            .and_then(|values| values.first())
+            .map(String::as_str);
+        let addon = fixture_addon(os, cpu)?;
+        store
+            .import_extracted_package(&key, &locked.integrity, |dir| {
+                write_store_package(dir, name, "1.16.1", &[("addon.node", addon.as_slice())])
+            })
+            .map_err(|error| format!("import {key}: {error}"))?;
+    }
+    Ok((cache, store))
+}
+
+fn write_store_package(dir: &Path, name: &str, version: &str, files: &[(&str, &[u8])]) -> Result<(), deps::DepError> {
+    let package_json = format!("{{\"name\":\"{name}\",\"version\":\"{version}\"}}");
+    std::fs::write(dir.join("package.json"), package_json)
+        .map_err(|error| deps::DepError::Store(format!("write package.json for `{name}`: {error}")))?;
+    for (relative, bytes) in files {
+        std::fs::write(dir.join(relative), bytes)
+            .map_err(|error| deps::DepError::Store(format!("write `{relative}` for `{name}`: {error}")))?;
+    }
+    Ok(())
+}
+
+fn fixture_addon(os: Option<&str>, cpu: Option<&str>) -> Result<Vec<u8>, String> {
+    match (os, cpu) {
+        (Some("win32"), Some(cpu)) => {
+            let machine = match cpu {
+                "x64" => 0x8664u16,
+                "arm64" => 0xaa64,
+                "ia32" => 0x14c,
+                other => return Err(format!("no PE machine for cpu `{other}`")),
+            };
+            let mut bytes = vec![0u8; 0x80];
+            bytes[0..2].copy_from_slice(b"MZ");
+            bytes[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+            bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
+            bytes[0x44..0x46].copy_from_slice(&machine.to_le_bytes());
+            bytes[0x40 + 22..0x40 + 24].copy_from_slice(&0x2000u16.to_le_bytes());
+            Ok(bytes)
+        }
+        (Some("darwin"), Some(cpu)) => {
+            let cputype = match cpu {
+                "x64" => 0x0100_0007u32,
+                "arm64" => 0x0100_000cu32,
+                other => return Err(format!("no Mach-O cpu for `{other}`")),
+            };
+            let mut bytes = vec![0u8; 32];
+            bytes[0..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+            bytes[4..8].copy_from_slice(&cputype.to_le_bytes());
+            bytes[12..16].copy_from_slice(&6u32.to_le_bytes());
+            Ok(bytes)
+        }
+        (Some("linux"), cpu) => {
+            let machine = match cpu.unwrap_or("x64") {
+                "x64" => 62u16,
+                "arm64" => 183,
+                "arm" => 3,
+                "ia32" => 2,
+                other => return Err(format!("no ELF machine for cpu `{other:?}`")),
+            };
+            let mut bytes = vec![0u8; 64];
+            bytes[0..4].copy_from_slice(b"\x7fELF");
+            bytes[4] = 2;
+            bytes[5] = 1;
+            bytes[16..18].copy_from_slice(&3u16.to_le_bytes());
+            bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+            Ok(bytes)
+        }
+        other => Err(format!("no fixture addon for {other:?}")),
+    }
 }
 
 fn extract_react_npm_fixture(store: &deps::Store) -> Result<std::collections::BTreeMap<String, String>, String> {

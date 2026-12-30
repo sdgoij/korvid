@@ -63,6 +63,9 @@ pub(crate) fn select_native_assets(
             let Some(locked) = lockfile.packages.get(&key) else {
                 continue;
             };
+            if locked.optional && !locked.supports_target(target) {
+                continue;
+            }
             let dir = store
                 .package_dir(&key, &locked.integrity)
                 .map_err(|error| PackageError::Store {

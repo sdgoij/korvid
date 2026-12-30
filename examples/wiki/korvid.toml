@@ -9,3 +9,41 @@ include = ["src/**"]
 [capabilities]
 fs = true
 net = ["en.wikipedia.org", "upload.wikimedia.org"]
+
+[dependencies]
+"@napi-rs/image" = "1.16.1"
+
+# The package's generated loader uses dynamic require paths; the project
+# adapter loads the admitted platform binding through the Node-API bridge.
+[native.packages."@napi-rs/image"]
+adapter = "module:src/image-adapter.js"
+
+[native.packages."@napi-rs/image-win32-x64-msvc"]
+node_api = true
+
+[native.packages."@napi-rs/image-win32-arm64-msvc"]
+node_api = true
+
+[native.packages."@napi-rs/image-win32-ia32-msvc"]
+node_api = true
+
+[native.packages."@napi-rs/image-linux-x64-gnu"]
+node_api = true
+
+[native.packages."@napi-rs/image-linux-x64-musl"]
+node_api = true
+
+[native.packages."@napi-rs/image-linux-arm64-gnu"]
+node_api = true
+
+[native.packages."@napi-rs/image-linux-arm64-musl"]
+node_api = true
+
+[native.packages."@napi-rs/image-linux-arm-gnueabihf"]
+node_api = true
+
+[native.packages."@napi-rs/image-darwin-x64"]
+node_api = true
+
+[native.packages."@napi-rs/image-darwin-arm64"]
+node_api = true

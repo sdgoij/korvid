@@ -46,7 +46,7 @@ pub use host_builder::{HostBuilder, HostModule, HostPlugin, HostResult, NullPlug
 pub use macros::plugin;
 pub use native::{
     NativeAsset, NativeAssetFile, NativeAssetKind, NativeAssets, NativeLibrary, NativeTarget,
-    select_addon_for_directory, sha256_hex,
+    select_addon_for_directory, select_addon_for_package, sha256_hex,
 };
 
 /// The highest Node-API version this runner's bridge implements, if enabled.

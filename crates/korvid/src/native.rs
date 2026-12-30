@@ -155,6 +155,39 @@ impl NativeAsset {
     }
 }
 
+/// Select the admitted `.node` addon for a package name (e.g.
+/// `@img/sharp-win32-x64`). Platform-specific packages may split their addon
+/// across optional dependencies; the package name is resolved through the
+/// bundle's admitted assets instead of a caller-computed virtual directory.
+pub fn select_addon_for_package(assets: &[NativeAsset], package: &str) -> Result<NativeAsset, String> {
+    if package.is_empty() {
+        return Err("native addon package name is empty".to_owned());
+    }
+    let mut roots = std::collections::BTreeSet::new();
+    for asset in assets {
+        if asset.kind != NativeAssetKind::NodeAddon {
+            continue;
+        }
+        let Some((name, _version)) = asset.package.rsplit_once('@') else {
+            continue;
+        };
+        if name == package
+            && let Some(root) = asset.package_root()
+        {
+            roots.insert(root);
+        }
+    }
+    let roots: Vec<String> = roots.into_iter().collect();
+    match roots.as_slice() {
+        [] => Err(format!("no admitted .node addon exists for package `{package}`")),
+        [root] => select_addon_for_directory(assets, root.trim_end_matches('/')),
+        roots => Err(format!(
+            "multiple admitted packages provide a .node addon for `{package}`: {}",
+            roots.join(", ")
+        )),
+    }
+}
+
 /// Select the admitted `.node` addon for a package directory (the argument a
 /// `node-gyp-build` wrapper passes). Candidates must belong to the package whose
 /// virtual root matches `directory`; `.napi.` prebuilds win over ABI-specific
@@ -566,6 +599,20 @@ mod tests {
         let selected = select_addon_for_directory(&[nested, abi.clone()], dir)
             .unwrap_or_else(|error| panic!("selection failed: {error}"));
         assert_eq!(selected.path, abi.path);
+    }
+
+    #[test]
+    fn package_selection_finds_platform_package_addons() {
+        let root = "node_modules/.korvid/@scope/img-win32-x64@1.2.3/node_modules/@scope/img-win32-x64";
+        let asset = addon("@scope/img-win32-x64@1.2.3", &format!("{root}/img.node"));
+        let selected = select_addon_for_package(std::slice::from_ref(&asset), "@scope/img-win32-x64")
+            .unwrap_or_else(|error| panic!("selection failed: {error}"));
+        assert_eq!(selected.path, asset.path);
+        let error = match select_addon_for_package(&[asset], "@scope/other") {
+            Ok(selected) => panic!("expected a missing package error, got `{}`", selected.path),
+            Err(error) => error,
+        };
+        assert!(error.contains("no admitted .node addon"), "{error}");
     }
 
     #[test]

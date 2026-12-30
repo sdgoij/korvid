@@ -25,3 +25,27 @@ export default function nodeGypBuild(directory) {
   }
   return loader(dir);
 }
+
+// Load an admitted addon by package name. This is for packages whose loader
+// selects an optional platform package at runtime (for example `@img/sharp-*`
+// or `@napi-rs/*`), so the adapter does not need a versioned virtual path.
+export function loadPackageAddon(packageName) {
+  const name = String(packageName);
+  if (globalThis.__korvid_build_stubs_active === true) {
+    const buildAddons = globalThis.__korvid_build_addons;
+    const key = "package:" + name;
+    const path = buildAddons !== null && buildAddons !== undefined ? buildAddons[key] : undefined;
+    if (typeof path !== "string") {
+      throw new Error("korvid: no admitted .node addon exists for package `" + name + "`");
+    }
+    const holder = {};
+    const holders = (globalThis.__korvid_addon_holders ??= Object.create(null));
+    holders[path] = holder;
+    return holder;
+  }
+  const loader = globalThis.__korvid?.napiLoadPackage;
+  if (typeof loader !== "function") {
+    throw new Error("korvid: Node-API addon loading is not available in this runner");
+  }
+  return loader(name);
+}

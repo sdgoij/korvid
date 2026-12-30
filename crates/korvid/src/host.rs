@@ -2657,6 +2657,14 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("napiLoadAddon", napi_load_addon)?;
 
+    let napi_load_package_shared = shared.clone();
+    let napi_load_package = context.create_function(
+        "napiLoadPackage",
+        1,
+        Box::new(move |call| native_napi_load_package(call, &napi_load_package_shared)),
+    )?;
+    bridge.set("napiLoadPackage", napi_load_package)?;
+
     let process_pid = context.create_function(
         "processPid",
         0,
@@ -3091,6 +3099,14 @@ fn native_napi_load_addon(call: &FunctionCall<'_>, shared: &Shared) -> Result<Js
     let assets = shared.native_assets().list();
     let selected = crate::native::select_addon_for_directory(&assets, &directory)
         .map_err(|message| JsError::new(ErrorKind::Error, format!("napiLoadAddon: {message}")))?;
+    load_native_addon(call, shared, &selected.path)
+}
+
+fn native_napi_load_package(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let package = asset_path(call, "napiLoadPackage")?;
+    let assets = shared.native_assets().list();
+    let selected = crate::native::select_addon_for_package(&assets, &package)
+        .map_err(|message| JsError::new(ErrorKind::Error, format!("napiLoadPackage: {message}")))?;
     load_native_addon(call, shared, &selected.path)
 }
 

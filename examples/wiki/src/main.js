@@ -1,5 +1,6 @@
 import { div, h, img, input, rgb, uniformList, useRef, useState } from "korvid";
 import { store } from "./db.js";
+import { resizeImage } from "./images.js";
 import { markdownBlocks, stripInlineMarkdown } from "./markdown.js";
 import { ingestMissingFromWikipedia } from "./wikipedia.js";
 
@@ -260,6 +261,7 @@ export function App(props) {
     try {
       const stats = await ingestMissingFromWikipedia(term, store, {
         fetch: fetchOption,
+        transformImage: resizeImage,
         isCancelled: () => tokenRef.current !== token,
         onProgress: (title, current, total) => {
           if (tokenRef.current !== token) {
