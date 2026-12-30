@@ -16,7 +16,7 @@ first implementation milestone.
 ### Dependencies
 
 - **Slag** is pinned to
-  `{ git = "https://github.com/sdgoij/slag", rev = "5e4949a6a8fcb9b79230551087b298494ee44584" }`.
+  `{ git = "https://github.com/sdgoij/slag", rev = "d618111ba27207b6e538db4c90edb4dc43a3788f" }`.
   Changing the rev is a deliberate dependency change with a reason in the
   commit (and a test run against the embedding API it touches).
 - **GPUI** is `0.3.0`. On Linux the `wayland` and `x11` features are named
