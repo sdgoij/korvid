@@ -30,6 +30,24 @@ fn korvid_with_home(cwd: &Path, home: &Path, args: &[&str]) -> Output {
     }
 }
 
+fn korvid_with_env(cwd: &Path, envs: &[(&str, &Path)], args: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_korvid"));
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .env_remove("SHELL")
+        .env_remove("ZDOTDIR")
+        .env_remove("KORVID_POWERSHELL_PROFILE");
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    match command.output() {
+        Ok(output) => output,
+        Err(error) => panic!("cannot run korvid {args:?}: {error}"),
+    }
+}
+
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -233,6 +251,7 @@ fn init_check_doctor_and_stock_build() {
     assert!(help_text.contains("Usage:"), "{help_text}");
     assert!(help_text.contains("install [--offline]"), "{help_text}");
     assert!(help_text.contains("--all-targets"), "{help_text}");
+    assert!(help_text.contains("completions [bash|zsh|powershell]"), "{help_text}");
 
     let doctor = korvid(&project, &["doctor"]);
     assert_eq!(code(&doctor), 0, "doctor failed: {}", stderr(&doctor));
@@ -345,6 +364,179 @@ fn check_rejects_broken_projects_with_exit_one() {
     assert!(text.contains("`[full]` is no longer supported"), "{text}");
     assert!(text.contains("Cargo.toml"), "{text}");
     assert!(text.contains("korvid::plugin"), "{text}");
+}
+
+#[test]
+fn completions_install_and_print_for_supported_shells() {
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => panic!("temp dir: {error}"),
+    };
+    for shell in ["bash", "zsh", "powershell"] {
+        let home_root = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        };
+        let home = home_root.path().join("home");
+        let data = home_root.path().join("data");
+        let config = home_root.path().join("config");
+        if let Err(error) = std::fs::create_dir_all(&home) {
+            panic!("create home: {error}");
+        }
+        let envs = [
+            ("HOME", home.as_path()),
+            ("USERPROFILE", home.as_path()),
+            ("XDG_DATA_HOME", data.as_path()),
+            ("XDG_CONFIG_HOME", config.as_path()),
+        ];
+
+        let output = korvid_with_env(dir.path(), &envs, &["completions", shell]);
+        assert_eq!(code(&output), 0, "{shell}: {}", stderr(&output));
+        assert!(
+            stdout(&output).contains(&format!("installed {shell} completions")),
+            "{shell}: {}",
+            stdout(&output)
+        );
+        let (file_name, marker) = match shell {
+            "bash" => ("korvid.bash", "complete -F _korvid korvid"),
+            "zsh" => ("korvid.zsh", "compdef _korvid korvid"),
+            _ => ("korvid.ps1", "Register-ArgumentCompleter -Native -CommandName korvid"),
+        };
+        let script_path = data.join("korvid").join("completions").join(file_name);
+        let script = read_file(&script_path);
+        assert!(script.contains(marker), "{shell}: {script}");
+        let profile_path = match shell {
+            "bash" => home.join(".bashrc"),
+            "zsh" => home.join(".zshrc"),
+            _ if cfg!(windows) => home
+                .join("Documents")
+                .join("PowerShell")
+                .join("Microsoft.PowerShell_profile.ps1"),
+            _ => config.join("powershell").join("Microsoft.PowerShell_profile.ps1"),
+        };
+        let profile = read_file(&profile_path);
+        assert!(profile.contains("# >>> korvid completions >>>"), "{shell}: {profile}");
+        assert!(profile.contains(file_name), "{shell}: {profile}");
+
+        let again = korvid_with_env(dir.path(), &envs, &["completions", shell]);
+        assert_eq!(code(&again), 0, "{shell}: {}", stderr(&again));
+        assert!(
+            stdout(&again).contains("already includes the completions"),
+            "{shell}: {}",
+            stdout(&again)
+        );
+        assert_eq!(read_file(&profile_path), profile);
+
+        let printed = korvid_with_env(dir.path(), &envs, &["completions", "--print", shell]);
+        assert_eq!(code(&printed), 0, "{shell}: {}", stderr(&printed));
+        assert_eq!(stdout(&printed), script);
+        assert_eq!(read_file(&profile_path), profile);
+    }
+}
+
+#[test]
+fn completions_detect_the_shell_from_the_environment() {
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => panic!("temp dir: {error}"),
+    };
+    for (shell, program) in [
+        ("bash", "/bin/bash"),
+        ("zsh", "/usr/bin/zsh"),
+        ("powershell", "/opt/powershell/pwsh"),
+    ] {
+        let home_root = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        };
+        let home = home_root.path().join("home");
+        let data = home_root.path().join("data");
+        let config = home_root.path().join("config");
+        if let Err(error) = std::fs::create_dir_all(&home) {
+            panic!("create home: {error}");
+        }
+        let envs = [
+            ("HOME", home.as_path()),
+            ("USERPROFILE", home.as_path()),
+            ("XDG_DATA_HOME", data.as_path()),
+            ("XDG_CONFIG_HOME", config.as_path()),
+            ("SHELL", Path::new(program)),
+        ];
+        let output = korvid_with_env(dir.path(), &envs, &["completions"]);
+        assert_eq!(code(&output), 0, "{program}: {}", stderr(&output));
+        assert!(
+            stdout(&output).contains(&format!("installed {shell} completions")),
+            "{program}: {}",
+            stdout(&output)
+        );
+    }
+
+    let home_root = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => panic!("temp dir: {error}"),
+    };
+    let home = home_root.path().join("home");
+    if let Err(error) = std::fs::create_dir_all(&home) {
+        panic!("create home: {error}");
+    }
+    let envs = [
+        ("HOME", home.as_path()),
+        ("USERPROFILE", home.as_path()),
+        ("SHELL", Path::new("/usr/bin/fish")),
+    ];
+    let unsupported = korvid_with_env(dir.path(), &envs, &["completions"]);
+    assert_eq!(code(&unsupported), 1);
+    assert!(
+        stderr(&unsupported).contains("cannot detect the shell from SHELL=`/usr/bin/fish`"),
+        "{}",
+        stderr(&unsupported)
+    );
+
+    let without_shell = korvid_with_env(
+        dir.path(),
+        &[("HOME", home.as_path()), ("USERPROFILE", home.as_path())],
+        &["completions"],
+    );
+    if cfg!(windows) {
+        assert_eq!(code(&without_shell), 0, "{}", stderr(&without_shell));
+        assert!(
+            stdout(&without_shell).contains("installed powershell completions"),
+            "{}",
+            stdout(&without_shell)
+        );
+    } else {
+        assert_eq!(code(&without_shell), 1);
+        assert!(
+            stderr(&without_shell).contains("SHELL is not set"),
+            "{}",
+            stderr(&without_shell)
+        );
+    }
+}
+
+#[test]
+fn completions_without_a_home_directory_fail_with_a_named_error() {
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => panic!("temp dir: {error}"),
+    };
+    let output = match Command::new(env!("CARGO_BIN_EXE_korvid"))
+        .args(["completions", "bash"])
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => panic!("cannot run korvid: {error}"),
+    };
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("cannot determine the home directory"),
+        "{}",
+        stderr(&output)
+    );
 }
 
 #[test]
@@ -520,6 +712,12 @@ fn usage_errors_exit_two() {
         vec!["install", "--target"],
         vec!["install", "--target", "not-a-target"],
         vec!["install", "--target", "x86_64-pc-windows-msvc", "--all-targets"],
+        vec!["completions", "fish"],
+        vec!["completions", "bash", "zsh"],
+        vec!["completions", "--bogus"],
+        vec!["completions", "--shell"],
+        vec!["completions", "--shell", "fish"],
+        vec!["completions", "--shell", "bash", "zsh"],
     ] {
         let output = korvid(dir.path(), &invocation);
         assert_eq!(code(&output), 2, "{invocation:?}: {}", stderr(&output));

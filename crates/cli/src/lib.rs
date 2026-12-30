@@ -5,6 +5,7 @@ pub mod build;
 pub mod check;
 pub mod commands;
 pub mod compile;
+pub mod completions;
 pub mod dynamic;
 pub mod glob;
 pub mod host;
@@ -84,6 +85,8 @@ Commands:
                         Merge the root package.json dependency maps into korvid.toml
   install [--offline] [--target <triple>] [--all-targets]
                         Resolve dependencies, populate the store and write korvid.lock
+  completions [bash|zsh|powershell] [--print]
+                        Install shell completions (default: detect from $SHELL; --print prints the script)
   doctor                Show versions, host target, embedded runners and Cargo
   clean [--yes]         Remove the target/korvid cache
   help, version
@@ -112,6 +115,11 @@ Install options:
   --offline               Use only cached registry metadata and the local store
   --target <triple>       Select packages for a build target (default: host target)
   --all-targets           Select every platform branch in korvid.lock
+
+Completions options:
+  --print                 Print the completion script instead of installing it
+  --shell <shell>         Shell to target (bash, zsh or powershell); same as the positional shell
+                          (default: detected from $SHELL, or powershell on Windows)
 ";
 
 pub fn help_text() -> &'static str {
@@ -141,6 +149,7 @@ pub fn run(args: &[String]) -> Result<u8, Error> {
         "test" => command_test(rest),
         "import" => command_import(rest),
         "install" => command_install(rest),
+        "completions" => command_completions(rest),
         "doctor" => command_doctor(rest),
         "clean" => command_clean(rest),
         other => Err(Error::Usage(format!("unknown command `{other}`; run `korvid --help`"))),
@@ -522,6 +531,56 @@ fn command_install(args: &[String]) -> Result<u8, Error> {
     Ok(0)
 }
 
+fn parse_completion_shell(value: &str) -> Result<completions::Shell, Error> {
+    completions::Shell::parse(value)
+        .ok_or_else(|| Error::Usage(format!("unknown shell `{value}`; expected bash, zsh or powershell")))
+}
+
+fn command_completions(args: &[String]) -> Result<u8, Error> {
+    let mut print = false;
+    let mut shell: Option<completions::Shell> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--print" => print = true,
+            "--shell" => {
+                let value = take_value(args, &mut index, "--shell")?;
+                if shell.is_some() {
+                    return Err(Error::Usage("`completions` takes one shell".to_owned()));
+                }
+                shell = Some(parse_completion_shell(&value)?);
+            }
+            other if other.starts_with('-') => {
+                return Err(Error::Usage(format!("unknown option `{other}` for `completions`")));
+            }
+            other => {
+                if shell.is_some() {
+                    return Err(Error::Usage(format!("unexpected argument `{other}` for `completions`")));
+                }
+                shell = Some(parse_completion_shell(other)?);
+            }
+        }
+        index += 1;
+    }
+    let shell = match shell {
+        Some(shell) => shell,
+        None => completions::detect_shell().map_err(Error::failure)?,
+    };
+    if print {
+        print!("{}", shell.script());
+        return Ok(0);
+    }
+    let outcome = completions::install(shell).map_err(Error::failure)?;
+    println!("installed {} completions in {}", shell.name(), outcome.script.display());
+    if outcome.profile_changed {
+        println!("updated {}", outcome.profile.display());
+    } else {
+        println!("{} already includes the completions", outcome.profile.display());
+    }
+    println!("restart your shell or source {}", outcome.profile.display());
+    Ok(0)
+}
+
 fn command_doctor(args: &[String]) -> Result<u8, Error> {
     if let Some(arg) = args.first() {
         return Err(Error::Usage(format!("unknown argument `{arg}` for `doctor`")));
@@ -602,6 +661,12 @@ mod tests {
             vec!["install", "--target"],
             vec!["install", "--target", "not-a-target"],
             vec!["install", "--target", "x86_64-pc-windows-msvc", "--all-targets"],
+            vec!["completions", "fish"],
+            vec!["completions", "bash", "zsh"],
+            vec!["completions", "--bogus"],
+            vec!["completions", "--shell"],
+            vec!["completions", "--shell", "fish"],
+            vec!["completions", "--shell", "bash", "zsh"],
             vec!["doctor", "extra"],
             vec!["clean", "--bogus"],
             vec!["run", "stray"],
