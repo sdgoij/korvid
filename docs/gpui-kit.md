@@ -3,7 +3,8 @@
 - Status: Accepted by [ADR 029](adr/0029-gpui-kit-layers.md); Phases 0–2
   implemented (Button, Label, Icon, Checkbox, Switch, Input, Textarea, Select,
   Combobox, Tooltip, Popover, Dialog, Notification, Markdown, Resizable, Grid,
-  plus React host-type mapping); Phase 3 not started
+  plus React host-type mapping); Phase 3 components implemented (Chart, Table,
+  Tree, CodeEditor); Dock deferred (see Phase 3)
 - Date: 2026-12-30
 - Related: [ADR 004](adr/0004-state-model.md),
   [ADR 009](adr/0009-runtime-stack.md),
@@ -536,6 +537,43 @@ Dock/layout, Table/DataTable, Tree, charts, and the code editor. Each group
 decides whether its optional `gpui-component` feature (for example
 `tree-sitter`/`syntect`) is enabled in the workspace pins; if it is too heavy,
 it stays behind an additional Cargo feature rather than becoming default.
+
+Status:
+
+1. **Charts (done).** `Chart` maps JSON data onto `BarChart`, `LineChart`,
+   `AreaChart`, `PieChart`, `ScatterChart`, `RadarChart`, `RadialBarChart` and
+   `CandlestickChart` with `kind`, `data`, `xAxis`, `yAxis`, `grid`,
+   `interactive` and `appear` props. The chart container defaults to 200 px tall.
+   Sankey is not exposed yet (it takes a nodes/links graph rather than a flat
+   datum list).
+2. **Table (done).** `Table` renders JSON `columns` and `rows` through the
+   composable `gpui-component::table` primitives (`TableHeader`/`TableBody`/
+   `TableRow`/`TableHead`/`TableCell`/`TableCaption`) with column alignment,
+   widths, caption and size. The virtualized `DataTable`/`TableDelegate` path
+   (sorting, row selection, resizable columns) is deferred until a JS-owned
+   delegate story exists.
+3. **Tree (done).** `Tree` keeps a `gpui_base::TreeState` entity in `HostState`
+   (carried across realm reloads), accepts nested `items`, controlled
+   `selected` / `defaultSelected` and `multiple`, and dispatches `select`
+   (`{ id, ids }`) and `toggle` (`{ id, expanded }`).
+4. **Code editor (done).** `CodeEditor` extends the kit field state with an
+   `EditorState` entity (`value`/`defaultValue`, `language`, `readonly`,
+   `disabled`, `lineNumbers`, `placeholder`, `size`) and dispatches `input`.
+   Syntax highlighting is opt-in through the new `kit-syntax` Cargo feature on
+   `crates/korvid` (enables the `gpui-component` `tree-sitter*` grammars for
+   JavaScript/TypeScript/TSX, JSON, Rust, Python, Markdown, YAML, TOML, HTML,
+   CSS and Bash); it stays out of `default`/`kit` because it adds the
+   tree-sitter runtime and grammar crates to every binary that enables it.
+   `syntect` is not enabled (the code editor uses the tree-sitter path when the
+   feature is on and plain text otherwise).
+5. **Dock (deferred).** `gpui-component`'s `DockArea` is built from long-lived
+   `Panel`/`PanelView` entities registered in a dock layout that the user can
+   rearrange, while Korvid's UI tree is a per-frame descriptor pull owned by JS.
+   Bridging the two needs a panel-content ownership story (how a panel renders
+   the current JS child subtree after drag/reopen and how closed panels report
+   back) that is larger than a registry entry. Resizable and Grid already cover
+   the static split/grid layouts; Dock stays out of scope until that ownership
+   design is written.
 
 ## Risks and open questions
 

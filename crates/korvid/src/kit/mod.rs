@@ -2,10 +2,13 @@
 //! `gpui-component` for a GPUI application, the `korvid/kit` theme state and
 //! the normalization of the JS theme input.
 
+pub(crate) mod chart;
 pub(crate) mod components;
 pub(crate) mod fields;
 pub(crate) mod grid;
 pub(crate) mod select;
+pub(crate) mod table;
+pub(crate) mod tree;
 
 use gpui::{App, Hsla, Rgba, WindowAppearance, px};
 use gpui_base::ScrollbarMode;

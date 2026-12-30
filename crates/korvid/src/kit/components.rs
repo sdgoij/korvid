@@ -15,7 +15,7 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::combobox::Combobox;
 use gpui_component::grid_layout::{GridItem, grid_layout};
-use gpui_component::input::{Input, Textarea};
+use gpui_component::input::{Editor, Input, Textarea};
 use gpui_component::label::Label;
 use gpui_component::notification::{Notification, NotificationType};
 use gpui_component::popover::{Popover, PopoverState};
@@ -65,10 +65,12 @@ pub(crate) fn build(
     for event in node.events.keys() {
         let allowed = match event.as_str() {
             "change" => matches!(component, "Checkbox" | "Switch" | "Select" | "Combobox" | "Popover"),
-            "input" | "submit" => matches!(component, "Input" | "Textarea"),
+            "input" => matches!(component, "Input" | "Textarea" | "CodeEditor"),
+            "submit" => matches!(component, "Input" | "Textarea"),
             "confirm" | "cancel" => component == "Dialog",
             "close" => matches!(component, "Dialog" | "Notification"),
             "resize" => component == "Resizable",
+            "select" | "toggle" => component == "Tree",
             _ => true,
         };
         if !allowed {
@@ -103,6 +105,10 @@ pub(crate) fn build(
         "Markdown" => build_markdown(node, style, flags, shared, window_id, window, cx),
         "Resizable" => build_resizable(node, style, flags, shared, window_id, window, cx),
         "Grid" => build_grid(node, style, flags, shared, window_id, window, cx),
+        "Chart" => crate::kit::chart::build_chart(node, style, flags, shared, window_id, window, cx),
+        "Table" => crate::kit::table::build_table(node, style, flags, shared, window_id, window, cx),
+        "Tree" => crate::kit::tree::build_tree(node, style, flags, shared, window_id, window, cx),
+        "CodeEditor" => build_code_editor(node, style, flags, shared, window_id, window, cx),
         other => Err(ConvertError::new(
             &node.path,
             "component",
@@ -111,7 +117,7 @@ pub(crate) fn build(
     }
 }
 
-fn check_props(node: &NodeDesc, component: &str, allowed: &[&str]) -> Result<(), ConvertError> {
+pub(crate) fn check_props(node: &NodeDesc, component: &str, allowed: &[&str]) -> Result<(), ConvertError> {
     for key in node.props.keys() {
         if key == "component" || allowed.contains(&key.as_str()) {
             continue;
@@ -125,14 +131,14 @@ fn check_props(node: &NodeDesc, component: &str, allowed: &[&str]) -> Result<(),
     Ok(())
 }
 
-fn string_prop(node: &NodeDesc, key: &str) -> Result<Option<String>, ConvertError> {
+pub(crate) fn string_prop(node: &NodeDesc, key: &str) -> Result<Option<String>, ConvertError> {
     match node.props.get(key) {
         Some(value) => Ok(Some(convert::decode_string(value, &node.path, key)?)),
         None => Ok(None),
     }
 }
 
-fn bool_prop(node: &NodeDesc, key: &str) -> Result<Option<bool>, ConvertError> {
+pub(crate) fn bool_prop(node: &NodeDesc, key: &str) -> Result<Option<bool>, ConvertError> {
     match node.props.get(key) {
         Some(Value::Bool(flag)) => Ok(Some(*flag)),
         Some(other) => Err(ConvertError::wrong_type(&node.path, key, "a boolean", other)),
@@ -140,14 +146,14 @@ fn bool_prop(node: &NodeDesc, key: &str) -> Result<Option<bool>, ConvertError> {
     }
 }
 
-fn nullable_string_prop(node: &NodeDesc, key: &str) -> Result<Option<String>, ConvertError> {
+pub(crate) fn nullable_string_prop(node: &NodeDesc, key: &str) -> Result<Option<String>, ConvertError> {
     match node.props.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(_) => string_prop(node, key),
     }
 }
 
-fn size_prop(node: &NodeDesc) -> Result<Option<Size>, ConvertError> {
+pub(crate) fn size_prop(node: &NodeDesc) -> Result<Option<Size>, ConvertError> {
     let Some(value) = node.props.get("size") else {
         return Ok(None);
     };
@@ -185,7 +191,7 @@ fn require_asset(shared: &Shared, path: &str, property: &str, asset: &str) -> Re
 /// pointer/key events, state styles, accessibility, group membership).
 /// Returns the widget unchanged when there is nothing to attach.
 #[allow(clippy::too_many_arguments)]
-fn wrap_with_interactivity(
+pub(crate) fn wrap_with_interactivity(
     element: AnyElement,
     node: &NodeDesc,
     flags: &StyleFlags,
@@ -713,6 +719,76 @@ fn build_combobox(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_code_editor(
+    node: &NodeDesc,
+    style: gpui::StyleRefinement,
+    flags: &StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    check_props(
+        node,
+        "CodeEditor",
+        &[
+            "value",
+            "defaultValue",
+            "placeholder",
+            "language",
+            "readonly",
+            "disabled",
+            "lineNumbers",
+            "size",
+        ],
+    )?;
+    let value = nullable_string_prop(node, "value")?;
+    let default_value = nullable_string_prop(node, "defaultValue")?;
+    if value.is_some() && default_value.is_some() {
+        return Err(ConvertError::new(
+            &node.path,
+            "value",
+            "CodeEditor cannot set both `value` and `defaultValue`",
+        ));
+    }
+    let disabled = bool_prop(node, "disabled")?.unwrap_or(false);
+    let readonly = bool_prop(node, "readonly")?.unwrap_or(false);
+    let spec = KitFieldSpec {
+        kind: KitFieldKind::Editor,
+        value,
+        default_value,
+        placeholder: string_prop(node, "placeholder")?.unwrap_or_default(),
+        masked: false,
+        language: string_prop(node, "language")?,
+        line_numbers: bool_prop(node, "lineNumbers")?,
+        input_handler: node.events.get("input").copied(),
+        submit_handler: None,
+    };
+    let handle = shared.kit_field_for(window_id, &node.id, spec, window, cx);
+    let state = match handle {
+        KitFieldHandle::Editor(state) => state,
+        KitFieldHandle::Input(_) | KitFieldHandle::Textarea(_) => {
+            return Err(ConvertError::new(&node.path, "component", "kit field kind mismatch"));
+        }
+    };
+    let mut editor = Editor::new(&state).disabled(disabled).readonly(readonly);
+    if let Some(size) = size_prop(node)? {
+        editor = editor.with_size(size);
+    }
+    editor.style().refine(&style);
+    let mut decoration = node.clone();
+    decoration.events.remove("input");
+    wrap_with_interactivity(
+        editor.into_any_element(),
+        &decoration,
+        flags,
+        shared,
+        window_id,
+        window,
+        cx,
+    )
+}
+
 fn build_input(
     node: &NodeDesc,
     style: gpui::StyleRefinement,
@@ -755,13 +831,15 @@ fn build_input(
         default_value,
         placeholder: string_prop(node, "placeholder")?.unwrap_or_default(),
         masked,
+        language: None,
+        line_numbers: None,
         input_handler: node.events.get("input").copied(),
         submit_handler: node.events.get("submit").copied(),
     };
     let handle = shared.kit_field_for(window_id, &node.id, spec, window, cx);
     let state = match handle {
         KitFieldHandle::Input(state) => state,
-        KitFieldHandle::Textarea(_) => {
+        KitFieldHandle::Textarea(_) | KitFieldHandle::Editor(_) => {
             return Err(ConvertError::new(&node.path, "component", "kit field kind mismatch"));
         }
     };
@@ -819,13 +897,15 @@ fn build_textarea(
         default_value,
         placeholder: string_prop(node, "placeholder")?.unwrap_or_default(),
         masked: false,
+        language: None,
+        line_numbers: None,
         input_handler: node.events.get("input").copied(),
         submit_handler: node.events.get("submit").copied(),
     };
     let handle = shared.kit_field_for(window_id, &node.id, spec, window, cx);
     let state = match handle {
         KitFieldHandle::Textarea(state) => state,
-        KitFieldHandle::Input(_) => {
+        KitFieldHandle::Input(_) | KitFieldHandle::Editor(_) => {
             return Err(ConvertError::new(&node.path, "component", "kit field kind mismatch"));
         }
     };

@@ -123,6 +123,19 @@ const KIT_COMPONENT_PROPS = {
   Markdown: new Set(["text", "selectable", "scrollable"]),
   Resizable: new Set(["orientation", "sizes"]),
   Grid: new Set(["columns", "draggable", "resizable", "rowHeight", "areas"]),
+  Chart: new Set(["kind", "data", "xAxis", "yAxis", "grid", "interactive", "appear"]),
+  Table: new Set(["columns", "rows", "caption", "size"]),
+  Tree: new Set(["items", "selected", "defaultSelected", "multiple"]),
+  CodeEditor: new Set([
+    "value",
+    "defaultValue",
+    "placeholder",
+    "language",
+    "readonly",
+    "disabled",
+    "lineNumbers",
+    "size",
+  ]),
 };
 
 const KIT_CHILD_COMPONENTS = new Set(["Popover", "Resizable", "Grid"]);
@@ -159,12 +172,16 @@ const KIT_EVENT_KINDS = {
   Dialog: new Set(["confirm", "cancel", "close"]),
   Notification: new Set(["close"]),
   Resizable: new Set(["resize"]),
+  Tree: new Set(["select", "toggle"]),
+  CodeEditor: new Set(["input"]),
 };
 const KIT_EXTRA_EVENT_PROPS = {
   onConfirm: "confirm",
   onCancel: "cancel",
   onClose: "close",
   onResize: "resize",
+  onSelect: "select",
+  onToggle: "toggle",
 };
 
 const EVENT_KIND_BY_PROP = new Map([
@@ -294,6 +311,16 @@ const EVENT_SPECS = {
     priority: CONTINUOUS_EVENT_PRIORITY,
     nativeBubble: false,
     variants: [{ type: "resize", bubble: "onResize" }],
+  },
+  select: {
+    priority: DISCRETE_EVENT_PRIORITY,
+    nativeBubble: false,
+    variants: [{ type: "select", bubble: "onSelect" }],
+  },
+  toggle: {
+    priority: DISCRETE_EVENT_PRIORITY,
+    nativeBubble: false,
+    variants: [{ type: "toggle", bubble: "onToggle" }],
   },
 };
 
@@ -1439,7 +1466,8 @@ function serializeNode(node, path, environment, inheritedKinds) {
       (kind === "input" || kind === "submit") &&
       node.type !== "input" &&
       kitComponent !== "Input" &&
-      kitComponent !== "Textarea"
+      kitComponent !== "Textarea" &&
+      kitComponent !== "CodeEditor"
     ) {
       continue;
     }

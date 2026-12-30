@@ -455,10 +455,37 @@ feature by default.
   across reloads and their option lists are synced in place when they change.
   Unknown component names or props are path-scoped conversion diagnostics. Only
   `Popover`, `Resizable` and `Grid` accept children; other kit components reject
-  them. The `"korvid/react"` adapter exposes the same registry as React host
+  them. Composite components are also available:
+
+- **`Chart`.** Renders JSON `data` as `kind` (`bar` default, `line`, `area`,
+  `pie`, `scatter`, `radar`, `radialBar`, `candlestick`). Category charts take
+  `{ label, value }` data, scatter takes `{ x, y }`, and candlestick takes
+  `{ label, open, high, low, close }`. `xAxis` (default `true`), `yAxis`
+  (default `false`), `grid` (default `true`), `interactive` (default `true`) and
+  `appear` (default `true`) tune the chart; the container defaults to 200 px
+  tall and accepts style overrides.
+- **`Table`.** Renders `columns` (`{ key, label?, width?, align? }`) and `rows`
+  (arrays of cells by column order or objects keyed by column key; cells are
+  strings, numbers, booleans or null). Optional `caption` and `size`.
+- **`Tree`.** Renders nested `items` (`{ id, label?, children?, expanded?,
+  disabled?, folder? }`, unique ids). Controlled by `selected` (string or
+  `null`) or initialized with `defaultSelected`; `multiple` enables multi-select.
+  Dispatches `select` with `{ id, ids }` when the selection changes and `toggle`
+  with `{ id, expanded }` when a folder expands or collapses. Its state is
+  carried across realm reloads.
+- **`CodeEditor`.** Multi-line code editor (`value` or `defaultValue`,
+  `placeholder`, `language`, `readonly`, `disabled`, `lineNumbers` default
+  `true`, `size`); dispatches `input` with the same `{ value, selection }`
+  payload as `Input`. Syntax highlighting requires the optional `kit-syntax`
+  Cargo feature (`korvid` -> `gpui-component/tree-sitter-*` grammars for
+  JavaScript/TypeScript/TSX, JSON, Rust, Python, Markdown, YAML, TOML, HTML, CSS
+  and Bash); without it the editor renders plain text with line numbers. Its
+  entity state is carried across realm reloads.
+  The `"korvid/react"` adapter exposes the same registry as React host
   types (`<Button ... />` or `<kit component="Button" ... />`), with
   kit-aware event names (`onChange` -> `change`/`input`, `onConfirm`,
-  `onCancel`, `onClose`, `onResize`); see `docs/react.md`, "Kit host types".
+  `onCancel`, `onClose`, `onResize`, `onSelect`, `onToggle`); see
+  `docs/react.md`, "Kit host types".
 
 ### Host bridge surface
 

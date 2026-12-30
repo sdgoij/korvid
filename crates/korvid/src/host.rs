@@ -201,6 +201,9 @@ struct HostState {
     /// Stateful gpui-kit grids, carried across realm reloads like `kit_fields`.
     #[cfg(feature = "kit")]
     kit_grids: HashMap<u64, HashMap<String, crate::kit::grid::KitGridSlot>>,
+    /// Stateful gpui-kit trees, carried across realm reloads like `kit_fields`.
+    #[cfg(feature = "kit")]
+    kit_trees: HashMap<u64, HashMap<String, crate::kit::tree::KitTreeSlot>>,
     #[cfg(feature = "kit")]
     kit_fields_used: HashSet<String>,
     list_scroll: HashMap<u64, HashMap<String, gpui::UniformListScrollHandle>>,
@@ -1027,6 +1030,7 @@ impl Shared {
             let mut fields = HashMap::new();
             let mut selects = HashMap::new();
             let mut grids = HashMap::new();
+            let mut trees = HashMap::new();
             for window_id in &new_window_ids {
                 if let Some(entries) = state.kit_fields.remove(window_id) {
                     fields.insert(*window_id, entries);
@@ -1037,8 +1041,11 @@ impl Shared {
                 if let Some(entries) = state.kit_grids.remove(window_id) {
                     grids.insert(*window_id, entries);
                 }
+                if let Some(entries) = state.kit_trees.remove(window_id) {
+                    trees.insert(*window_id, entries);
+                }
             }
-            (fields, selects, grids)
+            (fields, selects, grids, trees)
         };
         old_assets.replace_from(&new_inner.assets);
         {
@@ -1062,6 +1069,7 @@ impl Shared {
                 state.kit_fields = carried_kit_fields.0;
                 state.kit_selects = carried_kit_fields.1;
                 state.kit_grids = carried_kit_fields.2;
+                state.kit_trees = carried_kit_fields.3;
             }
         }
         {
@@ -1802,6 +1810,7 @@ impl Shared {
                 state.kit_fields.remove(&window_id);
                 state.kit_selects.remove(&window_id);
                 state.kit_grids.remove(&window_id);
+                state.kit_trees.remove(&window_id);
             }
             state.list_scroll.remove(&window_id);
             state.scroll.remove(&window_id);
@@ -1946,6 +1955,7 @@ impl Shared {
                 state.kit_fields.remove(&window_id);
                 state.kit_selects.remove(&window_id);
                 state.kit_grids.remove(&window_id);
+                state.kit_trees.remove(&window_id);
             }
             state.list_scroll.remove(&window_id);
             state.scroll.remove(&window_id);
@@ -1989,6 +1999,7 @@ impl Shared {
                     state.kit_fields.remove(&id);
                     state.kit_selects.remove(&id);
                     state.kit_grids.remove(&id);
+                    state.kit_trees.remove(&id);
                 }
                 state.list_scroll.remove(&id);
                 state.scroll.remove(&id);
@@ -2143,6 +2154,9 @@ impl Shared {
             if let Some(entries) = state.kit_grids.get_mut(&window_id) {
                 entries.retain(|element_id, _| used_fields.contains(element_id));
             }
+            if let Some(entries) = state.kit_trees.get_mut(&window_id) {
+                entries.retain(|element_id, _| used_fields.contains(element_id));
+            }
         }
         let used_scroll = std::mem::take(&mut state.scroll_used);
         if let Some(entries) = state.scroll.get_mut(&window_id) {
@@ -2207,7 +2221,9 @@ impl Shared {
             state.kit_fields_used.insert(element_id.to_owned());
             let fields = state.kit_fields.entry(window_id).or_default();
             match fields.get(element_id) {
-                Some(slot) if slot.kind() == spec.kind => Some((slot.handle(), slot.events())),
+                Some(slot) if slot.kind() == spec.kind && slot.language() == spec.language.as_deref() => {
+                    Some((slot.handle(), slot.events()))
+                }
                 Some(_) => {
                     fields.remove(element_id);
                     None
@@ -2361,6 +2377,107 @@ impl Shared {
             .or_default()
             .insert(element_id.to_owned(), slot);
         grid_state
+    }
+
+    /// The gpui-kit tree state for a window element, created on first render
+    /// and retained across frames and realm reloads. Items and the controlled
+    /// selection are synced in place; a `multiple` change replaces the slot.
+    #[cfg(feature = "kit")]
+    pub(crate) fn kit_tree_for(
+        &self,
+        window_id: u64,
+        element_id: &str,
+        spec: crate::kit::tree::KitTreeSpec,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<gpui_component::tree::TreeState> {
+        let existing = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            state.kit_fields_used.insert(element_id.to_owned());
+            state
+                .kit_trees
+                .entry(window_id)
+                .or_default()
+                .get(element_id)
+                .map(|slot| {
+                    (
+                        slot.state(),
+                        slot.events(),
+                        slot.multiple(),
+                        slot.items().to_vec(),
+                        slot.tree_items(),
+                    )
+                })
+        };
+        if let Some((tree_state, events, multiple, items, mut tree_items)) = existing {
+            if multiple == spec.multiple {
+                let select = spec.select_handler;
+                let toggle = spec.toggle_handler;
+                events.update(cx, |this, _cx| this.set_handlers(select, toggle));
+                if items != spec.items {
+                    let preserved = tree_state.read(cx).selected_item().map(|item| item.id.to_string());
+                    let new_items = spec.items.clone();
+                    let new_tree_items = crate::kit::tree::tree_items(&new_items);
+                    crate::kit::tree::replace_items(&tree_state, &new_tree_items, cx);
+                    if let Some(id) = preserved.as_deref()
+                        && let Some(item) = crate::kit::tree::find_item(&new_tree_items, id)
+                    {
+                        crate::kit::tree::select_item(&tree_state, Some(item), cx);
+                    }
+                    tree_items = new_tree_items;
+                    {
+                        let state_rc = self.state();
+                        let mut state = state_rc.borrow_mut();
+                        if let Some(slot) = state
+                            .kit_trees
+                            .get_mut(&window_id)
+                            .and_then(|entries| entries.get_mut(element_id))
+                        {
+                            slot.set_items(new_items, tree_items.clone());
+                        }
+                    }
+                }
+                match &spec.selection {
+                    crate::kit::tree::KitTreeSelection::Absent => {}
+                    crate::kit::tree::KitTreeSelection::Clear => {
+                        let current = tree_state.read(cx).selected_item().map(|item| item.id.to_string());
+                        if current.is_some() {
+                            events.update(cx, |this, _cx| this.set_last(None, Vec::new()));
+                            crate::kit::tree::select_item(&tree_state, None, cx);
+                        }
+                    }
+                    crate::kit::tree::KitTreeSelection::Item(id) => {
+                        let current = tree_state.read(cx).selected_item().map(|item| item.id.to_string());
+                        if current.as_deref() != Some(id.as_str())
+                            && let Some(item) = crate::kit::tree::find_item(&tree_items, id)
+                        {
+                            events.update(cx, |this, _cx| {
+                                this.set_last(Some(id.clone()), vec![id.clone()]);
+                            });
+                            crate::kit::tree::select_item(&tree_state, Some(item), cx);
+                        }
+                    }
+                }
+                return tree_state;
+            }
+            let state_rc = self.state();
+            state_rc
+                .borrow_mut()
+                .kit_trees
+                .entry(window_id)
+                .or_default()
+                .remove(element_id);
+        }
+        let slot = crate::kit::tree::create_slot(self.clone(), window_id, &spec, window, cx);
+        let tree_state = slot.state();
+        self.state()
+            .borrow_mut()
+            .kit_trees
+            .entry(window_id)
+            .or_default()
+            .insert(element_id.to_owned(), slot);
+        tree_state
     }
 
     /// The reusable focus handle for a focusable element of a window.
@@ -2822,6 +2939,7 @@ impl Shared {
                 state.kit_fields.remove(&window_id);
                 state.kit_selects.remove(&window_id);
                 state.kit_grids.remove(&window_id);
+                state.kit_trees.remove(&window_id);
             }
             state.list_scroll.remove(&window_id);
             state.scroll.remove(&window_id);

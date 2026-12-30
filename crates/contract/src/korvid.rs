@@ -1071,6 +1071,10 @@ events work as on any interactive element."###,
                         "Markdown",
                         "Resizable",
                         "Grid",
+                        "Chart",
+                        "Table",
+                        "Tree",
+                        "CodeEditor",
                     ],
                     "The gpui-kit component a `kit()` element names.",
                 ),
@@ -1113,6 +1117,25 @@ events work as on any interactive element."###,
                     "KitNotificationKind",
                     &["info", "success", "warning", "error"],
                     "Visual kind of a Notification toast.",
+                ),
+                string_union(
+                    "KitChartKind",
+                    &[
+                        "bar",
+                        "line",
+                        "area",
+                        "pie",
+                        "scatter",
+                        "radar",
+                        "radialBar",
+                        "candlestick",
+                    ],
+                    "Chart kind of a kit `Chart`.",
+                ),
+                string_union(
+                    "KitTableAlign",
+                    &["left", "center", "right"],
+                    "Horizontal alignment of a kit `Table` column.",
                 ),
                 string_union(
                     "KitOrientation",
@@ -1161,6 +1184,96 @@ events work as on any interactive element."###,
                     r###"Payload handed to `Kit.onChange` and the kit `onChange` prop. Checkbox
 and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
 `null` when cleared); Popover sends `{ open }`; Grid sends `{ areas }`."###,
+                ),
+                interface(
+                    "KitChartDatum",
+                    "",
+                    &[],
+                    &[
+                        opt_prop(
+                            "label",
+                            "string",
+                            "Category label (bar, line, area, pie, radar, radialBar, candlestick).",
+                        ),
+                        opt_prop(
+                            "value",
+                            "number",
+                            "Numeric value (bar, line, area, pie, radar, radialBar).",
+                        ),
+                        opt_prop("x", "number", "X coordinate (scatter)."),
+                        opt_prop("y", "number", "Y coordinate (scatter)."),
+                        opt_prop("open", "number", "Open price (candlestick)."),
+                        opt_prop("high", "number", "High price (candlestick)."),
+                        opt_prop("low", "number", "Low price (candlestick)."),
+                        opt_prop("close", "number", "Close price (candlestick)."),
+                    ],
+                    "One datum of a kit `Chart`; the required fields depend on `kind`.",
+                ),
+                interface(
+                    "KitTableColumn",
+                    "",
+                    &[],
+                    &[
+                        opt_prop(
+                            "key",
+                            "string",
+                            "Field to read from object rows; falls back to `label`.",
+                        ),
+                        opt_prop("label", "string", "Header text; falls back to `key`."),
+                        opt_prop("width", "number", "Fixed column width in pixels."),
+                        opt_prop("align", "KitTableAlign", "Cell and header alignment (default `left`)."),
+                    ],
+                    "One column of a kit `Table`.",
+                ),
+                type_alias(
+                    "KitTableCell",
+                    "",
+                    "string | number | boolean | null",
+                    "One cell of a kit `Table` row.",
+                ),
+                type_alias(
+                    "KitTableRow",
+                    "",
+                    "readonly KitTableCell[] | Readonly<Record<string, KitTableCell>>",
+                    "One row of a kit `Table`: cells by column order or an object keyed by column key.",
+                ),
+                interface(
+                    "KitTreeItem",
+                    "",
+                    &[],
+                    &[
+                        prop("id", "string", "Stable item identity, unique across the tree."),
+                        opt_prop("label", "string", "Display text; defaults to `id`."),
+                        opt_prop("children", "readonly KitTreeItem[]", "Nested child items."),
+                        opt_prop("expanded", "boolean", "Start expanded (default false)."),
+                        opt_prop("disabled", "boolean", "Render the item non-selectable."),
+                        opt_prop("folder", "boolean", "Show a folder even without children."),
+                    ],
+                    "One node of a kit `Tree`.",
+                ),
+                interface(
+                    "KitTreeSelectEvent",
+                    "",
+                    &[],
+                    &[
+                        ro_prop(
+                            "id",
+                            "string | null",
+                            "Selected item id, or `null` when nothing is selected.",
+                        ),
+                        ro_prop("ids", "readonly string[]", "All selected item ids, in display order."),
+                    ],
+                    "Payload handed to `Kit.onSelect` and the kit `onSelect` prop.",
+                ),
+                interface(
+                    "KitTreeToggleEvent",
+                    "",
+                    &[],
+                    &[
+                        ro_prop("id", "string", "The expanded or collapsed item id."),
+                        ro_prop("expanded", "boolean", "Whether the item is now expanded."),
+                    ],
+                    "Payload handed to `Kit.onToggle` and the kit `onToggle` prop.",
                 ),
                 interface(
                     "KitSelectOption",
@@ -1218,7 +1331,7 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                         opt_prop(
                             "readonly",
                             "boolean",
-                            "Keep the field focusable and copyable but reject edits (Input, Textarea).",
+                            "Keep the field focusable and copyable but reject edits (Input, Textarea, CodeEditor).",
                         ),
                         opt_prop(
                             "cleanable",
@@ -1250,7 +1363,11 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                             "string",
                             "Bundled icon asset path, for example `icons/search.svg` (Icon).",
                         ),
-                        opt_prop("data", "string", "Base64-encoded SVG bytes (Icon)."),
+                        opt_prop(
+                            "data",
+                            "string | readonly KitChartDatum[]",
+                            "Base64-encoded SVG bytes (Icon) or chart data (Chart; required, datum fields depend on `kind`).",
+                        ),
                         opt_prop("color", "Color", "Icon colour."),
                         opt_prop(
                             "icon",
@@ -1262,7 +1379,7 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                         opt_prop(
                             "disabled",
                             "boolean",
-                            "Disable the control (Button, Checkbox, Switch, Input, Textarea, Select, Combobox).",
+                            "Disable the control (Button, Checkbox, Switch, Input, Textarea, Select, Combobox, CodeEditor).",
                         ),
                         opt_prop(
                             "loading",
@@ -1284,8 +1401,8 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                         opt_prop("cancelText", "string", "Cancel button label (Dialog)."),
                         opt_prop(
                             "kind",
-                            "KitNotificationKind",
-                            "Toast kind (Notification; defaults to `info`).",
+                            "KitNotificationKind | KitChartKind",
+                            "Toast kind (Notification; defaults to `info`) or chart kind (Chart; defaults to `bar`).",
                         ),
                         opt_prop("placement", "KitAnchor", "Toast placement corner (Notification)."),
                         opt_prop(
@@ -1303,7 +1420,11 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                             "readonly number[]",
                             "Initial panel sizes in pixels, one per child (Resizable).",
                         ),
-                        opt_prop("columns", "number", "Grid column count (Grid; defaults to 12)."),
+                        opt_prop(
+                            "columns",
+                            "number | readonly KitTableColumn[]",
+                            "Grid column count (Grid; defaults to 12) or table column list (Table; required).",
+                        ),
                         opt_prop(
                             "draggable",
                             "boolean",
@@ -1325,6 +1446,63 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                             "Grid areas, one per child in order (Grid; required).",
                         ),
                         opt_prop(
+                            "xAxis",
+                            "boolean",
+                            "Draw the category/X axis (Chart; defaults to `true`).",
+                        ),
+                        opt_prop(
+                            "yAxis",
+                            "boolean",
+                            "Draw the value/Y axis (Chart; defaults to `false`).",
+                        ),
+                        opt_prop("grid", "boolean", "Draw chart grid lines (Chart; defaults to `true`)."),
+                        opt_prop(
+                            "interactive",
+                            "boolean",
+                            "Enable chart hover tooltips (Chart; defaults to `true`).",
+                        ),
+                        opt_prop(
+                            "appear",
+                            "boolean",
+                            "Animate the chart in on first paint (Chart; defaults to `true`).",
+                        ),
+                        opt_prop(
+                            "rows",
+                            "readonly KitTableRow[]",
+                            "Table rows: arrays of cells by column order or objects keyed by column key.",
+                        ),
+                        opt_prop("caption", "string", "Table caption shown below the rows."),
+                        opt_prop(
+                            "items",
+                            "readonly KitTreeItem[]",
+                            "Tree items (Tree; required). Item ids must be unique.",
+                        ),
+                        opt_prop(
+                            "selected",
+                            "string | null",
+                            "Controlled selected Tree item id; `null` clears the selection (mutually exclusive with `defaultSelected`).",
+                        ),
+                        opt_prop(
+                            "defaultSelected",
+                            "string",
+                            "Initial selected Tree item id for an uncontrolled tree.",
+                        ),
+                        opt_prop(
+                            "multiple",
+                            "boolean",
+                            "Allow several Tree items to be selected (Tree; defaults to `false`).",
+                        ),
+                        opt_prop(
+                            "language",
+                            "string",
+                            "Language name for syntax highlighting (CodeEditor, for example `rust`).",
+                        ),
+                        opt_prop(
+                            "lineNumbers",
+                            "boolean",
+                            "Show code editor line numbers (CodeEditor; defaults to `true`).",
+                        ),
+                        opt_prop(
                             "onClick",
                             "(event: ClickEvent, ctx: EventContext) => void",
                             "Click handler prop, equivalent to `.onClick()`.",
@@ -1338,6 +1516,16 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                             "onResize",
                             "(event: KitResizeEvent, ctx: EventContext) => void",
                             "Resize handler prop for Resizable, equivalent to `.onResize()`.",
+                        ),
+                        opt_prop(
+                            "onSelect",
+                            "(event: KitTreeSelectEvent, ctx: EventContext) => void",
+                            "Selection handler prop for Tree, equivalent to `.onSelect()`.",
+                        ),
+                        opt_prop(
+                            "onToggle",
+                            "(event: KitTreeToggleEvent, ctx: EventContext) => void",
+                            "Expand/collapse handler prop for Tree, equivalent to `.onToggle()`.",
                         ),
                         opt_prop(
                             "onConfirm",
@@ -1357,7 +1545,7 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                         opt_prop(
                             "onInput",
                             "(event: InputEvent, ctx: EventContext) => void",
-                            "Input handler prop for Input and Textarea, equivalent to `.onInput()`.",
+                            "Input handler prop for Input, Textarea and CodeEditor, equivalent to `.onInput()`.",
                         ),
                         opt_prop(
                             "onSubmit",
@@ -1402,7 +1590,12 @@ diagnostics. `options` values must be unique; a `Select` or `Combobox` sends
 `null` for no selection). Overlay components (Tooltip, Popover, Dialog,
 Notification) render a trigger button configured by `label`/`icon`/`variant`
 etc. and open their overlay on click; only `Popover` accepts children, which
-become its popup content."###,
+become its popup content. Composite components: `Chart` renders JSON `data`
+(`kind` selects bar/line/area/pie/scatter/radar/radialBar/candlestick),
+`Table` renders `columns` and `rows`, `Tree` renders nested `items` and is
+controlled by `selected` or starts from `defaultSelected` (dispatching `select`
+and `toggle`), and `CodeEditor` is a multi-line code editor dispatching `input`
+with the same `{ value, selection }` payload as `Input`."###,
                 ),
                 interface(
                     "Kit",
@@ -1445,6 +1638,26 @@ become its popup content."###,
                             "Called when a Resizable panel group changes panel sizes.",
                         ),
                         method(
+                            "onSelect",
+                            "",
+                            &[param(
+                                "handler",
+                                "(event: KitTreeSelectEvent, ctx: EventContext) => void",
+                            )],
+                            "this",
+                            "Called when a Tree item is selected or the selection is cleared.",
+                        ),
+                        method(
+                            "onToggle",
+                            "",
+                            &[param(
+                                "handler",
+                                "(event: KitTreeToggleEvent, ctx: EventContext) => void",
+                            )],
+                            "this",
+                            "Called when a Tree item expands or collapses.",
+                        ),
+                        method(
                             "onConfirm",
                             "",
                             &[param("handler", "(event: EventContext) => void")],
@@ -1483,9 +1696,11 @@ become its popup content."###,
                     r###"A declarative gpui-kit component (`kit("Button", { label: "Save" })`).
 Style and interaction methods behave like those of other elements. Controlled
 controls (Checkbox, Switch) only change when the `change` handler writes the
-requested `checked` back and re-renders; Input and Textarea keep their entity
-state across re-renders and realm reloads and dispatch `input`/`submit` with
-the same `{value, selection}` payload as the native `input()`.
+requested `checked` back and re-renders; Input, Textarea and CodeEditor keep
+their entity state across re-renders and realm reloads and dispatch
+`input`/`submit` with the same `{value, selection}` payload as the native
+`input()`. Composite components are `Chart`, `Table`, `Tree` (dispatches
+`select`/`toggle`) and `CodeEditor` (`language`, `lineNumbers`, `readonly`).
 
 ```js
 const [on, setOn] = useState(false);

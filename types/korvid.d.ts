@@ -848,7 +848,11 @@ declare module "korvid" {
     | "Notification"
     | "Markdown"
     | "Resizable"
-    | "Grid";
+    | "Grid"
+    | "Chart"
+    | "Table"
+    | "Tree"
+    | "CodeEditor";
 
   /**
    * Visual variant of a kit `Button`.
@@ -887,6 +891,24 @@ declare module "korvid" {
    * Visual kind of a Notification toast.
    */
   export type KitNotificationKind = "info" | "success" | "warning" | "error";
+
+  /**
+   * Chart kind of a kit `Chart`.
+   */
+  export type KitChartKind =
+    | "bar"
+    | "line"
+    | "area"
+    | "pie"
+    | "scatter"
+    | "radar"
+    | "radialBar"
+    | "candlestick";
+
+  /**
+   * Horizontal alignment of a kit `Table` column.
+   */
+  export type KitTableAlign = "left" | "center" | "right";
 
   /**
    * Axis of a Resizable panel group.
@@ -966,6 +988,151 @@ declare module "korvid" {
   }
 
   /**
+   * One datum of a kit `Chart`; the required fields depend on `kind`.
+   */
+  export interface KitChartDatum {
+    /**
+     * Category label (bar, line, area, pie, radar, radialBar, candlestick).
+     */
+    label?: string;
+
+    /**
+     * Numeric value (bar, line, area, pie, radar, radialBar).
+     */
+    value?: number;
+
+    /**
+     * X coordinate (scatter).
+     */
+    x?: number;
+
+    /**
+     * Y coordinate (scatter).
+     */
+    y?: number;
+
+    /**
+     * Open price (candlestick).
+     */
+    open?: number;
+
+    /**
+     * High price (candlestick).
+     */
+    high?: number;
+
+    /**
+     * Low price (candlestick).
+     */
+    low?: number;
+
+    /**
+     * Close price (candlestick).
+     */
+    close?: number;
+  }
+
+  /**
+   * One column of a kit `Table`.
+   */
+  export interface KitTableColumn {
+    /**
+     * Field to read from object rows; falls back to `label`.
+     */
+    key?: string;
+
+    /**
+     * Header text; falls back to `key`.
+     */
+    label?: string;
+
+    /**
+     * Fixed column width in pixels.
+     */
+    width?: number;
+
+    /**
+     * Cell and header alignment (default `left`).
+     */
+    align?: KitTableAlign;
+  }
+
+  /**
+   * One cell of a kit `Table` row.
+   */
+  export type KitTableCell = string | number | boolean | null;
+
+  /**
+   * One row of a kit `Table`: cells by column order or an object keyed by column key.
+   */
+  export type KitTableRow = readonly KitTableCell[] | Readonly<Record<string, KitTableCell>>;
+
+  /**
+   * One node of a kit `Tree`.
+   */
+  export interface KitTreeItem {
+    /**
+     * Stable item identity, unique across the tree.
+     */
+    id: string;
+
+    /**
+     * Display text; defaults to `id`.
+     */
+    label?: string;
+
+    /**
+     * Nested child items.
+     */
+    children?: readonly KitTreeItem[];
+
+    /**
+     * Start expanded (default false).
+     */
+    expanded?: boolean;
+
+    /**
+     * Render the item non-selectable.
+     */
+    disabled?: boolean;
+
+    /**
+     * Show a folder even without children.
+     */
+    folder?: boolean;
+  }
+
+  /**
+   * Payload handed to `Kit.onSelect` and the kit `onSelect` prop.
+   */
+  export interface KitTreeSelectEvent {
+    /**
+     * Selected item id, or `null` when nothing is selected.
+     */
+    readonly id: string | null;
+
+    /**
+     * All selected item ids, in display order.
+     */
+    readonly ids: readonly string[];
+  }
+
+  /**
+   * Payload handed to `Kit.onToggle` and the kit `onToggle` prop.
+   */
+  export interface KitTreeToggleEvent {
+    /**
+     * The expanded or collapsed item id.
+     */
+    readonly id: string;
+
+    /**
+     * Whether the item is now expanded.
+     */
+    readonly expanded: boolean;
+  }
+
+  /**
    * One selectable option of a kit `Select` or `Combobox`.
    */
   export interface KitSelectOption {
@@ -993,7 +1160,12 @@ declare module "korvid" {
    * `null` for no selection). Overlay components (Tooltip, Popover, Dialog,
    * Notification) render a trigger button configured by `label`/`icon`/`variant`
    * etc. and open their overlay on click; only `Popover` accepts children, which
-   * become its popup content.
+   * become its popup content. Composite components: `Chart` renders JSON `data`
+   * (`kind` selects bar/line/area/pie/scatter/radar/radialBar/candlestick),
+   * `Table` renders `columns` and `rows`, `Tree` renders nested `items` and is
+   * controlled by `selected` or starts from `defaultSelected` (dispatching `select`
+   * and `toggle`), and `CodeEditor` is a multi-line code editor dispatching `input`
+   * with the same `{ value, selection }` payload as `Input`.
    */
   export interface KitProps {
     /**
@@ -1042,7 +1214,7 @@ declare module "korvid" {
     placeholder?: string;
 
     /**
-     * Keep the field focusable and copyable but reject edits (Input, Textarea).
+     * Keep the field focusable and copyable but reject edits (Input, Textarea, CodeEditor).
      */
     readonly?: boolean;
 
@@ -1077,9 +1249,9 @@ declare module "korvid" {
     path?: string;
 
     /**
-     * Base64-encoded SVG bytes (Icon).
+     * Base64-encoded SVG bytes (Icon) or chart data (Chart; required, datum fields depend on `kind`).
      */
-    data?: string;
+    data?: string | readonly KitChartDatum[];
 
     /**
      * Icon colour.
@@ -1102,7 +1274,7 @@ declare module "korvid" {
     outline?: boolean;
 
     /**
-     * Disable the control (Button, Checkbox, Switch, Input, Textarea, Select, Combobox).
+     * Disable the control (Button, Checkbox, Switch, Input, Textarea, Select, Combobox, CodeEditor).
      */
     disabled?: boolean;
 
@@ -1157,9 +1329,9 @@ declare module "korvid" {
     cancelText?: string;
 
     /**
-     * Toast kind (Notification; defaults to `info`).
+     * Toast kind (Notification; defaults to `info`) or chart kind (Chart; defaults to `bar`).
      */
-    kind?: KitNotificationKind;
+    kind?: KitNotificationKind | KitChartKind;
 
     /**
      * Toast placement corner (Notification).
@@ -1182,9 +1354,9 @@ declare module "korvid" {
     sizes?: readonly number[];
 
     /**
-     * Grid column count (Grid; defaults to 12).
+     * Grid column count (Grid; defaults to 12) or table column list (Table; required).
      */
-    columns?: number;
+    columns?: number | readonly KitTableColumn[];
 
     /**
      * Allow dragging items (Grid; defaults to `true`).
@@ -1207,6 +1379,71 @@ declare module "korvid" {
     areas?: readonly KitGridArea[];
 
     /**
+     * Draw the category/X axis (Chart; defaults to `true`).
+     */
+    xAxis?: boolean;
+
+    /**
+     * Draw the value/Y axis (Chart; defaults to `false`).
+     */
+    yAxis?: boolean;
+
+    /**
+     * Draw chart grid lines (Chart; defaults to `true`).
+     */
+    grid?: boolean;
+
+    /**
+     * Enable chart hover tooltips (Chart; defaults to `true`).
+     */
+    interactive?: boolean;
+
+    /**
+     * Animate the chart in on first paint (Chart; defaults to `true`).
+     */
+    appear?: boolean;
+
+    /**
+     * Table rows: arrays of cells by column order or objects keyed by column key.
+     */
+    rows?: readonly KitTableRow[];
+
+    /**
+     * Table caption shown below the rows.
+     */
+    caption?: string;
+
+    /**
+     * Tree items (Tree; required). Item ids must be unique.
+     */
+    items?: readonly KitTreeItem[];
+
+    /**
+     * Controlled selected Tree item id; `null` clears the selection (mutually exclusive with `defaultSelected`).
+     */
+    selected?: string | null;
+
+    /**
+     * Initial selected Tree item id for an uncontrolled tree.
+     */
+    defaultSelected?: string;
+
+    /**
+     * Allow several Tree items to be selected (Tree; defaults to `false`).
+     */
+    multiple?: boolean;
+
+    /**
+     * Language name for syntax highlighting (CodeEditor, for example `rust`).
+     */
+    language?: string;
+
+    /**
+     * Show code editor line numbers (CodeEditor; defaults to `true`).
+     */
+    lineNumbers?: boolean;
+
+    /**
      * Click handler prop, equivalent to `.onClick()`.
      */
     onClick?: (event: ClickEvent, ctx: EventContext) => void;
@@ -1220,6 +1457,16 @@ declare module "korvid" {
      * Resize handler prop for Resizable, equivalent to `.onResize()`.
      */
     onResize?: (event: KitResizeEvent, ctx: EventContext) => void;
+
+    /**
+     * Selection handler prop for Tree, equivalent to `.onSelect()`.
+     */
+    onSelect?: (event: KitTreeSelectEvent, ctx: EventContext) => void;
+
+    /**
+     * Expand/collapse handler prop for Tree, equivalent to `.onToggle()`.
+     */
+    onToggle?: (event: KitTreeToggleEvent, ctx: EventContext) => void;
 
     /**
      * Confirm handler prop for Dialog, equivalent to `.onConfirm()`.
@@ -1237,7 +1484,7 @@ declare module "korvid" {
     onClose?: (event: EventContext) => void;
 
     /**
-     * Input handler prop for Input and Textarea, equivalent to `.onInput()`.
+     * Input handler prop for Input, Textarea and CodeEditor, equivalent to `.onInput()`.
      */
     onInput?: (event: InputEvent, ctx: EventContext) => void;
 
@@ -1281,9 +1528,11 @@ declare module "korvid" {
    * A declarative gpui-kit component (`kit("Button", { label: "Save" })`).
    * Style and interaction methods behave like those of other elements. Controlled
    * controls (Checkbox, Switch) only change when the `change` handler writes the
-   * requested `checked` back and re-renders; Input and Textarea keep their entity
-   * state across re-renders and realm reloads and dispatch `input`/`submit` with
-   * the same `{value, selection}` payload as the native `input()`.
+   * requested `checked` back and re-renders; Input, Textarea and CodeEditor keep
+   * their entity state across re-renders and realm reloads and dispatch
+   * `input`/`submit` with the same `{value, selection}` payload as the native
+   * `input()`. Composite components are `Chart`, `Table`, `Tree` (dispatches
+   * `select`/`toggle`) and `CodeEditor` (`language`, `lineNumbers`, `readonly`).
    *
    * ```js
    * const [on, setOn] = useState(false);
@@ -1319,6 +1568,16 @@ declare module "korvid" {
      * Called when a Resizable panel group changes panel sizes.
      */
     onResize(handler: (event: KitResizeEvent, ctx: EventContext) => void): this;
+
+    /**
+     * Called when a Tree item is selected or the selection is cleared.
+     */
+    onSelect(handler: (event: KitTreeSelectEvent, ctx: EventContext) => void): this;
+
+    /**
+     * Called when a Tree item expands or collapses.
+     */
+    onToggle(handler: (event: KitTreeToggleEvent, ctx: EventContext) => void): this;
 
     /**
      * Called when a Dialog is confirmed.

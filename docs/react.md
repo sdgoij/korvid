@@ -425,7 +425,8 @@ registry (`docs/bindings.md`, "gpui-kit layer"):
 
 - **Components.** Button, Label, Icon, Checkbox, Switch, Input, Textarea,
   Select, Combobox, Tooltip, Popover, Dialog, Notification, Markdown,
-  Resizable and Grid. Each accepts exactly its registry props plus the common
+  Resizable, Grid, Chart, Table, Tree and CodeEditor. Each accepts exactly its
+  registry props plus the common
   React props (`id`, `style`, `hoverStyle`/`activeStyle`/`focusStyle`/
   `focusVisibleStyle`, `group`, `groupHover`, `focusable`, `tabIndex`),
   accessibility props and supported events. Unknown components, unknown props
@@ -439,18 +440,21 @@ registry (`docs/bindings.md`, "gpui-kit layer"):
   `onScroll`, plus `onMouseEnter`/`onMouseLeave` via hover) attach to the kit
   node the same way they do to primitive hosts. `onChange` maps to `change`
   on Checkbox, Switch, Select, Combobox, Popover and Grid, and to `input` on
-  Input/Textarea (which also accept `onSubmit`). Dialog maps
-  `onConfirm`/`onCancel`/`onClose`, Notification `onClose`, and Resizable
-  `onResize`; payloads are the prelude's (`{ checked }`, `{ value }`,
-  `{ open }`, `{ areas }`, `{ sizes }`, `{ value, selection }`, `{}`).
-  Event props are lifted into the descriptor `events` map and never leak into
-  `props`.
+  Input/Textarea (which also accept `onSubmit`); CodeEditor accepts `onInput`.
+  Tree maps `onSelect`/`onToggle` (payloads `{ id, ids }` and
+  `{ id, expanded }`); Dialog maps `onConfirm`/`onCancel`/`onClose`, Notification
+  `onClose`, and Resizable `onResize`; payloads are the prelude's
+  (`{ checked }`, `{ value }`, `{ open }`, `{ areas }`, `{ sizes }`,
+  `{ value, selection }`, `{}`). Event props are lifted into the descriptor
+  `events` map and never leak into `props`.
 - **State.** Checkbox/Switch/Select/Combobox/Popover/Grid are controlled (the
   handler updates React state and re-renders with the new prop). Input,
-  Textarea, Select and Grid entities live in `HostState` keyed by element id
-  and are carried across dev realm reloads, so uncontrolled `defaultValue`,
-  selection and grid layout survive a reload the same way primitive `input()`
-  state does.
+  Textarea, CodeEditor, Select, Grid and Tree entities live in `HostState`
+  keyed by element id and are carried across dev realm reloads, so uncontrolled
+  `defaultValue`/`defaultSelected`, selection, tree expansion and grid layout
+  survive a reload the same way primitive `input()` state does.
+  `Chart` and `Table` are stateless (their props render directly), and a tree
+  should pass `selected` when it wants the selection controlled.
 
 A typical kit element therefore looks like:
 
@@ -977,7 +981,8 @@ run the app test suites headlessly; the example conformance tests load
    `korvid.lock` files in the template and `examples/react`, the dev-only
    `korvid-refresh` alias, and Rust refresh instrumentation) are implemented.
    The final Phase 2 item from `docs/gpui-kit.md` is done: the adapter maps the
-   gpui-kit component registry to `kit` descriptors ("Kit host types").
+   gpui-kit component registry to `kit` descriptors ("Kit host types"). Phase 3
+   composite components (Chart, Table, Tree, CodeEditor) use the same mapping.
 
 ## Browser and Node API plan
 

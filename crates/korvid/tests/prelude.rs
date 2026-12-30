@@ -1753,6 +1753,106 @@ fn kit_markdown_serializes_props() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+const KIT_COMPOSITE_APP: &str = r#"
+import { div, kit, useState } from "korvid";
+
+function App() {
+  const [selected, setSelected] = useState("none");
+  const [toggled, setToggled] = useState("none");
+  const [source, setSource] = useState("none");
+  return div()
+    .id("root")
+    .child(
+      kit("Chart", {
+        kind: "line",
+        data: [
+          { label: "A", value: 1 },
+          { label: "B", value: 2 },
+        ],
+        yAxis: true,
+      }).id("chart"),
+    )
+    .child(
+      kit("Table", {
+        columns: [
+          { key: "name", label: "Name" },
+          { key: "age", label: "Age", align: "right" },
+        ],
+        rows: [{ name: "Ada", age: 36 }, ["Grace", 85]],
+        caption: "People",
+      }).id("table"),
+    )
+    .child(
+      kit("Tree", {
+        items: [
+          { id: "src", label: "src", expanded: true, children: [{ id: "main" }] },
+          { id: "readme" },
+        ],
+        defaultSelected: "main",
+      })
+        .id("tree")
+        .onSelect((event) => setSelected(event.id === null ? "null" : event.id))
+        .onToggle((event) => setToggled(event.id + ":" + event.expanded)),
+    )
+    .child(
+      kit("CodeEditor", { defaultValue: "let x = 1;", language: "javascript", lineNumbers: false })
+        .id("editor")
+        .onInput((event) => setSource(event.value)),
+    )
+    .child("selected=" + selected + ";toggled=" + toggled + ";source=" + source);
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn kit_composite_components_serialize_props_and_dispatch_events() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, KIT_COMPOSITE_APP)?;
+    resolve_open(&mut context, 1)?;
+    let tree = render(&mut context, 1)?;
+    let chart = &tree["children"][0];
+    assert_eq!(chart["type"], "kit");
+    assert_eq!(chart["props"]["component"], "Chart");
+    assert_eq!(chart["props"]["kind"], "line");
+    assert_eq!(chart["props"]["data"][1]["value"], 2);
+    assert_eq!(chart["props"]["yAxis"], true);
+
+    let table = &tree["children"][1];
+    assert_eq!(table["props"]["component"], "Table");
+    assert_eq!(table["props"]["columns"][1]["align"], "right");
+    assert_eq!(table["props"]["rows"][0]["name"], "Ada");
+    assert_eq!(table["props"]["rows"][1][0], "Grace");
+    assert_eq!(table["props"]["caption"], "People");
+
+    let tree_node = &tree["children"][2];
+    assert_eq!(tree_node["props"]["component"], "Tree");
+    assert_eq!(tree_node["props"]["items"][0]["children"][0]["id"], "main");
+    assert_eq!(tree_node["props"]["defaultSelected"], "main");
+    let select = event_id(tree_node, "select")?;
+    let toggle = event_id(tree_node, "toggle")?;
+
+    let editor = &tree["children"][3];
+    assert_eq!(editor["props"]["component"], "CodeEditor");
+    assert_eq!(editor["props"]["defaultValue"], "let x = 1;");
+    assert_eq!(editor["props"]["language"], "javascript");
+    assert_eq!(editor["props"]["lineNumbers"], false);
+    let input = event_id(editor, "input")?;
+    assert_eq!(tree["children"][4], "selected=none;toggled=none;source=none");
+
+    dispatch_json(&mut context, 1, select, r#"{"id":"readme","ids":["readme"]}"#)?;
+    dispatch_json(&mut context, 1, toggle, r#"{"id":"src","expanded":false}"#)?;
+    dispatch_json(&mut context, 1, input, r#"{"value":"let x = 2;"}"#)?;
+    let updated = render(&mut context, 1)?;
+    assert_eq!(
+        updated["children"][4],
+        "selected=readme;toggled=src:false;source=let x = 2;"
+    );
+    Ok(())
+}
+
 const KIT_LAYOUT_APP: &str = r#"
 import { div, kit, useState } from "korvid";
 
@@ -1908,6 +2008,22 @@ const element = {
         { type: "div", props: {}, children: ["Right"] },
       ],
     },
+    {
+      type: "Tree",
+      props: { id: "tree", items: [{ id: "a", label: "A" }], onSelect() {}, onToggle() {} },
+      children: [],
+    },
+    {
+      type: "CodeEditor",
+      props: { id: "editor", defaultValue: "x", language: "javascript", onInput() {} },
+      children: [],
+    },
+    { type: "Chart", props: { id: "chart", kind: "bar", data: [{ label: "A", value: 1 }] }, children: [] },
+    {
+      type: "Table",
+      props: { id: "table", columns: [{ key: "a" }], rows: [["1"]] },
+      children: [],
+    },
   ],
 };
 globalThis.__kitReactTree = renderer.component(element).__korvidWindowRenderer.render(1);
@@ -1981,6 +2097,29 @@ fn react_adapter_maps_kit_host_types_to_kit_descriptors() -> Result<(), Box<dyn 
     assert_eq!(resizable["props"]["orientation"], "horizontal");
     assert_eq!(resizable["props"]["sizes"][0], 100);
     assert_eq!(resizable["children"].as_array().map(Vec::len), Some(2));
+
+    let tree = &children[7];
+    assert_eq!(tree["type"], "kit");
+    assert_eq!(tree["props"]["component"], "Tree");
+    assert_eq!(tree["props"]["items"][0]["id"], "a");
+    assert!(event_id(tree, "select").is_ok(), "tree select event bound");
+    assert!(event_id(tree, "toggle").is_ok(), "tree toggle event bound");
+    assert!(tree["props"]["onSelect"].is_null(), "select prop must not leak");
+
+    let editor = &children[8];
+    assert_eq!(editor["props"]["component"], "CodeEditor");
+    assert_eq!(editor["props"]["defaultValue"], "x");
+    assert!(event_id(editor, "input").is_ok(), "editor input event bound");
+
+    let chart = &children[9];
+    assert_eq!(chart["props"]["component"], "Chart");
+    assert_eq!(chart["props"]["kind"], "bar");
+    assert_eq!(chart["props"]["data"][0]["value"], 1);
+
+    let table = &children[10];
+    assert_eq!(table["props"]["component"], "Table");
+    assert_eq!(table["props"]["columns"][0]["key"], "a");
+    assert_eq!(table["props"]["rows"][0][0], "1");
 
     let errors: Value = global_json(&mut context, "globalThis.__kitReactErrors")?;
     assert!(

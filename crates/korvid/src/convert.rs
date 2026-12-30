@@ -163,7 +163,7 @@ fn is_input_event(name: &str) -> bool {
 fn is_kit_event(name: &str) -> bool {
     matches!(
         name,
-        "change" | "input" | "submit" | "confirm" | "cancel" | "close" | "resize"
+        "change" | "input" | "submit" | "confirm" | "cancel" | "close" | "resize" | "select" | "toggle"
     )
 }
 

@@ -379,6 +379,21 @@ export default async function main(app) {
     }
 
     #[cfg(feature = "kit")]
+    fn element_origin(shared: &Shared, element_id: &str) -> gpui::Point<gpui::Pixels> {
+        let json = match shared.element_bounds_json(1, element_id) {
+            Some(json) => json,
+            None => panic!("element `{element_id}` was not measured"),
+        };
+        let bounds: serde_json::Value = match serde_json::from_str(&json) {
+            Ok(value) => value,
+            Err(error) => panic!("invalid bounds JSON: {error}: {json}"),
+        };
+        let x = bounds["origin"]["x"].as_f64().unwrap_or(0.0) as f32;
+        let y = bounds["origin"]["y"].as_f64().unwrap_or(0.0) as f32;
+        point(px(x), px(y))
+    }
+
+    #[cfg(feature = "kit")]
     #[gpui::test]
     fn kit_components_render_and_route_clicks_and_changes(cx: &mut gpui::TestAppContext) {
         let bundle = Bundle::new("src/main.js").add_source("src/main.js", KIT_COMPONENTS_APP);
@@ -1020,6 +1035,164 @@ export default async function main(app) {
             shared.element_bounds_json(1, "grid").is_some(),
             "the grid was not measured"
         );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    #[cfg(feature = "kit")]
+    const KIT_COMPOSITE_VIEW_APP: &str = r#"
+import { div, kit, useState } from "korvid";
+
+function App() {
+  const [selected, setSelected] = useState("none");
+  const [toggled, setToggled] = useState("none");
+  const [source, setSource] = useState("let x = 1;");
+  const [typed, setTyped] = useState("none");
+  return div()
+    .flex()
+    .flexCol()
+    .size(400, 700)
+    .child(
+      kit("Chart", {
+        kind: "bar",
+        data: [
+          { label: "A", value: 1 },
+          { label: "B", value: 2 },
+        ],
+        yAxis: true,
+      })
+        .id("chart")
+        .h(120),
+    )
+    .child(
+      kit("Table", {
+        columns: [
+          { key: "name", label: "Name" },
+          { key: "age", label: "Age", align: "right" },
+        ],
+        rows: [{ name: "Ada", age: 36 }, ["Grace", 85]],
+        caption: "People",
+      }).id("table"),
+    )
+    .child(
+      kit("Tree", {
+        items: [
+          { id: "src", label: "src", children: [{ id: "main", label: "main.js" }] },
+          { id: "readme", label: "README.md" },
+        ],
+        defaultSelected: "readme",
+      })
+        .id("tree")
+        .h(120)
+        .onSelect((event) => setSelected(event.id === null ? "null" : event.id))
+        .onToggle((event) => setToggled(event.id + ":" + event.expanded)),
+    )
+    .child(
+      kit("CodeEditor", { value: source, language: "javascript", lineNumbers: true })
+        .id("editor")
+        .h(120)
+        .onInput((event) => {
+          setSource(event.value);
+          setTyped(event.value.length);
+        }),
+    )
+    .child(
+      "selected=" + selected + ";toggled=" + toggled + ";source=" + source + ";typed=" + typed,
+    );
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Kit composite", width: 400, height: 700 }, App);
+}
+"#;
+
+    #[cfg(feature = "kit")]
+    #[gpui::test]
+    fn kit_composite_components_render(cx: &mut gpui::TestAppContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", KIT_COMPOSITE_VIEW_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+        redraw(&mut visual);
+
+        let rendered = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed: {error}"),
+        };
+        for component in ["Chart", "Table", "Tree", "CodeEditor"] {
+            assert!(
+                rendered.contains(&format!("\"component\":\"{component}\"")),
+                "missing {component} in render: {rendered}"
+            );
+        }
+        assert!(!rendered.contains("korvid:"), "unexpected error render: {rendered}");
+        for id in ["chart", "table", "tree", "editor"] {
+            assert!(
+                shared.element_bounds_json(1, id).is_some(),
+                "element `{id}` was not measured"
+            );
+        }
+
+        // Row 0 (src) is a folder: a click toggles expansion and selects it.
+        let tree_origin = element_origin(&shared, "tree");
+        visual.simulate_click(
+            point(tree_origin.x + px(40.0), tree_origin.y + px(12.0)),
+            Modifiers::none(),
+        );
+        visual.run_until_parked();
+        cx.run_until_parked();
+        let toggled = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after tree toggle: {error}"),
+        };
+        assert!(
+            toggled.contains("toggled=src:true"),
+            "tree toggle did not reach JS: {toggled}"
+        );
+        assert!(
+            toggled.contains("selected=src"),
+            "tree folder click did not select: {toggled}"
+        );
+
+        // Row 1 (main) is now visible after the folder expanded.
+        redraw(&mut visual);
+        visual.simulate_click(
+            point(tree_origin.x + px(40.0), tree_origin.y + px(36.0)),
+            Modifiers::none(),
+        );
+        visual.run_until_parked();
+        cx.run_until_parked();
+        let selected = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after tree select: {error}"),
+        };
+        assert!(
+            selected.contains("selected=main"),
+            "tree selection did not reach JS: {selected}"
+        );
+
+        // The code editor routes edits through `input` with the full value.
+        redraw(&mut visual);
+        let editor = element_center(&shared, "editor");
+        visual.simulate_click(editor, Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        redraw(&mut visual);
+        visual.simulate_input("z");
+        cx.run_until_parked();
+        let edited = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after editor input: {error}"),
+        };
+        assert!(edited.contains("typed=11"), "editor input did not reach JS: {edited}");
         drop(visual);
         cx.run_until_parked();
     }

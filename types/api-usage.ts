@@ -314,6 +314,45 @@ function KitDemo() {
         .child(div().child("B"))
         .onChange((event) => setClicked((event.areas?.length ?? 0) > 0)),
     )
+    .child(
+      kit("Chart", {
+        kind: "bar",
+        data: [
+          { label: "Mon", value: 12 },
+          { label: "Tue", value: 18 },
+        ],
+        yAxis: true,
+      }).id("chart"),
+    )
+    .child(
+      kit("Table", {
+        columns: [{ key: "name", label: "Name" }, { key: "age", label: "Age", align: "right" }],
+        rows: [{ name: "Ada", age: 36 }, ["Grace", 85]],
+        caption: "People",
+      }).id("table"),
+    )
+    .child(
+      kit("Tree", {
+        items: [
+          { id: "src", label: "src", expanded: true, children: [{ id: "main", label: "main.js" }] },
+          { id: "readme", label: "README.md" },
+        ],
+        defaultSelected: "main",
+      })
+        .id("tree")
+        .onSelect((event) => setSelected(event.id ?? ""))
+        .onToggle((event) => setClicked(event.expanded)),
+    )
+    .child(
+      kit("CodeEditor", {
+        value: submitted,
+        language: "javascript",
+        lineNumbers: true,
+        placeholder: "Type source",
+      })
+        .id("editor")
+        .onInput((event) => setSubmitted(event.value)),
+    )
     .child(`checked=${checked} clicked=${clicked} name=${name} submitted=${submitted} selected=${selected}`);
 }
 

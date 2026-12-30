@@ -24,6 +24,24 @@ expect_used = "warn"
 # dynamic plugin cdylibs can disable default features to stay lean.
 default = ["kit"]
 kit = ["dep:gpui-base", "dep:gpui-component", "dep:gpui-kit-assets"]
+# Optional tree-sitter syntax highlighting for the kit CodeEditor. Kept out of
+# `kit` and `default` because it adds the tree-sitter runtime and grammar crates
+# to every binary that enables it; without it CodeEditor renders plain text.
+kit-syntax = [
+    "kit",
+    "gpui-component/tree-sitter",
+    "gpui-component/tree-sitter-bash",
+    "gpui-component/tree-sitter-css",
+    "gpui-component/tree-sitter-html",
+    "gpui-component/tree-sitter-javascript",
+    "gpui-component/tree-sitter-markdown",
+    "gpui-component/tree-sitter-python",
+    "gpui-component/tree-sitter-rust",
+    "gpui-component/tree-sitter-toml",
+    "gpui-component/tree-sitter-tsx",
+    "gpui-component/tree-sitter-typescript",
+    "gpui-component/tree-sitter-yaml",
+]
 # Dev-only dynamic plugin loading (ADR 024). Enabled by the CLI; never enabled
 # by the generated packaged host or the stock runner. The static plugin bridge
 # (`plugin_bridge`) is always compiled; this feature only adds the

@@ -5,7 +5,7 @@
 
 use gpui::{App, AppContext as _, Entity, EventEmitter, Subscription, Window};
 use gpui_base::input::{InputBaseState, InputEvent, InputModeKind};
-use gpui_component::input::{InputState, TextareaState};
+use gpui_component::input::{EditorState, InputState, TextareaState};
 
 use crate::host::Shared;
 
@@ -13,6 +13,7 @@ use crate::host::Shared;
 pub(crate) enum KitFieldKind {
     Input,
     Textarea,
+    Editor,
 }
 
 pub(crate) struct KitFieldSpec {
@@ -21,6 +22,8 @@ pub(crate) struct KitFieldSpec {
     pub(crate) default_value: Option<String>,
     pub(crate) placeholder: String,
     pub(crate) masked: bool,
+    pub(crate) language: Option<String>,
+    pub(crate) line_numbers: Option<bool>,
     pub(crate) input_handler: Option<u64>,
     pub(crate) submit_handler: Option<u64>,
 }
@@ -31,6 +34,7 @@ pub(crate) struct KitFieldSpec {
 pub(crate) enum KitFieldHandle {
     Input(Entity<InputState>),
     Textarea(Entity<TextareaState>),
+    Editor(Entity<EditorState>),
 }
 
 impl KitFieldHandle {
@@ -38,6 +42,7 @@ impl KitFieldHandle {
         match self {
             Self::Input(_) => KitFieldKind::Input,
             Self::Textarea(_) => KitFieldKind::Textarea,
+            Self::Editor(_) => KitFieldKind::Editor,
         }
     }
 }
@@ -62,6 +67,7 @@ impl KitInputEvents {
 pub(crate) struct KitFieldSlot {
     handle: KitFieldHandle,
     events: Entity<KitInputEvents>,
+    language: Option<String>,
     _subscription: Subscription,
 }
 
@@ -76,6 +82,10 @@ impl KitFieldSlot {
 
     pub(crate) fn kind(&self) -> KitFieldKind {
         self.handle.kind()
+    }
+
+    pub(crate) fn language(&self) -> Option<&str> {
+        self.language.as_deref()
     }
 }
 
@@ -113,10 +123,30 @@ pub(crate) fn create_slot(
             set_initial_value(&handle, spec, window, cx);
             (handle, subscription)
         }
+        KitFieldKind::Editor => {
+            let placeholder = spec.placeholder.clone();
+            let language = spec.language.clone();
+            let line_numbers = spec.line_numbers;
+            let state = cx.new(|cx| {
+                let mut state = EditorState::new(window, cx).placeholder(placeholder);
+                if let Some(language) = language {
+                    state = state.language(language);
+                }
+                if let Some(line_numbers) = line_numbers {
+                    state = state.line_number(line_numbers);
+                }
+                state
+            });
+            let subscription = subscribe(&events, &state, window, cx);
+            let handle = KitFieldHandle::Editor(state);
+            set_initial_value(&handle, spec, window, cx);
+            (handle, subscription)
+        }
     };
     KitFieldSlot {
         handle,
         events,
+        language: spec.language.clone(),
         _subscription: subscription,
     }
 }
@@ -135,6 +165,12 @@ pub(crate) fn sync_field(handle: &KitFieldHandle, spec: &KitFieldSpec, window: &
             });
         }
         KitFieldHandle::Textarea(state) => sync_state(state, spec, window, cx),
+        KitFieldHandle::Editor(state) => {
+            sync_state(state, spec, window, cx);
+            if let Some(line_numbers) = spec.line_numbers {
+                state.update(cx, |state, cx| state.set_line_number(line_numbers, window, cx));
+            }
+        }
     }
 }
 
@@ -148,6 +184,9 @@ fn set_initial_value(handle: &KitFieldHandle, spec: &KitFieldSpec, window: &mut 
             state.update(cx, |state, cx| state.set_value(initial, window, cx));
         }
         KitFieldHandle::Textarea(state) => {
+            state.update(cx, |state, cx| state.set_value(initial, window, cx));
+        }
+        KitFieldHandle::Editor(state) => {
             state.update(cx, |state, cx| state.set_value(initial, window, cx));
         }
     }
