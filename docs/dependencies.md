@@ -55,8 +55,12 @@ implemented for the package plane: `korvid.lock` records each package's
 `os`/`cpu`/`libc` metadata and stays platform-complete, resolution errors on a
 required package that rejects the target while locking and warning on optional
 ones, and `korvid install --target <triple>`/`--all-targets` select packages
-from the lock. Lifecycle scripts still never run and `.node` addons are not
-loaded; native assets, adapters and the N-API bridge are later phases.
+from the lock. Phase 2 adds `[native.packages]` manifest opt-ins, `builtin:` and
+`module:` adapter resolution (first built-in adapter: `builtin:utf8-validate`),
+native asset selection with binary-header target validation and digests,
+`DiskConfig`/snapshot payload v2 native-asset descriptors, and named `.node`
+require errors. Lifecycle scripts still never run and native assets are not
+loaded at runtime yet; the N-API bridge is a later phase.
 
 ## Summary
 

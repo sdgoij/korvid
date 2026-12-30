@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::native::{NativeAsset, NativeAssetFile, NativeAssetKind, NativeTarget};
 use crate::net;
 use crate::paths;
 use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, SourceFile, StorageCapability};
@@ -18,6 +19,10 @@ use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, SourceFile, S
 pub const FOOTER_LEN: usize = 64;
 /// The snapshot and footer layout version this runtime understands.
 pub const FORMAT_VERSION: u32 = 1;
+/// The current payload format version (v2 carries the native-asset table).
+pub const PAYLOAD_FORMAT_VERSION: u32 = 2;
+/// The original payload format version without native assets.
+const LEGACY_PAYLOAD_FORMAT_VERSION: u32 = 1;
 /// The payload magic: `KORVID-PAYLOAD` padded to 16 bytes with NULs.
 pub const PAYLOAD_MAGIC: &[u8; 16] = b"KORVID-PAYLOAD\0\0";
 /// The footer magic: `KORVID-SNAP` padded to 16 bytes with NULs.
@@ -73,6 +78,8 @@ pub enum SnapshotError {
     InvalidTable(String),
     #[error("invalid compiled program section: {0}")]
     InvalidProgram(String),
+    #[error("invalid native asset table: {0}")]
+    InvalidNative(String),
 }
 
 /// The decoded 64-byte snapshot footer.
@@ -183,6 +190,7 @@ pub struct Snapshot {
     pub net: SnapshotNet,
     pub files: Vec<SourceFile>,
     pub program: Option<Vec<u8>>,
+    pub native_assets: Vec<NativeAssetFile>,
 }
 
 impl Snapshot {
@@ -195,12 +203,17 @@ impl Snapshot {
             return Err(SnapshotError::BadPayloadMagic);
         }
         let format_version = cursor.u32("header")?;
-        if format_version != FORMAT_VERSION {
+        if format_version != LEGACY_PAYLOAD_FORMAT_VERSION && format_version != PAYLOAD_FORMAT_VERSION {
             return Err(SnapshotError::UnsupportedPayloadFormat { found: format_version });
         }
         let file_count = cursor.u32("header")?;
         let manifest_len = cursor.u32("header")?;
         let program_len = cursor.u32("header")? as usize;
+        let native_count = if format_version >= PAYLOAD_FORMAT_VERSION {
+            cursor.u32("header")?
+        } else {
+            0
+        };
         let manifest_bytes = cursor.take(manifest_len as usize, "manifest")?;
         let manifest: ManifestJson = serde_json::from_slice(manifest_bytes)
             .map_err(|error| SnapshotError::InvalidManifest(error.to_string()))?;
@@ -332,6 +345,80 @@ impl Snapshot {
             });
         }
 
+        struct NativeEntry {
+            path: String,
+            package: String,
+            kind: NativeAssetKind,
+            target: Option<NativeTarget>,
+            digest: String,
+            offset: usize,
+            size: usize,
+        }
+
+        let mut native_entries: Vec<NativeEntry> = Vec::new();
+        if format_version >= PAYLOAD_FORMAT_VERSION {
+            for index in 0..native_count {
+                let path_len = cursor.u32("native table")? as usize;
+                let path_bytes = cursor.take(path_len, "native table")?;
+                let path = std::str::from_utf8(path_bytes)
+                    .map_err(|_| SnapshotError::InvalidNative(format!("entry {index} path is not valid UTF-8")))?;
+                if !paths::is_canonical_bundle_path(path) {
+                    return Err(SnapshotError::InvalidNative(format!(
+                        "entry {index} path `{path}` is not a project-relative canonical path"
+                    )));
+                }
+                if let Some(previous) = native_entries.last()
+                    && previous.path.as_str() >= path
+                {
+                    return Err(SnapshotError::InvalidNative(format!(
+                        "entries are not sorted by path: `{path}` follows `{}`",
+                        previous.path
+                    )));
+                }
+                let package_len = cursor.u32("native table")? as usize;
+                let package_bytes = cursor.take(package_len, "native table")?;
+                let package = std::str::from_utf8(package_bytes)
+                    .map_err(|_| SnapshotError::InvalidNative(format!("asset `{path}` package is not valid UTF-8")))?;
+                if package.is_empty() {
+                    return Err(SnapshotError::InvalidNative(format!(
+                        "asset `{path}` has an empty package key"
+                    )));
+                }
+                let kind_byte = cursor.u8("native table")?;
+                let kind = NativeAssetKind::from_code(kind_byte).ok_or_else(|| {
+                    SnapshotError::InvalidNative(format!("asset `{path}` has unknown kind {kind_byte}"))
+                })?;
+                let flags = cursor.u8("native table")?;
+                if flags != 0 {
+                    return Err(SnapshotError::InvalidNative(format!(
+                        "asset `{path}` has unsupported flags {flags:#x}"
+                    )));
+                }
+                let reserved = cursor.take(2, "native table")?;
+                if reserved.iter().any(|byte| *byte != 0) {
+                    return Err(SnapshotError::InvalidNative(format!(
+                        "asset `{path}` has non-zero reserved bytes"
+                    )));
+                }
+                let target = parse_native_target(&mut cursor, path)?;
+                let digest_bytes = cursor.take(32, "native table")?;
+                let digest: String = digest_bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                let offset = usize::try_from(cursor.u64("native table")?)
+                    .map_err(|_| SnapshotError::InvalidNative(format!("asset `{path}` offset is out of range")))?;
+                let size = usize::try_from(cursor.u64("native table")?)
+                    .map_err(|_| SnapshotError::InvalidNative(format!("asset `{path}` size is out of range")))?;
+                native_entries.push(NativeEntry {
+                    path: path.to_owned(),
+                    package: package.to_owned(),
+                    kind,
+                    target,
+                    digest,
+                    offset,
+                    size,
+                });
+            }
+        }
+
         // ADR 007: file bytes follow the table, concatenated in table order,
         // and each file starts 8-byte aligned. The layout is deterministic, so
         // anything else is rejected as a malformed table.
@@ -367,6 +454,42 @@ impl Snapshot {
                 kind: entry.kind,
             })
             .collect();
+        let mut native_expected = expected_offset;
+        for entry in &native_entries {
+            if entry.offset != native_expected {
+                return Err(SnapshotError::InvalidNative(format!(
+                    "asset `{}` starts at offset {} instead of the expected aligned offset {native_expected}",
+                    entry.path, entry.offset
+                )));
+            }
+            let end = entry
+                .offset
+                .checked_add(entry.size)
+                .ok_or_else(|| SnapshotError::InvalidNative(format!("asset `{}` overflows the payload", entry.path)))?;
+            if end > payload.len() {
+                return Err(SnapshotError::InvalidNative(format!(
+                    "asset `{}` extends past the payload end ({end} > {})",
+                    entry.path,
+                    payload.len()
+                )));
+            }
+            native_expected = align8(end)
+                .ok_or_else(|| SnapshotError::InvalidNative(format!("asset `{}` overflows the payload", entry.path)))?;
+        }
+        let native_assets: Vec<NativeAssetFile> = native_entries
+            .into_iter()
+            .map(|entry| NativeAssetFile {
+                bytes: payload[entry.offset..entry.offset + entry.size].to_vec(),
+                asset: NativeAsset {
+                    path: entry.path,
+                    package: entry.package,
+                    kind: entry.kind,
+                    target: entry.target,
+                    digest: entry.digest,
+                    source: None,
+                },
+            })
+            .collect();
         let program = if program_len > 0 {
             if files.iter().any(|file| file.kind == FileKind::Js) {
                 return Err(SnapshotError::InvalidProgram(
@@ -379,7 +502,7 @@ impl Snapshot {
                     manifest.entry
                 )));
             }
-            let end = expected_offset
+            let end = native_expected
                 .checked_add(program_len)
                 .ok_or_else(|| SnapshotError::InvalidProgram("compiled program offset overflows".to_owned()))?;
             if end != payload.len() {
@@ -388,7 +511,7 @@ impl Snapshot {
                     payload.len()
                 )));
             }
-            Some(payload[expected_offset..end].to_vec())
+            Some(payload[native_expected..end].to_vec())
         } else {
             match files.iter().find(|file| file.path == manifest.entry) {
                 Some(file) if file.kind == FileKind::Js => {}
@@ -417,6 +540,7 @@ impl Snapshot {
             net,
             files,
             program,
+            native_assets,
         })
     }
 
@@ -506,6 +630,9 @@ impl Snapshot {
         for file in self.files {
             bundle = bundle.add_source_file(file);
         }
+        if !self.native_assets.is_empty() {
+            bundle = bundle.with_native_assets(self.native_assets);
+        }
         if let Some(program) = self.program {
             bundle = bundle.with_program(program);
         }
@@ -592,6 +719,39 @@ impl<'a> Cursor<'a> {
 
 fn align8(value: usize) -> Option<usize> {
     value.checked_add(7).map(|rounded| rounded & !7)
+}
+
+fn parse_native_target(cursor: &mut Cursor<'_>, path: &str) -> Result<Option<NativeTarget>, SnapshotError> {
+    let triple_len = cursor.u32("native table")? as usize;
+    if triple_len == 0 {
+        return Ok(None);
+    }
+    let triple_bytes = cursor.take(triple_len, "native table")?;
+    let triple = std::str::from_utf8(triple_bytes)
+        .map_err(|_| SnapshotError::InvalidNative(format!("asset `{path}` target triple is not valid UTF-8")))?
+        .to_owned();
+    let os = read_native_string(cursor, path, "os")?;
+    let cpu = read_native_string(cursor, path, "cpu")?;
+    let libc = read_native_string(cursor, path, "libc")?;
+    if triple.is_empty() || os.is_empty() || cpu.is_empty() {
+        return Err(SnapshotError::InvalidNative(format!(
+            "asset `{path}` has an incomplete target"
+        )));
+    }
+    Ok(Some(NativeTarget {
+        triple,
+        os,
+        cpu,
+        libc: if libc.is_empty() { None } else { Some(libc) },
+    }))
+}
+
+fn read_native_string(cursor: &mut Cursor<'_>, path: &str, field: &str) -> Result<String, SnapshotError> {
+    let len = cursor.u32("native table")? as usize;
+    let bytes = cursor.take(len, "native table")?;
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| SnapshotError::InvalidNative(format!("asset `{path}` target {field} is not valid UTF-8")))
 }
 
 /// FNV-1a 64-bit, as named by ADR 007 (corruption detection, not
@@ -1032,10 +1192,10 @@ mod tests {
         ));
 
         let mut bad_payload_format = good.clone();
-        bad_payload_format[16..20].copy_from_slice(&2u32.to_le_bytes());
+        bad_payload_format[16..20].copy_from_slice(&3u32.to_le_bytes());
         assert!(matches!(
             Snapshot::parse(&bad_payload_format),
-            Err(SnapshotError::UnsupportedPayloadFormat { found: 2 })
+            Err(SnapshotError::UnsupportedPayloadFormat { found: 3 })
         ));
 
         assert!(matches!(

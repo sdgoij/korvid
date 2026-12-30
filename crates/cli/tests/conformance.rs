@@ -497,6 +497,7 @@ fn disk_config(root: &Path, project: &Project) -> korvid::DiskConfig {
             .collect(),
         node_env: project.node_env.into(),
         watch: false,
+        native_assets: project.native_assets.iter().map(|entry| entry.asset.clone()).collect(),
     }
 }
 
@@ -1832,5 +1833,196 @@ fn react_packages_from_npm_compile_and_pass_the_example_suite() -> Result<(), St
         "react npm fixture: {}",
         korvid::testing::format_report(&report)
     );
+    Ok(())
+}
+
+#[test]
+fn builtin_utf8_validate_adapter_runs_in_disk_and_compiled_builds() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let root = dir.path();
+    let store = deps::Store::open(cache.path());
+    write(
+        root,
+        "korvid.toml",
+        br#"[package]
+name = "adapter-demo"
+entry = "src/main.js"
+
+[build]
+include = ["src/**"]
+
+[capabilities]
+fs = false
+
+[dependencies]
+"utf-8-validate" = "^6.0.0"
+
+[native.packages."utf-8-validate"]
+adapter = "builtin:utf8-validate"
+"#,
+    );
+    write(
+        root,
+        "src/main.js",
+        br#"import isValidUTF8 from "utf-8-validate";
+
+export default function main() {
+  if (!isValidUTF8(new Uint8Array([0xce, 0xba]))) {
+    throw new Error("valid UTF-8 was rejected");
+  }
+  if (isValidUTF8(new Uint8Array([0xff]))) {
+    throw new Error("invalid UTF-8 was accepted");
+  }
+}
+"#,
+    );
+    write_package(
+        &store,
+        "utf-8-validate",
+        "6.0.3",
+        &[
+            (
+                "package.json",
+                br#"{"name":"utf-8-validate","version":"6.0.3","main":"index.js"}"#,
+            ),
+            (
+                "index.js",
+                b"throw new Error(\"the package's own entry must not run when an adapter is configured\");\n",
+            ),
+        ],
+    )?;
+    write_lockfile(
+        root,
+        &[("utf-8-validate", "^6.0.0")],
+        &[],
+        vec![locked_package("utf-8-validate", "6.0.3", &[], false)],
+    )?;
+
+    let project =
+        Project::load_with_store_env(root, &store, cli::NodeEnv::Production).map_err(|error| error.to_string())?;
+    assert!(
+        project
+            .files
+            .iter()
+            .all(|file| !file.path.starts_with("node_modules/.korvid/")),
+        "the adapter replaces the package entry, so no package files are bundled"
+    );
+    assert_eq!(
+        project.resolved_imports.root.get("utf-8-validate").map(String::as_str),
+        Some("korvid/adapter/utf-8-validate")
+    );
+    check::verify_project(&project).map_err(|error| error.to_string())?;
+
+    let disk_bundle = disk_config(root, &project)
+        .load_bundle(Vec::new())
+        .map_err(|error| error.to_string())?;
+    Headless::launch(&disk_bundle).map_err(|error| format!("disk adapter run failed: {error}"))?;
+
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot_bytes = snapshot::encode_snapshot(&project, "x86_64-unknown-linux-gnu", Some(&program))
+        .map_err(|error| error.to_string())?;
+    let payload = &snapshot_bytes[..snapshot_bytes.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    assert_eq!(parsed.entry, "src/main.js");
+    assert!(parsed.native_assets.is_empty());
+    let compiled_bundle = parsed.into_bundle(Path::new("."), Vec::new());
+    Headless::launch(&compiled_bundle).map_err(|error| format!("compiled adapter run failed: {error}"))?;
+    Ok(())
+}
+
+#[test]
+fn native_assets_flow_from_manifest_to_disk_and_snapshot() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let root = dir.path();
+    let store = deps::Store::open(cache.path());
+    write(
+        root,
+        "korvid.toml",
+        br#"[package]
+name = "native-demo"
+entry = "src/main.js"
+
+[build]
+include = ["src/**"]
+
+[capabilities]
+fs = false
+
+[dependencies]
+lib-pkg = "1.0.0"
+
+[native.packages.lib-pkg]
+include = ["data/**"]
+"#,
+    );
+    write(root, "src/main.js", b"export default function main() {}\n");
+    let data = b"native data payload".to_vec();
+    let wasm = b"\0asm\x01\0\0\0".to_vec();
+    write_package(
+        &store,
+        "lib-pkg",
+        "1.0.0",
+        &[
+            ("package.json", br#"{"name":"lib-pkg","version":"1.0.0"}"#),
+            ("data/table.bin", &data),
+            ("data/module.wasm", &wasm),
+        ],
+    )?;
+    write_lockfile(
+        root,
+        &[("lib-pkg", "1.0.0")],
+        &[],
+        vec![locked_package("lib-pkg", "1.0.0", &[], false)],
+    )?;
+
+    let project =
+        Project::load_with_store_env(root, &store, cli::NodeEnv::Production).map_err(|error| error.to_string())?;
+    assert_eq!(project.native_assets.len(), 2, "{:?}", project.native_assets);
+    assert!(
+        project.files.iter().all(|file| !file.path.starts_with("node_modules/")),
+        "native assets are not file-table entries"
+    );
+    let data_asset = project
+        .native_assets
+        .iter()
+        .find(|entry| entry.asset.path.ends_with("data/table.bin"))
+        .ok_or_else(|| "data asset should be selected".to_owned())?;
+    assert_eq!(data_asset.asset.package, "lib-pkg@1.0.0");
+    assert_eq!(data_asset.asset.kind, korvid::NativeAssetKind::Data);
+    assert_eq!(data_asset.asset.digest, korvid::sha256_hex(&data));
+    assert_eq!(data_asset.bytes, data);
+    assert!(data_asset.asset.source.as_ref().is_some_and(|path| path.is_file()));
+    let wasm_asset = project
+        .native_assets
+        .iter()
+        .find(|entry| entry.asset.path.ends_with("data/module.wasm"))
+        .ok_or_else(|| "wasm asset should be selected".to_owned())?;
+    assert_eq!(wasm_asset.asset.kind, korvid::NativeAssetKind::Wasm);
+
+    check::verify_project(&project).map_err(|error| error.to_string())?;
+    let disk_bundle = disk_config(root, &project)
+        .load_bundle(Vec::new())
+        .map_err(|error| error.to_string())?;
+    assert_eq!(disk_bundle.native_assets().len(), 2);
+    Headless::launch(&disk_bundle).map_err(|error| format!("disk native run failed: {error}"))?;
+
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot_bytes = snapshot::encode_snapshot(&project, "x86_64-unknown-linux-gnu", Some(&program))
+        .map_err(|error| error.to_string())?;
+    let payload = &snapshot_bytes[..snapshot_bytes.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    assert_eq!(parsed.native_assets.len(), 2);
+    let parsed_data = parsed
+        .native_assets
+        .iter()
+        .find(|entry| entry.asset.path.ends_with("data/table.bin"))
+        .ok_or_else(|| "data asset should roundtrip".to_owned())?;
+    assert_eq!(parsed_data.asset.digest, korvid::sha256_hex(&data));
+    assert_eq!(parsed_data.bytes, data);
+    assert!(parsed_data.asset.source.is_none());
+    let compiled_bundle = parsed.into_bundle(Path::new("."), Vec::new());
+    Headless::launch(&compiled_bundle).map_err(|error| format!("compiled native run failed: {error}"))?;
     Ok(())
 }

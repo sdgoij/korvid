@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::glob::Pattern;
-use crate::manifest::{FsSetting, Manifest, ManifestError};
+use crate::manifest::{FsSetting, Manifest, ManifestError, NativeAdapterRef};
 use crate::packages::{self, PackageError, PackageRoot};
 use crate::plugin::{self, PluginCrate};
 
@@ -78,6 +78,8 @@ pub struct Project {
     pub package_roots: Vec<PackageRoot>,
     /// Dependency store used to compute package graphs when the manifest declares dependencies.
     pub store: Option<deps::Store>,
+    /// Selected native assets for `[native.packages]` entries (ADR 027).
+    pub native_assets: Vec<crate::native::ProjectNativeAsset>,
     /// The `process.env.NODE_ENV` mode this project is loaded for.
     pub node_env: ts::NodeEnv,
 }
@@ -110,6 +112,14 @@ pub enum ProjectError {
     Packages(#[from] PackageError),
     #[error("package file `{path}` collides with a project file")]
     PackagePathCollision { path: String },
+    #[error(
+        "native adapter `{adapter}` for `{package}` targets `{path}`, which is not a JavaScript module in the project"
+    )]
+    MissingNativeAdapter {
+        package: String,
+        adapter: String,
+        path: String,
+    },
 }
 
 impl Project {
@@ -164,6 +174,21 @@ impl Project {
                 Some(_) => {}
             }
         }
+        for (package, config) in &manifest.native.packages {
+            let adapter = config.adapter_ref().map_err(ManifestError::Invalid)?;
+            if let Some(NativeAdapterRef::Module(path)) = adapter
+                && !matches!(
+                    app_files.iter().find(|file| file.path == path),
+                    Some(file) if file.kind == FileKind::Js
+                )
+            {
+                return Err(ProjectError::MissingNativeAdapter {
+                    package: package.clone(),
+                    adapter: format!("module:{path}"),
+                    path,
+                });
+            }
+        }
         if manifest.dependencies.is_empty() && manifest.dev.dependencies.is_empty() {
             return Ok(Self {
                 root: root.to_path_buf(),
@@ -172,6 +197,7 @@ impl Project {
                 resolved_imports: Default::default(),
                 package_roots: Vec::new(),
                 store: store.cloned(),
+                native_assets: Vec::new(),
                 node_env: env,
             });
         }
@@ -186,6 +212,16 @@ impl Project {
         };
         let graph = packages::build_package_graph(root, &manifest, &app_files, &[], &store, env)?;
         let files = merge_package_files(app_files, graph.files)?;
+        let native_assets = match packages::load_and_validate_lockfile(root, &manifest)? {
+            Some(lockfile) => {
+                let target = deps::Target::current().map_err(|error| PackageError::InvalidNativeConfig {
+                    package: "host target".to_owned(),
+                    message: error.to_string(),
+                })?;
+                crate::native::select_native_assets(&manifest, &lockfile, &store, &target)?
+            }
+            None => Vec::new(),
+        };
         Ok(Self {
             root: root.to_path_buf(),
             manifest,
@@ -193,6 +229,7 @@ impl Project {
             resolved_imports: graph.resolved_imports,
             package_roots: graph.roots,
             store: Some(store),
+            native_assets,
             node_env: env,
         })
     }
@@ -218,6 +255,7 @@ impl Project {
                 resolved_imports: Default::default(),
                 package_roots: Vec::new(),
                 store: self.store.clone(),
+                native_assets: self.native_assets.clone(),
                 node_env: self.node_env,
             });
         }
@@ -236,6 +274,7 @@ impl Project {
             resolved_imports: graph.resolved_imports,
             package_roots: graph.roots,
             store: self.store.clone(),
+            native_assets: self.native_assets.clone(),
             node_env: self.node_env,
         })
     }

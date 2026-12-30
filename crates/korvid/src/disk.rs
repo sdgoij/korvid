@@ -11,6 +11,7 @@ use glob::Pattern;
 use notify::Watcher;
 use serde::{Deserialize, Serialize};
 
+use crate::native::NativeAssetFile;
 use crate::net;
 use crate::resolved::ResolvedImports;
 use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, RunnerError, StorageCapability};
@@ -112,6 +113,9 @@ pub struct DiskConfig {
     pub resolved_imports: ResolvedImports,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub package_roots: Vec<DiskPackageRoot>,
+    /// Selected native assets for `[native.packages]` entries (ADR 027).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_assets: Vec<crate::native::NativeAsset>,
     /// The selected `process.env.NODE_ENV` mode for loading and running.
     #[serde(default)]
     pub node_env: DiskNodeEnv,
@@ -211,6 +215,27 @@ impl DiskConfig {
         }
         for root in &self.package_roots {
             bundle = load_package_root(bundle, root, &mut loaded, env)?;
+        }
+        let mut native_assets = Vec::with_capacity(self.native_assets.len());
+        for asset in &self.native_assets {
+            let source = asset
+                .source
+                .as_ref()
+                .ok_or_else(|| RunnerError::Startup(format!("native asset `{}` has no source path", asset.path)))?;
+            let bytes = std::fs::read(source).map_err(|error| {
+                RunnerError::Startup(format!(
+                    "cannot read native asset `{}` from `{}`: {error}",
+                    asset.path,
+                    source.display()
+                ))
+            })?;
+            native_assets.push(NativeAssetFile {
+                asset: asset.clone(),
+                bytes,
+            });
+        }
+        if !native_assets.is_empty() {
+            bundle = bundle.with_native_assets(native_assets);
         }
         Ok(bundle)
     }
@@ -598,6 +623,7 @@ mod tests {
             package_roots: Vec::new(),
             node_env: crate::disk::DiskNodeEnv::Development,
             watch: false,
+            native_assets: Vec::new(),
         }
     }
 
@@ -815,6 +841,7 @@ mod tests {
             package_roots: Vec::new(),
             node_env: crate::disk::DiskNodeEnv::Development,
             watch: true,
+            native_assets: Vec::new(),
         };
         let (sender, receiver) = std::sync::mpsc::channel::<Vec<String>>();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -856,6 +883,7 @@ mod tests {
             package_roots: Vec::new(),
             node_env: crate::disk::DiskNodeEnv::Development,
             watch: true,
+            native_assets: Vec::new(),
         };
         let (sender, receiver) = std::sync::mpsc::channel::<Vec<String>>();
         let stop = std::sync::Arc::new(AtomicBool::new(false));

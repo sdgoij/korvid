@@ -13,6 +13,8 @@ use crate::project::{FileEntry, FileKind, Project};
 
 pub const FOOTER_LEN: usize = 64;
 pub const FORMAT_VERSION: u32 = 1;
+/// The current payload format version; v2 adds the native-asset table.
+pub const PAYLOAD_FORMAT_VERSION: u32 = 2;
 pub const PAYLOAD_MAGIC: &[u8; 16] = b"KORVID-PAYLOAD\0\0";
 pub const FOOTER_MAGIC: &[u8; 16] = b"KORVID-SNAP\0\0\0\0\0";
 /// The JS bindings API version declared in `types/korvid.d.ts`.
@@ -22,7 +24,7 @@ pub const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The pinned Slag revision recorded in the manifest for diagnostics (ADR 009).
 pub const SLAG_REV: &str = "5e4949a6a8fcb9b79230551087b298494ee44584";
 
-const HEADER_LEN: usize = 16 + 4 + 4 + 4 + 4;
+const HEADER_LEN: usize = 16 + 4 + 4 + 4 + 4 + 4;
 
 #[derive(Debug, Error)]
 pub enum SnapshotError {
@@ -40,6 +42,8 @@ pub enum SnapshotError {
     Manifest(String),
     #[error("cannot transpile `{path}` for the snapshot: {message}")]
     Transpile { path: String, message: String },
+    #[error("invalid native asset `{path}`: {message}")]
+    InvalidNativeAsset { path: String, message: String },
 }
 
 #[derive(Serialize)]
@@ -180,6 +184,27 @@ pub fn encode_payload(project: &Project, target: &str, program: Option<&[u8]>) -
     let file_count = u32::try_from(files.len()).map_err(|_| SnapshotError::TooManyFiles(files.len()))?;
     let manifest_len = u32::try_from(manifest_bytes.len()).map_err(|_| SnapshotError::TooLarge)?;
 
+    let mut native_assets: Vec<&crate::native::ProjectNativeAsset> = project.native_assets.iter().collect();
+    native_assets.sort_by(|left, right| left.asset.path.as_bytes().cmp(right.asset.path.as_bytes()));
+    for (index, native) in native_assets.iter().enumerate() {
+        if index > 0
+            && let Some(previous) = native_assets.get(index - 1)
+            && previous.asset.path.as_str() >= native.asset.path.as_str()
+        {
+            return Err(SnapshotError::InvalidNativeAsset {
+                path: native.asset.path.clone(),
+                message: "native asset paths must be unique and sorted".to_owned(),
+            });
+        }
+        if !native.asset.digest_is_well_formed() {
+            return Err(SnapshotError::InvalidNativeAsset {
+                path: native.asset.path.clone(),
+                message: "digest is not a lowercase SHA-256 hex string".to_owned(),
+            });
+        }
+    }
+    let native_count = u32::try_from(native_assets.len()).map_err(|_| SnapshotError::TooLarge)?;
+
     let mut table_len = 0usize;
     for file in &files {
         if file.bytes.len() > usize::MAX / 2 {
@@ -191,6 +216,30 @@ pub fn encode_payload(project: &Project, target: &str, program: Option<&[u8]>) -
         })?;
         table_len = table_len
             .checked_add(4 + path_len as usize + 20)
+            .ok_or(SnapshotError::TooLarge)?;
+    }
+    for native in &native_assets {
+        let asset = &native.asset;
+        if native.bytes.len() > usize::MAX / 2 {
+            return Err(SnapshotError::TooLarge);
+        }
+        let path_len = u32::try_from(asset.path.len()).map_err(|_| SnapshotError::PathTooLong {
+            path: asset.path.clone(),
+            len: asset.path.len(),
+        })?;
+        let package_len = u32::try_from(asset.package.len()).map_err(|_| SnapshotError::InvalidNativeAsset {
+            path: asset.path.clone(),
+            message: "package key is too long".to_owned(),
+        })?;
+        let target_len = match &asset.target {
+            None => 4usize,
+            Some(target) => {
+                let libc_len = target.libc.as_deref().map_or(0, str::len);
+                4 + target.triple.len() + 4 + target.os.len() + 4 + target.cpu.len() + 4 + libc_len
+            }
+        };
+        table_len = table_len
+            .checked_add(4 + path_len as usize + 4 + package_len as usize + 4 + target_len + 32 + 16)
             .ok_or(SnapshotError::TooLarge)?;
     }
     let first_offset = HEADER_LEN
@@ -210,11 +259,18 @@ pub fn encode_payload(project: &Project, target: &str, program: Option<&[u8]>) -
             .and_then(align8)
             .ok_or(SnapshotError::TooLarge)?;
     }
+    let mut native_offsets: Vec<(u64, u64)> = Vec::with_capacity(native_assets.len());
+    for native in &native_assets {
+        let offset = u64::try_from(cursor).map_err(|_| SnapshotError::TooLarge)?;
+        let size = u64::try_from(native.bytes.len()).map_err(|_| SnapshotError::TooLarge)?;
+        native_offsets.push((offset, size));
+        cursor = cursor
+            .checked_add(native.bytes.len())
+            .and_then(align8)
+            .ok_or(SnapshotError::TooLarge)?;
+    }
 
-    let program_offset = match program {
-        Some(_) => Some(align8(cursor).ok_or(SnapshotError::TooLarge)?),
-        None => None,
-    };
+    let program_offset = program.map(|_| cursor);
     let total_len = match (program, program_offset) {
         (Some(bytes), Some(offset)) => offset.checked_add(bytes.len()).ok_or(SnapshotError::TooLarge)?,
         _ => cursor,
@@ -222,10 +278,11 @@ pub fn encode_payload(project: &Project, target: &str, program: Option<&[u8]>) -
 
     let mut payload = Vec::with_capacity(total_len.min(usize::MAX - 1));
     payload.extend_from_slice(PAYLOAD_MAGIC);
-    payload.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    payload.extend_from_slice(&PAYLOAD_FORMAT_VERSION.to_le_bytes());
     payload.extend_from_slice(&file_count.to_le_bytes());
     payload.extend_from_slice(&manifest_len.to_le_bytes());
     payload.extend_from_slice(&program_len.to_le_bytes());
+    payload.extend_from_slice(&native_count.to_le_bytes());
     payload.extend_from_slice(&manifest_bytes);
     for (file, (offset, size)) in files.iter().zip(&offsets) {
         let path_len = u32::try_from(file.path.len()).map_err(|_| SnapshotError::PathTooLong {
@@ -240,6 +297,41 @@ pub fn encode_payload(project: &Project, target: &str, program: Option<&[u8]>) -
         payload.extend_from_slice(&offset.to_le_bytes());
         payload.extend_from_slice(&size.to_le_bytes());
     }
+    for (native, (offset, size)) in native_assets.iter().zip(&native_offsets) {
+        let asset = &native.asset;
+        let path_len = u32::try_from(asset.path.len()).map_err(|_| SnapshotError::PathTooLong {
+            path: asset.path.clone(),
+            len: asset.path.len(),
+        })?;
+        let package_len = u32::try_from(asset.package.len()).map_err(|_| SnapshotError::InvalidNativeAsset {
+            path: asset.path.clone(),
+            message: "package key is too long".to_owned(),
+        })?;
+        payload.extend_from_slice(&path_len.to_le_bytes());
+        payload.extend_from_slice(asset.path.as_bytes());
+        payload.extend_from_slice(&package_len.to_le_bytes());
+        payload.extend_from_slice(asset.package.as_bytes());
+        payload.push(asset.kind.code());
+        payload.push(0);
+        payload.extend_from_slice(&[0, 0]);
+        match &asset.target {
+            None => payload.extend_from_slice(&0u32.to_le_bytes()),
+            Some(native_target) => {
+                payload.extend_from_slice(&(native_target.triple.len() as u32).to_le_bytes());
+                payload.extend_from_slice(native_target.triple.as_bytes());
+                for value in [&native_target.os, &native_target.cpu] {
+                    payload.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                    payload.extend_from_slice(value.as_bytes());
+                }
+                let libc = native_target.libc.as_deref().unwrap_or("");
+                payload.extend_from_slice(&(libc.len() as u32).to_le_bytes());
+                payload.extend_from_slice(libc.as_bytes());
+            }
+        }
+        payload.extend_from_slice(&decode_digest(&asset.digest, &asset.path)?);
+        payload.extend_from_slice(&offset.to_le_bytes());
+        payload.extend_from_slice(&size.to_le_bytes());
+    }
     while payload.len() < first_offset {
         payload.push(0);
     }
@@ -248,11 +340,19 @@ pub fn encode_payload(project: &Project, target: &str, program: Option<&[u8]>) -
             return Err(SnapshotError::TooLarge);
         }
         payload.extend_from_slice(&file.bytes);
-        if index + 1 < files.len() {
-            let next = align8(payload.len()).ok_or(SnapshotError::TooLarge)?;
-            while payload.len() < next {
-                payload.push(0);
-            }
+        let next = align8(payload.len()).ok_or(SnapshotError::TooLarge)?;
+        while payload.len() < next {
+            payload.push(0);
+        }
+    }
+    for (index, native) in native_assets.iter().enumerate() {
+        if payload.len() as u64 != native_offsets[index].0 {
+            return Err(SnapshotError::TooLarge);
+        }
+        payload.extend_from_slice(&native.bytes);
+        let next = align8(payload.len()).ok_or(SnapshotError::TooLarge)?;
+        while payload.len() < next {
+            payload.push(0);
         }
     }
     if let (Some(bytes), Some(offset)) = (program, program_offset) {
@@ -264,7 +364,28 @@ pub fn encode_payload(project: &Project, target: &str, program: Option<&[u8]>) -
         }
         payload.extend_from_slice(bytes);
     }
+    if payload.len() != total_len {
+        return Err(SnapshotError::TooLarge);
+    }
     Ok(payload)
+}
+
+fn decode_digest(hex: &str, path: &str) -> Result<[u8; 32], SnapshotError> {
+    if hex.len() != 64 {
+        return Err(SnapshotError::InvalidNativeAsset {
+            path: path.to_owned(),
+            message: "digest must be 64 hex characters".to_owned(),
+        });
+    }
+    let mut digest = [0u8; 32];
+    for (index, slot) in digest.iter_mut().enumerate() {
+        let pair = hex.get(index * 2..index * 2 + 2).unwrap_or("");
+        *slot = u8::from_str_radix(pair, 16).map_err(|_| SnapshotError::InvalidNativeAsset {
+            path: path.to_owned(),
+            message: "digest is not hexadecimal".to_owned(),
+        })?;
+    }
+    Ok(digest)
 }
 
 /// Encode the 64-byte footer around a payload: magic, format, API version,
@@ -328,6 +449,7 @@ mod tests {
             resolved_imports: Default::default(),
             package_roots: Vec::new(),
             store: None,
+            native_assets: Vec::new(),
             node_env: ts::NodeEnv::Development,
         }
     }
@@ -366,11 +488,12 @@ mod tests {
             Err(error) => panic!("encode failed: {error}"),
         };
         assert_eq!(&payload[0..16], PAYLOAD_MAGIC);
-        assert_eq!(u32_at(&payload, 16), FORMAT_VERSION);
+        assert_eq!(u32_at(&payload, 16), PAYLOAD_FORMAT_VERSION);
         assert_eq!(u32_at(&payload, 20), 3, "file count");
         let manifest_len = u32_at(&payload, 24) as usize;
         assert_eq!(u32_at(&payload, 28), 0, "source payload carries no program");
-        let manifest: serde_json::Value = match serde_json::from_slice(&payload[32..32 + manifest_len]) {
+        assert_eq!(u32_at(&payload, 32), 0, "no native assets");
+        let manifest: serde_json::Value = match serde_json::from_slice(&payload[36..36 + manifest_len]) {
             Ok(manifest) => manifest,
             Err(error) => panic!("manifest is not JSON: {error}"),
         };
@@ -401,7 +524,7 @@ mod tests {
         );
 
         // Table entries are sorted by path: assets/note.txt, src/data.json, src/main.js.
-        let table_start = 32 + manifest_len;
+        let table_start = 36 + manifest_len;
         let mut cursor = table_start;
         let mut paths = Vec::new();
         let mut entries = Vec::new();
@@ -461,6 +584,67 @@ mod tests {
     }
 
     #[test]
+    fn native_assets_roundtrip_through_the_runtime_decoder() {
+        let mut project = project();
+        let bytes = b"native-bytes".to_vec();
+        let asset = korvid::NativeAsset {
+            path: "node_modules/.korvid/foo@1.0.0/node_modules/foo/addon.node".to_owned(),
+            package: "foo@1.0.0".to_owned(),
+            kind: korvid::NativeAssetKind::NodeAddon,
+            target: Some(korvid::NativeTarget {
+                triple: "x86_64-unknown-linux-gnu".to_owned(),
+                os: "linux".to_owned(),
+                cpu: "x64".to_owned(),
+                libc: Some("glibc".to_owned()),
+            }),
+            digest: korvid::sha256_hex(&bytes),
+            source: Some(PathBuf::from("/store/foo")),
+        };
+        project.native_assets.push(crate::native::ProjectNativeAsset {
+            asset: asset.clone(),
+            bytes: bytes.clone(),
+        });
+        let payload = match encode_payload(&project, "x86_64-unknown-linux-gnu", None) {
+            Ok(payload) => payload,
+            Err(error) => panic!("encode failed: {error}"),
+        };
+        assert_eq!(u32_at(&payload, 32), 1, "native count");
+        let parsed = match korvid::snapshot::Snapshot::parse(&payload) {
+            Ok(parsed) => parsed,
+            Err(error) => panic!("decode failed: {error}"),
+        };
+        assert_eq!(parsed.native_assets.len(), 1);
+        let parsed_asset = &parsed.native_assets[0];
+        assert_eq!(parsed_asset.asset.path, asset.path);
+        assert_eq!(parsed_asset.asset.package, "foo@1.0.0");
+        assert_eq!(parsed_asset.asset.kind, korvid::NativeAssetKind::NodeAddon);
+        let parsed_target = match &parsed_asset.asset.target {
+            Some(target) => target,
+            None => panic!("target should roundtrip"),
+        };
+        assert_eq!(parsed_target.triple, "x86_64-unknown-linux-gnu");
+        assert_eq!(parsed_target.libc.as_deref(), Some("glibc"));
+        assert_eq!(parsed_asset.asset.digest, asset.digest);
+        assert!(
+            parsed_asset.asset.source.is_none(),
+            "snapshots do not carry store paths"
+        );
+        assert_eq!(parsed_asset.bytes, bytes);
+
+        let program = b"SLAG-PROGRAM";
+        let payload = match encode_payload(&project, "x86_64-unknown-linux-gnu", Some(program)) {
+            Ok(payload) => payload,
+            Err(error) => panic!("encode failed: {error}"),
+        };
+        let parsed = match korvid::snapshot::Snapshot::parse(&payload) {
+            Ok(parsed) => parsed,
+            Err(error) => panic!("decode failed: {error}"),
+        };
+        assert_eq!(parsed.native_assets.len(), 1);
+        assert_eq!(parsed.program.as_deref(), Some(&program[..]));
+    }
+
+    #[test]
     fn compiled_payloads_drop_javascript_and_append_the_program() {
         let program = b"SLAG-PROGRAM-BYTES";
         let payload = match encode_payload(&project(), "t", Some(program)) {
@@ -470,7 +654,7 @@ mod tests {
         assert_eq!(u32_at(&payload, 20), 2, "JavaScript is compiled away; two files remain");
         assert_eq!(u32_at(&payload, 28) as usize, program.len(), "program length");
         let manifest_len = u32_at(&payload, 24) as usize;
-        let mut cursor = 32 + manifest_len;
+        let mut cursor = 36 + manifest_len;
         let mut paths = Vec::new();
         for _ in 0..2 {
             let path_len = u32_at(&payload, cursor) as usize;

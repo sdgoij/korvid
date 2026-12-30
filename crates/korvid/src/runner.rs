@@ -12,6 +12,7 @@ use thiserror::Error;
 use crate::disk::DiskConfig;
 use crate::host::{PreparedEntry, Shared};
 use crate::host_builder::{HostBuilder, HostFactory, HostPlugin};
+use crate::native::NativeAssetFile;
 use crate::paths;
 use crate::resolved::ResolvedImports;
 use crate::snapshot::{Snapshot, SnapshotError};
@@ -91,6 +92,8 @@ pub struct Bundle {
     source_maps: BTreeMap<String, ts::SourceMap>,
     /// Precomputed bare-specifier targets (ADR 026).
     resolved_imports: ResolvedImports,
+    /// Selected native assets with verified bytes (ADR 027).
+    native_assets: Vec<NativeAssetFile>,
     /// The `process.env.NODE_ENV` mode installed in the JS realm.
     node_env: ts::NodeEnv,
 }
@@ -108,6 +111,7 @@ impl Bundle {
             program: None,
             source_maps: BTreeMap::new(),
             resolved_imports: ResolvedImports::default(),
+            native_assets: Vec::new(),
             node_env: ts::NodeEnv::Development,
         }
     }
@@ -122,6 +126,17 @@ impl Bundle {
     pub fn with_resolved_imports(mut self, resolved_imports: ResolvedImports) -> Self {
         self.resolved_imports = resolved_imports;
         self
+    }
+
+    /// Attach selected native assets with their bytes (ADR 027).
+    pub fn with_native_assets(mut self, native_assets: Vec<NativeAssetFile>) -> Self {
+        self.native_assets = native_assets;
+        self
+    }
+
+    /// The bundle's native assets (ADR 027).
+    pub fn native_assets(&self) -> &[NativeAssetFile] {
+        &self.native_assets
     }
 
     /// The precomputed npm import table (ADR 026).
@@ -253,6 +268,44 @@ impl Bundle {
         self.resolved_imports
             .validate()
             .map_err(|message| RunnerError::InvalidBundle(format!("resolved imports: {message}")))?;
+        let current_target = crate::native::NativeTarget::current();
+        let mut native_paths = HashSet::new();
+        for native in &self.native_assets {
+            let asset = &native.asset;
+            if !paths::is_canonical_bundle_path(&asset.path) {
+                return Err(RunnerError::InvalidBundle(format!(
+                    "native asset path `{}` is not a project-relative canonical path",
+                    asset.path
+                )));
+            }
+            if !native_paths.insert(asset.path.as_str()) {
+                return Err(RunnerError::InvalidBundle(format!(
+                    "native asset path `{}` appears more than once",
+                    asset.path
+                )));
+            }
+            if !asset.digest_is_well_formed() {
+                return Err(RunnerError::InvalidBundle(format!(
+                    "native asset `{}` has a malformed SHA-256 digest",
+                    asset.path
+                )));
+            }
+            let actual = crate::native::sha256_hex(&native.bytes);
+            if actual != asset.digest {
+                return Err(RunnerError::InvalidBundle(format!(
+                    "native asset `{}` failed SHA-256 verification",
+                    asset.path
+                )));
+            }
+            if let Some(target) = &asset.target
+                && !target.matches_current()
+            {
+                return Err(RunnerError::InvalidBundle(format!(
+                    "asset `{}` targets `{}` but this runner is `{}`",
+                    asset.path, target.triple, current_target.triple
+                )));
+            }
+        }
         if !paths::is_canonical_bundle_path(&self.entry) {
             return Err(RunnerError::InvalidBundle(format!(
                 "entry path `{}` is not a project-relative canonical path",
@@ -272,6 +325,12 @@ impl Bundle {
             if !seen.insert(file.path.as_str()) {
                 return Err(RunnerError::InvalidBundle(format!(
                     "path `{}` appears more than once",
+                    file.path
+                )));
+            }
+            if native_paths.contains(file.path.as_str()) {
+                return Err(RunnerError::InvalidBundle(format!(
+                    "path `{}` is both a file entry and a native asset",
                     file.path
                 )));
             }
@@ -337,13 +396,13 @@ pub enum RunnerError {
 /// What `run` launches: an in-memory bundle, or a `HostBuilder` that loads the
 /// snapshot from the running executable.
 pub enum Launch {
-    Bundle(Bundle),
+    Bundle(Box<Bundle>),
     Host(HostBuilder),
 }
 
 impl From<Bundle> for Launch {
     fn from(bundle: Bundle) -> Self {
-        Launch::Bundle(bundle)
+        Launch::Bundle(Box::new(bundle))
     }
 }
 
@@ -384,7 +443,7 @@ fn load_default_snapshot() -> Result<(Snapshot, PathBuf), RunnerError> {
 /// startup failures are returned after the loop ends.
 pub fn run(launch: impl Into<Launch>) -> Result<(), RunnerError> {
     match launch.into() {
-        Launch::Bundle(bundle) => run_in_application(bundle, HostBuilder::new()),
+        Launch::Bundle(bundle) => run_in_application(*bundle, HostBuilder::new()),
         Launch::Host(host) => run_default_with(host),
     }
 }
@@ -633,6 +692,60 @@ mod tests {
             .add_source("src/main.js", "export default function main() {}")
             .add_file("src/data.json", FileKind::Json, b"{}".to_vec());
         assert!(bundle.validate().is_ok());
+    }
+
+    #[test]
+    fn validates_native_asset_digests_and_targets() {
+        use crate::native::{NativeAsset, NativeAssetFile, NativeAssetKind, NativeTarget};
+
+        let bytes = b"native asset bytes".to_vec();
+        let digest = crate::native::sha256_hex(&bytes);
+        let asset = NativeAsset {
+            path: "assets/addon.node".to_owned(),
+            package: "pkg@1.0.0".to_owned(),
+            kind: NativeAssetKind::NodeAddon,
+            target: Some(NativeTarget::current()),
+            digest,
+            source: None,
+        };
+        let bundle = |asset: NativeAsset, bytes: Vec<u8>| {
+            Bundle::new("src/main.js")
+                .add_source("src/main.js", "export default function main() {}")
+                .with_native_assets(vec![NativeAssetFile { asset, bytes }])
+        };
+        assert!(bundle(asset.clone(), bytes.clone()).validate().is_ok());
+
+        let mut bad_digest = asset.clone();
+        bad_digest.digest = "0".repeat(64);
+        let error = invalid(bundle(bad_digest, bytes.clone()).validate());
+        assert!(error.to_string().contains("failed SHA-256 verification"), "{error}");
+        assert!(error.to_string().contains("assets/addon.node"), "{error}");
+
+        let mut other_target = NativeTarget::current();
+        other_target.triple = "aarch64-apple-darwin".to_owned();
+        other_target.os = "darwin".to_owned();
+        other_target.cpu = "arm64".to_owned();
+        other_target.libc = None;
+        let mut wrong_target = asset.clone();
+        wrong_target.target = Some(other_target);
+        let error = invalid(bundle(wrong_target, bytes.clone()).validate());
+        let message = error.to_string();
+        assert!(message.contains("assets/addon.node"), "{message}");
+        assert!(message.contains("aarch64-apple-darwin"), "{message}");
+        assert!(message.contains(&NativeTarget::current().triple), "{message}");
+
+        let mut malformed_digest = asset.clone();
+        malformed_digest.digest = "xyz".to_owned();
+        let error = invalid(bundle(malformed_digest, bytes.clone()).validate());
+        assert!(error.to_string().contains("malformed SHA-256 digest"), "{error}");
+
+        let mut collision = asset;
+        collision.path = "src/main.js".to_owned();
+        let error = invalid(bundle(collision, bytes).validate());
+        assert!(
+            error.to_string().contains("both a file entry and a native asset"),
+            "{error}"
+        );
     }
 
     #[test]

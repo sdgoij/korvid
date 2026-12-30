@@ -394,6 +394,9 @@ impl Shared {
         for (specifier, source) in NODE_MODULE_SOURCES {
             context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
         }
+        for (specifier, source) in crate::adapters::ADAPTER_MODULE_SOURCES {
+            context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
+        }
         let registered_host_modules = host_modules;
         let launch_hooks = install_host(&mut context, host)?;
         install_node_env(&mut context, bundle.node_env())?;
@@ -2628,6 +2631,9 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("fetchAbort", fetch_abort)?;
 
+    let utf8_is_valid = context.create_function("utf8IsValid", 1, Box::new(native_utf8_is_valid))?;
+    bridge.set("utf8IsValid", utf8_is_valid)?;
+
     context.set_global("__korvid", bridge.as_value())?;
     Ok(())
 }
@@ -2706,6 +2712,30 @@ fn install_host(context: &mut JsContext, host: HostBuilder) -> Result<Vec<Launch
 
 fn type_error(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::TypeError, message.into())
+}
+
+/// The built-in `builtin:utf8-validate` adapter's UTF-8 check.
+fn native_utf8_is_valid(call: &FunctionCall<'_>) -> Result<JsValue, JsError> {
+    let message = "builtin:utf8-validate: isValidUTF8 expects a Uint8Array or Buffer";
+    let value = call.arg(0).ok_or_else(|| type_error(message))?;
+    let bytes = buffer_bytes(&value).ok_or_else(|| type_error(message))?;
+    Ok(JsValue::boolean(std::str::from_utf8(&bytes).is_ok()))
+}
+
+fn buffer_bytes(value: &JsValue) -> Option<Vec<u8>> {
+    if let Some(view) = slag::typed_array_info(value) {
+        let buffer = JsValue::from(view.buffer);
+        let info = slag::buffer_info(&buffer)?;
+        if info.detached {
+            return None;
+        }
+        return info.block.read(view.byte_offset, view.byte_length).ok();
+    }
+    let info = slag::buffer_info(value)?;
+    if info.detached {
+        return None;
+    }
+    info.block.read(0, info.byte_length).ok()
 }
 
 fn arg_u64(call: &FunctionCall<'_>, index: usize, what: &str) -> Result<u64, JsError> {
@@ -3073,6 +3103,30 @@ mod tests {
         engine
             .eval(source)
             .map_err(|error| RunnerError::Engine(describe_js_error(&mut engine, &error)))
+    }
+
+    #[test]
+    fn builtin_utf8_validate_adapter_runs_from_a_resolved_package_import() -> Result<(), RunnerError> {
+        let bundle = Bundle::new("src/main.js")
+            .with_resolved_imports(ResolvedImports {
+                root: BTreeMap::from([("utf-8-validate".to_owned(), "korvid/adapter/utf-8-validate".to_owned())]),
+                packages: Vec::new(),
+            })
+            .add_source(
+                "src/main.js",
+                "import isValidUTF8 from 'utf-8-validate';\n\
+                 globalThis.__utf8_valid = isValidUTF8(new Uint8Array([0xce, 0xba]));\n\
+                 globalThis.__utf8_invalid = isValidUTF8(new Uint8Array([0xff]));\n\
+                 export default function main() {}",
+            );
+        let (shared, entry) = Shared::prepare(&bundle, HostBuilder::new())?;
+        shared.launch_headless(entry).map_err(RunnerError::Startup)?;
+        assert_eq!(eval_value(&shared, "globalThis.__utf8_valid")?.as_boolean(), Some(true));
+        assert_eq!(
+            eval_value(&shared, "globalThis.__utf8_invalid")?.as_boolean(),
+            Some(false)
+        );
+        Ok(())
     }
 
     #[test]
@@ -3511,6 +3565,7 @@ mod tests {
             package_roots: Vec::new(),
             node_env: crate::disk::DiskNodeEnv::Development,
             watch: false,
+            native_assets: Vec::new(),
         }
     }
 

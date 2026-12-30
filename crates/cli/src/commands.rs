@@ -361,6 +361,7 @@ pub(crate) fn disk_config_value(
                 package_type: root.package_type.clone(),
             })
             .collect(),
+        native_assets: project.native_assets.iter().map(|entry| entry.asset.clone()).collect(),
         node_env: project.node_env.into(),
         watch,
     }

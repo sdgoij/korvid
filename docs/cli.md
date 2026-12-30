@@ -231,6 +231,20 @@ Rules:
   reuse rules are under `korvid install` below) and `include_whole` (package
   names). `[npm]` requires at least one dependency entry. Without dependency
   sections the existing behavior is unchanged.
+- `[native.packages]` opts specific npm packages into native handling (ADR 027,
+  [docs/native-packages.md](native-packages.md)). Each entry names a locked
+  package and chooses at most one execution path: `adapter = "builtin:<id>"`
+  (an adapter compiled into the runner, version-checked against the lockfile),
+  `adapter = "module:<project-relative path>"` (a project JS adapter module), or
+  `node_api = true` with optional package-relative `addons = ["..."]` `.node`
+  paths. `include = ["glob"]` selects extra package files as native assets for
+  adapters or host plugins; the fields are mutually exclusive as documented in
+  the native packages proposal, unknown keys are errors, and the package must
+  appear in `korvid.lock`. Native assets are validated by content for target
+  (`os`/`cpu`) and digest, recorded in the snapshot payload's native-asset table
+  (payload format v2) or `DiskConfig`, and checked again at startup; they are
+  not file-table entries and cannot be imported as JS. A package's `.node`
+  require without an opt-in is a named error pointing at `[native.packages]`.
 - `korvid import package.json` is implemented: it merges the root
   `package.json` dependency maps (`dependencies`, `optionalDependencies`,
   `devDependencies`) into `[dependencies]` and `[dev.dependencies]` using
@@ -307,13 +321,13 @@ Rules:
 The build output has the same shape for stock runners and plugin hosts:
 
 ```text
-+----------------------------------+
-| runner executable                |  ELF / PE, unmodified
-+----------------------------------+
-| payload                          |  header + file table + file bytes + program
-+----------------------------------+
-| footer (64 bytes, fixed size)    |  magic, versions, length, checksum
-+----------------------------------+
++----------------------------------+----------------------------------------------------------+
+| runner executable                |  ELF / PE, unmodified                                    |
++----------------------------------+----------------------------------------------------------+
+| payload                          |  header + tables + file bytes + native bytes + program    |
++----------------------------------+----------------------------------------------------------+
+| footer (64 bytes, fixed size)    |  magic, versions, length, checksum                        |
++----------------------------------+----------------------------------------------------------+
 ```
 
 Reading is offset-based: the runner reads the last 64 bytes, validates the
@@ -343,12 +357,13 @@ are trusted and payload authenticity is not a threat model.
 ### Payload
 
 ```text
-payload:
+payload (format v2; v1 payloads without `native_count` remain readable):
   magic            [u8; 16]   "KORVID-PAYLOAD\0\0"
-  format_version   u32
+  format_version   u32        2
   file_count       u32
   manifest_len     u32
   program_len      u32        compiled Slag snapshot length (0 for a source payload)
+  native_count     u32        selected native assets (v2)
   manifest_json    [u8; manifest_len]
   file_table: file_count entries
       path_len     u32
@@ -358,7 +373,21 @@ payload:
       reserved     u8, u8
       offset       u64        relative to the payload start
       size         u64
+  native_table: native_count entries (v2), sorted by path
+      path_len     u32
+      path         UTF-8, project-relative, '/' separators
+      package_len  u32
+      package      UTF-8 locked package key (`name@version`)
+      kind         u8         1=node-addon 2=dynamic-library 3=executable 4=data 5=wasm
+      flags        u8         0
+      reserved     u8, u8
+      target       u32 triple length (0 = portable); when present:
+                   triple, os, cpu, libc as length-prefixed UTF-8 (libc length 0 = none)
+      digest       [u8; 32]   SHA-256 of the asset bytes
+      offset       u64        relative to the payload start
+      size         u64
   file_bytes       concatenated, 8-byte aligned between files
+  native_bytes     concatenated, 8-byte aligned between assets (v2)
   program_bytes    [u8; program_len], 8-byte aligned, ends the payload
 ```
 
@@ -372,7 +401,10 @@ payloads.
 Slag realm snapshot carried in `program_bytes`; its file table keeps non-JS
 files only (assets, JSON/text, WebAssembly) and the entry is not a file entry
 (ADR 017). `dev` and `test` still write source payloads (`program_len = 0`)
-until ADR 016 lands.
+until ADR 016 lands. Payload format v2 adds the native-asset table (ADR 027);
+a payload without native assets stays target-independent, while a payload with
+target-specific assets records the target in each descriptor and the runtime
+rejects a mismatch at startup.
 
 Module kinds by extension:
 
@@ -487,8 +519,10 @@ and runs `testing::run_tests` without GPUI for `korvid test`
 ([ADR 011](adr/0011-headless-js-tests.md)).
 
 The runner and the bindings prelude share the JS API version; the footer is the
-only contract between a snapshot and a runner. A payload is target-independent;
-only the runner bytes are platform-specific.
+only contract between a snapshot and a runner. A payload with no native assets
+is target-independent; only the runner bytes are platform-specific. A payload
+that carries target-specific native assets records their target, and startup
+rejects an asset whose target or digest does not match (ADR 027).
 
 ## Stock runner
 

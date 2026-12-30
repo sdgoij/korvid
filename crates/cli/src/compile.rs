@@ -66,6 +66,7 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     storageKeys: "Web Storage",
     fetchStart: "fetch",
     fetchAbort: "fetch",
+    utf8IsValid: "builtin:utf8-validate adapter",
   };
   const stub = {};
   for (const name of Object.keys(labels)) {
@@ -221,6 +222,7 @@ impl HostHooks for CompileResolver {
         if specifier == "korvid"
             || specifier == "korvid/react"
             || specifier == "korvid/test"
+            || korvid::adapters::is_adapter_module(&specifier)
             || paths::is_node_builtin(&specifier)
         {
             return Some(JsString::from_utf8(&specifier));
@@ -292,6 +294,9 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     for (specifier, source) in NODE_MODULE_SOURCES {
         context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
     }
+    for (specifier, source) in korvid::adapters::ADAPTER_MODULE_SOURCES {
+        context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
+    }
 
     let mut modules: Vec<JsModule> = Vec::new();
     let mut requested_host: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -343,6 +348,7 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
                     if specifier == "korvid"
                         || specifier == "korvid/react"
                         || specifier == "korvid/test"
+                        || korvid::adapters::is_adapter_module(&specifier)
                         || paths::is_node_builtin(&specifier)
                         || specifier.starts_with("./")
                         || specifier.starts_with("../")

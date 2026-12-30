@@ -279,6 +279,7 @@ mod tests {
             resolved_imports: Default::default(),
             package_roots: Vec::new(),
             store: None,
+            native_assets: Vec::new(),
             node_env: ts::NodeEnv::Development,
         }
     }

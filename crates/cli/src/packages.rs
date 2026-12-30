@@ -24,7 +24,7 @@ use deps::{ExportKind, LockRoot, LockedPackage, Lockfile, Store};
 use thiserror::Error;
 
 use crate::install::LOCKFILE_FILE;
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, NativeAdapterRef};
 use crate::project::{FileEntry, FileKind};
 
 /// Virtual-store root for all package files (ADR 026).
@@ -120,6 +120,35 @@ pub enum PackageError {
     InvalidVirtualPath { package: String, path: String },
     #[error("invalid resolved import table: {message}")]
     InvalidResolvedImports { message: String },
+    #[error("`[native.packages]` entry `{package}` is not in `korvid.lock`: run `korvid install` or remove the entry")]
+    NativePackageNotLocked { package: String },
+    #[error("`[native.packages]` entry `{package}` is invalid: {message}")]
+    InvalidNativeConfig { package: String, message: String },
+    #[error("built-in adapter `{adapter}` supports `{package}` `{range}`; `korvid.lock` pins `{version}`")]
+    NativeAdapterVersion {
+        adapter: String,
+        package: String,
+        range: String,
+        version: String,
+    },
+    #[error("`{specifier}` is a subpath of adapted package `{package}`; adapters replace the package entry only")]
+    NativeAdapterSubpath { package: String, specifier: String },
+    #[error(
+        "package `{package}` loads native addon `{path}`; add `node_api = true` or an adapter in `[native.packages]`"
+    )]
+    UnsupportedNativeAddon { package: String, path: String },
+    #[error("package `{package}` loads native addon `{path}`; native addon loading is not available yet (ADR 027)")]
+    UnsupportedNativeAddonLoading { package: String, path: String },
+    #[error("native asset `{path}` named by `[native.packages]` is missing from package `{package}`")]
+    NativeAssetMissing { package: String, path: String },
+    #[error("native asset `{path}` in package `{package}` is invalid: {message}")]
+    NativeAssetInvalid {
+        package: String,
+        path: String,
+        message: String,
+    },
+    #[error("package `{package}` has no `.node` addon matching target `{target}`")]
+    NativeAddonMissingForTarget { package: String, target: String },
 }
 
 /// Load and validate `korvid.lock` against the manifest dependency sections.
@@ -180,7 +209,7 @@ pub fn build_package_graph(
             packages: BTreeMap::new(),
         },
     };
-    let mut builder = GraphBuilder::new(manifest, store, &lockfile, env);
+    let mut builder = GraphBuilder::new(manifest, store, &lockfile, env)?;
     let test_paths: BTreeSet<String> = test_files.iter().map(|file| file.path.clone()).collect();
     let mut root_files: BTreeMap<String, (&FileEntry, bool)> = BTreeMap::new();
     for entry in app_files {
@@ -270,7 +299,10 @@ fn is_relative_specifier(specifier: &str) -> bool {
 }
 
 fn package_file_exists(files: &BTreeSet<String>, path: &str) -> bool {
-    !ts::is_dts_path(path) && crate::paths::is_canonical_bundle_path(path) && files.contains(path)
+    !ts::is_dts_path(path)
+        && !path.to_ascii_lowercase().ends_with(".node")
+        && crate::paths::is_canonical_bundle_path(path)
+        && files.contains(path)
 }
 
 fn package_file_kind(path: &str) -> FileKind {
@@ -297,6 +329,73 @@ fn is_whole_package_file(path: &str) -> bool {
         name.rsplit_once('.').map(|(_, extension)| extension),
         Some("js" | "mjs" | "cjs" | "jsx" | "json" | "wasm")
     )
+}
+
+/// Resolve `[native.packages]` adapter targets and `node_api` packages against
+/// the lockfile, enforcing package presence and built-in adapter version ranges
+/// (ADR 027).
+fn native_graph_config(
+    manifest: &Manifest,
+    lockfile: &Lockfile,
+) -> Result<(BTreeMap<String, String>, BTreeSet<String>), PackageError> {
+    let mut adapters = BTreeMap::new();
+    let mut node_api_packages = BTreeSet::new();
+    for (name, config) in &manifest.native.packages {
+        let locked_versions: Vec<&str> = lockfile
+            .packages
+            .values()
+            .filter(|package| package.name == *name)
+            .map(|package| package.version.as_str())
+            .collect();
+        if locked_versions.is_empty() {
+            return Err(PackageError::NativePackageNotLocked { package: name.clone() });
+        }
+        if config.node_api {
+            node_api_packages.insert(name.clone());
+        }
+        let Some(adapter) = config
+            .adapter_ref()
+            .map_err(|message| PackageError::InvalidNativeConfig {
+                package: name.clone(),
+                message,
+            })?
+        else {
+            continue;
+        };
+        let target = match adapter {
+            NativeAdapterRef::Builtin(id) => {
+                let Some(builtin) = korvid::adapters::builtin(&id) else {
+                    return Err(PackageError::InvalidNativeConfig {
+                        package: name.clone(),
+                        message: format!("unknown built-in adapter `builtin:{id}`"),
+                    });
+                };
+                for version in &locked_versions {
+                    let satisfied = deps::max_satisfying(std::iter::once(*version), builtin.version_range)
+                        .map_err(|error| PackageError::InvalidNativeConfig {
+                            package: name.clone(),
+                            message: format!(
+                                "built-in adapter `builtin:{}` has an invalid version range: {error}",
+                                builtin.id
+                            ),
+                        })?
+                        .is_some();
+                    if !satisfied {
+                        return Err(PackageError::NativeAdapterVersion {
+                            adapter: format!("builtin:{id}"),
+                            package: name.clone(),
+                            range: builtin.version_range.to_owned(),
+                            version: (*version).to_owned(),
+                        });
+                    }
+                }
+                builtin.module_specifier.to_owned()
+            }
+            NativeAdapterRef::Module(path) => path,
+        };
+        adapters.insert(name.clone(), target);
+    }
+    Ok((adapters, node_api_packages))
 }
 
 fn locked_key_for(lockfile: &Lockfile, name: &str, version: &str) -> Option<String> {
@@ -336,6 +435,8 @@ struct GraphBuilder<'a> {
     env: ts::NodeEnv,
     conditions: Vec<String>,
     include_whole: BTreeSet<String>,
+    native_adapters: BTreeMap<String, String>,
+    node_api_packages: BTreeSet<String>,
     instances: BTreeMap<String, PackageInstance>,
     files: BTreeMap<String, VirtualFile>,
     selected_files: BTreeMap<String, BTreeSet<String>>,
@@ -349,7 +450,12 @@ struct GraphBuilder<'a> {
 }
 
 impl<'a> GraphBuilder<'a> {
-    fn new(manifest: &'a Manifest, store: &'a Store, lockfile: &'a Lockfile, env: ts::NodeEnv) -> Self {
+    fn new(
+        manifest: &'a Manifest,
+        store: &'a Store,
+        lockfile: &'a Lockfile,
+        env: ts::NodeEnv,
+    ) -> Result<Self, PackageError> {
         let conditions = manifest
             .npm
             .as_ref()
@@ -360,13 +466,16 @@ impl<'a> GraphBuilder<'a> {
             .as_ref()
             .map(|npm| npm.include_whole.iter().cloned().collect())
             .unwrap_or_default();
-        Self {
+        let (native_adapters, node_api_packages) = native_graph_config(manifest, lockfile)?;
+        Ok(Self {
             manifest,
             store,
             lockfile,
             env,
             conditions,
             include_whole,
+            native_adapters,
+            node_api_packages,
             instances: BTreeMap::new(),
             files: BTreeMap::new(),
             selected_files: BTreeMap::new(),
@@ -377,7 +486,7 @@ impl<'a> GraphBuilder<'a> {
             warnings: BTreeSet::new(),
             dynamic_expanded: BTreeSet::new(),
             include_whole_expanded: BTreeSet::new(),
-        }
+        })
     }
 
     fn scan_root_file(&mut self, entry: &FileEntry, allow_dev: bool) -> Result<(), PackageError> {
@@ -428,6 +537,23 @@ impl<'a> GraphBuilder<'a> {
             return Ok(None);
         };
         let key = self.root_locked_key(&name, &range, specifier)?;
+        if let Some(target) = self.native_adapters.get(&name).cloned() {
+            let Some((_, subpath)) = deps::split_package_specifier(specifier) else {
+                return Err(PackageError::Resolution {
+                    package: name,
+                    specifier: specifier.to_owned(),
+                    message: "not a valid package specifier".to_owned(),
+                });
+            };
+            if subpath != "." {
+                return Err(PackageError::NativeAdapterSubpath {
+                    package: name,
+                    specifier: specifier.to_owned(),
+                });
+            }
+            let _ = key;
+            return Ok(Some(target));
+        }
         self.ensure_instance(&key)?;
         let resolved = {
             let conditions = &self.conditions;
@@ -831,6 +957,29 @@ impl<'a> GraphBuilder<'a> {
                 message: "not a valid package specifier".to_owned(),
             });
         };
+        if let Some(target) = self.native_adapters.get(&name).cloned() {
+            let Some((_, subpath)) = deps::split_package_specifier(specifier) else {
+                return Err(PackageError::Resolution {
+                    package: key.to_owned(),
+                    specifier: specifier.to_owned(),
+                    message: "not a valid package specifier".to_owned(),
+                });
+            };
+            if subpath != "." {
+                return Err(PackageError::NativeAdapterSubpath {
+                    package: name,
+                    specifier: specifier.to_owned(),
+                });
+            }
+            if !self.lockfile.packages.values().any(|package| package.name == name) {
+                return Err(PackageError::Resolution {
+                    package: key.to_owned(),
+                    specifier: specifier.to_owned(),
+                    message: format!("adapted package `{name}` is not in `korvid.lock`; run `korvid install`"),
+                });
+            }
+            return Ok(target);
+        }
         let (dependency_version, peer_range) = match self.instances.get(key) {
             Some(instance) => (
                 instance.dependencies.get(&name).cloned(),
@@ -1006,6 +1155,24 @@ impl<'a> GraphBuilder<'a> {
                 message: "relative import resolves to the package root directory".to_owned(),
             });
         }
+        if relative_base.to_ascii_lowercase().ends_with(".node") {
+            let name = self
+                .lockfile
+                .packages
+                .get(key)
+                .map(|package| package.name.clone())
+                .unwrap_or_else(|| key.to_owned());
+            if self.node_api_packages.contains(&name) {
+                return Err(PackageError::UnsupportedNativeAddonLoading {
+                    package: key.to_owned(),
+                    path: relative_base,
+                });
+            }
+            return Err(PackageError::UnsupportedNativeAddon {
+                package: key.to_owned(),
+                path: relative_base,
+            });
+        }
         let found = match self.instances.get(key) {
             Some(instance) => find_relative_candidate(&instance.file_set, &relative_base),
             None => {
@@ -1095,7 +1262,7 @@ fn find_relative_candidate(file_set: &BTreeSet<String>, base: &str) -> RelativeM
     RelativeMatch::Missing
 }
 
-fn collect_package_files(dir: &Path, package: &str) -> Result<BTreeSet<String>, PackageError> {
+pub(crate) fn collect_package_files(dir: &Path, package: &str) -> Result<BTreeSet<String>, PackageError> {
     let mut files = BTreeSet::new();
     let mut stack: Vec<(PathBuf, String)> = vec![(dir.to_path_buf(), String::new())];
     while let Some((current, prefix)) = stack.pop() {
@@ -2867,5 +3034,253 @@ broken-pkg = "^1.0.0"
             }
             other => panic!("unexpected error variant: {other}"),
         }
+    }
+
+    #[test]
+    fn builtin_adapter_replaces_the_package_entry() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+"utf-8-validate" = "^6.0.0"
+
+[native.packages."utf-8-validate"]
+adapter = "builtin:utf8-validate"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("utf-8-validate", "^6.0.0")],
+            &[],
+            vec![locked_package("utf-8-validate", "6.0.3", &[])],
+        );
+        write_package(
+            &store,
+            "utf-8-validate",
+            "6.0.3",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"utf-8-validate","version":"6.0.3","main":"index.js"}"#,
+                ),
+                (
+                    "index.js",
+                    b"module.exports = require('./build/Release/validation.node');\n",
+                ),
+                ("build/Release/validation.node", b"fake"),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import isValidUTF8 from 'utf-8-validate';\n")];
+        let graph = must(
+            build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development),
+            "build graph",
+        );
+        assert_eq!(
+            graph.resolved_imports.root.get("utf-8-validate").map(String::as_str),
+            Some("korvid/adapter/utf-8-validate")
+        );
+        assert!(graph.files.is_empty(), "adapter package files must not be included");
+        assert!(graph.roots.is_empty());
+    }
+
+    #[test]
+    fn module_adapter_maps_package_import_to_a_project_module() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+"adapter-pkg" = "1.0.0"
+
+[native.packages."adapter-pkg"]
+adapter = "module:src/adapters/pkg.js"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("adapter-pkg", "1.0.0")],
+            &[],
+            vec![locked_package("adapter-pkg", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "adapter-pkg",
+            "1.0.0",
+            &[("package.json", br#"{"name":"adapter-pkg","version":"1.0.0"}"#)],
+        );
+        let app_files = vec![file_entry("src/main.js", "import value from 'adapter-pkg';\n")];
+        let graph = must(
+            build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development),
+            "build graph",
+        );
+        assert_eq!(
+            graph.resolved_imports.root.get("adapter-pkg").map(String::as_str),
+            Some("src/adapters/pkg.js")
+        );
+        assert!(graph.files.is_empty());
+    }
+
+    #[test]
+    fn builtin_adapter_rejects_a_locked_version_outside_its_range() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+"utf-8-validate" = "*"
+
+[native.packages."utf-8-validate"]
+adapter = "builtin:utf8-validate"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("utf-8-validate", "*")],
+            &[],
+            vec![locked_package("utf-8-validate", "5.0.4", &[])],
+        );
+        let app_files = vec![file_entry("src/main.js", "import isValidUTF8 from 'utf-8-validate';\n")];
+        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
+            Ok(_) => panic!("out-of-range adapter version should fail"),
+            Err(error) => error,
+        };
+        match &error {
+            PackageError::NativeAdapterVersion {
+                adapter,
+                package,
+                range,
+                version,
+            } => {
+                assert_eq!(adapter, "builtin:utf8-validate");
+                assert_eq!(package, "utf-8-validate");
+                assert_eq!(range, "^6.0.0");
+                assert_eq!(version, "5.0.4");
+            }
+            other => panic!("unexpected error variant: {other}"),
+        }
+        assert!(error.to_string().contains("^6.0.0"), "{error}");
+        assert!(error.to_string().contains("5.0.4"), "{error}");
+    }
+
+    #[test]
+    fn native_package_not_in_the_lockfile_is_an_error() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+"adapter-pkg" = "1.0.0"
+
+[native.packages."missing-pkg"]
+node_api = true
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("adapter-pkg", "1.0.0")],
+            &[],
+            vec![locked_package("adapter-pkg", "1.0.0", &[])],
+        );
+        let app_files = vec![file_entry("src/main.js", "export default function main() {}\n")];
+        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
+            Ok(_) => panic!("unlocked native package should fail"),
+            Err(error) => error,
+        };
+        match &error {
+            PackageError::NativePackageNotLocked { package } => assert_eq!(package, "missing-pkg"),
+            other => panic!("unexpected error variant: {other}"),
+        }
+    }
+
+    #[test]
+    fn native_addon_requires_are_named_errors_not_js_imports() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+addon-pkg = "1.0.0"
+
+[native.packages.addon-pkg]
+node_api = true
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("addon-pkg", "1.0.0")],
+            &[],
+            vec![locked_package("addon-pkg", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "addon-pkg",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"addon-pkg","version":"1.0.0","main":"index.js"}"#,
+                ),
+                ("index.js", b"module.exports = require('./build/addon.node');\n"),
+                ("build/addon.node", b"fake"),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import value from 'addon-pkg';\n")];
+        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
+            Ok(_) => panic!("native addon require should fail"),
+            Err(error) => error,
+        };
+        match &error {
+            PackageError::UnsupportedNativeAddonLoading { package, path } => {
+                assert_eq!(package, "addon-pkg@1.0.0");
+                assert_eq!(path, "build/addon.node");
+            }
+            other => panic!("unexpected error variant: {other}"),
+        }
+        assert!(error.to_string().contains("native addon"), "{error}");
+    }
+
+    #[test]
+    fn package_without_native_opt_in_rejects_addon_requires_with_guidance() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+addon-pkg = "1.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("addon-pkg", "1.0.0")],
+            &[],
+            vec![locked_package("addon-pkg", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "addon-pkg",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"addon-pkg","version":"1.0.0","main":"index.js"}"#,
+                ),
+                ("index.js", b"module.exports = require('./build/addon.node');\n"),
+                ("build/addon.node", b"fake"),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import value from 'addon-pkg';\n")];
+        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
+            Ok(_) => panic!("native addon require should fail"),
+            Err(error) => error,
+        };
+        match &error {
+            PackageError::UnsupportedNativeAddon { package, path } => {
+                assert_eq!(package, "addon-pkg@1.0.0");
+                assert_eq!(path, "build/addon.node");
+            }
+            other => panic!("unexpected error variant: {other}"),
+        }
+        assert!(error.to_string().contains("[native.packages]"), "{error}");
     }
 }

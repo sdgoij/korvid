@@ -130,6 +130,7 @@ mod tests {
             resolved_imports: Default::default(),
             package_roots: Vec::new(),
             store: None,
+            native_assets: Vec::new(),
             node_env: ts::NodeEnv::Development,
         };
         let config = commands::disk_config(&project, false, TEST_INCLUDES, true);

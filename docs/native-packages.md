@@ -35,11 +35,27 @@ implemented; later phases are not.
   skipped optional packages are counted and warned. No lifecycle scripts run
   and no native asset or N-API bridge is loaded yet.
 
-Still unimplemented: `[native.packages]`, adapters, native asset discovery and
-packaging, the `napi8` runner feature and N-API bridge, `--target` parity for
-`check`/`build`, and cross-target hardening. The existing npm pipeline accepts
-ESM and a static CommonJS layer, does not run lifecycle scripts, and does not
-load `.node` addons (ADR 026).
+Still unimplemented: loading native assets at runtime or materializing them,
+adapter-loaded shared libraries, the `napi8` runner feature and N-API bridge
+(including `node-gyp-build`/`bindings` loader shims and the `require` bridge
+call), `--target` parity for `check`/`build`, and cross-target hardening. A
+`.node` require is currently a named error even for `node_api = true` packages
+(the runner reports that native addon loading is not available yet). The
+existing npm pipeline accepts ESM and a static CommonJS layer and does not run
+lifecycle scripts (ADR 026).
+
+Phase 2 is also implemented: `[native.packages]` (`adapter`, `node_api`,
+`addons`, `include`) is parsed and validated in `crates/cli/src/manifest.rs`;
+`builtin:`/`module:` adapter resolution, built-in version-range checks and
+`.node` require diagnostics live in `crates/cli/src/packages.rs`; the first
+built-in adapter is `builtin:utf8-validate` for `utf-8-validate` `^6.0.0`
+(`crates/korvid/src/adapters.rs`, `korvid/adapter/utf-8-validate`), proven in
+disk and compiled conformance tests. `crates/cli/src/native.rs` selects
+assets, validates native binary headers (PE/ELF/Mach-O/WebAssembly) against
+the target and computes SHA-256 digests; descriptors travel in `DiskConfig`
+and snapshot payload format v2 (`NativeAsset`/`NativeAssetKind`/`NativeTarget`
+in `crates/korvid/src/native.rs`), and `Bundle::validate` verifies target and
+digest at startup.
 
 ## Summary
 

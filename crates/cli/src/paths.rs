@@ -2,7 +2,9 @@
 
 /// Whether `specifier` is a built-in module supplied by the runner.
 pub(crate) fn is_builtin_specifier(specifier: &str) -> bool {
-    matches!(specifier, "korvid" | "korvid/react" | "korvid/test") || is_node_builtin(specifier)
+    matches!(specifier, "korvid" | "korvid/react" | "korvid/test")
+        || korvid::adapters::is_adapter_module(specifier)
+        || is_node_builtin(specifier)
 }
 
 /// Whether `specifier` is one of Korvid's built-in `node:` modules.

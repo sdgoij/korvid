@@ -85,8 +85,21 @@ Phase 1 of the proposal is implemented: the shared `Target` model and
 `os`/`cpu`/`libc` matching in `crates/deps`, lockfile platform metadata,
 target-aware resolution (required mismatch error, optional skip warning with
 platform-complete lock), and `korvid install --target`/`--all-targets` with
-network-free tests. Manifest `[native.packages]`, adapters, the N-API bridge
-and cross-target hardening remain later phases.
+network-free tests.
+
+Phase 2 is implemented: `[native.packages]` manifest parsing and validation in
+`crates/cli/src/manifest.rs`; `builtin:`/`module:` adapter resolution with
+built-in version-range checks in `crates/cli/src/packages.rs`; the first
+built-in adapter (`builtin:utf8-validate` for `utf-8-validate` `^6.0.0`) in
+`crates/korvid/src/adapters.rs`; native asset selection, binary-header target
+validation (PE/ELF/Mach-O/WebAssembly) and SHA-256 digesting in
+`crates/cli/src/native.rs`; `NativeAsset` descriptors on `DiskConfig` and
+`Bundle` with startup target/digest validation; the optional native-asset
+table in snapshot payload format v2 (v1 payloads remain readable); and named
+errors for `.node` requires. Disk and compiled builds both run the built-in
+adapter in network-free conformance tests. Native assets are not loaded at
+runtime yet; `[native.packages]` adapters for host-plugin modules and the
+N-API bridge remain later phases.
 
 ## Alternatives considered
 

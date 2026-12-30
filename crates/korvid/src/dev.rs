@@ -156,6 +156,7 @@ mod tests {
             package_roots: Vec::new(),
             node_env: crate::disk::DiskNodeEnv::Development,
             watch: true,
+            native_assets: Vec::new(),
         }
     }
 

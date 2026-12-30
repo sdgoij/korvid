@@ -140,3 +140,10 @@ identical project inputs produce an identical payload.
   payload a trailing `program_bytes` section; a compiled payload drops `js`
   entries and carries the entry inside the program, while a source payload
   (`program_len = 0`) keeps the earlier shape.
+- 2026-12-30: ADR 027 landed: the payload header gained `native_count`, the
+  payload format version is now `2` for new payloads, and a sorted
+  native-asset table plus 8-byte-aligned `native_bytes` section follow the
+  file table and file bytes (before `program_bytes`). The footer stays
+  `format_version = 1`; the decoder reads both payload format `1` (no native
+  table) and `2`. Native assets are not file-table entries and cannot be
+  imported as JS.

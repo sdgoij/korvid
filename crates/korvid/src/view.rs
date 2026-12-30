@@ -1433,6 +1433,7 @@ export default async function main(app) {
             ],
             node_env: DiskNodeEnv::Development,
             watch: false,
+            native_assets: Vec::new(),
         };
         let bundle = match config.load_bundle(Vec::new()) {
             Ok(bundle) => bundle,
@@ -1572,6 +1573,7 @@ export default function main() {}
             package_roots: Vec::new(),
             node_env: crate::disk::DiskNodeEnv::Development,
             watch: false,
+            native_assets: Vec::new(),
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
         let bundle = match config.load_bundle(Vec::new()) {
@@ -1735,6 +1737,7 @@ export default function main(app) {
             package_roots: Vec::new(),
             node_env: crate::disk::DiskNodeEnv::Development,
             watch: false,
+            native_assets: Vec::new(),
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
         let bundle = match config.load_bundle(Vec::new()) {
@@ -1887,6 +1890,7 @@ export default function main(app) {
             package_roots: Vec::new(),
             node_env: crate::disk::DiskNodeEnv::Development,
             watch: false,
+            native_assets: Vec::new(),
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
         let bundle = match config.load_bundle(Vec::new()) {
@@ -2021,6 +2025,7 @@ export default async function main(app) {
             package_roots: Vec::new(),
             node_env: crate::disk::DiskNodeEnv::Development,
             watch: false,
+            native_assets: Vec::new(),
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
         let bundle = match config.load_bundle(Vec::new()) {
@@ -2144,6 +2149,7 @@ export default function main(app) {
             package_roots: Vec::new(),
             node_env: crate::disk::DiskNodeEnv::Development,
             watch: false,
+            native_assets: Vec::new(),
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
         let bundle = match config.load_bundle(Vec::new()) {
@@ -2293,6 +2299,7 @@ export default function main(app) {
             package_roots: Vec::new(),
             node_env: crate::disk::DiskNodeEnv::Development,
             watch: false,
+            native_assets: Vec::new(),
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
         let bundle = match config.load_bundle(Vec::new()) {
@@ -2421,6 +2428,7 @@ export default function main(app) {
             package_roots: Vec::new(),
             node_env: crate::disk::DiskNodeEnv::Development,
             watch: false,
+            native_assets: Vec::new(),
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
         let bundle = match config.load_bundle(Vec::new()) {
@@ -2510,6 +2518,7 @@ export default function main(app) {
             package_roots: Vec::new(),
             node_env: crate::disk::DiskNodeEnv::Development,
             watch: true,
+            native_assets: Vec::new(),
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
         let bundle = match initial.load_bundle(Vec::new()) {
@@ -2612,6 +2621,7 @@ export default function main(app) {
             package_roots: Vec::new(),
             node_env: crate::disk::DiskNodeEnv::Development,
             watch: false,
+            native_assets: Vec::new(),
         };
         let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
         let bundle = match config.load_bundle(Vec::new()) {
@@ -2691,6 +2701,7 @@ export default function main(app) {
             package_roots: Vec::new(),
             node_env: crate::disk::DiskNodeEnv::Development,
             watch: false,
+            native_assets: Vec::new(),
         };
         let first = match crate::dynamic::test_support::build_test_plugin(plugin_dir.path(), "one", "one") {
             Ok(path) => path,

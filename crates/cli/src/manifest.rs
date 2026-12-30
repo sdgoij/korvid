@@ -50,6 +50,9 @@ pub struct Manifest {
     /// Optional `[npm]` resolution policy; absent means defaults.
     #[serde(default)]
     pub npm: Option<NpmSection>,
+    /// Optional `[native.packages]` native handling opt-ins (ADR 027).
+    #[serde(default)]
+    pub native: NativeSection,
 }
 
 /// Development-only overrides and settings.
@@ -81,6 +84,61 @@ impl NpmSection {
     /// The effective registry base URL, defaulting to the public npm registry.
     pub fn registry(&self) -> &str {
         self.registry.as_deref().unwrap_or(DEFAULT_NPM_REGISTRY)
+    }
+}
+
+/// `[native.packages]`: per-package native handling opt-ins (ADR 027).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeSection {
+    #[serde(default)]
+    pub packages: BTreeMap<String, NativePackageConfig>,
+}
+
+/// One `[native.packages."<package>"]` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativePackageConfig {
+    #[serde(default)]
+    pub adapter: Option<String>,
+    #[serde(default)]
+    pub node_api: bool,
+    #[serde(default)]
+    pub addons: Vec<String>,
+    #[serde(default)]
+    pub include: Vec<String>,
+}
+
+/// A parsed `native.packages.*.adapter` value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeAdapterRef {
+    /// `adapter = "builtin:<id>"`: an adapter compiled into the runner.
+    Builtin(String),
+    /// `adapter = "module:<project-relative path>"`: a project JS adapter.
+    Module(String),
+}
+
+impl NativePackageConfig {
+    /// Parse the configured adapter string, if any.
+    pub fn adapter_ref(&self) -> Result<Option<NativeAdapterRef>, String> {
+        let Some(adapter) = &self.adapter else {
+            return Ok(None);
+        };
+        if let Some(id) = adapter.strip_prefix("builtin:") {
+            if id.is_empty() {
+                return Err("native adapter `builtin:` must name an adapter ID".to_owned());
+            }
+            return Ok(Some(NativeAdapterRef::Builtin(id.to_owned())));
+        }
+        if let Some(path) = adapter.strip_prefix("module:") {
+            if path.is_empty() {
+                return Err("native adapter `module:` must name a project-relative path".to_owned());
+            }
+            return Ok(Some(NativeAdapterRef::Module(path.to_owned())));
+        }
+        Err(format!(
+            "native adapter `{adapter}` must be `builtin:<id>` or `module:<project-relative path>`"
+        ))
     }
 }
 
@@ -466,6 +524,7 @@ impl Manifest {
                 }
             }
         }
+        self.validate_native()?;
         if let FsSetting::Rooted(root) = &self.capabilities.fs
             && root.trim().is_empty()
         {
@@ -492,6 +551,95 @@ impl Manifest {
                         "capabilities.net pattern `{pattern}` must be a hostname or `*.hostname`"
                     )));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate `[native.packages]` (ADR 027, docs/native-packages.md).
+    fn validate_native(&self) -> Result<(), ManifestError> {
+        if self.native.packages.is_empty() {
+            return Ok(());
+        }
+        if self.dependencies.is_empty() && self.dev.dependencies.is_empty() {
+            return Err(ManifestError::Invalid(
+                "`[native.packages]` requires at least one entry in `[dependencies]` or `[dev.dependencies]`"
+                    .to_owned(),
+            ));
+        }
+        let mut alias_specifiers: Vec<&str> = self.modules.keys().map(String::as_str).collect();
+        alias_specifiers.extend(self.dev.modules.keys().map(String::as_str));
+        for (name, config) in &self.native.packages {
+            if !is_valid_npm_package_name(name) {
+                return Err(ManifestError::Invalid(format!(
+                    "native.packages `{name}` is not a valid npm package name"
+                )));
+            }
+            let adapter = config.adapter_ref().map_err(ManifestError::Invalid)?;
+            match &adapter {
+                Some(NativeAdapterRef::Builtin(id)) => {
+                    let Some(builtin) = korvid::adapters::builtin(id) else {
+                        let available: Vec<String> = korvid::adapters::BUILTIN_ADAPTERS
+                            .iter()
+                            .map(|adapter| format!("builtin:{}", adapter.id))
+                            .collect();
+                        return Err(ManifestError::Invalid(format!(
+                            "native.packages `{name}` uses unknown built-in adapter `builtin:{id}`; available: {}",
+                            available.join(", ")
+                        )));
+                    };
+                    if builtin.package != name {
+                        return Err(ManifestError::Invalid(format!(
+                            "native.packages `{name}` cannot use `builtin:{id}`: that adapter implements `{}`",
+                            builtin.package
+                        )));
+                    }
+                }
+                Some(NativeAdapterRef::Module(path)) if !is_canonical_bundle_path(path) => {
+                    return Err(ManifestError::Invalid(format!(
+                        "native.packages `{name}` adapter path `{path}` is not a project-relative canonical path"
+                    )));
+                }
+                Some(NativeAdapterRef::Module(_)) => {}
+                None => {}
+            }
+            if adapter.is_some() && config.node_api {
+                return Err(ManifestError::Invalid(format!(
+                    "native.packages `{name}` cannot combine `adapter` with `node_api = true`"
+                )));
+            }
+            if adapter.is_some() && alias_specifiers.contains(&name.as_str()) {
+                return Err(ManifestError::Invalid(format!(
+                    "native.packages `{name}` adapter conflicts with the `[modules]` alias for `{name}`"
+                )));
+            }
+            if !config.addons.is_empty() && !config.node_api {
+                return Err(ManifestError::Invalid(format!(
+                    "native.packages `{name}` declares `addons` without `node_api = true`"
+                )));
+            }
+            for addon in &config.addons {
+                if !is_canonical_bundle_path(addon) || !addon.ends_with(".node") {
+                    return Err(ManifestError::Invalid(format!(
+                        "native.packages `{name}` addon `{addon}` must be a package-relative `.node` path"
+                    )));
+                }
+            }
+            for pattern in &config.include {
+                if pattern.is_empty()
+                    || pattern.starts_with('/')
+                    || pattern.contains('\\')
+                    || pattern.split('/').any(|segment| matches!(segment, "." | ".."))
+                {
+                    return Err(ManifestError::Invalid(format!(
+                        "native.packages `{name}` include glob `{pattern}` must be a package-relative pattern"
+                    )));
+                }
+                Pattern::parse(pattern).map_err(|error| {
+                    ManifestError::Invalid(format!(
+                        "native.packages `{name}` include glob `{pattern}` is invalid: {error}"
+                    ))
+                })?;
             }
         }
         Ok(())
@@ -933,6 +1081,121 @@ include_whole = ["some-package", "@scope/other"]
         assert_eq!(npm.conditions, ["browser", "worker"]);
         assert_eq!(npm.pnpm_store, PnpmStoreSetting::Auto);
         assert_eq!(npm.include_whole, ["some-package", "@scope/other"]);
+    }
+
+    #[test]
+    fn parses_and_validates_native_packages() {
+        let manifest = valid(
+            r#"
+[package]
+name = "demo"
+
+[dependencies]
+"utf-8-validate" = "^6.0.0"
+"better-sqlite3" = "^11.0.0"
+"some-adapter-package" = "^1.0.0"
+
+[native.packages."utf-8-validate"]
+adapter = "builtin:utf8-validate"
+
+[native.packages."better-sqlite3"]
+node_api = true
+addons = ["build/Release/better_sqlite3.node"]
+include = ["data/**", "*.wasm"]
+
+[native.packages."some-adapter-package"]
+adapter = "module:src/adapters/some.js"
+"#,
+        );
+        let builtin = &manifest.native.packages["utf-8-validate"];
+        assert_eq!(
+            builtin.adapter_ref(),
+            Ok(Some(NativeAdapterRef::Builtin("utf8-validate".to_owned())))
+        );
+        let node_api = &manifest.native.packages["better-sqlite3"];
+        assert!(node_api.node_api);
+        assert!(node_api.adapter.is_none());
+        assert_eq!(node_api.addons, ["build/Release/better_sqlite3.node"]);
+        assert_eq!(node_api.include, ["data/**", "*.wasm"]);
+        let module = &manifest.native.packages["some-adapter-package"];
+        assert_eq!(
+            module.adapter_ref(),
+            Ok(Some(NativeAdapterRef::Module("src/adapters/some.js".to_owned())))
+        );
+        let empty = valid("[package]\nname = \"demo\"\n");
+        assert!(empty.native.packages.is_empty());
+    }
+
+    #[test]
+    fn rejects_invalid_native_package_config() {
+        let base = "[package]\nname = \"demo\"\n[dependencies]\n\"utf-8-validate\" = \"^6.0.0\"\n";
+        let cases = [
+            (
+                format!("{base}[native.packages.\"utf-8-validate\"]\nbanana = true\n"),
+                vec!["banana"],
+            ),
+            (
+                format!("{base}[native.packages.\"utf-8-validate\"]\nadapter = \"builtin:nope\"\n"),
+                vec!["unknown built-in adapter", "builtin:nope"],
+            ),
+            (
+                format!("{base}[native.packages.\"utf-8-validate\"]\nadapter = \"git:smth\"\n"),
+                vec!["must be `builtin:<id>` or `module:"],
+            ),
+            (
+                format!("{base}[native.packages.\"utf-8-validate\"]\nadapter = \"module:../escape.js\"\n"),
+                vec!["project-relative canonical path"],
+            ),
+            (
+                format!(
+                    "{base}[native.packages.\"utf-8-validate\"]\nadapter = \"builtin:utf8-validate\"\nnode_api = true\n"
+                ),
+                vec!["cannot combine `adapter` with `node_api"],
+            ),
+            (
+                format!("{base}[native.packages.\"utf-8-validate\"]\naddons = [\"a.node\"]\n"),
+                vec!["without `node_api = true`"],
+            ),
+            (
+                format!("{base}[native.packages.\"utf-8-validate\"]\nnode_api = true\naddons = [\"../a.node\"]\n"),
+                vec!["package-relative `.node` path"],
+            ),
+            (
+                format!("{base}[native.packages.\"utf-8-validate\"]\ninclude = [\"/abs/**\"]\n"),
+                vec!["package-relative pattern"],
+            ),
+            (
+                format!("{base}[native.packages.\"utf-8-validate\"]\ninclude = [\"../escape/**\"]\n"),
+                vec!["package-relative pattern"],
+            ),
+            (
+                "[package]\nname = \"demo\"\n[native.packages.\"utf-8-validate\"]\nadapter = \"builtin:utf8-validate\"\n"
+                    .to_owned(),
+                vec!["requires at least one entry in `[dependencies]`"],
+            ),
+            (
+                format!("{base}[modules]\n\"utf-8-validate\" = \"src/alt.js\"\n[native.packages.\"utf-8-validate\"]\nadapter = \"builtin:utf8-validate\"\n"),
+                vec!["conflicts with the `[modules]` alias"],
+            ),
+            (
+                "[package]\nname = \"demo\"\n[dependencies]\nother = \"1.0.0\"\n[native.packages.other]\nadapter = \"builtin:utf8-validate\"\n"
+                    .to_owned(),
+                vec!["implements `utf-8-validate`"],
+            ),
+        ];
+        for (text, expected) in cases {
+            let error = match Manifest::parse(&text) {
+                Err(error) => error,
+                Ok(manifest) => match manifest.validate() {
+                    Err(ManifestError::Invalid(message)) => message,
+                    Err(other) => other.to_string(),
+                    Ok(()) => panic!("`{text}` should be rejected"),
+                },
+            };
+            for needle in expected {
+                assert!(error.contains(needle), "`{text}`: expected `{needle}` in `{error}`");
+            }
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! prelude), element conversion, event dispatch, the job pump and the runner
 //! runtime. The JS API contract is `types/korvid.d.ts` at the repository root.
 
+pub mod adapters;
 mod assets;
 mod base64;
 mod convert;
@@ -15,6 +16,7 @@ mod host;
 mod hot;
 mod input;
 mod measure;
+mod native;
 mod net;
 mod node_modules;
 mod options;
@@ -40,6 +42,7 @@ pub use headless::Headless;
 pub use host_builder::{HostBuilder, HostModule, HostPlugin, HostResult, NullPlugin};
 /// Mark a host plugin type; see [`HostPlugin`] and `#[korvid::plugin]`.
 pub use macros::plugin;
+pub use native::{NativeAsset, NativeAssetFile, NativeAssetKind, NativeTarget, sha256_hex};
 pub use net::{NetError, NetRequest, NetResponse, NetTransport};
 pub use resolved::{ResolvedImports, ResolvedPackageImports};
 pub use runner::{
