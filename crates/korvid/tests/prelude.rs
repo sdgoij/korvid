@@ -1827,6 +1827,190 @@ fn kit_resizable_and_grid_serialize_layout_and_dispatch_events() -> Result<(), B
     Ok(())
 }
 
+const REACT_KIT_PROBE: &str = r#"
+import "korvid";
+import { createReactRenderer } from "korvid/react";
+
+let hostConfig = null;
+const reconciler = {
+  createContainer(container) {
+    return { container: container };
+  },
+  updateContainerSync(element, root) {
+    const container = root.container;
+    container.children.length = 0;
+    if (element === null || element === undefined) {
+      return;
+    }
+    function mount(node, parent) {
+      if (typeof node === "string" || typeof node === "number") {
+        const text = hostConfig.createTextInstance(String(node));
+        if (parent === container) {
+          hostConfig.appendChildToContainer(parent, text);
+        } else {
+          hostConfig.appendChild(parent, text);
+        }
+        return;
+      }
+      const instance = hostConfig.createInstance(node.type, node.props || {}, container);
+      if (parent === container) {
+        hostConfig.appendChildToContainer(parent, instance);
+      } else {
+        hostConfig.appendChild(parent, instance);
+      }
+      for (const child of node.children || []) {
+        mount(child, instance);
+      }
+    }
+    mount(element, container);
+  },
+  flushSyncFromReconciler(callback) {
+    return callback();
+  },
+  flushPassiveEffects() {},
+  injectIntoDevTools() {
+    return true;
+  },
+};
+
+const renderer = createReactRenderer((config) => {
+  hostConfig = config;
+  return reconciler;
+});
+
+const element = {
+  type: "div",
+  props: { style: { flex: true, flexCol: true } },
+  children: [
+    { type: "Button", props: { id: "save", label: "Save", variant: "primary", onClick() {} }, children: [] },
+    { type: "Checkbox", props: { id: "check", label: "Enable", checked: true, onChange() {} }, children: [] },
+    {
+      type: "Input",
+      props: { id: "name", value: "Ada", placeholder: "Name", onInput() {}, onChange() {} },
+      children: [],
+    },
+    {
+      type: "Select",
+      props: { id: "pick", options: [{ value: "a", label: "A" }], value: "a", onChange() {} },
+      children: [],
+    },
+    {
+      type: "Dialog",
+      props: { id: "dlg", label: "Delete", title: "Confirm", onConfirm() {}, onClose() {} },
+      children: [],
+    },
+    { type: "kit", props: { component: "Label", text: "Hello" }, children: [] },
+    {
+      type: "Resizable",
+      props: { id: "split", orientation: "horizontal", sizes: [100, 50] },
+      children: [
+        { type: "div", props: {}, children: ["Left"] },
+        { type: "div", props: {}, children: ["Right"] },
+      ],
+    },
+  ],
+};
+globalThis.__kitReactTree = renderer.component(element).__korvidWindowRenderer.render(1);
+
+function renderError(node) {
+  try {
+    renderer.component(node).__korvidWindowRenderer.render(9);
+    return "";
+  } catch (error) {
+    return String(error && error.message ? error.message : error);
+  }
+}
+
+globalThis.__kitReactErrors = {
+  unknownProp: renderError({ type: "Button", props: { label: "x", bogus: 1 }, children: [] }),
+  children: renderError({ type: "Button", props: { label: "x" }, children: ["no"] }),
+  unknownComponent: renderError({ type: "kit", props: { component: "Nope" }, children: [] }),
+  badEvent: renderError({ type: "Button", props: { label: "x", onChange() {} }, children: [] }),
+};
+"#;
+
+#[test]
+fn react_adapter_maps_kit_host_types_to_kit_descriptors() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    evaluate(&mut context, "kit-probe.js", REACT_KIT_PROBE)?;
+    let tree: Value = global_json(&mut context, "globalThis.__kitReactTree")?;
+    let children = match tree["children"].as_array() {
+        Some(children) => children,
+        None => return Err("kit react probe tree has no children".into()),
+    };
+    let button = &children[0];
+    assert_eq!(button["type"], "kit");
+    assert_eq!(button["props"]["component"], "Button");
+    assert_eq!(button["props"]["label"], "Save");
+    assert_eq!(button["props"]["variant"], "primary");
+    assert!(
+        button["props"]["onClick"].is_null(),
+        "event props must not leak into kit props"
+    );
+    assert!(event_id(button, "click").is_ok(), "button click event bound");
+
+    let checkbox = &children[1];
+    assert_eq!(checkbox["props"]["component"], "Checkbox");
+    assert_eq!(checkbox["props"]["checked"], true);
+    assert!(event_id(checkbox, "change").is_ok(), "checkbox change event bound");
+
+    let input = &children[2];
+    assert_eq!(input["props"]["component"], "Input");
+    assert_eq!(input["props"]["value"], "Ada");
+    assert!(event_id(input, "input").is_ok(), "input event bound");
+
+    let select = &children[3];
+    assert_eq!(select["props"]["component"], "Select");
+    assert_eq!(select["props"]["options"][0]["value"], "a");
+    assert!(event_id(select, "change").is_ok(), "select change event bound");
+
+    let dialog = &children[4];
+    assert_eq!(dialog["props"]["component"], "Dialog");
+    assert_eq!(dialog["props"]["title"], "Confirm");
+    assert!(event_id(dialog, "confirm").is_ok(), "dialog confirm event bound");
+    assert!(event_id(dialog, "close").is_ok(), "dialog close event bound");
+    assert!(event_id(dialog, "cancel").is_err(), "no cancel handler was given");
+
+    let label = &children[5];
+    assert_eq!(label["type"], "kit");
+    assert_eq!(label["props"]["component"], "Label");
+    assert_eq!(label["props"]["text"], "Hello");
+
+    let resizable = &children[6];
+    assert_eq!(resizable["props"]["component"], "Resizable");
+    assert_eq!(resizable["props"]["orientation"], "horizontal");
+    assert_eq!(resizable["props"]["sizes"][0], 100);
+    assert_eq!(resizable["children"].as_array().map(Vec::len), Some(2));
+
+    let errors: Value = global_json(&mut context, "globalThis.__kitReactErrors")?;
+    assert!(
+        errors["unknownProp"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unsupported prop `bogus`"),
+        "{errors}"
+    );
+    assert!(
+        errors["children"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cannot have children"),
+        "{errors}"
+    );
+    assert!(
+        errors["unknownComponent"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unknown kit component"),
+        "{errors}"
+    );
+    assert!(
+        errors["badEvent"].as_str().unwrap_or("").contains("not supported"),
+        "{errors}"
+    );
+    Ok(())
+}
+
 const STYLED_EVENTS_APP: &str = r#"
 import { div, red, blue, green, hsla } from "korvid";
 

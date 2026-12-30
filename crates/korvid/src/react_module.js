@@ -28,6 +28,145 @@ const LEAF_PROPS = {
   uniformList: new Set(["count", "renderItem"]),
 };
 
+// Kit components that can be named directly as a React host type (or through
+// <kit component=...>) and the props each accepts. Mirrors the Rust component
+// registry's check_props calls in crates/korvid/src/kit/components.rs.
+const KIT_COMPONENT_PROPS = {
+  Button: new Set(["label", "icon", "variant", "outline", "disabled", "loading", "compact", "size"]),
+  Label: new Set(["text", "secondary", "masked", "selectable"]),
+  Icon: new Set(["path", "data", "size", "color"]),
+  Checkbox: new Set(["label", "checked", "indeterminate", "disabled", "size"]),
+  Switch: new Set(["label", "checked", "disabled", "size"]),
+  Input: new Set([
+    "value",
+    "defaultValue",
+    "placeholder",
+    "disabled",
+    "masked",
+    "readonly",
+    "cleanable",
+    "size",
+  ]),
+  Textarea: new Set(["value", "defaultValue", "placeholder", "disabled", "readonly", "size"]),
+  Select: new Set([
+    "options",
+    "value",
+    "placeholder",
+    "disabled",
+    "searchable",
+    "cleanable",
+    "size",
+  ]),
+  Combobox: new Set([
+    "options",
+    "value",
+    "placeholder",
+    "disabled",
+    "searchable",
+    "cleanable",
+    "size",
+  ]),
+  Tooltip: new Set([
+    "text",
+    "label",
+    "icon",
+    "variant",
+    "outline",
+    "disabled",
+    "loading",
+    "compact",
+    "size",
+  ]),
+  Popover: new Set([
+    "label",
+    "icon",
+    "variant",
+    "outline",
+    "disabled",
+    "loading",
+    "compact",
+    "size",
+    "text",
+    "anchor",
+    "arrow",
+  ]),
+  Dialog: new Set([
+    "label",
+    "icon",
+    "variant",
+    "outline",
+    "disabled",
+    "loading",
+    "compact",
+    "size",
+    "title",
+    "text",
+    "confirm",
+    "okText",
+    "cancelText",
+  ]),
+  Notification: new Set([
+    "label",
+    "icon",
+    "variant",
+    "outline",
+    "disabled",
+    "loading",
+    "compact",
+    "size",
+    "message",
+    "title",
+    "kind",
+    "placement",
+    "autohide",
+  ]),
+  Markdown: new Set(["text", "selectable", "scrollable"]),
+  Resizable: new Set(["orientation", "sizes"]),
+  Grid: new Set(["columns", "draggable", "resizable", "rowHeight", "areas"]),
+};
+
+const KIT_CHILD_COMPONENTS = new Set(["Popover", "Resizable", "Grid"]);
+const KIT_CHANGE_COMPONENTS = new Set([
+  "Checkbox",
+  "Switch",
+  "Select",
+  "Combobox",
+  "Popover",
+  "Grid",
+]);
+const KIT_GENERIC_EVENT_KINDS = new Set([
+  "click",
+  "auxClick",
+  "mouseDown",
+  "mouseUp",
+  "mouseMove",
+  "hover",
+  "scroll",
+  "keyDown",
+  "keyUp",
+  "focus",
+  "blur",
+]);
+const KIT_EVENT_KINDS = {
+  Checkbox: new Set(["change"]),
+  Switch: new Set(["change"]),
+  Select: new Set(["change"]),
+  Combobox: new Set(["change"]),
+  Popover: new Set(["change"]),
+  Grid: new Set(["change"]),
+  Input: new Set(["input", "submit"]),
+  Textarea: new Set(["input", "submit"]),
+  Dialog: new Set(["confirm", "cancel", "close"]),
+  Notification: new Set(["close"]),
+  Resizable: new Set(["resize"]),
+};
+const KIT_EXTRA_EVENT_PROPS = {
+  onConfirm: "confirm",
+  onCancel: "cancel",
+  onClose: "close",
+  onResize: "resize",
+};
+
 const EVENT_KIND_BY_PROP = new Map([
   ["onClick", "click"],
   ["onClickCapture", "click"],
@@ -131,6 +270,31 @@ const EVENT_SPECS = {
     hover: true,
     variants: [],
   },
+  change: {
+    priority: DISCRETE_EVENT_PRIORITY,
+    nativeBubble: false,
+    variants: [{ type: "change", bubble: "onChange", capture: "onChangeCapture" }],
+  },
+  confirm: {
+    priority: DISCRETE_EVENT_PRIORITY,
+    nativeBubble: false,
+    variants: [{ type: "confirm", bubble: "onConfirm" }],
+  },
+  cancel: {
+    priority: DISCRETE_EVENT_PRIORITY,
+    nativeBubble: false,
+    variants: [{ type: "cancel", bubble: "onCancel" }],
+  },
+  close: {
+    priority: DISCRETE_EVENT_PRIORITY,
+    nativeBubble: false,
+    variants: [{ type: "close", bubble: "onClose" }],
+  },
+  resize: {
+    priority: CONTINUOUS_EVENT_PRIORITY,
+    nativeBubble: false,
+    variants: [{ type: "resize", bubble: "onResize" }],
+  },
 };
 
 const ACCESSIBILITY_PROP_MAP = {
@@ -196,6 +360,47 @@ function describeError(error) {
 
 function hostNodeId(props) {
   return props.id === undefined || props.id === null ? "" : String(props.id);
+}
+
+function kitComponentFor(node) {
+  if (Object.prototype.hasOwnProperty.call(KIT_COMPONENT_PROPS, node.type)) {
+    return node.type;
+  }
+  if (node.type === "kit") {
+    const component = node.props.component;
+    if (
+      typeof component === "string" &&
+      Object.prototype.hasOwnProperty.call(KIT_COMPONENT_PROPS, component)
+    ) {
+      return component;
+    }
+  }
+  return null;
+}
+
+function kitEventKind(component, key) {
+  if (key === "onChange") {
+    if (component === "Input" || component === "Textarea") {
+      return "input";
+    }
+    if (KIT_CHANGE_COMPONENTS.has(component)) {
+      return "change";
+    }
+    return undefined;
+  }
+  const extra = KIT_EXTRA_EVENT_PROPS[key];
+  if (extra !== undefined) {
+    return extra;
+  }
+  return EVENT_KIND_BY_PROP.get(key);
+}
+
+function kitAllowsEventKind(component, kind) {
+  if (KIT_GENERIC_EVENT_KINDS.has(kind)) {
+    return true;
+  }
+  const extra = KIT_EVENT_KINDS[component];
+  return extra !== undefined && extra.has(kind);
 }
 
 function descriptorIdFor(node) {
@@ -612,9 +817,51 @@ function validateNodeProps(node, path) {
   if (node.type === "uniformList" && node.children.length > 0) {
     throw new Error("korvid/react: uniformList cannot have children at " + path);
   }
+  if (
+    node.type === "kit" &&
+    (typeof node.props.component !== "string" ||
+      !Object.prototype.hasOwnProperty.call(KIT_COMPONENT_PROPS, node.props.component))
+  ) {
+    throw new Error("korvid/react: unknown kit component at " + path + ": " + String(node.props.component));
+  }
+  const kitComponent = kitComponentFor(node);
+  if (kitComponent !== null && !KIT_CHILD_COMPONENTS.has(kitComponent) && node.children.length > 0) {
+    throw new Error("korvid/react: kit component <" + kitComponent + "> cannot have children at " + path);
+  }
   const allowedLeaf = LEAF_PROPS[node.type];
   for (const key of Object.keys(node.props)) {
     if (COMMON_PROPS.has(key)) {
+      continue;
+    }
+    if (kitComponent !== null) {
+      if (key === "component" && node.type === "kit") {
+        continue;
+      }
+      const kind = kitEventKind(kitComponent, key);
+      if (kind !== undefined) {
+        const handler = node.props[key];
+        if (handler !== undefined && handler !== null && typeof handler !== "function") {
+          throw new TypeError("korvid/react: " + key + " at " + path + " must be a function");
+        }
+        if (typeof handler === "function" && !kitAllowsEventKind(kitComponent, kind)) {
+          throw new Error(
+            "korvid/react: event prop `" +
+              key +
+              "` is not supported on kit component <" +
+              kitComponent +
+              "> at " +
+              path,
+          );
+        }
+        continue;
+      }
+      if (KIT_COMPONENT_PROPS[kitComponent].has(key)) {
+        continue;
+      }
+      if (Object.prototype.hasOwnProperty.call(ACCESSIBILITY_PROP_MAP, key)) {
+        continue;
+      }
+      unsupportedProp(key, node.type, path);
       continue;
     }
     if (allowedLeaf !== undefined && allowedLeaf.has(key)) {
@@ -641,13 +888,17 @@ function validateNodeProps(node, path) {
 
 function collectOwnEventKinds(node) {
   const kinds = new Set();
+  const kitComponent = kitComponentFor(node);
   for (const key of Object.keys(node.props)) {
-    const kind = EVENT_KIND_BY_PROP.get(key);
+    const kind = kitComponent !== null ? kitEventKind(kitComponent, key) : EVENT_KIND_BY_PROP.get(key);
     if (kind === undefined) {
       continue;
     }
     const handler = node.props[key];
     if (typeof handler === "function") {
+      if (kitComponent !== null && !kitAllowsEventKind(kitComponent, kind)) {
+        continue;
+      }
       kinds.add(kind);
     }
   }
@@ -790,6 +1041,26 @@ function buildAccessibility(props, path) {
 }
 
 function descriptorPropsFor(node, path, environment) {
+  const kitComponent = kitComponentFor(node);
+  if (kitComponent !== null) {
+    const props = { component: kitComponent };
+    for (const key of Object.keys(node.props)) {
+      if (key === "component" || COMMON_PROPS.has(key)) {
+        continue;
+      }
+      if (Object.prototype.hasOwnProperty.call(ACCESSIBILITY_PROP_MAP, key)) {
+        continue;
+      }
+      if (kitEventKind(kitComponent, key) !== undefined) {
+        continue;
+      }
+      if (node.props[key] === undefined) {
+        continue;
+      }
+      props[key] = node.props[key];
+    }
+    return props;
+  }
   switch (node.type) {
     case "img": {
       const props = {};
@@ -1045,6 +1316,7 @@ function serializeNode(node, path, environment, inheritedKinds) {
     throw new TypeError("korvid/react: host node type at " + path + " must be a string");
   }
   validateNodeProps(node, path);
+  const kitComponent = kitComponentFor(node);
 
   const ownKinds = collectOwnEventKinds(node);
   const childInheritedKinds = new Set(inheritedKinds);
@@ -1080,7 +1352,7 @@ function serializeNode(node, path, environment, inheritedKinds) {
   }
 
   const descriptor = {
-    type: node.type,
+    type: kitComponent !== null ? "kit" : node.type,
     path: path,
     id: id,
     style: style,
@@ -1163,7 +1435,12 @@ function serializeNode(node, path, environment, inheritedKinds) {
     if (spec === undefined) {
       continue;
     }
-    if ((kind === "input" || kind === "submit") && node.type !== "input") {
+    if (
+      (kind === "input" || kind === "submit") &&
+      node.type !== "input" &&
+      kitComponent !== "Input" &&
+      kitComponent !== "Textarea"
+    ) {
       continue;
     }
     if ((kind === "focus" || kind === "blur") && focusable === null) {

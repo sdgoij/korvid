@@ -455,7 +455,10 @@ feature by default.
   across reloads and their option lists are synced in place when they change.
   Unknown component names or props are path-scoped conversion diagnostics. Only
   `Popover`, `Resizable` and `Grid` accept children; other kit components reject
-  them.
+  them. The `"korvid/react"` adapter exposes the same registry as React host
+  types (`<Button ... />` or `<kit component="Button" ... />`), with
+  kit-aware event names (`onChange` -> `change`/`input`, `onConfirm`,
+  `onCancel`, `onClose`, `onResize`); see `docs/react.md`, "Kit host types".
 
 ### Host bridge surface
 

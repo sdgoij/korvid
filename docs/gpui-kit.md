@@ -1,9 +1,9 @@
 # gpui-kit integration: design proposal
 
-- Status: Accepted by [ADR 029](adr/0029-gpui-kit-layers.md); Phases 0–1
-  implemented; Phase 2 in progress (Button, Label, Icon, Checkbox, Switch,
-  Input, Textarea, Select, Combobox, Tooltip, Popover, Dialog, Notification,
-  Markdown, Resizable, Grid)
+- Status: Accepted by [ADR 029](adr/0029-gpui-kit-layers.md); Phases 0–2
+  implemented (Button, Label, Icon, Checkbox, Switch, Input, Textarea, Select,
+  Combobox, Tooltip, Popover, Dialog, Notification, Markdown, Resizable, Grid,
+  plus React host-type mapping); Phase 3 not started
 - Date: 2026-12-30
 - Related: [ADR 004](adr/0004-state-model.md),
   [ADR 009](adr/0009-runtime-stack.md),
@@ -462,11 +462,11 @@ The built-in `"korvid/kit"` module is the JavaScript entry point:
   descriptor surface where applicable; `just types` regenerates
   `types/korvid.d.ts`, and `types/api-usage.ts` gets a usage example.
 
-React integration is deliberately later: the React adapter serializes host
-trees to the same descriptor JSON, so when the `kit` node is supported, the
-adapter can map React elements whose type is a kit component name (or a
-`korvid/kit` helper result) to `kit` descriptors. No renderer-side redesign is
-needed.
+React integration is implemented: the adapter serializes host trees to the
+same descriptor JSON, and maps React elements whose type is a registered kit
+component name (or the generic `<kit component="...">` form) to `kit`
+descriptors, validating props and events against the same registry rules. See
+`docs/react.md`, "Kit host types". No renderer-side redesign was needed.
 
 ### Seam checklist
 

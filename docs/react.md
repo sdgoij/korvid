@@ -1,6 +1,6 @@
 # React on Korvid: custom renderer research
 
-- Status: Design proposal; steps 0–4 implemented and Suspense/measurement from step 5
+- Status: Design proposal; steps 0–5 implemented (including gpui-kit host types)
 - Date: 2026-12-28
 - Related: [ADR 004](adr/0004-state-model.md), [ADR 006](adr/0006-js-module-resolution.md),
   [ADR 009](adr/0009-runtime-stack.md), [ADR 011](adr/0011-headless-js-tests.md),
@@ -385,6 +385,7 @@ React host types can be the Korvid primitive names directly:
 | `canvas` | `canvas` | `paint` handler id; leaf and non-interactive |
 | `input` | `input` | `value`, `defaultValue`, `placeholder`, `disabled`; input events |
 | `uniformList` | `uniformList` | `count` + `renderItem` handler id; needs a separate virtualization story (below) |
+| kit component name (`Button`, `Input`, ...) or `kit` | `kit` | `props.component` selects the component; see "Kit host types" below |
 | unknown type | render error | The converter rejects unknown types with the node path |
 
 Descriptor fields map as follows:
@@ -412,6 +413,62 @@ Descriptor fields map as follows:
 - Children: text and numbers become descriptor text children; arrays are
   flattened (React already flattens children into the element's props);
   elements become child descriptors.
+
+### Kit host types
+
+The gpui-kit component registry is exposed to React as host types. A React
+element is treated as a kit node when its type is a registered component name
+(`<Button label="Save" variant="primary" />`) or the generic `<kit
+component="Button" ... />` form; both serialize as `type: "kit"` with
+`props.component` set. Accepted props and children rules mirror the Rust
+registry (`docs/bindings.md`, "gpui-kit layer"):
+
+- **Components.** Button, Label, Icon, Checkbox, Switch, Input, Textarea,
+  Select, Combobox, Tooltip, Popover, Dialog, Notification, Markdown,
+  Resizable and Grid. Each accepts exactly its registry props plus the common
+  React props (`id`, `style`, `hoverStyle`/`activeStyle`/`focusStyle`/
+  `focusVisibleStyle`, `group`, `groupHover`, `focusable`, `tabIndex`),
+  accessibility props and supported events. Unknown components, unknown props
+  and event props a component does not dispatch fail at render time with a
+  path-scoped error (for example `<Button>`, which has no change event,
+  rejects `onChange`).
+- **Children.** Only Popover (popup content), Resizable (panels) and Grid
+  (grid areas) accept children; every other kit component rejects them.
+- **Events.** Generic events (`onClick`, `onAuxClick`, `onMouseDown`,
+  `onMouseUp`, `onMouseMove`, `onKeyDown`, `onKeyUp`, `onFocus`, `onBlur`,
+  `onScroll`, plus `onMouseEnter`/`onMouseLeave` via hover) attach to the kit
+  node the same way they do to primitive hosts. `onChange` maps to `change`
+  on Checkbox, Switch, Select, Combobox, Popover and Grid, and to `input` on
+  Input/Textarea (which also accept `onSubmit`). Dialog maps
+  `onConfirm`/`onCancel`/`onClose`, Notification `onClose`, and Resizable
+  `onResize`; payloads are the prelude's (`{ checked }`, `{ value }`,
+  `{ open }`, `{ areas }`, `{ sizes }`, `{ value, selection }`, `{}`).
+  Event props are lifted into the descriptor `events` map and never leak into
+  `props`.
+- **State.** Checkbox/Switch/Select/Combobox/Popover/Grid are controlled (the
+  handler updates React state and re-renders with the new prop). Input,
+  Textarea, Select and Grid entities live in `HostState` keyed by element id
+  and are carried across dev realm reloads, so uncontrolled `defaultValue`,
+  selection and grid layout survive a reload the same way primitive `input()`
+  state does.
+
+A typical kit element therefore looks like:
+
+```jsx
+import { useState } from "react";
+
+function Toolbar() {
+  const [wrap, setWrap] = useState(false);
+  const [name, setName] = useState("");
+  return (
+    <div style={{ display: "flex", gap: 8 }}>
+      <Button label="Save" variant="primary" onClick={() => console.log(name, wrap)} />
+      <Checkbox label="Wrap" checked={wrap} onChange={(e) => setWrap(e.checked)} />
+      <Input value={name} onChange={(e) => setName(e.value)} placeholder="Name" />
+    </div>
+  );
+}
+```
 
 ### Events
 
@@ -565,8 +622,16 @@ safer first cut.
   tree.
 - **Third-party renderer dependencies.** Components built for React Native
   (e.g. `react-native` views/Yoga/measure APIs) and web (DOM) do not work
-  without a compatibility layer; only Korvid host components and React-only
-  libraries are in scope initially.
+  without a compatibility layer; only Korvid host components (including the
+  gpui-kit component registry, see "Kit host types") and React-only libraries
+  are in scope initially.
+- **Kit components are not DOM components.** Their props are the registry's
+  snake-free camelCase names, not web attributes: `className`, `disabled` on
+  most kit components, arbitrary children (except Popover/Resizable/Grid) and
+  web-only props are rejected at render time. Controlled kit components keep
+  their value in React state (they do not mutate themselves); only the
+  entity-backed state (Input/Textarea fields, Select popup, Grid layout) is
+  carried across a dev reload when the React root is recreated.
 - **Server components / Next.js / SSR** are out of scope. The reconciler used
   here is the client renderer.
 - **React DevTools / Fast Refresh**: the adapter can inject the reconciler into
@@ -906,10 +971,13 @@ run the app test suites headlessly; the example conformance tests load
    `examples/react` and documented above; arbitrary React hook state uses the
    Fast Refresh/module hot-replacement track designed in
    [ADR 022](adr/0022-module-hot-replacement-and-fast-refresh.md). The Slag
+   instrumented. The Slag
    module-replacement API, hot-update planner, adapter `{ fastRefresh }` option
    and the Node-free dev pipeline (Slag JSX, npm React dependencies with pinned
    `korvid.lock` files in the template and `examples/react`, the dev-only
    `korvid-refresh` alias, and Rust refresh instrumentation) are implemented.
+   The final Phase 2 item from `docs/gpui-kit.md` is done: the adapter maps the
+   gpui-kit component registry to `kit` descriptors ("Kit host types").
 
 ## Browser and Node API plan
 
