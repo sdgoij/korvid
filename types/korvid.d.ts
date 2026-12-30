@@ -839,7 +839,9 @@ declare module "korvid" {
     | "Checkbox"
     | "Switch"
     | "Input"
-    | "Textarea";
+    | "Textarea"
+    | "Select"
+    | "Combobox";
 
   /**
    * Visual variant of a kit `Button`.
@@ -862,19 +864,48 @@ declare module "korvid" {
   export type KitSize = "xs" | "sm" | "md" | "lg";
 
   /**
-   * Payload handed to `Kit.onChange` and the kit `onChange` prop.
+   * Payload handed to `Kit.onChange` and the kit `onChange` prop. Checkbox
+   * and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
+   * `null` when cleared).
    */
   export interface KitChangeEvent {
     /**
-     * The checked value the control requests.
+     * Checked value requested by a Checkbox or Switch.
      */
-    checked: boolean;
+    checked?: boolean;
+
+    /**
+     * Selected value requested by a Select or Combobox; `null` clears it.
+     */
+    value?: string | null;
+  }
+
+  /**
+   * One selectable option of a kit `Select` or `Combobox`.
+   */
+  export interface KitSelectOption {
+    /**
+     * Value reported by `change` when this option is chosen.
+     */
+    value: string;
+
+    /**
+     * Display text; defaults to `value`.
+     */
+    label?: string;
+
+    /**
+     * Render the option non-interactive.
+     */
+    disabled?: boolean;
   }
 
   /**
    * Component props for `kit()`. Only the props the named component
    * understands are accepted; unknown component names and props are conversion
-   * diagnostics.
+   * diagnostics. `options` values must be unique; a `Select` or `Combobox` sends
+   * `{ value }` on `change` and is controlled by its `value` prop (omit it or pass
+   * `null` for no selection).
    */
   export interface KitProps {
     /**
@@ -898,9 +929,9 @@ declare module "korvid" {
     masked?: boolean;
 
     /**
-     * Controlled text value (Input, Textarea; mutually exclusive with `defaultValue`).
+     * Controlled value (Input, Textarea, Select, Combobox; mutually exclusive with `defaultValue`).
      */
-    value?: string;
+    value?: string | null;
 
     /**
      * Initial text for an uncontrolled field (Input, Textarea; mutually exclusive with `value`).
@@ -908,7 +939,7 @@ declare module "korvid" {
     defaultValue?: string;
 
     /**
-     * Placeholder text (Input, Textarea).
+     * Placeholder text (Input, Textarea, Select, Combobox).
      */
     placeholder?: string;
 
@@ -918,9 +949,19 @@ declare module "korvid" {
     readonly?: boolean;
 
     /**
-     * Show a clear button while the field has text (Input).
+     * Show a clear button while the control has a value (Input, Select, Combobox).
      */
     cleanable?: boolean;
+
+    /**
+     * Option list (Select, Combobox; required). Values must be unique.
+     */
+    options?: readonly KitSelectOption[];
+
+    /**
+     * Show a search field in the dropdown (Select, Combobox).
+     */
+    searchable?: boolean;
 
     /**
      * Let the label join window text selection (Label).
@@ -958,7 +999,7 @@ declare module "korvid" {
     outline?: boolean;
 
     /**
-     * Disable the control (Button, Checkbox, Switch, Input, Textarea).
+     * Disable the control (Button, Checkbox, Switch, Input, Textarea, Select, Combobox).
      */
     disabled?: boolean;
 
@@ -993,7 +1034,7 @@ declare module "korvid" {
     onClick?: (event: ClickEvent, ctx: EventContext) => void;
 
     /**
-     * Change handler prop for Checkbox and Switch, equivalent to `.onChange()`.
+     * Change handler prop, equivalent to `.onChange()`. Checkbox and Switch receive `{ checked }`; Select and Combobox receive `{ value }`.
      */
     onChange?: (event: KitChangeEvent, ctx: EventContext) => void;
 
@@ -1072,7 +1113,7 @@ declare module "korvid" {
     prop(name: string, value: unknown): this;
 
     /**
-     * Called when a Checkbox or Switch requests a new checked value.
+     * Called when a Checkbox or Switch requests a new checked value, or a Select or Combobox requests a new value.
      */
     onChange(handler: (event: KitChangeEvent, ctx: EventContext) => void): this;
 

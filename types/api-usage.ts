@@ -224,6 +224,11 @@ function KitDemo() {
   const [clicked, setClicked] = useState(false);
   const [name, setName] = useState("");
   const [submitted, setSubmitted] = useState("");
+  const [selected, setSelected] = useState<string | null>(null);
+  const options = [
+    { value: "one", label: "One" },
+    { value: "two", label: "Two", disabled: true },
+  ];
   return vFlex()
     .gap(8)
     .child(kit("Label", { text: "Save changes", secondary: "optional" }))
@@ -246,13 +251,23 @@ function KitDemo() {
     )
     .child(
       kit("Switch", { label: "Enabled", checked })
-        .onChange((event) => setChecked(event.checked)),
+        .onChange((event) => setChecked(event.checked === true)),
     )
     .child(
-      kit("Checkbox", { label: "Remember me", checked, onChange: (event) => setChecked(event.checked) })
+      kit("Checkbox", { label: "Remember me", checked, onChange: (event) => setChecked(event.checked === true) })
         .prop("indeterminate", false),
     )
-    .child(`checked=${checked} clicked=${clicked} name=${name} submitted=${submitted}`);
+    .child(
+      kit("Select", { options, value: selected, placeholder: "Pick one", searchable: true })
+        .id("pick")
+        .onChange((event) => setSelected(event.value ?? null)),
+    )
+    .child(
+      kit("Combobox", { options, value: selected, cleanable: true })
+        .id("combo")
+        .onChange((event) => setSelected(event.value ?? null)),
+    )
+    .child(`checked=${checked} clicked=${clicked} name=${name} submitted=${submitted} selected=${selected}`);
 }
 
 void KitDemo;

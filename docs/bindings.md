@@ -421,8 +421,10 @@ feature by default.
   `size`, `color`), `Checkbox` (`label`, `checked`, `indeterminate`, `disabled`,
   `size`), `Switch` (`label`, `checked`, `disabled`, `size`), `Input` (`value`
   or `defaultValue`, `placeholder`, `disabled`, `masked`, `readonly`,
-  `cleanable`, `size`) and `Textarea` (`value` or `defaultValue`, `placeholder`,
-  `disabled`, `readonly`, `size`). Style and interaction methods (focus, states,
+  `cleanable`, `size`), `Textarea` (`value` or `defaultValue`, `placeholder`,
+  `disabled`, `readonly`, `size`), `Select` and `Combobox` (`options`,
+  `value`, `placeholder`, `disabled`, `searchable`, `cleanable`, `size`).
+  Style and interaction methods (focus, states,
   generic events, accessibility) work like any other element; `onClick` /
   `onChange` / `onInput` / `onSubmit` / `onHover` / `onKeyDown` / `onKeyUp` /
   `onFocus` / `onBlur` may also be passed in the props object.
@@ -431,9 +433,12 @@ feature by default.
   prop and re-renders. Input and Textarea keep a per-element entity in
   `HostState` (carried across realm reloads) and dispatch `input` with the same
   `{ value, selection }` payload as `input()`; `submit` fires on Enter in an
-  Input and on Ctrl/Cmd+Enter in a Textarea. Unknown component names or props
-  are path-scoped conversion diagnostics. Kit nodes are leaves; child content
-  is rejected.
+  Input and on Ctrl/Cmd+Enter in a Textarea. Select and Combobox are controlled
+  by their `value` prop (omit it or pass `null` for no selection); a chosen or
+  cleared option dispatches `change` with `{ value }`. Their states are carried
+  across reloads and their option lists are synced in place when they change.
+  Unknown component names or props are path-scoped conversion diagnostics. Kit
+  nodes are leaves; child content is rejected.
 
 ### Host bridge surface
 

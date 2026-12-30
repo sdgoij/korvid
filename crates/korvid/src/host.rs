@@ -194,6 +194,10 @@ struct HostState {
     /// and element id and carried across realm reloads like `inputs`.
     #[cfg(feature = "kit")]
     kit_fields: HashMap<u64, HashMap<String, crate::kit::fields::KitFieldSlot>>,
+    /// Stateful gpui-kit selectors (`Select`, `Combobox`), carried across
+    /// realm reloads like `kit_fields`.
+    #[cfg(feature = "kit")]
+    kit_selects: HashMap<u64, HashMap<String, crate::kit::select::KitSelectSlot>>,
     #[cfg(feature = "kit")]
     kit_fields_used: HashSet<String>,
     list_scroll: HashMap<u64, HashMap<String, gpui::UniformListScrollHandle>>,
@@ -1018,12 +1022,16 @@ impl Shared {
         let carried_kit_fields = {
             let mut state = old_state.borrow_mut();
             let mut fields = HashMap::new();
+            let mut selects = HashMap::new();
             for window_id in &new_window_ids {
                 if let Some(entries) = state.kit_fields.remove(window_id) {
                     fields.insert(*window_id, entries);
                 }
+                if let Some(entries) = state.kit_selects.remove(window_id) {
+                    selects.insert(*window_id, entries);
+                }
             }
-            fields
+            (fields, selects)
         };
         old_assets.replace_from(&new_inner.assets);
         {
@@ -1044,7 +1052,8 @@ impl Shared {
             #[cfg(feature = "kit")]
             {
                 state.kit_theme = carried_kit_theme;
-                state.kit_fields = carried_kit_fields;
+                state.kit_fields = carried_kit_fields.0;
+                state.kit_selects = carried_kit_fields.1;
             }
         }
         {
@@ -1781,7 +1790,10 @@ impl Shared {
             state.focus.remove(&window_id);
             state.inputs.remove(&window_id);
             #[cfg(feature = "kit")]
-            state.kit_fields.remove(&window_id);
+            {
+                state.kit_fields.remove(&window_id);
+                state.kit_selects.remove(&window_id);
+            }
             state.list_scroll.remove(&window_id);
             state.scroll.remove(&window_id);
             state.element_bounds.remove(&window_id);
@@ -1921,7 +1933,10 @@ impl Shared {
             state.focus.remove(&window_id);
             state.inputs.remove(&window_id);
             #[cfg(feature = "kit")]
-            state.kit_fields.remove(&window_id);
+            {
+                state.kit_fields.remove(&window_id);
+                state.kit_selects.remove(&window_id);
+            }
             state.list_scroll.remove(&window_id);
             state.scroll.remove(&window_id);
             state.element_bounds.remove(&window_id);
@@ -1960,7 +1975,10 @@ impl Shared {
                 state.focus.remove(&id);
                 state.inputs.remove(&id);
                 #[cfg(feature = "kit")]
-                state.kit_fields.remove(&id);
+                {
+                    state.kit_fields.remove(&id);
+                    state.kit_selects.remove(&id);
+                }
                 state.list_scroll.remove(&id);
                 state.scroll.remove(&id);
             }
@@ -2108,6 +2126,9 @@ impl Shared {
             if let Some(entries) = state.kit_fields.get_mut(&window_id) {
                 entries.retain(|element_id, _| used_fields.contains(element_id));
             }
+            if let Some(entries) = state.kit_selects.get_mut(&window_id) {
+                entries.retain(|element_id, _| used_fields.contains(element_id));
+            }
         }
         let used_scroll = std::mem::take(&mut state.scroll_used);
         if let Some(entries) = state.scroll.get_mut(&window_id) {
@@ -2192,6 +2213,63 @@ impl Shared {
         self.state()
             .borrow_mut()
             .kit_fields
+            .entry(window_id)
+            .or_default()
+            .insert(element_id.to_owned(), slot);
+        handle
+    }
+
+    /// The gpui-kit selector state for a window element, created on first
+    /// render and retained across frames and realm reloads. Options are synced
+    /// in place; a component or `searchable` change replaces the slot.
+    #[cfg(feature = "kit")]
+    pub(crate) fn kit_select_for(
+        &self,
+        window_id: u64,
+        element_id: &str,
+        spec: crate::kit::select::KitSelectSpec,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> crate::kit::select::KitSelectHandle {
+        let existing = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            state.kit_fields_used.insert(element_id.to_owned());
+            let selects = state.kit_selects.entry(window_id).or_default();
+            match selects.get(element_id) {
+                Some(slot) if slot.kind() == spec.kind && slot.searchable() == spec.searchable => {
+                    Some((slot.handle(), slot.events(), slot.options().to_vec()))
+                }
+                Some(_) => {
+                    selects.remove(element_id);
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some((handle, events, options)) = existing {
+            let change = spec.change_handler;
+            events.update(cx, |this, _cx| this.set_change_handler(change));
+            if options != spec.options {
+                crate::kit::select::sync_options(&handle, &spec.options, window, cx);
+                let state_rc = self.state();
+                let mut state = state_rc.borrow_mut();
+                if let Some(slot) = state
+                    .kit_selects
+                    .get_mut(&window_id)
+                    .and_then(|entries| entries.get_mut(element_id))
+                {
+                    slot.set_options(spec.options.clone());
+                }
+            }
+            crate::kit::select::sync_value(&handle, spec.value.as_deref(), window, cx);
+            return handle;
+        }
+        let slot = crate::kit::select::create_slot(self.clone(), window_id, &spec, window, cx);
+        let handle = slot.handle();
+        self.state()
+            .borrow_mut()
+            .kit_selects
             .entry(window_id)
             .or_default()
             .insert(element_id.to_owned(), slot);
@@ -2653,7 +2731,10 @@ impl Shared {
             state.focus.remove(&window_id);
             state.inputs.remove(&window_id);
             #[cfg(feature = "kit")]
-            state.kit_fields.remove(&window_id);
+            {
+                state.kit_fields.remove(&window_id);
+                state.kit_selects.remove(&window_id);
+            }
             state.list_scroll.remove(&window_id);
             state.scroll.remove(&window_id);
             state.element_bounds.remove(&window_id);

@@ -1054,7 +1054,9 @@ events work as on any interactive element."###,
                 ),
                 string_union(
                     "KitComponent",
-                    &["Button", "Label", "Icon", "Checkbox", "Switch", "Input", "Textarea"],
+                    &[
+                        "Button", "Label", "Icon", "Checkbox", "Switch", "Input", "Textarea", "Select", "Combobox",
+                    ],
                     "The gpui-kit component a `kit()` element names.",
                 ),
                 string_union(
@@ -1082,8 +1084,32 @@ events work as on any interactive element."###,
                     "KitChangeEvent",
                     "",
                     &[],
-                    &[prop("checked", "boolean", "The checked value the control requests.")],
-                    "Payload handed to `Kit.onChange` and the kit `onChange` prop.",
+                    &[
+                        opt_prop("checked", "boolean", "Checked value requested by a Checkbox or Switch."),
+                        opt_prop(
+                            "value",
+                            "string | null",
+                            "Selected value requested by a Select or Combobox; `null` clears it.",
+                        ),
+                    ],
+                    r###"Payload handed to `Kit.onChange` and the kit `onChange` prop. Checkbox
+and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
+`null` when cleared)."###,
+                ),
+                interface(
+                    "KitSelectOption",
+                    "",
+                    &[],
+                    &[
+                        prop(
+                            "value",
+                            "string",
+                            "Value reported by `change` when this option is chosen.",
+                        ),
+                        opt_prop("label", "string", "Display text; defaults to `value`."),
+                        opt_prop("disabled", "boolean", "Render the option non-interactive."),
+                    ],
+                    "One selectable option of a kit `Select` or `Combobox`.",
                 ),
                 interface(
                     "KitProps",
@@ -1100,15 +1126,19 @@ events work as on any interactive element."###,
                         ),
                         opt_prop(
                             "value",
-                            "string",
-                            "Controlled text value (Input, Textarea; mutually exclusive with `defaultValue`).",
+                            "string | null",
+                            "Controlled value (Input, Textarea, Select, Combobox; mutually exclusive with `defaultValue`).",
                         ),
                         opt_prop(
                             "defaultValue",
                             "string",
                             "Initial text for an uncontrolled field (Input, Textarea; mutually exclusive with `value`).",
                         ),
-                        opt_prop("placeholder", "string", "Placeholder text (Input, Textarea)."),
+                        opt_prop(
+                            "placeholder",
+                            "string",
+                            "Placeholder text (Input, Textarea, Select, Combobox).",
+                        ),
                         opt_prop(
                             "readonly",
                             "boolean",
@@ -1117,7 +1147,17 @@ events work as on any interactive element."###,
                         opt_prop(
                             "cleanable",
                             "boolean",
-                            "Show a clear button while the field has text (Input).",
+                            "Show a clear button while the control has a value (Input, Select, Combobox).",
+                        ),
+                        opt_prop(
+                            "options",
+                            "readonly KitSelectOption[]",
+                            "Option list (Select, Combobox; required). Values must be unique.",
+                        ),
+                        opt_prop(
+                            "searchable",
+                            "boolean",
+                            "Show a search field in the dropdown (Select, Combobox).",
                         ),
                         opt_prop(
                             "selectable",
@@ -1137,7 +1177,7 @@ events work as on any interactive element."###,
                         opt_prop(
                             "disabled",
                             "boolean",
-                            "Disable the control (Button, Checkbox, Switch, Input, Textarea).",
+                            "Disable the control (Button, Checkbox, Switch, Input, Textarea, Select, Combobox).",
                         ),
                         opt_prop(
                             "loading",
@@ -1156,7 +1196,7 @@ events work as on any interactive element."###,
                         opt_prop(
                             "onChange",
                             "(event: KitChangeEvent, ctx: EventContext) => void",
-                            "Change handler prop for Checkbox and Switch, equivalent to `.onChange()`.",
+                            "Change handler prop, equivalent to `.onChange()`. Checkbox and Switch receive `{ checked }`; Select and Combobox receive `{ value }`.",
                         ),
                         opt_prop(
                             "onInput",
@@ -1201,7 +1241,9 @@ events work as on any interactive element."###,
                     ],
                     r###"Component props for `kit()`. Only the props the named component
 understands are accepted; unknown component names and props are conversion
-diagnostics."###,
+diagnostics. `options` values must be unique; a `Select` or `Combobox` sends
+`{ value }` on `change` and is controlled by its `value` prop (omit it or pass
+`null` for no selection)."###,
                 ),
                 interface(
                     "Kit",
@@ -1234,7 +1276,7 @@ diagnostics."###,
                             "",
                             &[param("handler", "(event: KitChangeEvent, ctx: EventContext) => void")],
                             "this",
-                            "Called when a Checkbox or Switch requests a new checked value.",
+                            "Called when a Checkbox or Switch requests a new checked value, or a Select or Combobox requests a new value.",
                         ),
                         method(
                             "onInput",

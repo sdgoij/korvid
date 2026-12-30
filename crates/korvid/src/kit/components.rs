@@ -12,8 +12,10 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, SharedString, Styled, Window};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::checkbox::Checkbox;
+use gpui_component::combobox::Combobox;
 use gpui_component::input::{Input, Textarea};
 use gpui_component::label::Label;
+use gpui_component::select::Select;
 use gpui_component::switch::Switch;
 use gpui_component::{Disableable, Icon, Sizable, Size};
 use serde_json::Value;
@@ -21,6 +23,7 @@ use serde_json::Value;
 use crate::convert::{self, ConvertError, NodeDesc, StyleFlags};
 use crate::host::Shared;
 use crate::kit::fields::{KitFieldHandle, KitFieldKind, KitFieldSpec};
+use crate::kit::select::{KitOption, KitSelectHandle, KitSelectKind, KitSelectSpec};
 
 /// Build the element for a `kit` node. `style` is applied to the widget
 /// itself; interaction (focus, generic events, states, accessibility) is
@@ -54,7 +57,7 @@ pub(crate) fn build(
     };
     for event in node.events.keys() {
         match event.as_str() {
-            "change" if matches!(component, "Checkbox" | "Switch") => {}
+            "change" if matches!(component, "Checkbox" | "Switch" | "Select" | "Combobox") => {}
             "input" | "submit" if matches!(component, "Input" | "Textarea") => {}
             "change" | "input" | "submit" => {
                 return Err(ConvertError::new(
@@ -74,6 +77,8 @@ pub(crate) fn build(
         "Switch" => build_switch(node, style, flags, shared, window_id, window, cx),
         "Input" => build_input(node, style, flags, shared, window_id, window, cx),
         "Textarea" => build_textarea(node, style, flags, shared, window_id, window, cx),
+        "Select" => build_select(node, style, flags, shared, window_id, window, cx),
+        "Combobox" => build_combobox(node, style, flags, shared, window_id, window, cx),
         other => Err(ConvertError::new(
             &node.path,
             "component",
@@ -108,6 +113,13 @@ fn bool_prop(node: &NodeDesc, key: &str) -> Result<Option<bool>, ConvertError> {
         Some(Value::Bool(flag)) => Ok(Some(*flag)),
         Some(other) => Err(ConvertError::wrong_type(&node.path, key, "a boolean", other)),
         None => Ok(None),
+    }
+}
+
+fn nullable_string_prop(node: &NodeDesc, key: &str) -> Result<Option<String>, ConvertError> {
+    match node.props.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => string_prop(node, key),
     }
 }
 
@@ -420,6 +432,218 @@ fn change_event_json(checked: bool) -> String {
     format!("{{\"checked\":{checked}}}")
 }
 
+fn parse_options(node: &NodeDesc) -> Result<Vec<KitOption>, ConvertError> {
+    let Some(value) = node.props.get("options") else {
+        return Err(ConvertError::new(
+            &node.path,
+            "options",
+            "Select and Combobox require `options`",
+        ));
+    };
+    let Some(array) = value.as_array() else {
+        return Err(ConvertError::wrong_type(
+            &node.path,
+            "options",
+            "an array of options",
+            value,
+        ));
+    };
+    let mut options: Vec<KitOption> = Vec::with_capacity(array.len());
+    for (index, entry) in array.iter().enumerate() {
+        let Some(object) = entry.as_object() else {
+            return Err(ConvertError::new(
+                &node.path,
+                "options",
+                format!("option {index} must be an object"),
+            ));
+        };
+        for key in object.keys() {
+            if !matches!(key.as_str(), "value" | "label" | "disabled") {
+                return Err(ConvertError::new(
+                    &node.path,
+                    "options",
+                    format!("unsupported option property `{key}` at index {index}"),
+                ));
+            }
+        }
+        let value = match object.get("value") {
+            Some(Value::String(value)) => value.clone(),
+            Some(other) => {
+                return Err(ConvertError::wrong_type(
+                    &node.path,
+                    "options",
+                    "a string `value`",
+                    other,
+                ));
+            }
+            None => {
+                return Err(ConvertError::new(
+                    &node.path,
+                    "options",
+                    format!("option {index} requires `value`"),
+                ));
+            }
+        };
+        if options.iter().any(|existing| existing.value == value) {
+            return Err(ConvertError::new(
+                &node.path,
+                "options",
+                format!("duplicate option value `{value}`"),
+            ));
+        }
+        let label = match object.get("label") {
+            None | Some(Value::Null) => value.clone(),
+            Some(Value::String(label)) => label.clone(),
+            Some(other) => {
+                return Err(ConvertError::wrong_type(
+                    &node.path,
+                    "options",
+                    "a string `label`",
+                    other,
+                ));
+            }
+        };
+        let disabled = match object.get("disabled") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(other) => {
+                return Err(ConvertError::wrong_type(
+                    &node.path,
+                    "options",
+                    "a boolean `disabled`",
+                    other,
+                ));
+            }
+        };
+        options.push(KitOption { value, label, disabled });
+    }
+    Ok(options)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_select(
+    node: &NodeDesc,
+    style: gpui::StyleRefinement,
+    flags: &StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    check_props(
+        node,
+        "Select",
+        &[
+            "options",
+            "value",
+            "placeholder",
+            "disabled",
+            "searchable",
+            "cleanable",
+            "size",
+        ],
+    )?;
+    let options = parse_options(node)?;
+    let spec = KitSelectSpec {
+        kind: KitSelectKind::Select,
+        options,
+        value: nullable_string_prop(node, "value")?,
+        searchable: bool_prop(node, "searchable")?.unwrap_or(false),
+        change_handler: node.events.get("change").copied(),
+    };
+    let placeholder = string_prop(node, "placeholder")?.unwrap_or_default();
+    let disabled = bool_prop(node, "disabled")?.unwrap_or(false);
+    let cleanable = bool_prop(node, "cleanable")?.unwrap_or(false);
+    let handle = shared.kit_select_for(window_id, &node.id, spec, window, cx);
+    let state = match handle {
+        KitSelectHandle::Select(state) => state,
+        KitSelectHandle::Combobox(_) => {
+            return Err(ConvertError::new(&node.path, "component", "kit select kind mismatch"));
+        }
+    };
+    let mut select = Select::new(&state)
+        .placeholder(placeholder)
+        .disabled(disabled)
+        .cleanable(cleanable);
+    if let Some(size) = size_prop(node)? {
+        select = select.with_size(size);
+    }
+    select.style().refine(&style);
+    let mut decoration = node.clone();
+    decoration.events.remove("change");
+    wrap_with_interactivity(
+        select.into_any_element(),
+        &decoration,
+        flags,
+        shared,
+        window_id,
+        window,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_combobox(
+    node: &NodeDesc,
+    style: gpui::StyleRefinement,
+    flags: &StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    check_props(
+        node,
+        "Combobox",
+        &[
+            "options",
+            "value",
+            "placeholder",
+            "disabled",
+            "searchable",
+            "cleanable",
+            "size",
+        ],
+    )?;
+    let options = parse_options(node)?;
+    let spec = KitSelectSpec {
+        kind: KitSelectKind::Combobox,
+        options,
+        value: nullable_string_prop(node, "value")?,
+        searchable: bool_prop(node, "searchable")?.unwrap_or(false),
+        change_handler: node.events.get("change").copied(),
+    };
+    let placeholder = string_prop(node, "placeholder")?.unwrap_or_default();
+    let disabled = bool_prop(node, "disabled")?.unwrap_or(false);
+    let cleanable = bool_prop(node, "cleanable")?.unwrap_or(false);
+    let handle = shared.kit_select_for(window_id, &node.id, spec, window, cx);
+    let state = match handle {
+        KitSelectHandle::Combobox(state) => state,
+        KitSelectHandle::Select(_) => {
+            return Err(ConvertError::new(&node.path, "component", "kit select kind mismatch"));
+        }
+    };
+    let mut combobox = Combobox::new(&state)
+        .placeholder(placeholder)
+        .disabled(disabled)
+        .cleanable(cleanable);
+    if let Some(size) = size_prop(node)? {
+        combobox = combobox.with_size(size);
+    }
+    combobox.style().refine(&style);
+    let mut decoration = node.clone();
+    decoration.events.remove("change");
+    wrap_with_interactivity(
+        combobox.into_any_element(),
+        &decoration,
+        flags,
+        shared,
+        window_id,
+        window,
+        cx,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_input(
     node: &NodeDesc,
@@ -444,8 +668,8 @@ fn build_input(
             "size",
         ],
     )?;
-    let value = string_prop(node, "value")?;
-    let default_value = string_prop(node, "defaultValue")?;
+    let value = nullable_string_prop(node, "value")?;
+    let default_value = nullable_string_prop(node, "defaultValue")?;
     if value.is_some() && default_value.is_some() {
         return Err(ConvertError::new(
             &node.path,
@@ -510,8 +734,8 @@ fn build_textarea(
         "Textarea",
         &["value", "defaultValue", "placeholder", "disabled", "readonly", "size"],
     )?;
-    let value = string_prop(node, "value")?;
-    let default_value = string_prop(node, "defaultValue")?;
+    let value = nullable_string_prop(node, "value")?;
+    let default_value = nullable_string_prop(node, "defaultValue")?;
     if value.is_some() && default_value.is_some() {
         return Err(ConvertError::new(
             &node.path,

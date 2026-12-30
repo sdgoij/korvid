@@ -679,6 +679,114 @@ export default function main(app) {
         cx.run_until_parked();
     }
 
+    #[cfg(feature = "kit")]
+    const KIT_SELECT_VIEW_APP: &str = r#"
+import { div, kit, useState } from "korvid";
+
+function App() {
+  const [value, setValue] = useState(null);
+  const options = [
+    { value: "one", label: "One" },
+    { value: "two", label: "Two" },
+  ];
+  return div()
+    .flex()
+    .flexCol()
+    .gap(8)
+    .size(400, 300)
+    .child(
+      kit("Select", { options, value, placeholder: "Pick", searchable: true })
+        .id("pick")
+        .onChange((event) => setValue(event.value)),
+    )
+    .child(
+      kit("Combobox", { options, value })
+        .id("combo")
+        .onChange((event) => setValue(event.value)),
+    )
+    .child("value=" + value);
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Kit selects", width: 400, height: 300 }, App);
+}
+"#;
+
+    #[cfg(feature = "kit")]
+    #[gpui::test]
+    fn kit_selectors_render_open_and_sync_controlled_values(cx: &mut gpui::TestAppContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", KIT_SELECT_VIEW_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+        redraw(&mut visual);
+
+        let initial = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed: {error}"),
+        };
+        assert!(initial.contains("\"component\":\"Select\""), "{initial}");
+        assert!(initial.contains("\"component\":\"Combobox\""), "{initial}");
+        assert!(initial.contains("value=null"), "{initial}");
+
+        let select_trigger = element_center(&shared, "pick");
+        visual.simulate_click(select_trigger, Modifiers::none());
+        visual.run_until_parked();
+        redraw(&mut visual);
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+
+        // Every JS render allocates fresh handler ids, so read the handler
+        // from a render made immediately before the dispatch.
+        let current = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed before change: {error}"),
+        };
+        let tree: serde_json::Value = match serde_json::from_str(&current) {
+            Ok(value) => value,
+            Err(error) => panic!("render JSON invalid: {error}: {current}"),
+        };
+        let change = match find_handler(&tree, "pick", "change") {
+            Some(handler) => handler,
+            None => panic!("select has no change handler: {current}"),
+        };
+
+        cx.update(|cx| shared.dispatch(1, change, r#"{"value":"two"}"#, cx));
+        cx.run_until_parked();
+        redraw(&mut visual);
+        let updated = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after change: {error}"),
+        };
+        assert!(updated.contains("value=two"), "{updated}");
+        assert!(!updated.contains("korvid:"), "unexpected error render: {updated}");
+
+        let combo_trigger = element_center(&shared, "combo");
+        visual.simulate_click(combo_trigger, Modifiers::none());
+        visual.run_until_parked();
+        redraw(&mut visual);
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        let after_combo = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after combobox: {error}"),
+        };
+        assert!(
+            !after_combo.contains("korvid:"),
+            "unexpected error render: {after_combo}"
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
     const OVERFLOW_APP: &str = r#"
 import { div } from "korvid";
 

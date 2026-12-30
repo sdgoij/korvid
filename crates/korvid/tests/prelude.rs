@@ -1540,6 +1540,71 @@ fn kit_fields_serialize_props_and_dispatch_input_and_submit() -> Result<(), Box<
     Ok(())
 }
 
+const KIT_SELECT_APP: &str = r#"
+import { div, kit, useState } from "korvid";
+
+function App() {
+  const [value, setValue] = useState(null);
+  const options = [
+    { value: "one", label: "One" },
+    { value: "two", label: "Two", disabled: true },
+  ];
+  return div()
+    .id("root")
+    .child(
+      kit("Select", { options, value, placeholder: "Pick", searchable: true })
+        .id("pick")
+        .onChange((event) => setValue(event.value)),
+    )
+    .child(
+      kit("Combobox", { options, value, cleanable: true })
+        .id("combo")
+        .onChange((event) => setValue(event.value)),
+    )
+    .child("value=" + value);
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn kit_selectors_serialize_options_and_dispatch_change() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, KIT_SELECT_APP)?;
+    resolve_open(&mut context, 1)?;
+    let tree = render(&mut context, 1)?;
+    let select = &tree["children"][0];
+    assert_eq!(select["type"], "kit");
+    assert_eq!(select["props"]["component"], "Select");
+    assert_eq!(select["props"]["placeholder"], "Pick");
+    assert_eq!(select["props"]["searchable"], true);
+    assert_eq!(select["props"]["options"][0]["value"], "one");
+    assert_eq!(select["props"]["options"][0]["label"], "One");
+    assert_eq!(select["props"]["options"][1]["disabled"], true);
+    assert!(select["props"]["value"].is_null(), "{select}");
+    let select_change = event_id(select, "change")?;
+    let combobox = &tree["children"][1];
+    assert_eq!(combobox["props"]["component"], "Combobox");
+    assert_eq!(combobox["props"]["cleanable"], true);
+    assert_eq!(combobox["props"]["options"].as_array().map(Vec::len), Some(2));
+    assert!(event_id(combobox, "change").is_ok(), "combobox has a change handler");
+    assert_eq!(tree["children"][2], "value=null");
+
+    dispatch_json(&mut context, 1, select_change, r#"{"value":"two"}"#)?;
+    let updated = render(&mut context, 1)?;
+    assert_eq!(updated["children"][2], "value=two");
+    assert_eq!(updated["children"][0]["props"]["value"], "two");
+    assert_eq!(updated["children"][1]["props"]["value"], "two");
+
+    let combobox_change = event_id(&updated["children"][1], "change")?;
+    dispatch_json(&mut context, 1, combobox_change, r#"{"value":null}"#)?;
+    let cleared = render(&mut context, 1)?;
+    assert_eq!(cleared["children"][2], "value=null");
+    Ok(())
+}
+
 const STYLED_EVENTS_APP: &str = r#"
 import { div, red, blue, green, hsla } from "korvid";
 
