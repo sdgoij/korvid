@@ -137,8 +137,6 @@ pub enum PackageError {
         "package `{package}` loads native addon `{path}`; add `node_api = true` or an adapter in `[native.packages]`"
     )]
     UnsupportedNativeAddon { package: String, path: String },
-    #[error("package `{package}` loads native addon `{path}`; native addon loading is not available yet (ADR 027)")]
-    UnsupportedNativeAddonLoading { package: String, path: String },
     #[error("native asset `{path}` named by `[native.packages]` is missing from package `{package}`")]
     NativeAssetMissing { package: String, path: String },
     #[error("native asset `{path}` in package `{package}` is invalid: {message}")]
@@ -1162,16 +1160,32 @@ impl<'a> GraphBuilder<'a> {
                 .get(key)
                 .map(|package| package.name.clone())
                 .unwrap_or_else(|| key.to_owned());
-            if self.node_api_packages.contains(&name) {
-                return Err(PackageError::UnsupportedNativeAddonLoading {
+            if !self.node_api_packages.contains(&name) {
+                return Err(PackageError::UnsupportedNativeAddon {
                     package: key.to_owned(),
                     path: relative_base,
                 });
             }
-            return Err(PackageError::UnsupportedNativeAddon {
-                package: key.to_owned(),
-                path: relative_base,
-            });
+            let Some(instance) = self.instances.get(key) else {
+                return Err(PackageError::MissingLockedPackage {
+                    package: key.to_owned(),
+                });
+            };
+            if !instance.file_set.contains(&relative_base) {
+                return Err(PackageError::Resolution {
+                    package: key.to_owned(),
+                    specifier: specifier.to_owned(),
+                    message: format!("package file `{relative_base}` was not found"),
+                });
+            }
+            let virtual_path = format!("{}{relative_base}", instance.prefix);
+            if !crate::paths::is_canonical_bundle_path(&virtual_path) {
+                return Err(PackageError::InvalidVirtualPath {
+                    package: key.to_owned(),
+                    path: virtual_path,
+                });
+            }
+            return Ok(virtual_path);
         }
         let found = match self.instances.get(key) {
             Some(instance) => find_relative_candidate(&instance.file_set, &relative_base),
@@ -3194,7 +3208,7 @@ node_api = true
     }
 
     #[test]
-    fn native_addon_requires_are_named_errors_not_js_imports() {
+    fn node_api_addon_requires_resolve_to_the_asset_path() {
         let (_dir, root, store, manifest) = root_with_manifest(
             r#"[package]
 name = "demo"
@@ -3226,18 +3240,28 @@ node_api = true
             ],
         );
         let app_files = vec![file_entry("src/main.js", "import value from 'addon-pkg';\n")];
-        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
-            Ok(_) => panic!("native addon require should fail"),
-            Err(error) => error,
+        let graph = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
+            Ok(graph) => graph,
+            Err(error) => panic!("node_api addon require should resolve: {error}"),
         };
-        match &error {
-            PackageError::UnsupportedNativeAddonLoading { package, path } => {
-                assert_eq!(package, "addon-pkg@1.0.0");
-                assert_eq!(path, "build/addon.node");
-            }
-            other => panic!("unexpected error variant: {other}"),
-        }
-        assert!(error.to_string().contains("native addon"), "{error}");
+        let virtual_path = "node_modules/.korvid/addon-pkg@1.0.0/node_modules/addon-pkg/build/addon.node";
+        assert!(
+            !graph.files.iter().any(|file| file.path == virtual_path),
+            "the .node asset is not a bundle file"
+        );
+        let prefix = "node_modules/.korvid/addon-pkg@1.0.0/node_modules/addon-pkg/";
+        let Some(package) = graph
+            .resolved_imports
+            .packages
+            .iter()
+            .find(|package| package.prefix == prefix)
+        else {
+            panic!("package import table is missing");
+        };
+        assert_eq!(
+            package.imports.get("./build/addon.node").map(String::as_str),
+            Some(virtual_path)
+        );
     }
 
     #[test]

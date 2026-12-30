@@ -14,4 +14,4 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-korvid.workspace = true
+korvid = { workspace = true, features = ["napi8"] }

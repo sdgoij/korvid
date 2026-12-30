@@ -80,9 +80,18 @@ fn check_project(project: &Project) -> Result<CheckReport, CheckError> {
 /// plugin may import bare host-module specifiers; the plugin is the authority
 /// for which ones exist (ADR 015).
 pub fn verify_project(project: &Project) -> Result<(), CheckError> {
-    let known: HashSet<&str> = project.files.iter().map(|file| file.path.as_str()).collect();
+    let mut known: HashSet<&str> = project.files.iter().map(|file| file.path.as_str()).collect();
+    known.extend(native_addon_paths(project));
     let allow_host_modules = project.plugin()?.is_some();
     verify_files(project, &project.files, &known, allow_host_modules)
+}
+
+fn native_addon_paths(project: &Project) -> impl Iterator<Item = &str> {
+    project
+        .native_assets
+        .iter()
+        .filter(|native| native.asset.kind == korvid::NativeAssetKind::NodeAddon)
+        .map(|native| native.asset.path.as_str())
 }
 
 /// Validate the files that join the test snapshot (test modules and `tests/`
@@ -92,6 +101,7 @@ pub fn verify_project(project: &Project) -> Result<(), CheckError> {
 pub fn verify_test_files(project: &Project, tests: &[FileEntry]) -> Result<(), CheckError> {
     let combined = project.with_test_files(tests)?;
     let mut known: HashSet<&str> = combined.files.iter().map(|file| file.path.as_str()).collect();
+    known.extend(native_addon_paths(&combined));
     for test in tests {
         known.insert(test.path.as_str());
     }

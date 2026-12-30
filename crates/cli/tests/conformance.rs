@@ -840,6 +840,213 @@ fn locked_package(name: &str, version: &str, dependencies: &[(&str, &str)], dev:
     }
 }
 
+const ADDON_SOURCE: &str = r#"
+#include <stddef.h>
+#include <stdint.h>
+#ifdef _WIN32
+#include <windows.h>
+#define KORVID_EXPORT __declspec(dllexport)
+static void *korvid_lookup(const char *name) {
+  return (void *)GetProcAddress(GetModuleHandleA(NULL), name);
+}
+#else
+#include <dlfcn.h>
+#define KORVID_EXPORT __attribute__((visibility("default")))
+static void *korvid_lookup(const char *name) { return dlsym(RTLD_DEFAULT, name); }
+#endif
+
+typedef void *napi_env;
+typedef void *napi_value;
+typedef void *napi_callback_info;
+typedef napi_value (*napi_callback)(napi_env, napi_callback_info);
+typedef int (*create_string_utf8_fn)(napi_env, const char *, size_t, napi_value *);
+typedef int (*set_named_property_fn)(napi_env, napi_value, const char *, napi_value);
+typedef int (*create_function_fn)(napi_env, const char *, size_t, napi_callback, void *, napi_value *);
+typedef int (*get_cb_info_fn)(napi_env, napi_callback_info, size_t *, napi_value *, napi_value *, void **);
+typedef int (*get_value_int32_fn)(napi_env, napi_value, int32_t *);
+typedef int (*create_int32_fn)(napi_env, int32_t, napi_value *);
+
+static create_string_utf8_fn p_create_string_utf8;
+static set_named_property_fn p_set_named_property;
+static create_function_fn p_create_function;
+static get_cb_info_fn p_get_cb_info;
+static get_value_int32_fn p_get_value_int32;
+static create_int32_fn p_create_int32;
+
+static napi_value add_callback(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  if (p_get_cb_info(env, info, &argc, argv, NULL, NULL) != 0 || argc < 2) return NULL;
+  int32_t left = 0;
+  int32_t right = 0;
+  if (p_get_value_int32(env, argv[0], &left) != 0) return NULL;
+  if (p_get_value_int32(env, argv[1], &right) != 0) return NULL;
+  napi_value result = NULL;
+  if (p_create_int32(env, left + right, &result) != 0) return NULL;
+  return result;
+}
+
+KORVID_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
+  p_create_string_utf8 = (create_string_utf8_fn)korvid_lookup("napi_create_string_utf8");
+  p_set_named_property = (set_named_property_fn)korvid_lookup("napi_set_named_property");
+  p_create_function = (create_function_fn)korvid_lookup("napi_create_function");
+  p_get_cb_info = (get_cb_info_fn)korvid_lookup("napi_get_cb_info");
+  p_get_value_int32 = (get_value_int32_fn)korvid_lookup("napi_get_value_int32");
+  p_create_int32 = (create_int32_fn)korvid_lookup("napi_create_int32");
+  if (!p_create_string_utf8 || !p_set_named_property || !p_create_function || !p_get_cb_info ||
+      !p_get_value_int32 || !p_create_int32) {
+    return NULL;
+  }
+  napi_value greeting = NULL;
+  p_create_string_utf8(env, "hello from addon", 16, &greeting);
+  p_set_named_property(env, exports, "greeting", greeting);
+  napi_value add = NULL;
+  p_create_function(env, "add", 2, add_callback, NULL, &add);
+  p_set_named_property(env, exports, "add", add);
+  return exports;
+}
+"#;
+
+fn compile_fixture_addon(target: &Path) -> Result<bool, String> {
+    let source = target.with_extension("c");
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("create {}: {error}", parent.display()))?;
+    }
+    std::fs::write(&source, ADDON_SOURCE).map_err(|error| format!("write addon source: {error}"))?;
+    let candidates: &[(&str, &[&str])] = if cfg!(windows) {
+        &[("gcc", &["-shared", "-O2"]), ("clang", &["-shared", "-O2"])]
+    } else if cfg!(target_os = "macos") {
+        &[
+            ("cc", &["-shared", "-fPIC", "-O2"]),
+            ("clang", &["-shared", "-fPIC", "-O2"]),
+        ]
+    } else {
+        &[
+            ("cc", &["-shared", "-fPIC", "-O2", "-ldl"]),
+            ("gcc", &["-shared", "-fPIC", "-O2", "-ldl"]),
+        ]
+    };
+    for (compiler, flags) in candidates {
+        let output = std::process::Command::new(compiler)
+            .args(*flags)
+            .arg("-o")
+            .arg(target)
+            .arg(&source)
+            .output();
+        match output {
+            Ok(output) if output.status.success() => return Ok(true),
+            Ok(_) => continue,
+            Err(_) => continue,
+        }
+    }
+    Ok(false)
+}
+
+#[test]
+fn napi_addon_loads_in_disk_and_compiled_builds() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let root = dir.path();
+    let store = deps::Store::open(cache.path());
+    let addon_path = cache.path().join("fixture-addon.node");
+    if !compile_fixture_addon(&addon_path)? {
+        eprintln!("skipping native addon load test: no C compiler available");
+        return Ok(());
+    }
+    let addon_bytes = std::fs::read(&addon_path).map_err(|error| format!("read addon: {error}"))?;
+    write(
+        root,
+        "korvid.toml",
+        br#"[package]
+name = "napi-demo"
+entry = "src/main.js"
+
+[build]
+include = ["src/**"]
+
+[capabilities]
+fs = false
+
+[dependencies]
+addon-pkg = "1.0.0"
+
+[native.packages.addon-pkg]
+node_api = true
+"#,
+    );
+    write(
+        root,
+        "src/main.js",
+        br#"import { div } from "korvid";
+import addon from "addon-pkg";
+
+export default async function main(app) {
+  await app.openWindow({}, () => div().child(addon.greeting + "|" + addon.add(2, 3) + "|napi:" + process.versions.napi));
+}
+"#,
+    );
+    write_package(
+        &store,
+        "addon-pkg",
+        "1.0.0",
+        &[
+            (
+                "package.json",
+                br#"{"name":"addon-pkg","version":"1.0.0","main":"index.js"}"#,
+            ),
+            ("index.js", b"module.exports = require('./build/addon.node');\n"),
+            ("build/addon.node", &addon_bytes),
+        ],
+    )?;
+    write_lockfile(
+        root,
+        &[("addon-pkg", "1.0.0")],
+        &[],
+        vec![locked_package("addon-pkg", "1.0.0", &[], false)],
+    )?;
+
+    let project =
+        Project::load_with_store_env(root, &store, cli::NodeEnv::Production).map_err(|error| error.to_string())?;
+    assert_eq!(project.native_assets.len(), 1, "{:?}", project.native_assets);
+    check::verify_project(&project).map_err(|error| error.to_string())?;
+
+    let disk_bundle = disk_config(root, &project)
+        .load_bundle(Vec::new())
+        .map_err(|error| error.to_string())?;
+    let disk_app = Headless::launch(&disk_bundle).map_err(|error| format!("disk addon run failed: {error}"))?;
+    let disk_window = disk_app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the addon app must open a window".to_owned())?;
+    let tree = disk_app.render(disk_window)?;
+    assert!(
+        tree.contains("hello from addon|5|napi:8"),
+        "unexpected disk tree: {tree}"
+    );
+
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot_bytes = snapshot::encode_snapshot(&project, cli::runners::host_target(), Some(&program))
+        .map_err(|error| error.to_string())?;
+    let payload = &snapshot_bytes[..snapshot_bytes.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    assert_eq!(parsed.native_assets.len(), 1);
+    let compiled_bundle = parsed.into_bundle(root, Vec::new());
+    let compiled_app =
+        Headless::launch(&compiled_bundle).map_err(|error| format!("compiled addon run failed: {error}"))?;
+    let compiled_window = compiled_app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the compiled addon app must open a window".to_owned())?;
+    let tree = compiled_app.render(compiled_window)?;
+    assert!(
+        tree.contains("hello from addon|5|napi:8"),
+        "unexpected compiled tree: {tree}"
+    );
+    Ok(())
+}
+
 fn write_package(store: &deps::Store, name: &str, version: &str, files: &[(&str, &[u8])]) -> Result<(), String> {
     let key = format!("{name}@{version}");
     let integrity = package_integrity(name, version);

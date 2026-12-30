@@ -23,6 +23,11 @@ expect_used = "warn"
 # (`plugin_bridge`) is always compiled; this feature only adds the `libloading`
 # loader in `dynamic`.
 dynamic-plugin = ["dep:libloading"]
+# Node-API bridge feature ladder (ADR 027). `napi8` is the baseline; `napi9`
+# and `napi10` are additive ladders that imply the lower levels.
+napi8 = ["dep:libloading"]
+napi9 = ["napi8"]
+napi10 = ["napi9"]
 
 [dependencies]
 accesskit.workspace = true

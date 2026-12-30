@@ -54,6 +54,8 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     processPlatform: "process.platform",
     processArch: "process.arch",
     processVersion: "process.versions",
+    processNapiVersion: "process.versions.napi",
+    napiLoad: "native addon loading",
     processPid: "process.pid",
     assetList: "assets.list",
     assetHas: "assets.has",
@@ -249,7 +251,14 @@ impl HostHooks for CompileResolver {
 pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     let has_plugin = project.plugin()?.is_some();
     let aliases = project.manifest.module_aliases(false);
-    let files: BTreeSet<String> = project.files.iter().map(|file| file.path.clone()).collect();
+    let mut files: BTreeSet<String> = project.files.iter().map(|file| file.path.clone()).collect();
+    let addon_paths: Vec<String> = project
+        .native_assets
+        .iter()
+        .filter(|native| native.asset.kind == korvid::NativeAssetKind::NodeAddon)
+        .map(|native| native.asset.path.clone())
+        .collect();
+    files.extend(addon_paths.iter().cloned());
     let mut context = JsContext::new().map_err(|error| CompileError::Context(error.message.clone()))?;
     context.set_host_hooks(Box::new(CompileResolver {
         modules: aliases.clone(),
@@ -296,6 +305,11 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     }
     for (specifier, source) in korvid::adapters::ADAPTER_MODULE_SOURCES {
         context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
+    }
+
+    for path in &addon_paths {
+        let source = addon_module_source(path);
+        context.add_module_source(path, source.as_bytes(), ModuleSourceKind::Js);
     }
 
     let mut modules: Vec<JsModule> = Vec::new();
@@ -459,6 +473,13 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     context
         .write_snapshot_with_modules(&loaded)
         .map_err(CompileError::Snapshot)
+}
+
+fn addon_module_source(path: &str) -> String {
+    let literal = serde_json::to_string(path).unwrap_or_else(|_| "\"\"".to_owned());
+    format!(
+        "const __korvid_addon_path = {literal};\nlet __korvid_addon;\nif (globalThis.__korvid_build_stubs_active === true) {{\n  __korvid_addon = {{}};\n  const __korvid_addon_holders = (globalThis.__korvid_addon_holders ??= Object.create(null));\n  __korvid_addon_holders[__korvid_addon_path] = __korvid_addon;\n}} else {{\n  __korvid_addon = globalThis.__korvid.napiLoad(__korvid_addon_path);\n}}\nexport default __korvid_addon;\n"
+    )
 }
 
 fn evaluate_module(context: &mut JsContext, module: &JsModule, path: &str) -> Result<(), CompileError> {

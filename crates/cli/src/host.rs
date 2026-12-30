@@ -47,6 +47,61 @@ impl Profile {
     }
 }
 
+/// The generated host crate's Node-API export list (ADR 027): on Unix targets
+/// the host executable must export the same symbols the `korvid` crate's
+/// Windows `.drectve` directives export.
+const NAPI_EXPORTS: &str = include_str!("../../korvid/napi_exports.txt");
+const HOST_BUILD_SCRIPT: &str = r#"use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=napi_exports.txt");
+    let target = env::var("TARGET").unwrap_or_default();
+    if target.contains("windows") {
+        return;
+    }
+    let manifest_dir = match env::var("CARGO_MANIFEST_DIR") {
+        Ok(dir) => PathBuf::from(dir),
+        Err(error) => panic!("CARGO_MANIFEST_DIR is not set: {error}"),
+    };
+    let exports_path = manifest_dir.join("napi_exports.txt");
+    let out_dir = match env::var_os("OUT_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => panic!("OUT_DIR is not set"),
+    };
+    let text = match fs::read_to_string(&exports_path) {
+        Ok(text) => text,
+        Err(error) => panic!("cannot read {}: {error}", exports_path.display()),
+    };
+    let names: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_owned)
+        .collect();
+    if target.contains("apple") {
+        let list_path = out_dir.join("napi_exports_list");
+        let mut list = String::new();
+        for name in &names {
+            list.push('_');
+            list.push_str(name);
+            list.push('\n');
+        }
+        if let Err(error) = fs::write(&list_path, list) {
+            panic!("cannot write exported symbol list: {error}");
+        }
+        println!(
+            "cargo:rustc-link-arg=-Wl,-exported_symbols_list,{}",
+            list_path.display()
+        );
+    } else if target.contains("linux") || target.contains("freebsd") {
+        println!("cargo:rustc-link-arg=-Wl,--export-dynamic");
+    }
+}
+"#;
+
 const HOST_MAIN_TEMPLATE: &str = "fn main() -> std::process::ExitCode {\n    std::process::ExitCode::from(korvid::runner::run_packaged_with_plugin({plugin}()))\n}\n";
 const HOST_DEV_MAIN_TEMPLATE: &str = "fn main() -> std::process::ExitCode {\n    std::process::ExitCode::from(korvid::runner::run_dev_with_plugin({plugin}()))\n}\n";
 
@@ -125,6 +180,8 @@ pub fn generate(project: &Project, profile: Profile, target: &str) -> Result<Hos
     let changed_manifest = write_if_changed(&manifest_path, &cargo_toml)?;
     let changed_main = write_if_changed(&main_path, &main)?;
     let changed_dev_main = write_if_changed(&dev_main_path, &dev_main)?;
+    let changed_build = write_if_changed(&dir.join("build.rs"), HOST_BUILD_SCRIPT)?;
+    let changed_exports = write_if_changed(&dir.join("napi_exports.txt"), NAPI_EXPORTS)?;
     Ok(HostCrate {
         dir,
         manifest_path,
@@ -133,7 +190,7 @@ pub fn generate(project: &Project, profile: Profile, target: &str) -> Result<Hos
         target_dir: project.root.join("target").join("korvid").join("plugin"),
         target: target.to_owned(),
         profile,
-        changed: changed_manifest || changed_main || changed_dev_main,
+        changed: changed_manifest || changed_main || changed_dev_main || changed_build || changed_exports,
     })
 }
 

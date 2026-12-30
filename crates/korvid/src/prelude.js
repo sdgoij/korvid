@@ -5286,7 +5286,12 @@ function installProcessBasics() {
   });
   defineIfAbsent("versions", {
     get() {
-      return { korvid: bridge().processVersion() };
+      const versions = { korvid: bridge().processVersion() };
+      const napi = bridge().processNapiVersion();
+      if (napi !== null && napi !== undefined) {
+        versions.napi = napi;
+      }
+      return versions;
     },
     enumerable: true,
     configurable: true,

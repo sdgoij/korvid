@@ -132,6 +132,9 @@ globalThis.__korvid = {
   processVersion() {
     return "0.1.0";
   },
+  processNapiVersion() {
+    return "8";
+  },
   processPid() {
     return 1234;
   },

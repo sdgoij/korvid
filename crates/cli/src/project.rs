@@ -120,6 +120,10 @@ pub enum ProjectError {
         adapter: String,
         path: String,
     },
+    #[error(
+        "package `{package}` requires the Node-API bridge (`napi8` runner feature), but the host plugin's `korvid` dependency does not enable any `napiN` feature; add `features = [\"napi8\"]` to it"
+    )]
+    MissingNapiFeature { package: String },
 }
 
 impl Project {
@@ -149,6 +153,16 @@ impl Project {
 
     fn load_inner(root: &Path, store: Option<&deps::Store>, env: ts::NodeEnv) -> Result<Self, ProjectError> {
         let manifest = Manifest::load(root)?;
+        if let Some(package) = manifest
+            .native
+            .packages
+            .iter()
+            .find_map(|(name, config)| config.node_api.then_some(name.clone()))
+            && let Some(plugin) = plugin::discover(root).map_err(ProjectError::Plugin)?
+            && !plugin.napi_enabled()
+        {
+            return Err(ProjectError::MissingNapiFeature { package });
+        }
         let app_files = collect_files(root, &manifest)?;
         match app_files.iter().find(|file| file.path == manifest.package.entry) {
             None => {

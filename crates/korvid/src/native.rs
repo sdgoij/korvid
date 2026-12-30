@@ -1,7 +1,7 @@
 //! Native asset descriptors shared by disk configs, compiled snapshots and the
 //! runtime (ADR 027, docs/native-packages.md).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -146,4 +146,81 @@ impl NativeAsset {
 pub struct NativeAssetFile {
     pub asset: NativeAsset,
     pub bytes: Vec<u8>,
+}
+
+fn cache_segment(text: &str) -> String {
+    let mut segment: String = text
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if segment.is_empty() || segment == "." || segment == ".." {
+        segment = "app".to_owned();
+    }
+    segment
+}
+
+impl NativeAssetFile {
+    /// Materialize the verified bytes into a private, digest-keyed cache file
+    /// and return its absolute path. The destination is written through a
+    /// temporary file and atomically renamed; an existing file is reused only
+    /// when its content matches the recorded digest.
+    pub fn materialize(&self, app_name: &str) -> Result<PathBuf, String> {
+        let digest = &self.asset.digest;
+        if !self.asset.digest_is_well_formed() {
+            return Err(format!("native asset `{}` has a malformed digest", self.asset.path));
+        }
+        if sha256_hex(&self.bytes) != *digest {
+            return Err(format!(
+                "native asset `{}` failed SHA-256 verification",
+                self.asset.path
+            ));
+        }
+        let file_name = self
+            .asset
+            .path
+            .rsplit('/')
+            .next()
+            .map(cache_segment)
+            .unwrap_or_else(|| "addon.node".to_owned());
+        let directory = std::env::temp_dir()
+            .join("korvid-napi")
+            .join(cache_segment(app_name))
+            .join(digest);
+        let target = directory.join(&file_name);
+        if cached_matches(&target, &self.bytes, digest) {
+            return Ok(target);
+        }
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| format!("cannot create native cache `{}`: {error}", directory.display()))?;
+        let temporary = directory.join(format!(".{file_name}.{}.tmp", std::process::id()));
+        std::fs::write(&temporary, &self.bytes)
+            .map_err(|error| format!("cannot write native cache `{}`: {error}", temporary.display()))?;
+        match std::fs::rename(&temporary, &target) {
+            Ok(()) => Ok(target),
+            Err(error) => {
+                let _ = std::fs::remove_file(&temporary);
+                if cached_matches(&target, &self.bytes, digest) {
+                    Ok(target)
+                } else {
+                    Err(format!(
+                        "cannot move native addon into cache `{}`: {error}",
+                        target.display()
+                    ))
+                }
+            }
+        }
+    }
+}
+
+fn cached_matches(path: &Path, expected: &[u8], digest: &str) -> bool {
+    match std::fs::read(path) {
+        Ok(bytes) => bytes.len() == expected.len() && sha256_hex(&bytes) == digest,
+        Err(_) => false,
+    }
 }

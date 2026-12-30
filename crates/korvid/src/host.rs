@@ -24,6 +24,7 @@ use crate::disk::{self, DiskConfig};
 use crate::host_builder::{HostBuilder, HostFactory, HostResult};
 use crate::hot;
 use crate::input::{InputSpec, TextInputState};
+use crate::native::{NativeAssetFile, NativeAssetKind};
 use crate::net::{self, FetchJob, FetchOutcome, NetTransport};
 use crate::node_modules::NODE_MODULE_SOURCES;
 use crate::options::{
@@ -81,6 +82,8 @@ struct SharedInner {
     state: Rc<RefCell<HostState>>,
     assets: Assets,
     source_maps: BTreeMap<String, ts::SourceMap>,
+    name: String,
+    native_assets: Vec<NativeAssetFile>,
 }
 
 /// The entry module a prepared host will run: source that must be evaluated,
@@ -149,6 +152,9 @@ struct HostState {
     /// Host module specifiers, kept so hot updates can refresh the resolver
     /// with the new bundle's file set.
     host_modules: HashSet<String>,
+    /// The realm's Node-API environment pointer once an addon is loaded.
+    #[cfg_attr(not(feature = "napi8"), allow(dead_code))]
+    napi_env: Option<usize>,
 }
 
 struct WindowSlot {
@@ -318,6 +324,27 @@ fn jsx_config_for(path: &str) -> Option<slag::JsxConfig> {
     }
 }
 
+fn resolver_paths(bundle: &Bundle) -> HashSet<String> {
+    let mut paths: HashSet<String> = bundle.files().iter().map(|file| file.path.clone()).collect();
+    for native in bundle.native_assets() {
+        if native.asset.kind == NativeAssetKind::NodeAddon {
+            paths.insert(native.asset.path.clone());
+        }
+    }
+    paths
+}
+
+/// The synthetic module a literal `.node` require resolves to. During a build
+/// (when host stubs are active) it creates a holder object that the runtime
+/// hydrates after restoring the snapshot; otherwise it loads the addon
+/// directly through the host bridge.
+fn addon_module_source(path: &str) -> String {
+    let literal = serde_json::to_string(path).unwrap_or_else(|_| "\"\"".to_owned());
+    format!(
+        "const __korvid_addon_path = {literal};\nlet __korvid_addon;\nif (globalThis.__korvid_build_stubs_active === true) {{\n  __korvid_addon = {{}};\n  const __korvid_addon_holders = (globalThis.__korvid_addon_holders ??= Object.create(null));\n  __korvid_addon_holders[__korvid_addon_path] = __korvid_addon;\n}} else {{\n  __korvid_addon = globalThis.__korvid.napiLoad(__korvid_addon_path);\n}}\nexport default __korvid_addon;\n"
+    )
+}
+
 fn add_module_source(context: &mut JsContext, path: &str, bytes: &[u8], kind: ModuleSourceKind) {
     match jsx_config_for(path) {
         Some(config) if kind == ModuleSourceKind::Js => {
@@ -336,7 +363,7 @@ impl Shared {
     pub(crate) fn prepare(bundle: &Bundle, host: HostBuilder) -> Result<(Self, PreparedEntry), RunnerError> {
         let injected_transport = host.net_transport.clone();
         let host_modules = host.module_specifiers();
-        let file_paths: HashSet<String> = bundle.files().iter().map(|file| file.path.clone()).collect();
+        let file_paths = resolver_paths(bundle);
         let mut context = JsContext::new()
             .map_err(|error| RunnerError::Engine(format!("Slag context creation failed: {}", error.message)))?;
         context.set_host_callbacks(host_callbacks());
@@ -378,6 +405,8 @@ impl Shared {
                 state,
                 assets: Assets::from_bundle(bundle),
                 source_maps,
+                name: bundle.name().to_owned(),
+                native_assets: bundle.native_assets().to_vec(),
             })),
         };
 
@@ -390,6 +419,14 @@ impl Shared {
         }
         for file in bundle.files() {
             add_module_source(&mut context, &file.path, &file.bytes, module_kind(file.kind));
+        }
+        if bundle.program().is_none() {
+            for native in bundle.native_assets() {
+                if native.asset.kind == NativeAssetKind::NodeAddon {
+                    let source = addon_module_source(&native.asset.path);
+                    context.add_module_source(&native.asset.path, source.as_bytes(), ModuleSourceKind::Js);
+                }
+            }
         }
         for (specifier, source) in NODE_MODULE_SOURCES {
             context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
@@ -430,6 +467,23 @@ impl Shared {
             }
             for hook in launch_hooks {
                 hook(&mut context).map_err(|message| RunnerError::Host(format!("launch hook failed: {message}")))?;
+            }
+            for native in bundle.native_assets() {
+                if native.asset.kind != NativeAssetKind::NodeAddon {
+                    continue;
+                }
+                let literal = serde_json::to_string(&native.asset.path)
+                    .map_err(|error| RunnerError::Engine(format!("cannot encode addon path: {error}")))?;
+                let script = format!(
+                    "(() => {{ const holders = globalThis.__korvid_addon_holders; if (!holders) return; const holder = holders[{literal}]; if (!holder) return; const real = globalThis.__korvid.napiLoad({literal}); Object.defineProperties(holder, Object.getOwnPropertyDescriptors(real)); const proto = Object.getPrototypeOf(real); if (proto !== null && Object.getPrototypeOf(holder) !== proto) Object.setPrototypeOf(holder, proto); }})()"
+                );
+                context.eval(&script).map_err(|error| {
+                    RunnerError::Engine(format!(
+                        "native addon `{}` failed to load: {}",
+                        native.asset.path,
+                        describe_js_error(&mut context, &error)
+                    ))
+                })?;
             }
             let entry = restored
                 .into_iter()
@@ -719,7 +773,7 @@ impl Shared {
                     }
                 }
 
-                let file_paths: HashSet<String> = bundle.files().iter().map(|file| file.path.clone()).collect();
+                let file_paths = resolver_paths(&bundle);
                 engine.set_host_hooks(Box::new(ModuleResolver {
                     host_modules: host_modules.clone(),
                     modules: bundle.modules().clone(),
@@ -879,6 +933,8 @@ impl Shared {
             state: new_inner.state.clone(),
             assets: old_assets,
             source_maps: new_inner.source_maps.clone(),
+            name: new_inner.name.clone(),
+            native_assets: new_inner.native_assets.clone(),
         };
         {
             let engine_rc = new_inner.engine.clone();
@@ -1135,6 +1191,20 @@ impl Shared {
 
     pub(crate) fn assets(&self) -> Assets {
         self.inner.borrow().assets.clone()
+    }
+
+    fn native_asset(&self, path: &str) -> Option<NativeAssetFile> {
+        self.inner
+            .borrow()
+            .native_assets
+            .iter()
+            .find(|native| native.asset.path == path)
+            .cloned()
+    }
+
+    #[cfg_attr(not(feature = "napi8"), allow(dead_code))]
+    fn app_name(&self) -> String {
+        self.inner.borrow().name.clone()
     }
 
     fn engine(&self) -> Rc<RefCell<JsContext>> {
@@ -2539,6 +2609,26 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("processVersion", process_version)?;
 
+    let process_napi_version = context.create_function(
+        "processNapiVersion",
+        0,
+        Box::new(|_call| {
+            Ok(match crate::napi_version() {
+                Some(version) => JsValue::string(version.to_string()),
+                None => JsValue::null(),
+            })
+        }),
+    )?;
+    bridge.set("processNapiVersion", process_napi_version)?;
+
+    let napi_load_shared = shared.clone();
+    let napi_load = context.create_function(
+        "napiLoad",
+        1,
+        Box::new(move |call| native_napi_load(call, &napi_load_shared)),
+    )?;
+    bridge.set("napiLoad", napi_load)?;
+
     let process_pid = context.create_function(
         "processPid",
         0,
@@ -2958,6 +3048,50 @@ fn native_asset_read_text(call: &FunctionCall<'_>, shared: &Shared) -> Result<Js
         Ok(Some(text)) => Ok(JsValue::string(text)),
         Ok(None) => Ok(JsValue::null()),
         Err(message) => Err(JsError::new(ErrorKind::Error, format!("assetReadText: {message}"))),
+    }
+}
+
+fn native_napi_load(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let path = asset_path(call, "napiLoad")?;
+    let native = shared
+        .native_asset(&path)
+        .ok_or_else(|| JsError::new(ErrorKind::Error, format!("native addon `{path}` is not in this bundle")))?;
+    if native.asset.kind != NativeAssetKind::NodeAddon {
+        return Err(JsError::new(
+            ErrorKind::Error,
+            format!("native asset `{path}` is not a Node-API addon"),
+        ));
+    }
+    if let Some(target) = &native.asset.target
+        && !target.matches_current()
+    {
+        return Err(JsError::new(
+            ErrorKind::Error,
+            format!(
+                "native addon `{path}` targets `{}`, but this runner is `{}`",
+                target.triple,
+                crate::native::NativeTarget::current().triple
+            ),
+        ));
+    }
+    #[cfg(not(feature = "napi8"))]
+    {
+        let _ = (call, native);
+        return Err(JsError::new(
+            ErrorKind::Error,
+            format!("native addon `{path}` cannot be loaded: this runner was built without the `napi8` feature"),
+        ));
+    }
+    #[cfg(feature = "napi8")]
+    {
+        let materialized = native
+            .materialize(&shared.app_name())
+            .map_err(|message| JsError::new(ErrorKind::Error, format!("native addon `{path}`: {message}")))?;
+        let state_rc = shared.state();
+        let mut env_slot = state_rc.borrow_mut().napi_env.take();
+        let result = crate::napi::load_addon_module(call, &mut env_slot, &materialized);
+        state_rc.borrow_mut().napi_env = env_slot;
+        result.map_err(|error| JsError::new(ErrorKind::Error, format!("native addon `{path}`: {}", error.message)))
     }
 }
 

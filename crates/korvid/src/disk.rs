@@ -196,6 +196,7 @@ impl DiskConfig {
         let net = self.net_capability().map_err(RunnerError::Capability)?;
         let env: ts::NodeEnv = self.node_env.into();
         let mut bundle = Bundle::new(self.entry.clone())
+            .with_name(self.name.clone())
             .with_fs(self.capability())
             .with_storage(self.storage_capability())
             .with_net(net)

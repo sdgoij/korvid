@@ -35,14 +35,12 @@ implemented; later phases are not.
   skipped optional packages are counted and warned. No lifecycle scripts run
   and no native asset or N-API bridge is loaded yet.
 
-Still unimplemented: loading native assets at runtime or materializing them,
-adapter-loaded shared libraries, the `napi8` runner feature and N-API bridge
-(including `node-gyp-build`/`bindings` loader shims and the `require` bridge
-call), `--target` parity for `check`/`build`, and cross-target hardening. A
-`.node` require is currently a named error even for `node_api = true` packages
-(the runner reports that native addon loading is not available yet). The
-existing npm pipeline accepts ESM and a static CommonJS layer and does not run
-lifecycle scripts (ADR 026).
+Still unimplemented: adapter-loaded shared libraries, the remaining N-API 8
+entries (async work, threadsafe functions and callback scopes are named
+unsupported stubs), `node-gyp-build`/`bindings` loader shims, `--target` parity
+for `check`/`build`, and cross-target hardening. The existing npm pipeline
+accepts ESM and a static CommonJS layer and does not run lifecycle scripts
+(ADR 026).
 
 Phase 2 is also implemented: `[native.packages]` (`adapter`, `node_api`,
 `addons`, `include`) is parsed and validated in `crates/cli/src/manifest.rs`;
@@ -56,6 +54,39 @@ the target and computes SHA-256 digests; descriptors travel in `DiskConfig`
 and snapshot payload format v2 (`NativeAsset`/`NativeAssetKind`/`NativeTarget`
 in `crates/korvid/src/native.rs`), and `Bundle::validate` verifies target and
 digest at startup.
+
+Phase 3's first load path is implemented:
+
+- `korvid` has the versioned feature ladder `napi8` → `napi9` → `napi10`
+  (`napi8` is the baseline). The stock runner, the CLI's in-process dev/run
+  host and the generated plugin host depend on `korvid` with `napi8`.
+- The complete Node-API 8 symbol list (`crates/korvid/napi_exports.txt`, 145
+  functions generated from the pinned Node headers) is exported from the
+  runner executable on all targets: Windows `.drectve` export directives in
+  `crates/korvid/build.rs`, and `--export-dynamic` / exported-symbol lists in
+  `crates/runner/build.rs` plus the generated host crate's `build.rs`.
+- `crates/korvid/src/napi/` implements the bridge: an audited `loader.rs`
+  boundary (absolute path, explicit Windows DLL search flags, version
+  negotiation via `node_api_module_get_api_version_v1`, `napi_register_module_v1`
+  and legacy `napi_module_register`), handle scopes, values, properties,
+  functions/callbacks, errors, promises, references, wraps/finalizers and
+  buffers/typed arrays; 106 of the 145 entries are implemented and the rest are
+  named unsupported stubs that set a last error. `napi_get_version` reports 8,
+  `napi_get_node_version` reports Node 20.0.0, and `napi_get_uv_event_loop`
+  returns `napi_generic_failure` with an explanatory message.
+- `node_api = true` packages resolve literal `.node` requires to the selected
+  asset's virtual path instead of erroring. `napiLoad` materializes the
+  verified bytes into a private digest-keyed cache directory (temporary file +
+  atomic rename), creates one `napi_env` per realm, and loads the addon. Disk
+  builds call the loader during module evaluation; compiled builds store a
+  holder object in the snapshot that the host hydrates after restore and
+  before `main`. `process.versions.napi` reports the runner's supported
+  version (absent when the feature is off).
+- A host plugin whose `korvid` dependency enables no `napiN` feature is
+  rejected at project load for `node_api = true` packages with a named
+  `napi8` capability error. A network-free conformance test compiles a small C
+  fixture addon (skipped when no C compiler is present) and verifies it loads,
+  registers and calls back in both disk and compiled builds.
 
 ## Summary
 

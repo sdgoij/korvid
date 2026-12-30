@@ -43,6 +43,26 @@ impl PluginCrate {
     pub fn dependency_line(&self) -> String {
         format!("korvid = {}", without_optional(&self.korvid_dependency))
     }
+
+    /// Whether the plugin's `korvid` dependency enables any `napiN` feature
+    /// (ADR 027). The generated host mirrors those features, so a plugin built
+    /// without one produces a runner with no Node-API bridge.
+    pub fn napi_enabled(&self) -> bool {
+        let Ok(parsed) = toml::from_str::<Value>(&format!("v = {}", self.korvid_dependency)) else {
+            return false;
+        };
+        parsed
+            .get("v")
+            .and_then(Value::as_table)
+            .and_then(|table| table.get("features"))
+            .and_then(Value::as_array)
+            .is_some_and(|features| {
+                features
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|feature| matches!(feature, "napi8" | "napi9" | "napi10"))
+            })
+    }
 }
 
 /// Discover the host plugin crate a project carries, or `None` when the project

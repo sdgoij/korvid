@@ -79,6 +79,7 @@ pub enum NetCapability {
 /// these and hand it to [`run`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bundle {
+    name: String,
     entry: String,
     files: Vec<SourceFile>,
     fs: FsCapability,
@@ -101,6 +102,7 @@ pub struct Bundle {
 impl Bundle {
     pub fn new(entry: impl Into<String>) -> Self {
         Self {
+            name: "app".to_owned(),
             entry: entry.into(),
             files: Vec::new(),
             fs: FsCapability::Full,
@@ -114,6 +116,20 @@ impl Bundle {
             native_assets: Vec::new(),
             node_env: ts::NodeEnv::Development,
         }
+    }
+
+    /// Set the app name (used for the private native-addon cache directory).
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        if !name.is_empty() {
+            self.name = name;
+        }
+        self
+    }
+
+    /// The app name.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// Map bare module specifiers to project-relative module paths.

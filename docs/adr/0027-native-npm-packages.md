@@ -97,9 +97,20 @@ validation (PE/ELF/Mach-O/WebAssembly) and SHA-256 digesting in
 `Bundle` with startup target/digest validation; the optional native-asset
 table in snapshot payload format v2 (v1 payloads remain readable); and named
 errors for `.node` requires. Disk and compiled builds both run the built-in
-adapter in network-free conformance tests. Native assets are not loaded at
-runtime yet; `[native.packages]` adapters for host-plugin modules and the
-N-API bridge remain later phases.
+adapter in network-free conformance tests.
+
+Phase 3's first N-API load path is implemented: the `napi8` feature ladder and
+stock runner/CLI/generated-host `napi8` dependencies; the exported Node-API 8
+symbol surface (Windows `.drectve`, Unix link flags); the audited `.node`
+loader and bridge (value handling, properties, functions, errors, promises,
+references, buffers, 106/145 entries with named unsupported stubs); `.node`
+require resolution for `node_api = true` packages; asset materialization into
+a digest-keyed private cache; disk and compiled-build loading (holder hydration
+for snapshots); `process.versions.napi`; and a compiled C fixture conformance
+test. Remaining N-API entries (39 of 145: async work, threadsafe functions, callback
+scopes, type tags, externals, dates, class definition, script running, bigint
+words and missing hooks), `node-gyp-build`/`bindings` shims and the rest of
+phase 4 stay open.
 
 ## Alternatives considered
 

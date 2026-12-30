@@ -16,6 +16,8 @@ mod host;
 mod hot;
 mod input;
 mod measure;
+#[cfg(feature = "napi8")]
+pub mod napi;
 mod native;
 mod net;
 mod node_modules;
@@ -43,6 +45,18 @@ pub use host_builder::{HostBuilder, HostModule, HostPlugin, HostResult, NullPlug
 /// Mark a host plugin type; see [`HostPlugin`] and `#[korvid::plugin]`.
 pub use macros::plugin;
 pub use native::{NativeAsset, NativeAssetFile, NativeAssetKind, NativeTarget, sha256_hex};
+
+/// The highest Node-API version this runner's bridge implements, if enabled.
+pub fn napi_version() -> Option<u32> {
+    #[cfg(feature = "napi8")]
+    {
+        napi::supported_version()
+    }
+    #[cfg(not(feature = "napi8"))]
+    {
+        None
+    }
+}
 pub use net::{NetError, NetRequest, NetResponse, NetTransport};
 pub use resolved::{ResolvedImports, ResolvedPackageImports};
 pub use runner::{

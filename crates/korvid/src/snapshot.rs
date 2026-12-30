@@ -622,6 +622,7 @@ impl Snapshot {
             SnapshotNet::AllowList(patterns) => NetCapability::AllowList(patterns),
         };
         let mut bundle = Bundle::new(self.entry)
+            .with_name(self.name)
             .with_fs(fs)
             .with_storage(storage)
             .with_net(net)
