@@ -34,6 +34,7 @@ and what was rejected.
 | [026](0026-npm-dependencies.md) | npm dependencies, `korvid.lock` and `[npm]` policy are owned by `korvid.toml`; an in-process installer populates a Cargo-like global cache and precomputed resolved import table; root `package.json` is an explicit one-way import source |
 | [027](0027-native-npm-packages.md) | Native npm packages: target-aware `os`/`cpu`/`libc` selection in a platform-complete lockfile, no lifecycle scripts, explicit adapters, and an optional `napi8` N-API bridge |
 | [028](0028-platform-signing.md) | Platform signing after packaging: macOS ad-hoc/Developer ID `codesign` with default hardened-runtime entitlements, opt-in Windows Authenticode `signtool`, cross-target unsigned rule |
+| [029](0029-gpui-kit-layers.md) | gpui-kit is adopted through the `gpui-base`/`gpui-component`/`gpui-kit-assets` layers behind a default-on `kit` feature; no facade crate, windows wrapped in `gpui_base::Root`, composite icon assets |
 
 A superseded ADR stays in the tree with its status changed; the replacement
 names it. Do not silently edit an accepted decision: write the new one and link

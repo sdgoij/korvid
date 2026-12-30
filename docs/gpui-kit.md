@@ -1,6 +1,6 @@
 # gpui-kit integration: design proposal
 
-- Status: Design proposal; no code written yet
+- Status: Accepted by [ADR 029](adr/0029-gpui-kit-layers.md); Phase 0 implemented
 - Date: 2026-12-30
 - Related: [ADR 004](adr/0004-state-model.md),
   [ADR 009](adr/0009-runtime-stack.md),

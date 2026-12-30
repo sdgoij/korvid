@@ -18,6 +18,12 @@ unwrap_used = "warn"
 expect_used = "warn"
 
 [features]
+# gpui-kit layers (ADR 029): gpui-base, gpui-component and the bundled icons.
+# On by default so the stock runner, in-process dev and generated hosts get
+# the window root, scrollbars and component vocabulary; embedders and
+# dynamic plugin cdylibs can disable default features to stay lean.
+default = ["kit"]
+kit = ["dep:gpui-base", "dep:gpui-component", "dep:gpui-kit-assets"]
 # Dev-only dynamic plugin loading (ADR 024). Enabled by the CLI; never enabled
 # by the generated packaged host or the stock runner. The static plugin bridge
 # (`plugin_bridge`) is always compiled; this feature only adds the
@@ -32,6 +38,9 @@ napi10 = ["napi9"]
 [dependencies]
 accesskit.workspace = true
 gpui.workspace = true
+gpui-base = { workspace = true, optional = true }
+gpui-component = { workspace = true, optional = true }
+gpui-kit-assets = { workspace = true, optional = true }
 glob.workspace = true
 macros.workspace = true
 notify.workspace = true

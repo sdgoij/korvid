@@ -15,6 +15,8 @@ pub mod dynamic;
 mod host;
 mod hot;
 mod input;
+#[cfg(feature = "kit")]
+mod kit;
 mod measure;
 #[cfg(feature = "napi8")]
 pub mod napi;

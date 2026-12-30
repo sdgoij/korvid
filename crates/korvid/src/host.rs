@@ -39,6 +39,47 @@ use crate::view::JsView;
 
 pub(crate) const PRELUDE_SOURCE: &str = include_str!("prelude.js");
 
+/// The entity GPUI opens as a window root. With gpui-kit (ADR 029) the
+/// `JsView` sits inside `gpui_base::Root`, which supplies the text selection
+/// layer and overlay host.
+#[cfg(feature = "kit")]
+type WindowRoot = gpui_base::Root;
+#[cfg(not(feature = "kit"))]
+type WindowRoot = JsView;
+
+/// Find the `JsView` inside a window handle, whether the root is a bare
+/// `JsView` or a gpui-kit `Root` wrapping one. Fails while GPUI has the window
+/// taken out of the app map during an update; callers that may run inside an
+/// event handler use the view entity stored in [`WindowSlot`] instead.
+fn window_js_view(handle: AnyWindowHandle, cx: &App) -> Option<Entity<JsView>> {
+    if let Some(view) = handle.downcast::<JsView>() {
+        return view.entity(cx).ok();
+    }
+    #[cfg(feature = "kit")]
+    if let Some(root) = handle.downcast::<gpui_base::Root>() {
+        let root = root.read(cx).ok()?;
+        return root.view().clone().downcast::<JsView>().ok();
+    }
+    #[cfg(not(feature = "kit"))]
+    let _ = cx;
+    None
+}
+
+/// The `JsView` entity of a freshly opened window root.
+fn root_js_view(handle: WindowHandle<WindowRoot>, cx: &App) -> Option<Entity<JsView>> {
+    #[cfg(feature = "kit")]
+    {
+        handle
+            .read(cx)
+            .ok()
+            .and_then(|root| root.view().clone().downcast::<JsView>().ok())
+    }
+    #[cfg(not(feature = "kit"))]
+    {
+        handle.entity(cx).ok()
+    }
+}
+
 /// The first line of a compiled host-module placeholder module (ADR 015); the
 /// runtime checks that each placeholder's specifier is registered by the host
 /// plugin before launching.
@@ -159,6 +200,10 @@ struct HostState {
 
 struct WindowSlot {
     handle: Option<AnyWindowHandle>,
+    /// The window's `JsView` entity, created before the window opens so
+    /// actions and notifications can reach it while GPUI has the window out of
+    /// its map during event dispatch.
+    view: Option<Entity<JsView>>,
     info: WindowInfo,
 }
 
@@ -638,6 +683,8 @@ impl Shared {
     /// `main(app)` inside GPUI's launch callback. Startup failures are logged,
     /// stored and quit the application; `runner::run` returns them afterwards.
     pub(crate) fn launch(&self, cx: &mut App, entry: PreparedEntry) {
+        #[cfg(feature = "kit")]
+        crate::kit::ensure_init(cx);
         self.install_window_closed_observer(cx);
         self.sync_app_state(cx);
         if let Err(message) = self.run_main(entry) {
@@ -977,10 +1024,19 @@ impl Shared {
         self.sync_app_state(cx);
         self.process_effects_app(cx);
         self.close_unused_reusable(cx);
+        let views: Vec<Entity<JsView>> = {
+            let state_rc = self.state();
+            let state = state_rc.borrow();
+            state.windows.values().filter_map(|slot| slot.view.clone()).collect()
+        };
+        for view in views {
+            view.update(cx, |_view, cx| cx.notify());
+        }
         for handle in cx.windows() {
-            if let Some(view) = handle.downcast::<JsView>() {
-                let _ = view.update(cx, |_view, _window, cx| cx.notify());
-            }
+            let Some(view) = window_js_view(handle, cx) else {
+                continue;
+            };
+            view.update(cx, |_view, cx| cx.notify());
         }
     }
 
@@ -1488,6 +1544,8 @@ impl Shared {
         if self.try_reuse_window(cx, window_id, &options) {
             return;
         }
+        let opaque_background = options.background.unwrap_or_default() == BackgroundSpec::Opaque;
+        let view = cx.new(|_cx| JsView::new(self.clone(), window_id, opaque_background));
         {
             let state_rc = self.state();
             let mut state = state_rc.borrow_mut();
@@ -1495,6 +1553,7 @@ impl Shared {
                 window_id,
                 WindowSlot {
                     handle: None,
+                    view: Some(view.clone()),
                     info: WindowInfo {
                         title: options.title.clone().unwrap_or_default(),
                         ..WindowInfo::default()
@@ -1502,11 +1561,27 @@ impl Shared {
                 },
             );
         }
-        let opaque_background = options.background.unwrap_or_default() == BackgroundSpec::Opaque;
         let window_options: WindowOptions = options.to_gpui(cx);
-        let view_shared = self.clone();
-        let task = cx.open_window(window_options, move |_window, cx| {
-            cx.new(|_cx| JsView::new(view_shared.clone(), window_id, opaque_background))
+        let task = cx.open_window(window_options, move |window, cx| {
+            #[cfg(feature = "kit")]
+            {
+                use gpui::Styled as _;
+                cx.new(|cx| {
+                    let root = gpui_base::Root::new(view, window, cx);
+                    if opaque_background {
+                        root
+                    } else {
+                        // gpui-component's root plugin paints the theme background;
+                        // a transparent Korvid window must override it.
+                        root.bg(gpui::transparent_black())
+                    }
+                })
+            }
+            #[cfg(not(feature = "kit"))]
+            {
+                let _ = (window, cx, opaque_background);
+                view
+            }
         });
         let shared = self.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
@@ -1533,18 +1608,20 @@ impl Shared {
             if !cx.windows().contains(&handle) {
                 continue;
             }
-            let Some(view) = handle.downcast::<JsView>() else {
+            let Some(view) = window_js_view(handle, cx) else {
                 continue;
             };
             let title = options.title.clone().unwrap_or_default();
             let opaque_background = options.background.unwrap_or_default() == BackgroundSpec::Opaque;
             let mut captured = None;
-            let updated = view.update(cx, |view, window, cx| {
+            view.update(cx, |view, cx| {
                 view.set_window_id(window_id);
                 view.set_opaque_background(opaque_background);
+                cx.notify();
+            });
+            let updated = handle.update(cx, |_root, window, _cx| {
                 window.set_window_title(&title);
                 captured = Some(WindowInfo::capture(window));
-                cx.notify();
             });
             if updated.is_err() {
                 continue;
@@ -1563,6 +1640,7 @@ impl Shared {
                     window_id,
                     WindowSlot {
                         handle: Some(handle),
+                        view: Some(view.clone()),
                         info,
                     },
                 );
@@ -1591,19 +1669,21 @@ impl Shared {
             if !cx.windows().contains(&handle) {
                 continue;
             }
-            if let Some(view) = handle.downcast::<JsView>() {
-                let _ = view.update(cx, |_view, window, _cx| window.remove_window());
-            }
+            let _ = handle.update(cx, |_root, window, _cx| window.remove_window());
         }
     }
 
-    fn finish_open(&self, cx: &mut App, window_id: u64, handle: WindowHandle<JsView>) {
+    fn finish_open(&self, cx: &mut App, window_id: u64, handle: WindowHandle<WindowRoot>) {
         let captured = handle.update(cx, |_view, window, _cx| WindowInfo::capture(window)).ok();
+        let view = root_js_view(handle, cx);
         {
             let state_rc = self.state();
             let mut state = state_rc.borrow_mut();
             if let Some(slot) = state.windows.get_mut(&window_id) {
                 slot.handle = Some(handle.into());
+                if slot.view.is_none() {
+                    slot.view = view;
+                }
                 if let Some(captured) = captured {
                     slot.info = WindowInfo {
                         title: std::mem::take(&mut slot.info.title),
@@ -1617,6 +1697,7 @@ impl Shared {
                     window_id,
                     WindowSlot {
                         handle: Some(handle.into()),
+                        view,
                         info,
                     },
                 );
@@ -1651,6 +1732,19 @@ impl Shared {
         self.process_effects_app(cx);
     }
 
+    fn js_view_for_window(&self, window_id: u64, handle: AnyWindowHandle, cx: &App) -> Option<Entity<JsView>> {
+        if let Some(view) = self
+            .state()
+            .borrow()
+            .windows
+            .get(&window_id)
+            .and_then(|slot| slot.view.clone())
+        {
+            return Some(view);
+        }
+        window_js_view(handle, cx)
+    }
+
     fn apply_window_action(&self, cx: &mut App, window_id: u64, action: WindowAction) {
         let handle = self
             .state()
@@ -1671,7 +1765,7 @@ impl Shared {
             cx.defer(move |cx| shared.apply_window_action(cx, window_id, action));
             return;
         }
-        let Some(view) = any_handle.downcast::<JsView>() else {
+        let Some(view) = self.js_view_for_window(window_id, any_handle, cx) else {
             return;
         };
         match action {
@@ -1683,20 +1777,20 @@ impl Shared {
                         slot.info.title = title.clone();
                     }
                 }
-                let _ = view.update(cx, |_view, window, _cx| {
+                let _ = any_handle.update(cx, |_root, window, _cx| {
                     window.set_window_title(&title);
                 });
             }
             WindowAction::Close => {
                 // Closing a window GPUI has already dropped is not an error.
-                let _ = view.update(cx, |_view, window, _cx| window.remove_window());
+                let _ = any_handle.update(cx, |_root, window, _cx| window.remove_window());
                 self.forget_window(window_id);
             }
             WindowAction::Refresh => {
-                let _ = view.update(cx, |_view, _window, cx| cx.notify());
+                view.update(cx, |_view, cx| cx.notify());
             }
             WindowAction::Activate => {
-                let _ = view.update(cx, |_view, window, _cx| window.activate_window());
+                let _ = any_handle.update(cx, |_root, window, _cx| window.activate_window());
             }
             WindowAction::Focus(element_id) => {
                 let target = self.focus_target(window_id, &element_id);
@@ -1704,7 +1798,7 @@ impl Shared {
                     eprintln!("korvid: focus target `{element_id}` is not focusable in window {window_id}");
                     return;
                 };
-                let _ = view.update(cx, |_view, window, cx| {
+                let _ = any_handle.update(cx, |_root, window, cx| {
                     window.focus(&focus_handle, cx);
                 });
             }
@@ -1724,7 +1818,7 @@ impl Shared {
                     return;
                 };
                 apply_list_scroll(&handle, &spec);
-                let _ = view.update(cx, |_view, _window, cx| cx.notify());
+                view.update(cx, |_view, cx| cx.notify());
             }
         }
     }
@@ -1744,10 +1838,10 @@ impl Shared {
             cx.defer(move |cx| shared.notify_window(cx, window_id));
             return;
         }
-        let Some(view) = any_handle.downcast::<JsView>() else {
+        let Some(view) = self.js_view_for_window(window_id, any_handle, cx) else {
             return;
         };
-        let _ = view.update(cx, |_view, _window, cx| cx.notify());
+        view.update(cx, |_view, cx| cx.notify());
     }
 
     /// Drop every host-side trace of a window and tell JS to forget it. The JS
@@ -2177,11 +2271,9 @@ impl Shared {
             entries.sort_by_key(|(id, _)| *id);
             entries.into_iter().next().map(|(_, handle)| handle)
         };
-        if let Some(any_handle) = handle
-            && let Some(view) = any_handle.downcast::<JsView>()
-        {
+        if let Some(any_handle) = handle {
             let shared = self.clone();
-            let _ = view.update(cx, |_view, window, _cx| {
+            let _ = any_handle.update(cx, |_root, window, _cx| {
                 window.on_next_frame(move |_window, cx| {
                     shared.run_animation_frame(cx, token);
                 });
@@ -2303,6 +2395,7 @@ impl Shared {
                 window_id,
                 WindowSlot {
                     handle: None,
+                    view: None,
                     info: WindowInfo {
                         title: options.title.clone().unwrap_or_default(),
                         origin_x: options.x.unwrap_or(0.0) as f32,
@@ -3640,6 +3733,7 @@ mod tests {
                 1,
                 WindowSlot {
                     handle: None,
+                    view: None,
                     info: WindowInfo {
                         title: "One".to_owned(),
                         origin_x: 10.0,

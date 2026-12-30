@@ -232,6 +232,38 @@ export default async function main(app) {{
         );
     }
 
+    #[cfg(feature = "kit")]
+    #[gpui::test]
+    fn window_roots_are_wrapped_in_the_kit_root(cx: &mut gpui::TestAppContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", CLICK_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        assert!(
+            cx.update(|cx| cx.try_global::<gpui_component::Theme>().is_some()),
+            "launch must initialize gpui-component"
+        );
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let root = match windows[0].downcast::<gpui_base::Root>() {
+            Some(root) => root,
+            None => panic!("window root is not wrapped in gpui_base::Root"),
+        };
+        cx.update(|cx| {
+            let root = match root.read(cx) {
+                Ok(root) => root,
+                Err(error) => panic!("root read failed: {error:#}"),
+            };
+            assert!(
+                root.view().clone().downcast::<super::JsView>().is_ok(),
+                "the kit root must wrap the window's JsView"
+            );
+        });
+    }
+
     const EFFECTS_APP: &str = r#"
 import { div, useState, useEffect, createEntity } from "korvid";
 

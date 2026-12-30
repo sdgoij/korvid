@@ -17,12 +17,13 @@ targets = [
 [advisories]
 version = 2
 yanked = "deny"
-# These arrive through GPUI 0.3's dependency tree rather than through anything
-# this workspace calls directly: `paste` is a proc-macro under image/rav1e;
-# `ttf-parser` is how gpui reads fonts; the `zbus` family is the D-Bus client
-# under the Linux backends. Re-check this list when the dependency graph is
-# locked or GPUI moves.
+# These arrive through GPUI 0.3's or gpui-kit's dependency trees rather than
+# through anything this workspace calls directly: `paste` is a proc-macro used
+# by gpui-component (and image/rav1e); `ttf-parser` is how gpui reads fonts;
+# the `zbus` family is the D-Bus client under the Linux backends. Re-check this
+# list when the dependency graph is locked or GPUI/gpui-kit moves.
 ignore = [
+    "RUSTSEC-2024-0436", # paste: unmaintained proc-macro, via gpui-component
     "RUSTSEC-2026-0192", # ttf-parser: unmaintained, via gpui's font loading
     "RUSTSEC-2026-0370", # zvariant: unmaintained, via gpui's Linux backends
     "RUSTSEC-2026-0371", # zbus_names: unmaintained, via gpui's Linux backends

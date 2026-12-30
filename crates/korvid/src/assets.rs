@@ -11,6 +11,13 @@ use gpui::{AssetSource, Result as GpuiResult, SharedString};
 use crate::base64;
 use crate::runner::Bundle;
 
+/// Look up a bundled gpui-kit icon (ADR 029). The kit asset source reports a
+/// missing icon as an error, so normalize both missing and error to `None`.
+#[cfg(feature = "kit")]
+fn kit_asset(path: &str) -> Option<Cow<'static, [u8]>> {
+    AssetSource::load(&gpui_kit_assets::Assets, path).unwrap_or_default()
+}
+
 /// The shared asset store. One handle is installed as GPUI's asset source and
 /// lives across dev realm reloads; [`Assets::replace_from`] swaps its contents
 /// in place so `img`/`svg` reads see the new disk files (ADR 016).
@@ -52,7 +59,17 @@ impl Assets {
     }
 
     pub(crate) fn has(&self, path: &str) -> bool {
-        self.read().contains_key(path)
+        if self.read().contains_key(path) {
+            return true;
+        }
+        #[cfg(feature = "kit")]
+        {
+            kit_asset(path).is_some()
+        }
+        #[cfg(not(feature = "kit"))]
+        {
+            false
+        }
     }
 
     pub(crate) fn list(&self) -> Vec<String> {
@@ -75,16 +92,38 @@ impl Assets {
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> GpuiResult<Option<Cow<'static, [u8]>>> {
-        Ok(self.read().get(path).map(|bytes| Cow::Owned(bytes.to_vec())))
+        if let Some(bytes) = self.read().get(path) {
+            return Ok(Some(Cow::Owned(bytes.to_vec())));
+        }
+        // Project assets shadow bundled kit icons (ADR 029).
+        #[cfg(feature = "kit")]
+        {
+            Ok(kit_asset(path))
+        }
+        #[cfg(not(feature = "kit"))]
+        {
+            Ok(None)
+        }
     }
 
     fn list(&self, path: &str) -> GpuiResult<Vec<SharedString>> {
-        Ok(self
+        let names: Vec<String> = self
             .read()
             .keys()
             .filter(|candidate| path.is_empty() || candidate.starts_with(path))
-            .map(|candidate| SharedString::from(candidate.clone()))
-            .collect())
+            .cloned()
+            .collect();
+        #[cfg(feature = "kit")]
+        let names = {
+            let mut names = names;
+            if let Ok(paths) = AssetSource::list(&gpui_kit_assets::Assets, path) {
+                names.extend(paths.into_iter().map(|name| name.to_string()));
+            }
+            names.sort();
+            names.dedup();
+            names
+        };
+        Ok(names.into_iter().map(SharedString::from).collect())
     }
 }
 
@@ -150,5 +189,35 @@ mod tests {
         };
         let names: Vec<&str> = listed.iter().map(|name| name.as_ref()).collect();
         assert_eq!(names, vec!["assets/icon.svg", "assets/note.txt"]);
+    }
+
+    #[cfg(feature = "kit")]
+    #[test]
+    fn serves_bundled_kit_icons_and_prefers_project_assets() {
+        let overridden = Bundle::new("src/main.js").add_source("src/main.js", "").add_file(
+            "icons/search.svg",
+            FileKind::Bytes,
+            b"<svg/>".to_vec(),
+        );
+        let assets = Assets::from_bundle(&overridden);
+        assert!(assets.has("icons/search.svg"));
+        assert!(assets.has("icons/chevron-down.svg"));
+        assert!(!assets.has("icons/not-a-real-icon.svg"));
+        let loaded = match AssetSource::load(&assets, "icons/search.svg") {
+            Ok(Some(bytes)) => bytes,
+            other => panic!("expected project icon bytes, got {other:?}"),
+        };
+        assert_eq!(&*loaded, b"<svg/>");
+        let bundled = match AssetSource::load(&assets, "icons/chevron-down.svg") {
+            Ok(Some(bytes)) => bytes,
+            other => panic!("expected bundled icon bytes, got {other:?}"),
+        };
+        assert!(!bundled.is_empty());
+        let listed = match AssetSource::list(&assets, "icons/") {
+            Ok(paths) => paths,
+            Err(error) => panic!("list failed: {error}"),
+        };
+        assert!(listed.iter().any(|name| name.as_ref() == "icons/search.svg"));
+        assert!(listed.iter().any(|name| name.as_ref() == "icons/chevron-down.svg"));
     }
 }
