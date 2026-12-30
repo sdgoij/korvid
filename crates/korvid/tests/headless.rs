@@ -728,14 +728,16 @@ fn assets_example_renders_and_clicks_headlessly() -> Result<(), String> {
     assert_eq!(children[0]["children"][0], "Korvid assets example");
 
     let row = children[1]["children"].as_array().ok_or("row has no children")?;
-    assert_eq!(row.len(), 3, "unexpected row: {tree}");
+    assert_eq!(row.len(), 4, "unexpected row: {tree}");
     assert_eq!(row[0]["type"], "img");
     assert_eq!(row[0]["props"]["src"], "assets/logo.png");
     assert_eq!(row[0]["props"]["objectFit"], "contain");
     assert_eq!(row[1]["type"], "svg");
     assert_eq!(row[1]["props"]["path"], "assets/icon.svg");
-    assert_eq!(row[2]["type"], "text");
-    let message = row[2]["children"][0].as_str().ok_or("message is not text")?;
+    assert_eq!(row[2]["type"], "svg");
+    assert_eq!(row[2]["props"]["path"], "icons/search.svg");
+    assert_eq!(row[3]["type"], "text");
+    let message = row[3]["children"][0].as_str().ok_or("message is not text")?;
     assert_eq!(message.trim(), "Loaded from the snapshot!");
 
     assert_eq!(children[2]["type"], "canvas");

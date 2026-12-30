@@ -1,4 +1,5 @@
 import { div, h, img, input, rgb, uniformList, useRef, useState } from "korvid";
+import { setTheme } from "korvid/kit";
 import { store } from "./db.js";
 import { displayImage } from "./images.js";
 import { markdownBlocks, stripInlineMarkdown } from "./markdown.js";
@@ -94,49 +95,6 @@ export function ResultRow(props) {
         props.onOpen(item.titleKey);
       }
     });
-}
-
-function ResultScrollbar(info) {
-  const viewportWidth = Number(info.bounds.size.width);
-  const viewportHeight = Number(info.bounds.size.height);
-  const contentHeight = Number(info.itemCount) * Number(info.itemHeight);
-  if (!(viewportHeight > 0) || !(contentHeight > viewportHeight)) {
-    return div();
-  }
-  const maxScroll = contentHeight - viewportHeight;
-  const scrollTop = -Number(info.scrollOffset.y);
-  const offset = Math.min(Math.max(scrollTop, 0), maxScroll);
-  const thumbHeight = Math.max(28, (viewportHeight * viewportHeight) / contentHeight);
-  const thumbTop = (viewportHeight - thumbHeight) * (offset / maxScroll);
-  // Decorations are positioned in content space (origin shifted by
-  // scrollOffset); offset the overlay by the scroll distance so it stays
-  // pinned to the visible list bounds.
-  return div()
-    .absolute()
-    .top(scrollTop)
-    .left(0)
-    .w(viewportWidth)
-    .h(viewportHeight)
-    .child(
-      div()
-        .absolute()
-        .top(0)
-        .right(2)
-        .w(8)
-        .h(viewportHeight)
-        .rounded(4)
-        .bg(rgb(0x1f2937))
-        .child(
-          div()
-            .absolute()
-            .top(thumbTop)
-            .left(0)
-            .w(8)
-            .h(thumbHeight)
-            .rounded(4)
-            .bg(rgb(0x4b5563)),
-        ),
-    );
 }
 
 function markdownBlockElement(block, index) {
@@ -487,7 +445,6 @@ export function App(props) {
           .role("list")
           .ariaLabel("Search results")
           .renderItem((index) => h(ResultRow, { item: items[index], onOpen: openArticle }))
-          .decorate(ResultScrollbar)
           .onScroll(onListScroll);
 
   const footer = loadingMore
@@ -519,6 +476,7 @@ export function App(props) {
 }
 
 export default async function main(app) {
+  setTheme({ mode: "dark", accent: "#2563eb", scrollbar: "hover" });
   store.open();
   await app.openWindow({ title: "Wikipedia SearchIndex", width: WIDTH, height: HEIGHT }, App);
 }

@@ -43,6 +43,7 @@ import {
   white,
 } from "korvid";
 import { dispatch, expect, render, test } from "korvid/test";
+import { getTheme, onThemeChange, setTheme } from "korvid/kit";
 
 interface LabelProps {
   textContent: string;
@@ -230,6 +231,18 @@ void img().data(assets.read("assets/logo.png"), "image/png");
 void img().externalPath("assets/logo.png");
 
 export default async function main(app: App): Promise<void> {
+  const theme = setTheme({
+    mode: "system",
+    accent: "#4f8cff",
+    radius: 8,
+    colors: { background: "#111", foreground: "#eeeeee", border: "#33333380", surface: "#1a1a1a" },
+    scrollbar: "hover",
+  });
+  void theme.colors.background;
+  void getTheme().mode;
+  void onThemeChange((next) => {
+    void next.accent;
+  });
   const win: Window = await app.openWindow({ title: "Counter", width: 400, height: 300 }, Counter);
   win.focus("inc");
   win.scrollListToItem("rows", 10, { strategy: "top", offset: 1, strict: true });

@@ -18,6 +18,7 @@ function AssetBoard() {
         .itemsCenter()
         .child(img("assets/logo.png").size(64, 64).rounded(8).objectFit("contain"))
         .child(svg("assets/icon.svg").size(48, 48).textColor(rgb(0x60a5fa)))
+        .child(svg("icons/search.svg").size(24, 24).textColor(rgb(0xf9fafb)))
         .child(text(message)),
     )
     .child(

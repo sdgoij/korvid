@@ -16,6 +16,7 @@ use crate::project::{FileKind, Project, ProjectError};
 const PRELUDE_SOURCE: &str = include_str!("../../korvid/src/prelude.js");
 const TEST_MODULE_SOURCE: &str = include_str!("../../korvid/src/test_module.js");
 const REACT_MODULE_SOURCE: &str = include_str!("../../korvid/src/react_module.js");
+const KIT_MODULE_SOURCE: &str = include_str!("../../korvid/src/kit_module.js");
 const LOADER_MODULE_SOURCES: &[(&str, &str)] =
     &[("korvid/napi-loader", include_str!("../../korvid/src/napi_loader.js"))];
 const NODE_MODULE_SOURCES: &[(&str, &str)] = &[
@@ -227,6 +228,7 @@ impl HostHooks for CompileResolver {
         let specifier = specifier.to_string_lossy();
         if specifier == "korvid"
             || specifier == "korvid/react"
+            || specifier == "korvid/kit"
             || specifier == "korvid/test"
             || korvid::adapters::is_adapter_module(&specifier)
             || korvid::adapters::is_loader_module(&specifier)
@@ -341,6 +343,7 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     evaluate_module(&mut context, &prelude, "korvid")?;
     context.add_module_source("korvid/test", TEST_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
     context.add_module_source("korvid/react", REACT_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
+    context.add_module_source("korvid/kit", KIT_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
     for (specifier, source) in NODE_MODULE_SOURCES {
         context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
     }
@@ -408,6 +411,7 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
                     let specifier = specifier.to_string_lossy();
                     if specifier == "korvid"
                         || specifier == "korvid/react"
+                        || specifier == "korvid/kit"
                         || specifier == "korvid/test"
                         || korvid::adapters::is_adapter_module(&specifier)
                         || korvid::adapters::is_loader_module(&specifier)

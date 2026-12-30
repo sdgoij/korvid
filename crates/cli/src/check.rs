@@ -146,7 +146,7 @@ fn native_addon_paths(project: &Project) -> impl Iterator<Item = &str> {
 
 /// Validate the files that join the test snapshot (test modules and `tests/`
 /// helpers). Relative imports may target project files or other test files;
-/// the built-in `"korvid"`/`"korvid/react"`/`"korvid/test"` modules are always
+/// the built-in `"korvid"`/`"korvid/react"`/`"korvid/kit"`/`"korvid/test"` modules are always
 /// allowed.
 pub fn verify_test_files(project: &Project, tests: &[FileEntry]) -> Result<(), CheckError> {
     let combined = project.with_test_files(tests)?;
@@ -242,6 +242,7 @@ fn verify_js(
         let specifier = request.to_string_lossy();
         if specifier == "korvid"
             || specifier == "korvid/react"
+            || specifier == "korvid/kit"
             || specifier == "korvid/test"
             || korvid::adapters::is_adapter_module(&specifier)
             || korvid::adapters::is_loader_module(&specifier)
@@ -579,7 +580,7 @@ mod tests {
             &[
                 (
                     "src/main.js",
-                    b"import { createReactRenderer } from \"korvid/react\";\nexport default function main() {}\n",
+                    b"import { createReactRenderer } from \"korvid/react\";\nimport { setTheme } from \"korvid/kit\";\nexport default function main() { void createReactRenderer; void setTheme; }\n",
                 ),
                 (
                     "tests/react.test.js",
@@ -593,7 +594,7 @@ mod tests {
         };
         let report = match check(dir.path()) {
             Ok(report) => report,
-            Err(error) => panic!("korvid/react should be a built-in specifier: {error}"),
+            Err(error) => panic!("korvid/react and korvid/kit should be built-in specifiers: {error}"),
         };
         assert_eq!(report.tests, 1);
     }

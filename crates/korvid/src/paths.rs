@@ -2,8 +2,9 @@
 //!
 //! Snapshot paths are project-relative, `/`-separated and cannot escape the
 //! snapshot root. Relative import specifiers normalise against the importing
-//! module's path; `"korvid"`, `"korvid/react"`, `"korvid/test"` and the
-//! supported `node:` built-ins are the built-in specifiers.
+//! module's path; `"korvid"`, `"korvid/react"`, `"korvid/kit"`,
+//! `"korvid/test"` and the supported `node:` built-ins are the built-in
+//! specifiers.
 
 /// Check a snapshot file path: relative, `/`-separated, no `.` or `..`
 /// segments, no empty segments, no leading `/` and no backslashes.
@@ -17,7 +18,7 @@ pub(crate) fn is_canonical_bundle_path(path: &str) -> bool {
 
 /// Whether `specifier` is a built-in specifier.
 pub(crate) fn is_builtin_specifier(specifier: &str) -> bool {
-    matches!(specifier, "korvid" | "korvid/react" | "korvid/test")
+    matches!(specifier, "korvid" | "korvid/react" | "korvid/kit" | "korvid/test")
         || crate::adapters::is_adapter_module(specifier)
         || crate::adapters::is_loader_module(specifier)
         || crate::node_modules::is_node_module(specifier)

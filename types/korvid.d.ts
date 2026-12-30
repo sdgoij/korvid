@@ -5,8 +5,8 @@
  *
  * This file is the contract for the built-in `"korvid"` ES module that the
  * host installs into every Slag realm in a Korvid app, the `"korvid/react"`
- * adapter, and the `"korvid/test"` module used by `korvid test` (declared at the
- * end of this file). It is
+ * adapter, the `"korvid/kit"` theme module, and the `"korvid/test"` module used
+ * by `korvid test` (declared at the end of this file). It is
  * generated from the Rust contract schema in `crates/contract/src/korvid.rs`
  * (run `just types-fix`). The bindings' test suite compiles a fixture against
  * this file and asserts the runtime module exports the same names.
@@ -1852,4 +1852,151 @@ declare module "korvid/react" {
     reconcilerFactory: (hostConfig: ReactHostConfig) => unknown,
     options?: ReactRendererOptions,
   ): ReactRenderer;
+}
+
+declare module "korvid/kit" {
+  /**
+   * Requested appearance. `"system"` follows the platform window appearance.
+   */
+  export type ThemeMode = "light" | "dark" | "system";
+
+  /**
+   * Appearance after resolving `"system"` from the platform.
+   */
+  export type ResolvedThemeMode = "light" | "dark";
+
+  /**
+   * When GPUI scrollbars (overflow containers and `uniformList`) are visible.
+   */
+  export type ScrollbarMode = "scrolling" | "hover" | "always";
+
+  /**
+   * Optional colour overrides for the component theme.
+   */
+  export interface ThemeColorsInput {
+    /**
+     * Canvas background (`#rgb`, `#rrggbb` or `#rrggbbaa`).
+     */
+    background?: string;
+
+    /**
+     * Default text colour.
+     */
+    foreground?: string;
+
+    /**
+     * Default border colour.
+     */
+    border?: string;
+
+    /**
+     * Raised/group surface colour (maps to the component `muted` token).
+     */
+    surface?: string;
+  }
+
+  /**
+   * Effective theme colours, as hex strings.
+   */
+  export interface ThemeColors {
+    /**
+     * Effective canvas background.
+     */
+    readonly background: string;
+
+    /**
+     * Effective default text colour.
+     */
+    readonly foreground: string;
+
+    /**
+     * Effective default border colour.
+     */
+    readonly border: string;
+
+    /**
+     * Effective raised surface colour.
+     */
+    readonly surface: string;
+  }
+
+  /**
+   * A partial theme update passed to `setTheme`. Omitted fields keep their previous
+   * value, so a later call can change only the scrollbar mode or one colour.
+   */
+  export interface ThemeInput {
+    /**
+     * Appearance mode. `system` follows the platform window appearance.
+     */
+    mode?: ThemeMode;
+
+    /**
+     * Accent/primary colour as a hex string.
+     */
+    accent?: string;
+
+    /**
+     * Base corner radius in pixels.
+     */
+    radius?: number;
+
+    /**
+     * Colour overrides.
+     */
+    colors?: ThemeColorsInput;
+
+    /**
+     * Scrollbar visibility mode.
+     */
+    scrollbar?: ScrollbarMode;
+  }
+
+  /**
+   * The effective gpui-kit theme. Use it to style raw `korvid` elements with the
+   * same palette the component layer uses.
+   */
+  export interface Theme {
+    /**
+     * The effective appearance (system resolved).
+     */
+    readonly mode: ResolvedThemeMode;
+
+    /**
+     * Effective accent/primary colour.
+     */
+    readonly accent: string;
+
+    /**
+     * Effective base corner radius in pixels.
+     */
+    readonly radius: number;
+
+    /**
+     * Effective colours.
+     */
+    readonly colors: ThemeColors;
+
+    /**
+     * Effective scrollbar visibility mode.
+     */
+    readonly scrollbar: ScrollbarMode;
+  }
+
+  /**
+   * Update the gpui-kit theme and return the effective theme. Listeners
+   * registered with `onThemeChange` are notified synchronously. Throws on unknown
+   * fields or invalid colours/modes.
+   */
+  export function setTheme(theme: ThemeInput): Theme;
+
+  /**
+   * Return the current effective theme.
+   */
+  export function getTheme(): Theme;
+
+  /**
+   * Subscribe to theme changes (from `setTheme` or a platform appearance
+   * change while the mode is system). Returns an unsubscribe function.
+   */
+  export function onThemeChange(listener: (theme: Theme) => void): () => void;
 }

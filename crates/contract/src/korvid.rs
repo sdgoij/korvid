@@ -14,8 +14,8 @@ API version: 0.1 (major.minor, carried in the snapshot footer; ADR 007).
 
 This file is the contract for the built-in `"korvid"` ES module that the
 host installs into every Slag realm in a Korvid app, the `"korvid/react"`
-adapter, and the `"korvid/test"` module used by `korvid test` (declared at the
-end of this file). It is
+adapter, the `"korvid/kit"` theme module, and the `"korvid/test"` module used
+by `korvid test` (declared at the end of this file). It is
 generated from the Rust contract schema in `crates/contract/src/korvid.rs`
 (run `just types-fix`). The bindings' test suite compiles a fixture against
 this file and asserts the runtime module exports the same names.
@@ -2260,6 +2260,112 @@ refresh preamble; omit it for production bundles."###,
                     r###"Create a Korvid React renderer from a `react-reconciler` factory (for
 example the bundled `Reconciler` default export), optionally with a Fast
 Refresh runtime for development hot replacement."###,
+                ),
+            ],
+        ),
+        module(
+            "korvid/kit",
+            &[
+                string_union(
+                    "ThemeMode",
+                    &["light", "dark", "system"],
+                    r###"Requested appearance. `"system"` follows the platform window appearance."###,
+                ),
+                string_union(
+                    "ResolvedThemeMode",
+                    &["light", "dark"],
+                    r###"Appearance after resolving `"system"` from the platform."###,
+                ),
+                string_union(
+                    "ScrollbarMode",
+                    &["scrolling", "hover", "always"],
+                    r###"When GPUI scrollbars (overflow containers and `uniformList`) are visible."###,
+                ),
+                interface(
+                    "ThemeColorsInput",
+                    "",
+                    &[],
+                    &[
+                        opt_prop(
+                            "background",
+                            "string",
+                            "Canvas background (`#rgb`, `#rrggbb` or `#rrggbbaa`).",
+                        ),
+                        opt_prop("foreground", "string", "Default text colour."),
+                        opt_prop("border", "string", "Default border colour."),
+                        opt_prop(
+                            "surface",
+                            "string",
+                            "Raised/group surface colour (maps to the component `muted` token).",
+                        ),
+                    ],
+                    "Optional colour overrides for the component theme.",
+                ),
+                interface(
+                    "ThemeColors",
+                    "",
+                    &[],
+                    &[
+                        ro_prop("background", "string", "Effective canvas background."),
+                        ro_prop("foreground", "string", "Effective default text colour."),
+                        ro_prop("border", "string", "Effective default border colour."),
+                        ro_prop("surface", "string", "Effective raised surface colour."),
+                    ],
+                    "Effective theme colours, as hex strings.",
+                ),
+                interface(
+                    "ThemeInput",
+                    "",
+                    &[],
+                    &[
+                        opt_prop(
+                            "mode",
+                            "ThemeMode",
+                            "Appearance mode. `system` follows the platform window appearance.",
+                        ),
+                        opt_prop("accent", "string", "Accent/primary colour as a hex string."),
+                        opt_prop("radius", "number", "Base corner radius in pixels."),
+                        opt_prop("colors", "ThemeColorsInput", "Colour overrides."),
+                        opt_prop("scrollbar", "ScrollbarMode", "Scrollbar visibility mode."),
+                    ],
+                    r###"A partial theme update passed to `setTheme`. Omitted fields keep their previous
+value, so a later call can change only the scrollbar mode or one colour."###,
+                ),
+                interface(
+                    "Theme",
+                    "",
+                    &[],
+                    &[
+                        ro_prop(
+                            "mode",
+                            "ResolvedThemeMode",
+                            "The effective appearance (system resolved).",
+                        ),
+                        ro_prop("accent", "string", "Effective accent/primary colour."),
+                        ro_prop("radius", "number", "Effective base corner radius in pixels."),
+                        ro_prop("colors", "ThemeColors", "Effective colours."),
+                        ro_prop("scrollbar", "ScrollbarMode", "Effective scrollbar visibility mode."),
+                    ],
+                    r###"The effective gpui-kit theme. Use it to style raw `korvid` elements with the
+same palette the component layer uses."###,
+                ),
+                function(
+                    "setTheme",
+                    "",
+                    &[param("theme", "ThemeInput")],
+                    "Theme",
+                    r###"Update the gpui-kit theme and return the effective theme. Listeners
+registered with `onThemeChange` are notified synchronously. Throws on unknown
+fields or invalid colours/modes."###,
+                ),
+                function("getTheme", "", &[], "Theme", "Return the current effective theme."),
+                function(
+                    "onThemeChange",
+                    "",
+                    &[param("listener", "(theme: Theme) => void")],
+                    "() => void",
+                    r###"Subscribe to theme changes (from `setTheme` or a platform appearance
+change while the mode is system). Returns an unsubscribe function."###,
                 ),
             ],
         ),

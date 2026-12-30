@@ -232,6 +232,132 @@ export default async function main(app) {{
         );
     }
 
+    const KIT_THEME_APP: &str = r##"
+import { div } from "korvid";
+import { getTheme, onThemeChange, setTheme } from "korvid/kit";
+
+export default async function main(app) {
+  globalThis.__themeEvents = [];
+  onThemeChange((theme) => globalThis.__themeEvents.push(theme.mode + ":" + theme.accent));
+  setTheme({
+    mode: "dark",
+    accent: "#4f8cff",
+    radius: 8,
+    scrollbar: "always",
+    colors: { background: "#101010", foreground: "#f0f0f0", border: "#303030", surface: "#181818" },
+  });
+  await app.openWindow({ title: "Kit theme", width: 400, height: 300 }, () => {
+    const theme = getTheme();
+    return div()
+      .size(400, 300)
+      .child(
+        "theme=" + theme.mode + ":" + theme.accent + ":" + theme.colors.background + " events=" + globalThis.__themeEvents.length,
+      );
+  });
+}
+"##;
+
+    #[cfg(feature = "kit")]
+    #[gpui::test]
+    fn theme_module_updates_the_component_theme_and_notifies_listeners(cx: &mut gpui::TestAppContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", KIT_THEME_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let theme = gpui_component::Theme::global(cx);
+            assert_eq!(theme.mode, gpui_component::theme::ThemeMode::Dark);
+            assert_eq!(f32::from(theme.radius), 8.0);
+            assert_eq!(theme.scrollbar_mode, gpui_base::ScrollbarMode::Always);
+        });
+        let json = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed: {error}"),
+        };
+        assert!(
+            json.contains("theme=dark:#4f8cff:#101010 events=1"),
+            "unexpected theme render: {json}"
+        );
+    }
+
+    #[cfg(feature = "kit")]
+    const KIT_ICON_APP: &str = r#"
+import { div, svg } from "korvid";
+
+function App() {
+  return div().size(400, 300).child(svg("icons/search.svg").size(24, 24));
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Icon", width: 400, height: 300 }, App);
+}
+"#;
+
+    #[cfg(feature = "kit")]
+    #[gpui::test]
+    fn bundled_kit_icons_render_through_svg_path(cx: &mut gpui::TestAppContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", KIT_ICON_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let json = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed: {error}"),
+        };
+        assert!(json.contains("icons/search.svg"), "unexpected render: {json}");
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+        redraw(&mut visual);
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    const OVERFLOW_APP: &str = r#"
+import { div } from "korvid";
+
+export default async function main(app) {
+  await app.openWindow({ title: "Scroll", width: 400, height: 300 }, () =>
+    div()
+      .size(400, 300)
+      .child(div().id("scroller").size(200, 100).overflowYScroll().child(div().size(200, 400).child("tall"))),
+  );
+}
+"#;
+
+    #[gpui::test]
+    fn overflow_containers_track_a_persistent_scroll_handle(cx: &mut gpui::TestAppContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", OVERFLOW_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+        redraw(&mut visual);
+        let handle = shared.scroll_handle_for(1, "scroller");
+        handle.set_offset(point(px(0.0), px(-40.0)));
+        redraw(&mut visual);
+        assert_eq!(
+            handle.offset().y,
+            px(-40.0),
+            "the overflow scroll handle keeps its offset"
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
     #[cfg(feature = "kit")]
     #[gpui::test]
     fn window_roots_are_wrapped_in_the_kit_root(cx: &mut gpui::TestAppContext) {
@@ -1551,23 +1677,27 @@ export default async function main(app) {
         cx.run_until_parked();
     }
 
-    const RELOAD_APP_V1: &str = r#"
+    const RELOAD_APP_V1: &str = r##"
 import { div } from "korvid";
+import { setTheme } from "korvid/kit";
 
 function App() {
   return div().size(400, 300).child("version one");
 }
 
 export default function main(app) {
+  setTheme({ mode: "dark", accent: "#123456" });
   app.openWindow({ title: "Reload", width: 400, height: 300 }, App);
 }
-"#;
+"##;
 
     const RELOAD_APP_V2: &str = r#"
 import { div } from "korvid";
+import { getTheme } from "korvid/kit";
 
 function App() {
-  return div().size(400, 300).child("version two");
+  const theme = getTheme();
+  return div().size(400, 300).child("version two theme=" + theme.mode + ":" + theme.accent);
 }
 
 export default function main(app) {
@@ -1645,6 +1775,10 @@ export default function main() {}
             Err(error) => panic!("render v2: {error}"),
         };
         assert!(second.contains("version two"), "{second}");
+        assert!(
+            second.contains("theme=dark:#123456"),
+            "the kit theme must survive a realm reload: {second}"
+        );
 
         // A failed reload keeps the previous realm live.
         write("export default function main( {");

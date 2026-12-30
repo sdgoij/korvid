@@ -449,6 +449,56 @@ fn compiled_react_example_renders_headlessly() -> Result<(), String> {
 }
 
 #[test]
+fn kit_module_compiles_and_runs_headlessly() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    write(
+        dir.path(),
+        "korvid.toml",
+        b"[package]\nname = \"kit-demo\"\nversion = \"0.1.0\"\nentry = \"src/main.js\"\n\n[build]\ninclude = [\"src/**\"]\n",
+    );
+    write(
+        dir.path(),
+        "src/main.js",
+        br##"import { div } from "korvid";
+import { getTheme, onThemeChange, setTheme } from "korvid/kit";
+
+export default async function main(app) {
+  let changes = 0;
+  onThemeChange(() => {
+    changes += 1;
+  });
+  setTheme({ mode: "dark", accent: "#4f8cff", scrollbar: "always" });
+  const theme = getTheme();
+  await app.openWindow({ title: "Kit", width: 400, height: 300 }, () =>
+    div()
+      .id("scroller")
+      .size(400, 300)
+      .overflowYScroll()
+      .child(div().size(400, 600).child("theme=" + theme.mode + ":" + theme.accent + ":changes=" + changes)),
+  );
+}
+"##,
+    );
+    check::check(dir.path()).map_err(|error| format!("check failed: {error}"))?;
+    let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot = snapshot::encode_snapshot(&project, "x86_64-pc-windows-msvc", Some(&program))
+        .map_err(|error| error.to_string())?;
+    let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    let bundle = parsed.into_bundle(dir.path(), Vec::new());
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let window = app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the kit project must open a window".to_owned())?;
+    let tree = app.render(window)?;
+    assert!(tree.contains("theme=dark:#4f8cff:changes=1"), "{tree}");
+    Ok(())
+}
+
+#[test]
 fn compiled_errors_keep_project_relative_paths() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
     write(

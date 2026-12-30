@@ -45,7 +45,8 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
 - installs native functions on a hidden `globalThis.__korvid` object;
 - registers the JS prelude as the built-in `"korvid"` ES module
   (`Context::add_module_source("korvid", include_str!(...), ModuleSourceKind::Js)`),
-  the `"korvid/react"` adapter and `"korvid/test"` modules, and the built-in
+  the `"korvid/react"` adapter, `"korvid/kit"` theme module and `"korvid/test"`
+  modules, and the built-in
   `node:` modules (`node:assert`, `node:buffer`, `node:events`, `node:fs`,
   `node:fs/promises`, `node:path`, `node:process`, `node:url`, `node:util`) as
   ordinary JS modules resolvable only by the explicit built-in specifier;
@@ -389,6 +390,29 @@ uniformList()
   returns `TestNode`s with the normal item paths, so hooks survive between
   materializations and `find`/`text`/`dispatch` work on the rows.
 
+### gpui-kit layer (`"korvid/kit"`)
+
+Windows are wrapped in `gpui_base::Root` and the host initializes
+`gpui_component` once per application ([ADR 029](adr/0029-gpui-kit-layers.md));
+the stock runner, `korvid dev` and generated host plugins enable the `kit`
+feature by default.
+
+- **Scrollbars.** `overflowYScroll()` / `overflowXScroll()` containers and
+  `uniformList()` use a real `gpui_base::Scrollbar` automatically; no JS
+  decoration is needed. Scroll offsets live in a per-element handle that
+  survives re-renders and development realm reloads.
+- **Bundled icons.** `svg("icons/<name>.svg")` resolves against the bundled
+  Lucide set from `gpui-kit-assets`; project files with the same path take
+  precedence. `assets.list()` still reports only project files.
+- **Theme.** `"korvid/kit"` exposes `setTheme`, `getTheme` and `onThemeChange`
+  (see the generated `Theme`/`ThemeInput` declarations). `setTheme` merges
+  omitted fields with the current theme, accepts `mode` (`"light"`, `"dark"`,
+  `"system"`), `accent`, `radius`, `colors` (`background`, `foreground`,
+  `border`, `surface`; `#rgb`, `#rrggbb`, `#rrggbbaa`) and `scrollbar`
+  (`"scrolling"`, `"hover"`, `"always"`), and returns the effective theme.
+  Listeners run synchronously after `setTheme` and when the platform appearance
+  changes while the mode is `"system"`; the theme state survives realm reloads.
+
 ### Host bridge surface
 
 `globalThis.__korvid` is installed by the Rust host before the prelude module is
@@ -611,8 +635,10 @@ handles as its third argument.
   `assets.list()`.
 - `img(path)` and `svg(path)` resolve through a GPUI `AssetSource`
   implementation backed by the same snapshot bytes, so images and icons are
-  embedded in the executable without extraction. `img()` and `svg()` without a
-  path can instead load from a path on disk (`externalPath`) or inline bytes
+  embedded in the executable without extraction. With the `kit` feature, the
+  bundled Lucide icon set (`icons/*.svg`) is a second source behind project
+  files (see `"korvid/kit"` above). `img()` and `svg()` without a path can
+  instead load from a path on disk (`externalPath`) or inline bytes
   (`data`, for example `assets.read("icons/check.svg")` or a downloaded image).
   Remote image URLs are not fetched by `img()` itself.
 - `.wasm` files are registered as `ModuleSourceKind::Bytes` modules and can be

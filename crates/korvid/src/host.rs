@@ -93,6 +93,11 @@ pub(crate) const TEST_MODULE_SOURCE: &str = include_str!("test_module.js");
 /// bridge, with no React dependency of its own.
 pub(crate) const REACT_MODULE_SOURCE: &str = include_str!("react_module.js");
 
+/// The `"korvid/kit"` module: theme configuration for the gpui-kit layers
+/// (ADR 029). Registered only when the `kit` feature is enabled.
+#[cfg(feature = "kit")]
+pub(crate) const KIT_MODULE_SOURCE: &str = include_str!("kit_module.js");
+
 /// A headless app whose effects and jobs keep re-queueing without settling is a
 /// runaway loop: fail the call instead of hanging the test process.
 const MAX_HEADLESS_SETTLE_ROUNDS: usize = 100;
@@ -186,6 +191,8 @@ struct HostState {
     inputs: HashMap<u64, HashMap<String, Entity<TextInputState>>>,
     inputs_used: HashSet<String>,
     list_scroll: HashMap<u64, HashMap<String, gpui::UniformListScrollHandle>>,
+    scroll: HashMap<u64, HashMap<String, gpui::ScrollHandle>>,
+    scroll_used: HashSet<String>,
     window_closed_subscription: Option<Subscription>,
     /// Windows from the previous realm waiting to be claimed by the new
     /// `main`'s `openWindow` calls in open order (ADR 016).
@@ -196,6 +203,9 @@ struct HostState {
     /// The realm's Node-API environment pointer once an addon is loaded.
     #[cfg_attr(not(feature = "napi8"), allow(dead_code))]
     napi_env: Option<usize>,
+    /// The `korvid/kit` theme configuration, carried across realm reloads.
+    #[cfg(feature = "kit")]
+    kit_theme: crate::kit::KitThemeState,
 }
 
 struct WindowSlot {
@@ -292,8 +302,13 @@ struct PendingOpen {
 }
 
 enum Action {
-    Window { window_id: u64, action: WindowAction },
+    Window {
+        window_id: u64,
+        action: WindowAction,
+    },
     App(AppAction),
+    #[cfg(feature = "kit")]
+    KitTheme,
 }
 
 #[derive(Debug)]
@@ -588,6 +603,8 @@ impl Shared {
         }
         context.add_module_source("korvid/test", TEST_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
         context.add_module_source("korvid/react", REACT_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
+        #[cfg(feature = "kit")]
+        context.add_module_source("korvid/kit", KIT_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
         for hook in launch_hooks {
             hook(&mut context).map_err(|message| RunnerError::Host(format!("launch hook failed: {message}")))?;
         }
@@ -684,7 +701,10 @@ impl Shared {
     /// stored and quit the application; `runner::run` returns them afterwards.
     pub(crate) fn launch(&self, cx: &mut App, entry: PreparedEntry) {
         #[cfg(feature = "kit")]
-        crate::kit::ensure_init(cx);
+        {
+            crate::kit::ensure_init(cx);
+            self.kit_seed_system_appearance(cx);
+        }
         self.install_window_closed_observer(cx);
         self.sync_app_state(cx);
         if let Err(message) = self.run_main(entry) {
@@ -899,6 +919,8 @@ impl Shared {
             }
         };
         let (new_shared, entry) = Shared::prepare(&bundle, host).map_err(|error| error.to_string())?;
+        #[cfg(feature = "kit")]
+        self.copy_kit_theme(&new_shared);
         if let Some(snapshot) = snapshot {
             new_shared
                 .call_global("__korvid_hot_import", &[JsValue::string(snapshot)])
@@ -960,11 +982,12 @@ impl Shared {
             let state = new_inner.state.borrow();
             state.pending_opens.iter().map(|open| open.window_id).collect()
         };
-        let (carried_focus, carried_inputs, carried_list_scroll, carried_storage, next_fetch_id) = {
+        let (carried_focus, carried_inputs, carried_list_scroll, carried_scroll, carried_storage, next_fetch_id) = {
             let mut state = old_state.borrow_mut();
             let mut focus = HashMap::new();
             let mut inputs = HashMap::new();
             let mut list_scroll = HashMap::new();
+            let mut scroll = HashMap::new();
             for window_id in &new_window_ids {
                 if let Some(entries) = state.focus.remove(window_id) {
                     focus.insert(*window_id, entries);
@@ -975,11 +998,16 @@ impl Shared {
                 if let Some(entries) = state.list_scroll.remove(window_id) {
                     list_scroll.insert(*window_id, entries);
                 }
+                if let Some(entries) = state.scroll.remove(window_id) {
+                    scroll.insert(*window_id, entries);
+                }
             }
             let storage = std::mem::take(&mut state.storage);
             let next_fetch_id = state.next_fetch_id;
-            (focus, inputs, list_scroll, storage, next_fetch_id)
+            (focus, inputs, list_scroll, scroll, storage, next_fetch_id)
         };
+        #[cfg(feature = "kit")]
+        let carried_kit_theme = old_state.borrow().kit_theme.clone();
         old_assets.replace_from(&new_inner.assets);
         {
             let old_epoch = old_state.borrow().frame_epoch;
@@ -991,10 +1019,15 @@ impl Shared {
             state.focus = carried_focus;
             state.inputs = carried_inputs;
             state.list_scroll = carried_list_scroll;
+            state.scroll = carried_scroll;
             state.storage = carried_storage;
             // Keep fetch ids unique across the realm swap so a late completion
             // from the old realm cannot settle a new request with the same id.
             state.next_fetch_id = next_fetch_id;
+            #[cfg(feature = "kit")]
+            {
+                state.kit_theme = carried_kit_theme;
+            }
         }
         {
             let pointer = old_state.borrow_mut().napi_env.take();
@@ -1449,6 +1482,8 @@ impl Shared {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                     self.state().borrow_mut().clipboard = Some(text);
                 }
+                #[cfg(feature = "kit")]
+                Action::KitTheme => self.apply_kit_theme(cx),
             }
         }
         for window_id in dirty {
@@ -1562,9 +1597,10 @@ impl Shared {
             );
         }
         let window_options: WindowOptions = options.to_gpui(cx);
+        let appearance_shared = self.clone();
         let task = cx.open_window(window_options, move |window, cx| {
             #[cfg(feature = "kit")]
-            {
+            let root = {
                 use gpui::Styled as _;
                 cx.new(|cx| {
                     let root = gpui_base::Root::new(view, window, cx);
@@ -1576,12 +1612,21 @@ impl Shared {
                         root.bg(gpui::transparent_black())
                     }
                 })
-            }
+            };
             #[cfg(not(feature = "kit"))]
-            {
-                let _ = (window, cx, opaque_background);
+            let root = {
+                let _ = (window, cx, opaque_background, appearance_shared);
                 view
+            };
+            #[cfg(feature = "kit")]
+            {
+                window
+                    .observe_window_appearance(move |window, cx| {
+                        appearance_shared.kit_appearance_changed(window.appearance(), cx);
+                    })
+                    .detach();
             }
+            root
         });
         let shared = self.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
@@ -1718,6 +1763,7 @@ impl Shared {
             state.focus.remove(&window_id);
             state.inputs.remove(&window_id);
             state.list_scroll.remove(&window_id);
+            state.scroll.remove(&window_id);
             state.element_bounds.remove(&window_id);
             state.element_bounds_used.remove(&window_id);
             state.measure_pending.remove(&window_id);
@@ -1855,6 +1901,7 @@ impl Shared {
             state.focus.remove(&window_id);
             state.inputs.remove(&window_id);
             state.list_scroll.remove(&window_id);
+            state.scroll.remove(&window_id);
             state.element_bounds.remove(&window_id);
             state.element_bounds_used.remove(&window_id);
             state.measure_pending.remove(&window_id);
@@ -1891,6 +1938,7 @@ impl Shared {
                 state.focus.remove(&id);
                 state.inputs.remove(&id);
                 state.list_scroll.remove(&id);
+                state.scroll.remove(&id);
             }
             found
         };
@@ -1952,6 +2000,7 @@ impl Shared {
         state.in_frame_window = Some(window_id);
         state.focus_used.clear();
         state.inputs_used.clear();
+        state.scroll_used.clear();
         if let Some(used) = state.element_bounds_used.remove(&window_id) {
             let mut remove_map = false;
             if let Some(bounds) = state.element_bounds.get_mut(&window_id) {
@@ -2027,6 +2076,10 @@ impl Shared {
         if let Some(entries) = state.inputs.get_mut(&window_id) {
             entries.retain(|element_id, _| used_inputs.contains(element_id));
         }
+        let used_scroll = std::mem::take(&mut state.scroll_used);
+        if let Some(entries) = state.scroll.get_mut(&window_id) {
+            entries.retain(|element_id, _| used_scroll.contains(element_id));
+        }
     }
 
     /// The text input entity for an element of a window, created on first
@@ -2079,6 +2132,69 @@ impl Shared {
             .entry(element_id.to_owned())
             .or_default()
             .clone()
+    }
+
+    /// The scroll handle for an overflow container, created on first render and
+    /// retained across frames and realm reloads so the scroll position survives.
+    #[cfg_attr(not(feature = "kit"), allow(dead_code))]
+    pub(crate) fn scroll_handle_for(&self, window_id: u64, element_id: &str) -> gpui::ScrollHandle {
+        let state_rc = self.state();
+        let mut state = state_rc.borrow_mut();
+        state.scroll_used.insert(element_id.to_owned());
+        state
+            .scroll
+            .entry(window_id)
+            .or_default()
+            .entry(element_id.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    /// Make the carried theme visible to the new realm before its `main` runs,
+    /// so modules that read `getTheme()` during startup see the live theme.
+    #[cfg(feature = "kit")]
+    fn copy_kit_theme(&self, target: &Shared) {
+        let theme = self.state().borrow().kit_theme.clone();
+        target.state().borrow_mut().kit_theme = theme;
+    }
+
+    #[cfg(feature = "kit")]
+    fn kit_seed_system_appearance(&self, cx: &App) {
+        let dark = crate::kit::appearance_is_dark(cx.window_appearance());
+        self.state().borrow_mut().kit_theme.set_system_dark(dark);
+    }
+
+    #[cfg(feature = "kit")]
+    fn apply_kit_theme(&self, cx: &mut App) {
+        let spec = self.state().borrow().kit_theme.spec();
+        let (snapshot, system_dark) = crate::kit::apply_theme(cx, &spec);
+        let state_rc = self.state();
+        let mut state = state_rc.borrow_mut();
+        state.kit_theme.set_applied(snapshot, system_dark);
+    }
+
+    #[cfg(feature = "kit")]
+    fn kit_appearance_changed(&self, appearance: gpui::WindowAppearance, cx: &mut App) {
+        let dark = crate::kit::appearance_is_dark(appearance);
+        let (changed, system_requested) = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            let changed = state.kit_theme.system_dark() != dark;
+            state.kit_theme.set_system_dark(dark);
+            (changed, state.kit_theme.system_requested())
+        };
+        if !changed || !system_requested {
+            return;
+        }
+        let spec = self.state().borrow().kit_theme.spec();
+        let (snapshot, system_dark) = crate::kit::apply_theme_with_appearance(cx, &spec, appearance);
+        let json = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            state.kit_theme.set_applied(snapshot, system_dark);
+            state.kit_theme.effective_json()
+        };
+        let _ = self.call_global("__korvid_kit_notify", &[JsValue::string(json)]);
     }
 
     pub(crate) fn focus_handle_for(&self, window_id: u64, element_id: &str, cx: &mut App) -> FocusHandle {
@@ -2445,6 +2561,8 @@ impl Shared {
             Action::App(AppAction::ClipboardWrite(text)) => {
                 self.state().borrow_mut().clipboard = Some(text);
             }
+            #[cfg(feature = "kit")]
+            Action::KitTheme => {}
         }
         Ok(())
     }
@@ -2458,6 +2576,7 @@ impl Shared {
             state.focus.remove(&window_id);
             state.inputs.remove(&window_id);
             state.list_scroll.remove(&window_id);
+            state.scroll.remove(&window_id);
             state.element_bounds.remove(&window_id);
             state.element_bounds_used.remove(&window_id);
             state.measure_pending.remove(&window_id);
@@ -2853,6 +2972,25 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     let utf8_is_valid = context.create_function("utf8IsValid", 1, Box::new(native_utf8_is_valid))?;
     bridge.set("utf8IsValid", utf8_is_valid)?;
 
+    #[cfg(feature = "kit")]
+    {
+        let kit_get_shared = shared.clone();
+        let kit_get_theme = context.create_function(
+            "kitGetTheme",
+            0,
+            Box::new(move |call| native_kit_get_theme(call, &kit_get_shared)),
+        )?;
+        bridge.set("kitGetTheme", kit_get_theme)?;
+
+        let kit_set_shared = shared.clone();
+        let kit_set_theme = context.create_function(
+            "kitSetTheme",
+            1,
+            Box::new(move |call| native_kit_set_theme(call, &kit_set_shared)),
+        )?;
+        bridge.set("kitSetTheme", kit_set_theme)?;
+    }
+
     context.set_global("__korvid", bridge.as_value())?;
     Ok(())
 }
@@ -3111,6 +3249,27 @@ fn native_request_measure(call: &FunctionCall<'_>, shared: &Shared) -> Result<Js
         state.dirty.insert(window_id);
     }
     Ok(JsValue::boolean(true))
+}
+
+#[cfg(feature = "kit")]
+fn native_kit_get_theme(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let json = shared.state().borrow().kit_theme.effective_json();
+    Ok(JsValue::string(json))
+}
+
+#[cfg(feature = "kit")]
+fn native_kit_set_theme(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let json = call
+        .arg(0)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error("kitSetTheme: expected a JSON string"))?;
+    let input = crate::kit::parse_theme_input(&json).map_err(type_error)?;
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    state.kit_theme.apply_input(input);
+    state.actions.push(Action::KitTheme);
+    let effective = state.kit_theme.effective_json();
+    Ok(JsValue::string(effective))
 }
 
 fn native_clipboard_read(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {

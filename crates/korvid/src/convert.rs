@@ -274,7 +274,7 @@ fn build_box(
             ChildDesc::Element(child) => element.child(build_node(child, shared, window_id, window, cx, None)?),
         };
     }
-    decorate_interactive(element, node, &flags, shared, window_id, window, cx)
+    decorate_interactive_parent(element, node, &flags, shared, window_id, window, cx)
 }
 
 fn build_img(
@@ -837,8 +837,46 @@ fn build_uniform_list(
             handler_id: decorate,
         });
     }
+    #[cfg(feature = "kit")]
+    {
+        element = element.with_decoration(ListScrollbarDecoration {
+            handle: scroll_handle.clone(),
+            id: node.id.clone(),
+        });
+    }
     element.style().refine(&style);
     decorate_interactive(element, node, &flags, shared, window_id, window, cx)
+}
+
+/// The real GPUI scrollbar drawn over a `uniformList` (ADR 029).
+#[cfg(feature = "kit")]
+struct ListScrollbarDecoration {
+    handle: gpui::UniformListScrollHandle,
+    id: String,
+}
+
+#[cfg(feature = "kit")]
+impl gpui::UniformListDecoration for ListScrollbarDecoration {
+    fn compute(
+        &self,
+        _visible_range: std::ops::Range<usize>,
+        _bounds: Bounds<Pixels>,
+        _scroll_offset: Point<Pixels>,
+        _item_height: Pixels,
+        _item_count: usize,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> AnyElement {
+        div()
+            .relative()
+            .size_full()
+            .child(
+                gpui_base::Scrollbar::new(&self.handle)
+                    .id(format!("{}::scrollbar", self.id))
+                    .axis(gpui_base::ScrollbarAxis::Both),
+            )
+            .into_any_element()
+    }
 }
 
 fn render_list_items(
@@ -1129,6 +1167,8 @@ fn build_input(
     outer.style().refine(&style);
     outer = outer.child(inner);
     let stateful = decorate_stateful(outer.id(node.id.clone()), node, &flags, shared, window_id, window, cx)?;
+    #[cfg(feature = "kit")]
+    let stateful = attach_scrollbars(stateful, node, &flags, shared, window_id);
     let stateful = apply_accessibility(stateful, accessibility);
     let key_entity = entity.clone();
     let stateful = stateful.on_key_down(move |event, window, cx| {
@@ -1178,6 +1218,54 @@ where
     let stateful = element.id(node.id.clone());
     let stateful = decorate_stateful(stateful, node, flags, shared, window_id, window, cx)?;
     Ok(apply_accessibility(stateful, accessibility).into_any_element())
+}
+
+/// Like [`decorate_interactive`] for parent elements (divs): overflow scroll
+/// containers also track a `ScrollHandle` and overlay a real GPUI scrollbar.
+fn decorate_interactive_parent<E>(
+    element: E,
+    node: &NodeDesc,
+    flags: &StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError>
+where
+    E: Element + InteractiveElement + Styled + gpui::ParentElement + 'static,
+{
+    if !has_interactivity(node, flags) {
+        return Ok(element.into_any_element());
+    }
+    let accessibility = parse_node_accessibility(node)?;
+    let stateful = element.id(node.id.clone());
+    let stateful = decorate_stateful(stateful, node, flags, shared, window_id, window, cx)?;
+    #[cfg(feature = "kit")]
+    let stateful = attach_scrollbars(stateful, node, flags, shared, window_id);
+    Ok(apply_accessibility(stateful, accessibility).into_any_element())
+}
+
+#[cfg(feature = "kit")]
+fn attach_scrollbars<E>(
+    stateful: Stateful<E>,
+    node: &NodeDesc,
+    flags: &StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+) -> Stateful<E>
+where
+    E: Element + InteractiveElement + Styled + gpui::ParentElement + 'static,
+{
+    use gpui::StatefulInteractiveElement as _;
+    use gpui_component::scroll::ScrollableElement as _;
+    let axis = match (flags.overflow_x_scroll, flags.overflow_y_scroll) {
+        (true, true) => gpui_base::ScrollbarAxis::Both,
+        (true, false) => gpui_base::ScrollbarAxis::Horizontal,
+        (false, true) => gpui_base::ScrollbarAxis::Vertical,
+        (false, false) => return stateful,
+    };
+    let handle = shared.scroll_handle_for(window_id, &node.id);
+    stateful.track_scroll(&handle).scrollbar(&handle, axis)
 }
 
 fn decorate_stateful<E>(
