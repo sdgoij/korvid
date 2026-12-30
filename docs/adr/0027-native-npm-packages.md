@@ -125,8 +125,15 @@ the target, target-slice validation for fat Mach-O files, and native asset
 size/diagnostics in check, build summaries and doctor. The `native-fixture` CI
 job compiles the C fixture addon with the platform toolchain (gcc/clang or
 MSVC) and runs the disk/compiled addon tests with `KORVID_REQUIRE_C_COMPILER=1`.
-The rest of phase 4 (adapter-loaded shared libraries, real-package coverage and
-signing) stays open.
+The initial real-package compatibility matrix runs in the `native-matrix` CI
+job via `just test-native-matrix` (opt-in; default gate stays offline) over
+pinned tarballs in `crates/cli/fixtures/napi-npm/packages.json`, covering
+`node-gyp-build` (`bufferutil`) and literal `.node`
+(`@reckona/mreact-router-native`) loaders in disk and compiled builds. Legacy
+`napi_module_register` modules are cached per addon path so a second realm in
+the same process can call their init function again; `bindings` stays covered
+by the compiled C fixture because those packages ship no prebuilds. The rest of
+phase 4 (adapter-loaded shared libraries and signing) stays open.
 
 ## Alternatives considered
 

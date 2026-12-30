@@ -1,0 +1,43 @@
+{
+  "packages": [
+    {
+      "name": "bufferutil",
+      "version": "4.3.0",
+      "tarball": "https://registry.npmjs.org/bufferutil/-/bufferutil-4.3.0.tgz",
+      "integrity": "sha512-EwE0k1whEPu7R2PN5r6HW0MCNTYTeEc2comaQz5CcigOGapqNUfvdW2gdj48GhUOsFw+3jSo8Ofg42jRhlMMSg==",
+      "license": "MIT",
+      "loader": "node-gyp-build"
+    },
+    {
+      "name": "@reckona/mreact-router-native-win32-x64-msvc",
+      "version": "0.0.235",
+      "tarball": "https://registry.npmjs.org/@reckona/mreact-router-native-win32-x64-msvc/-/mreact-router-native-win32-x64-msvc-0.0.235.tgz",
+      "integrity": "sha512-76yvgheNYYkD2Ws7Y3gd06q5OjXLZTwaULl5HDIsC8mfC4w1xluSLuHXulrUJagOo+YO+WptO1GkyQQuX7V1Wg==",
+      "license": "MIT",
+      "loader": "literal-node",
+      "os": ["win32"],
+      "cpu": ["x64"]
+    },
+    {
+      "name": "@reckona/mreact-router-native-linux-x64-gnu",
+      "version": "0.0.235",
+      "tarball": "https://registry.npmjs.org/@reckona/mreact-router-native-linux-x64-gnu/-/mreact-router-native-linux-x64-gnu-0.0.235.tgz",
+      "integrity": "sha512-TKjaqmVU2W4nGHQu9NBOb7zpZYpXGFYMjtO0KdQhj4nO4Brf1E9vuGfMFkrY3/bMPtREzQNMBPFnBH2q2McsCg==",
+      "license": "MIT",
+      "loader": "literal-node",
+      "os": ["linux"],
+      "cpu": ["x64"],
+      "libc": ["glibc"]
+    },
+    {
+      "name": "@reckona/mreact-router-native-darwin-arm64",
+      "version": "0.0.235",
+      "tarball": "https://registry.npmjs.org/@reckona/mreact-router-native-darwin-arm64/-/mreact-router-native-darwin-arm64-0.0.235.tgz",
+      "integrity": "sha512-2Ttm4xfqfqFHno9ULyeZqDBoCY/J4hVLJXO34q4C6+YbN25HrzNa1XDrCCFyPHpK12kS34qoqTU7gHpUxu6D1A==",
+      "license": "MIT",
+      "loader": "literal-node",
+      "os": ["darwin"],
+      "cpu": ["arm64"]
+    }
+  ]
+}

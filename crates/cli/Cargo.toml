@@ -41,3 +41,5 @@ tempfile.workspace = true
 # Build package tarball fixtures for `install` tests without network access.
 flate2.workspace = true
 tar.workspace = true
+# Fetch pinned real-package tarballs for the opt-in native compatibility matrix.
+ureq.workspace = true

@@ -9,16 +9,42 @@
 #![allow(unsafe_code)]
 #![allow(clippy::missing_safety_doc)]
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use libloading::Library;
 
-use super::abi::{NAPI_GENERIC_FAILURE, NapiEnvPtr, NapiValue};
+use super::abi::{NAPI_GENERIC_FAILURE, NapiEnvPtr, NapiModule, NapiValue};
 use super::bridge::{self, NapiEnv};
 use super::supported_version;
 
 type RegisterFn = unsafe extern "C" fn(NapiEnvPtr, NapiValue) -> NapiValue;
 type VersionFn = unsafe extern "C" fn() -> i32;
+
+/// Legacy `napi_module_register` modules only run their CRT initializer once
+/// per process, on the first `dlopen`/`LoadLibrary` of the addon. Later realms
+/// (reload, compiled runs in the same process) get the already-mapped library
+/// and must reuse the registered module to call its init function again.
+static LEGACY_MODULES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+
+fn legacy_module_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn cached_legacy_module(path: &Path) -> *const NapiModule {
+    let modules = LEGACY_MODULES.get_or_init(|| Mutex::new(HashMap::new()));
+    let modules = modules.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    modules
+        .get(&legacy_module_key(path))
+        .map_or(std::ptr::null(), |pointer| *pointer as *const NapiModule)
+}
+
+fn remember_legacy_module(path: &Path, module: *const NapiModule) {
+    let modules = LEGACY_MODULES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut modules = modules.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    modules.insert(legacy_module_key(path), module as usize);
+}
 
 /// Load the addon at `path` and register it with `exports_handle`.
 ///
@@ -68,7 +94,13 @@ pub(crate) fn load_addon(
         return Ok(result);
     }
 
-    let legacy = bridge::take_legacy_module();
+    let legacy = match bridge::take_legacy_module() {
+        fresh if !fresh.is_null() => {
+            remember_legacy_module(path, fresh);
+            fresh
+        }
+        _ => cached_legacy_module(path),
+    };
     if !legacy.is_null() {
         let module = unsafe { &*legacy };
         if let Some(register) = module.nm_register_func {
@@ -109,4 +141,32 @@ fn load_library(path: &Path) -> Result<Library, String> {
     // SAFETY: the path is absolute and came from the verified asset table;
     // loading runs the addon's initializers as intended (ADR 027).
     unsafe { Library::new(path) }.map_err(|error| format!("cannot load native addon `{}`: {error}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_module_registration_is_remembered_per_path() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let first = dir.path().join("first.node");
+        let second = dir.path().join("second.node");
+        std::fs::write(&first, b"").map_err(|error| error.to_string())?;
+        std::fs::write(&second, b"").map_err(|error| error.to_string())?;
+        let module = NapiModule {
+            nm_version: 1,
+            nm_flags: 0,
+            nm_filename: std::ptr::null(),
+            nm_register_func: None,
+            nm_modname: std::ptr::null(),
+            nm_priv: std::ptr::null_mut(),
+            reserved: [std::ptr::null_mut(); 4],
+        };
+        assert!(cached_legacy_module(&first).is_null());
+        remember_legacy_module(&first, &module);
+        assert!(std::ptr::eq(cached_legacy_module(&first), &module));
+        assert!(cached_legacy_module(&second).is_null());
+        Ok(())
+    }
 }

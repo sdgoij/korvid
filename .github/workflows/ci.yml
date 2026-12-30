@@ -114,3 +114,43 @@ jobs:
         env:
           KORVID_REQUIRE_C_COMPILER: "1"
         run: just test-napi
+
+  native-matrix:
+    name: Native package matrix (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # Pinned real npm packages through the Node-API bridge in disk and
+        # compiled builds. Network access is only used here to fetch tarballs.
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show
+      - name: Install the Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libfontconfig-dev libwayland-dev libx11-xcb-dev \
+            libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Set up the MSVC environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Point rustc at the MSVC linker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cl = (Get-Command cl.exe -CommandType Application | Select-Object -First 1).Source
+          $link = Join-Path (Split-Path $cl) 'link.exe'
+          if (-not (Test-Path $link)) { throw "no MSVC link.exe beside $cl" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$link" >> $env:GITHUB_ENV
+      - uses: Swatinem/rust-cache@v2
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: "1.59.0"
+      - name: Run the real-package compatibility matrix
+        run: just test-native-matrix

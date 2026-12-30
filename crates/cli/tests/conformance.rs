@@ -1678,6 +1678,296 @@ export default async function main(app) {
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct NativeMatrixIndex {
+    packages: Vec<NativeMatrixPackage>,
+}
+
+#[derive(serde::Deserialize)]
+struct NativeMatrixPackage {
+    name: String,
+    version: String,
+    tarball: String,
+    integrity: String,
+    #[serde(default)]
+    os: Vec<String>,
+    #[serde(default)]
+    cpu: Vec<String>,
+    #[serde(default)]
+    libc: Vec<String>,
+}
+
+fn native_matrix_enabled() -> bool {
+    std::env::var("KORVID_NATIVE_MATRIX").is_ok_and(|value| !value.is_empty() && value != "0")
+}
+
+fn native_matrix_fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join("napi-npm")
+}
+
+fn native_matrix_package(name: &str) -> Result<NativeMatrixPackage, String> {
+    let path = native_matrix_fixture_dir().join("packages.json");
+    let text = std::fs::read_to_string(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let index: NativeMatrixIndex =
+        serde_json::from_str(&text).map_err(|error| format!("parse {}: {error}", path.display()))?;
+    index
+        .packages
+        .into_iter()
+        .find(|package| package.name == name)
+        .ok_or_else(|| format!("native matrix fixture `{name}` is missing from {}", path.display()))
+}
+
+fn native_matrix_tarball(package: &NativeMatrixPackage) -> Result<Vec<u8>, String> {
+    let cache_dir = native_matrix_fixture_dir().join("cache");
+    let file_name = format!("{}-{}.tgz", package.name.replace('/', "__"), package.version);
+    let path = cache_dir.join(&file_name);
+    let bytes = if path.is_file() {
+        std::fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?
+    } else {
+        let response = ureq::get(&package.tarball)
+            .call()
+            .map_err(|error| format!("fetch {}: {error}", package.tarball))?;
+        let mut body = response.into_body();
+        let bytes = body
+            .with_config()
+            .limit(64 * 1024 * 1024)
+            .read_to_vec()
+            .map_err(|error| format!("read {}: {error}", package.tarball))?;
+        std::fs::create_dir_all(&cache_dir).map_err(|error| format!("create {}: {error}", cache_dir.display()))?;
+        let temporary = cache_dir.join(format!(".{file_name}.{}.tmp", std::process::id()));
+        std::fs::write(&temporary, &bytes).map_err(|error| format!("write {}: {error}", temporary.display()))?;
+        std::fs::rename(&temporary, &path).map_err(|error| format!("rename {}: {error}", temporary.display()))?;
+        bytes
+    };
+    deps::verify_bytes(&bytes, &package.integrity)
+        .map_err(|error| format!("{}@{} integrity: {error}", package.name, package.version))?;
+    Ok(bytes)
+}
+
+fn extract_native_matrix_package(store: &deps::Store, package: &NativeMatrixPackage) -> Result<(), String> {
+    let bytes = native_matrix_tarball(package)?;
+    let key = format!("{}@{}", package.name, package.version);
+    store
+        .extract_package(&key, &package.integrity, &bytes)
+        .map_err(|error| format!("extract {key}: {error}"))?;
+    Ok(())
+}
+
+fn native_matrix_locked(package: &NativeMatrixPackage, dependencies: &[(&str, &str)]) -> deps::LockedPackage {
+    deps::LockedPackage {
+        name: package.name.clone(),
+        version: package.version.clone(),
+        resolved: package.tarball.clone(),
+        integrity: package.integrity.clone(),
+        dependencies: string_map(dependencies),
+        dev: false,
+        optional: false,
+        os: (!package.os.is_empty()).then(|| package.os.clone()),
+        cpu: (!package.cpu.is_empty()).then(|| package.cpu.clone()),
+        libc: (!package.libc.is_empty()).then(|| package.libc.clone()),
+    }
+}
+
+fn native_cache_path(app_name: &str, asset: &korvid::NativeAsset) -> PathBuf {
+    let file_name: String = asset
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or("addon.node")
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    std::env::temp_dir()
+        .join("korvid-napi")
+        .join(app_name)
+        .join(&asset.digest)
+        .join(file_name)
+}
+
+fn reset_native_cache(app_name: &str, asset: &korvid::NativeAsset) {
+    let path = native_cache_path(app_name, asset);
+    if let Some(directory) = path.parent() {
+        let _ = std::fs::remove_dir_all(directory);
+    }
+}
+
+fn assert_native_loaded(app_name: &str, asset: &korvid::NativeAsset) -> Result<(), String> {
+    let path = native_cache_path(app_name, asset);
+    let bytes = std::fs::read(&path).map_err(|error| {
+        format!(
+            "the native addon `{}` was not materialized at {}: {error}",
+            asset.path,
+            path.display()
+        )
+    })?;
+    let digest = korvid::sha256_hex(&bytes);
+    if digest != asset.digest {
+        return Err(format!(
+            "materialized addon `{}` digest {digest} does not match {}",
+            path.display(),
+            asset.digest
+        ));
+    }
+    Ok(())
+}
+
+fn run_native_matrix_disk_and_compiled(
+    root: &Path,
+    project: &Project,
+    app_name: &str,
+    needle: &str,
+) -> Result<(), String> {
+    let asset = &project
+        .native_assets
+        .first()
+        .ok_or_else(|| "the native matrix project selected no native assets".to_owned())?
+        .asset;
+
+    reset_native_cache(app_name, asset);
+    let disk_bundle = disk_config(root, project)
+        .load_bundle(Vec::new())
+        .map_err(|error| error.to_string())?;
+    let disk_app = Headless::launch(&disk_bundle).map_err(|error| format!("disk native matrix run failed: {error}"))?;
+    let disk_window = disk_app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the native matrix app must open a window".to_owned())?;
+    let tree = wait_for_tree(&disk_app, disk_window, needle)?;
+    assert!(tree.contains(needle), "unexpected disk tree: {tree}");
+    drop(disk_app);
+    assert_native_loaded(app_name, asset)?;
+
+    reset_native_cache(app_name, asset);
+    let program = compile::compile_project(project).map_err(|error| error.to_string())?;
+    let snapshot_bytes = snapshot::encode_snapshot(project, cli::runners::host_target(), Some(&program))
+        .map_err(|error| error.to_string())?;
+    let payload = &snapshot_bytes[..snapshot_bytes.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    assert_eq!(parsed.native_assets.len(), 1);
+    let compiled_bundle = parsed.into_bundle(root, Vec::new());
+    let compiled_app =
+        Headless::launch(&compiled_bundle).map_err(|error| format!("compiled native matrix run failed: {error}"))?;
+    let compiled_window = compiled_app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the compiled native matrix app must open a window".to_owned())?;
+    let tree = wait_for_tree(&compiled_app, compiled_window, needle)?;
+    assert!(tree.contains(needle), "unexpected compiled tree: {tree}");
+    drop(compiled_app);
+    assert_native_loaded(app_name, asset)?;
+    Ok(())
+}
+
+#[test]
+fn native_matrix_node_gyp_build_package_runs() -> Result<(), String> {
+    if !native_matrix_enabled() {
+        eprintln!("skipping native matrix test: set KORVID_NATIVE_MATRIX=1 (just test-native-matrix)");
+        return Ok(());
+    }
+    let package = native_matrix_package("bufferutil")?;
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let root = dir.path();
+    let store = deps::Store::open(cache.path());
+    extract_native_matrix_package(&store, &package)?;
+    let app_name = "napi-matrix-bufferutil";
+    let manifest = format!(
+        "[package]\nname = \"{app_name}\"\nentry = \"src/main.js\"\n\n[build]\ninclude = [\"src/**\"]\n\n[capabilities]\nfs = false\n\n[dependencies]\nbufferutil = \"{}\"\n\n[native.packages.bufferutil]\nnode_api = true\n",
+        package.version
+    );
+    write(root, "korvid.toml", manifest.as_bytes());
+    write(
+        root,
+        "src/main.js",
+        br#"import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import bufferUtil from "bufferutil";
+
+export default async function main(app) {
+  const source = Buffer.from("hello world");
+  const mask = Buffer.from([1, 2, 3, 4]);
+  const output = Buffer.alloc(source.length);
+  bufferUtil.mask(source, mask, output, 0, source.length);
+  bufferUtil.unmask(output, mask);
+  await app.openWindow({}, () => div().child(output.toString()));
+}
+"#,
+    );
+    write_lockfile(
+        root,
+        &[("bufferutil", &package.version)],
+        &[],
+        vec![
+            native_matrix_locked(&package, &[("node-gyp-build", "4.8.0")]),
+            locked_package("node-gyp-build", "4.8.0", &[], false),
+        ],
+    )?;
+    let project =
+        Project::load_with_store_env(root, &store, cli::NodeEnv::Production).map_err(|error| error.to_string())?;
+    assert_eq!(project.native_assets.len(), 1, "{:?}", project.native_assets);
+    check::verify_project(&project).map_err(|error| error.to_string())?;
+    run_native_matrix_disk_and_compiled(root, &project, app_name, "hello world")
+}
+
+fn literal_node_matrix_package() -> Option<&'static str> {
+    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some("@reckona/mreact-router-native-win32-x64-msvc")
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")) {
+        Some("@reckona/mreact-router-native-linux-x64-gnu")
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("@reckona/mreact-router-native-darwin-arm64")
+    } else {
+        None
+    }
+}
+
+#[test]
+fn native_matrix_literal_node_package_runs() -> Result<(), String> {
+    if !native_matrix_enabled() {
+        eprintln!("skipping native matrix test: set KORVID_NATIVE_MATRIX=1 (just test-native-matrix)");
+        return Ok(());
+    }
+    let Some(package_name) = literal_node_matrix_package() else {
+        eprintln!("skipping literal .node matrix test: no pinned package for this host target");
+        return Ok(());
+    };
+    let package = native_matrix_package(package_name)?;
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let root = dir.path();
+    let store = deps::Store::open(cache.path());
+    extract_native_matrix_package(&store, &package)?;
+    let app_name = "napi-matrix-literal";
+    let manifest = format!(
+        "[package]\nname = \"{app_name}\"\nentry = \"src/main.js\"\n\n[build]\ninclude = [\"src/**\"]\n\n[capabilities]\nfs = false\n\n[dependencies]\n\"{package_name}\" = \"{}\"\n\n[native.packages.\"{package_name}\"]\nnode_api = true\n",
+        package.version
+    );
+    write(root, "korvid.toml", manifest.as_bytes());
+    let source = format!(
+        "import {{ div }} from \"korvid\";\nimport mreact from \"{package_name}\";\n\nexport default async function main(app) {{\n  const html = mreact.escapeHtmlBatch([\"<a>\", \"b&c\"]).join(\",\");\n  const decoded = mreact.decodeFlightBase64(\"SGVsbG8=\").join(\",\");\n  await app.openWindow({{}}, () => div().child(html + \"|\" + decoded));\n}}\n"
+    );
+    write(root, "src/main.js", source.as_bytes());
+    write_lockfile(
+        root,
+        &[(package_name, &package.version)],
+        &[],
+        vec![native_matrix_locked(&package, &[])],
+    )?;
+    let project =
+        Project::load_with_store_env(root, &store, cli::NodeEnv::Production).map_err(|error| error.to_string())?;
+    assert_eq!(project.native_assets.len(), 1, "{:?}", project.native_assets);
+    check::verify_project(&project).map_err(|error| error.to_string())?;
+    run_native_matrix_disk_and_compiled(root, &project, app_name, "&lt;a&gt;,b&amp;c|72,101,108,108,111")
+}
+
 fn wait_for_tree(app: &Headless, window: u64, needle: &str) -> Result<String, String> {
     let mut tree = String::new();
     for _ in 0..200 {

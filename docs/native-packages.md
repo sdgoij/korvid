@@ -17,9 +17,10 @@
 
 Phases 1–3, the complete Node-API 8 bridge surface, the built-in
 `node-gyp-build` and `bindings` loader shims, `--target` parity for
-`check`/`build`, and cross-target hardening are implemented; phase 4
-adapter-loaded shared libraries, real-package coverage, signing and platform
-CI remain.
+`check`/`build`, cross-target hardening, and an initial real-package
+compatibility matrix are implemented; phase 4 adapter-loaded shared libraries
+and signing remain, and the matrix continues for packages outside the N-API
+bridge.
 
 - `crates/deps/src/target.rs` defines `Target` (`triple`, `os`, `cpu`,
   optional `libc`), Rust-triple parsing, and the npm `os`/`cpu`/`libc` list
@@ -59,10 +60,25 @@ CI remain.
   compiled addon tests through `just test-napi` with
   `KORVID_REQUIRE_C_COMPILER=1`; a missing compiler fails the job instead of
   skipping.
+- The initial real-package compatibility matrix runs in the `native-matrix`
+  CI job via `just test-native-matrix` (opt-in with
+  `KORVID_NATIVE_MATRIX=1`; the default gate stays offline). Pinned tarball
+  URLs and SHA-512 SRIs live in `crates/cli/fixtures/napi-npm/packages.json`;
+  missing tarballs are fetched into `cache/` only when the matrix is enabled.
+  It loads `bufferutil@4.3.0` through the built-in `node-gyp-build` shim and
+  `@reckona/mreact-router-native-<platform>@0.0.235` through a literal `.node`
+  require in disk and compiled builds. The `bindings` path stays covered by the
+  compiled C fixture because packages using that loader normally compile during
+  install and ship no prebuilt `.node`.
+- Legacy N-API module registration (`napi_module_register` / `NAPI_MODULE`) is
+  cached per addon path: the CRT initializer runs only on the first load of a
+  library, so a second realm in the same process (reload or a compiled run)
+  reuses the registered module pointer instead of reporting a missing
+  registration.
 
-Still unimplemented: adapter-loaded shared libraries, real-package coverage,
-and platform signing. The existing npm pipeline accepts ESM and a static
-CommonJS layer and does not run lifecycle scripts (ADR 026).
+Still unimplemented: adapter-loaded shared libraries and platform signing.
+The existing npm pipeline accepts ESM and a static CommonJS layer and does not
+run lifecycle scripts (ADR 026).
 
 Phase 2 is also implemented: `[native.packages]` (`adapter`, `node_api`,
 `addons`, `include`) is parsed and validated in `crates/cli/src/manifest.rs`;
@@ -999,8 +1015,10 @@ All tests must be network-free and must not execute untrusted npm binaries.
   - the default gate does not load npm-supplied binaries. N-API positive
     tests use only the compiled fixture and run in the `native-fixture` job on
     Linux/Windows/macOS with the platform C toolchain; real-package
-    compatibility is tracked in a separate matrix of
-    pinned, prefetched package tarballs.
+    compatibility is tracked in the opt-in `native-matrix` job using the pinned
+    tarballs in `crates/cli/fixtures/napi-npm/packages.json` (`--target`
+    parity, `node-gyp-build` and literal `.node` loaders in disk and compiled
+    builds).
 
 Existing gates (`just gate`, workspace tests, `tsc`, doc tests) continue to
 apply. No new dependency is required for target selection, lockfile platform
@@ -1120,15 +1138,16 @@ bridge may add their own vetted Rust crates and audited loader feature.
    functions, buffers/external memory, environment cleanup, type tags,
    freeze/seal, BigInt/dates, and the unsupported `napi_get_uv_event_loop`
    policy), add `node-gyp-build` and `bindings` loader shims, and build a matrix
-   of pinned real prebuilt packages. Keep v9/v10 and V8/NAN addons as named
-   unsupported cases until explicitly added.
+   of pinned real prebuilt packages. The first real-package matrix is implemented
+   (`bufferutil` via `node-gyp-build`, `@reckona/mreact-router-native` via
+   literal `.node`, opt-in in `native-matrix` CI); keep extending it and keep
+   v9/v10 and V8/NAN addons as named unsupported cases until explicitly added.
 5. **Cross-target hardening and adapter fallback.**
    Cross-target hardening is implemented (runner capability metadata/checks,
    adapter asset requirement errors, fat Mach-O slice validation, native size
-   and diagnostics). Remaining: adapter-loaded shared libraries, signing/
-   loading platform CI (including the compiled fixture addon job), and a
-   real-package compatibility matrix for packages not covered by the N-API
-   bridge.
+   and diagnostics), as are the compiled fixture and real-package matrix CI
+   jobs. Remaining: adapter-loaded shared libraries, signing, and additional
+   compatibility-matrix packages not covered by the N-API bridge.
 
 ## Research notes
 

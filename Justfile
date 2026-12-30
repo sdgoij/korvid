@@ -58,6 +58,12 @@ test-napi:
     {{cargo}} test -p cli --test conformance napi_addon_loads_in_disk_and_compiled_builds
     {{cargo}} test -p cli --test conformance bindings_shim_loads_admitted_addon_in_disk_and_compiled_builds
 
+# Opt-in real-package compatibility matrix. Downloads pinned tarballs into
+# `crates/cli/fixtures/napi-npm/cache/` (ignored) when missing; not part of the
+# default gate because it loads npm-supplied binaries and needs network.
+test-native-matrix:
+    KORVID_NATIVE_MATRIX=1 {{cargo}} test -p cli --test conformance native_matrix_
+
 # Doc tests. There are none yet; the recipe exists so a broken example fails.
 doc:
     {{cargo}} test --workspace --doc
