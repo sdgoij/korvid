@@ -258,7 +258,9 @@ pub fn build_plugin(project: &Project, options: &BuildOptions, profile: Profile)
     if !artifact.exists() {
         return Err(BuildError::MissingHostBinary { path: artifact });
     }
-    package(project, &target, &artifact, options.out.as_deref())
+    let mut built = package(project, &target, &artifact, options.out.as_deref())?;
+    build::apply_signing(&mut built, &options.signing)?;
+    Ok(built)
 }
 
 /// Copy a built host binary to the output path and append `[payload][footer]`.
@@ -307,6 +309,7 @@ pub fn package(
         runner_len: binary.len(),
         payload_len,
         output_len: bytes.len(),
+        signed: None,
     })
 }
 

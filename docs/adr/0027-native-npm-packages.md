@@ -142,8 +142,10 @@ the admitted assets through `HostBuilder::on_native_assets` and
 shared-library fixture verifies plugin registration, materialization and
 loading in disk and compiled builds. Lifecycle script diagnostics name
 `preinstall`/`install`/`postinstall` when a script-built native artifact is
-missing, while packages with target-matching prebuilt assets still load. Of
-phase 4 only platform signing remains open.
+missing, while packages with target-matching prebuilt assets still load.
+Platform signing is implemented by [ADR 028](0028-platform-signing.md);
+notarization/app-bundle packaging and additional matrix packages remain
+follow-up work.
 
 ## Alternatives considered
 

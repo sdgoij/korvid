@@ -70,3 +70,7 @@ macOS, where appending bytes invalidates an existing signature).
   compiles the runner for the host and any cross target whose toolchain is
   available, and `korvid build` selects from the compiled table. Cross-target
   packaging remains supported; the no-signing rule is unchanged.
+- 2026-12-30: The no-signing rule is superseded by
+  [ADR 028](0028-platform-signing.md): `korvid build` signs the final output
+  after appending the payload (macOS ad-hoc by default / Developer ID identity,
+  opt-in Windows Authenticode; notarization and app bundles remain open).

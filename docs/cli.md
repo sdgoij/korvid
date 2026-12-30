@@ -565,10 +565,14 @@ lighter runner variant (no JIT) can be added later if size becomes a problem.
 1. Validate the project (`check`) and collect files into the snapshot payload.
 2. Select the runner for the host target (or `--target`).
 3. Write `runner_bytes + payload + footer` to `dist/<name>[.exe]`, set the
-   executable bit on Unix. No code signing or notarization is performed in v1
-   ([ADR 0005](adr/0005-basic-runner-matrix.md)); signing is deliberately left
-   to a later ADR (it matters on macOS, where appending bytes invalidates an
-   existing signature, and for Windows installers/distribution).
+   executable bit on Unix, then sign the completed file ([ADR 028](adr/0028-platform-signing.md)).
+   On a macOS host signing is ad-hoc (`codesign --sign -`) by default, or a
+   Developer ID via `--macos-identity` / `KORVID_MACOS_SIGN_IDENTITY`; Windows
+   signing is opt-in via `--windows-certificate` / `KORVID_WINDOWS_SIGN_CERTIFICATE`
+   with the password only in `KORVID_WINDOWS_SIGN_PASSWORD`; Linux outputs are
+   unsigned. Cross-target macOS/Windows builds stay unsigned unless explicit
+   signing configuration is rejected as unsupported on the host. Notarization
+   and app-bundle packaging are deferred.
 
 Properties:
 
@@ -1074,11 +1078,10 @@ Target matrix ([ADR 0005](adr/0005-basic-runner-matrix.md)):
   Linux. "Single executable" means all app code/assets are bundled; it still
   links/ships against the platform graphics stack (X11/Wayland, Vulkan/GL,
   fontconfig), as any GPUI binary does.
-- macOS arm64/x86_64 — stock + plugin; the stock runner is embedded and
-  packages unsigned output in v1. Signing/notarization is deferred to a later
-  decision ([ADR 0005](adr/0005-basic-runner-matrix.md)); until then a macOS
-  stock build is not distribution-ready and may need manual re-signing by the
-  app author.
+- macOS arm64/x86_64 — stock + plugin; the stock runner is embedded. Builds
+  on a macOS host are ad-hoc signed by default and can use a Developer ID via
+  `--macos-identity`/`KORVID_MACOS_SIGN_IDENTITY` ([ADR 028](adr/0028-platform-signing.md)).
+  Notarization and app-bundle packaging remain follow-up work.
 - Other targets — only if a runner is built and embedded; host plugins support
   whatever GPUI/Cargo can cross-compile with the user's toolchain.
 
@@ -1096,8 +1099,9 @@ questions were resolved by ADRs 015–017; remaining:
    template variant as well.
 3. **Runner variants**: beyond the default embedded runner, are lighter
    variants (JIT off) or per-app feature selection worth prebuilding?
-4. **Signing/notarization** (deferred): define the macOS and Windows signing
-   story before a release needs it; see ADR 0005.
+4. **Notarization/app bundles**: platform signing itself is implemented in
+   [ADR 028](adr/0028-platform-signing.md); notarization, macOS app-bundle
+   layout and re-signing embedded npm binaries remain open.
 5. **Test runner conveniences**: `korvid test --filter <text>` selects tests
    by test name or module path; watch mode, timeouts for async tests and
    snapshot testing remain open, to decide based on real app tests.

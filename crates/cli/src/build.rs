@@ -9,6 +9,7 @@ use crate::compile::{self, CompileError};
 use crate::host::{self, Profile};
 use crate::project::{Project, ProjectError};
 use crate::runners;
+use crate::signing::{self, SignError, SigningConfig};
 use crate::snapshot::{self, SnapshotError};
 
 #[derive(Debug, Clone, Default)]
@@ -16,6 +17,7 @@ pub struct BuildOptions {
     pub target: Option<String>,
     pub out: Option<PathBuf>,
     pub quiet: bool,
+    pub signing: SigningConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +32,9 @@ pub struct BuiltApp {
     pub runner_len: usize,
     pub payload_len: usize,
     pub output_len: usize,
+    /// Signing description when the output was signed (`ad-hoc (macOS)` or
+    /// `macOS identity ...` / `Windows certificate ...`).
+    pub signed: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -40,6 +45,8 @@ pub enum BuildError {
     Snapshot(#[from] SnapshotError),
     #[error(transparent)]
     Compile(#[from] CompileError),
+    #[error(transparent)]
+    Signing(#[from] SignError),
     #[error("`--profile` only applies to a host plugin project (one with a root Cargo.toml)")]
     ProfileRequiresPlugin,
     #[error(
@@ -152,7 +159,19 @@ pub fn build_stock(project: &Project, options: &BuildOptions) -> Result<BuiltApp
         .unwrap_or_else(|| runners::host_target().to_owned());
     let runner = runners::runner_for(&target).ok_or_else(|| BuildError::missing_runner(&target))?;
     check_runner_napi(project, &target, runners::runner_napi_version(&target).unwrap_or(0))?;
-    build_with_runner(project, &target, options.out.as_deref(), runner)
+    let mut built = build_with_runner(project, &target, options.out.as_deref(), runner)?;
+    apply_signing(&mut built, &options.signing)?;
+    Ok(built)
+}
+
+/// Sign a written output after `[runner][payload][footer]` is complete (ADR
+/// 028). Appending the payload invalidates any pre-existing macOS signature.
+pub(crate) fn apply_signing(built: &mut BuiltApp, config: &SigningConfig) -> Result<(), BuildError> {
+    if let Some(plan) = signing::plan_signing(&built.path, &built.target, config)? {
+        signing::execute(&plan, &built.path)?;
+        built.signed = Some(plan.description);
+    }
+    Ok(())
 }
 
 /// Reject a `node_api` project when the selected runner lacks the required
@@ -214,6 +233,7 @@ pub fn build_with_runner(
         runner_len: runner.len(),
         payload_len,
         output_len: bytes.len(),
+        signed: None,
     })
 }
 
@@ -237,8 +257,12 @@ pub fn summary(built: &BuiltApp) -> String {
     } else {
         format!(", {} native assets ({} bytes)", built.native_assets, built.native_bytes)
     };
+    let signed = match &built.signed {
+        Some(description) => format!(", signed: {description}"),
+        None => String::new(),
+    };
     format!(
-        "built {} ({}, {})\n  {} files{native}, runner {} bytes, payload {} bytes, output {} bytes",
+        "built {} ({}, {})\n  {} files{native}{signed}, runner {} bytes, payload {} bytes, output {} bytes",
         built.path.display(),
         built.host,
         built.target,
@@ -403,6 +427,7 @@ mod tests {
             target: Some("riscv64-unknown-none".to_owned()),
             out: None,
             quiet: false,
+            signing: SigningConfig::default(),
         };
         let error = match build_stock(&project, &options) {
             Ok(_) => panic!("a missing embedded runner must fail"),

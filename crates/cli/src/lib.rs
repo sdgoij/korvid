@@ -18,6 +18,7 @@ pub mod paths;
 pub mod plugin;
 pub mod project;
 pub mod runners;
+pub mod signing;
 pub mod snapshot;
 pub mod test;
 pub mod watch;
@@ -94,6 +95,14 @@ Build options:
   --target <triple>       Target for the runner (default: host target; passed to Cargo for host plugins)
   --out <path>            Output path (default: dist/<name>[.exe], project-relative)
   --profile dev|release   Host plugin projects only
+  --macos-identity <id>   macOS signing identity, `-` ad-hoc, or `none` to skip
+                          (default: ad-hoc on macOS; env KORVID_MACOS_SIGN_IDENTITY)
+  --macos-entitlements <path>
+                          macOS entitlements plist (env KORVID_MACOS_ENTITLEMENTS)
+  --windows-certificate <path>
+                          Windows Authenticode certificate .pfx (env KORVID_WINDOWS_SIGN_CERTIFICATE)
+  --windows-timestamp-url <url>
+                          Windows timestamp URL (env KORVID_WINDOWS_SIGN_TIMESTAMP_URL)
   --quiet                 Suppress the build summary
 
 Check options:
@@ -247,6 +256,10 @@ struct BuildFlags {
     out: Option<PathBuf>,
     profile: Option<Profile>,
     quiet: bool,
+    macos_identity: Option<String>,
+    macos_entitlements: Option<PathBuf>,
+    windows_certificate: Option<PathBuf>,
+    windows_timestamp_url: Option<String>,
     app_args: Vec<String>,
 }
 
@@ -266,6 +279,16 @@ fn parse_build_flags(args: &[String], command: &str, allow_app_args: bool) -> Re
                 );
             }
             "--quiet" => flags.quiet = true,
+            "--macos-identity" => flags.macos_identity = Some(take_value(args, &mut index, "--macos-identity")?),
+            "--macos-entitlements" => {
+                flags.macos_entitlements = Some(PathBuf::from(take_value(args, &mut index, "--macos-entitlements")?));
+            }
+            "--windows-certificate" => {
+                flags.windows_certificate = Some(PathBuf::from(take_value(args, &mut index, "--windows-certificate")?));
+            }
+            "--windows-timestamp-url" => {
+                flags.windows_timestamp_url = Some(take_value(args, &mut index, "--windows-timestamp-url")?);
+            }
             "--" if allow_app_args => {
                 flags.app_args.extend_from_slice(&args[index + 1..]);
                 break;
@@ -295,10 +318,25 @@ fn command_build(args: &[String]) -> Result<u8, Error> {
     }
     .map_err(Error::failure)?;
     check::verify_project(&project).map_err(Error::failure)?;
+    let mut signing = signing::SigningConfig::from_env().resolve_paths(&dir);
+    if let Some(identity) = flags.macos_identity {
+        signing.macos_identity = Some(identity);
+    }
+    if let Some(path) = flags.macos_entitlements {
+        signing.macos_entitlements = Some(path);
+    }
+    if let Some(path) = flags.windows_certificate {
+        signing.windows_certificate = Some(path);
+    }
+    if let Some(url) = flags.windows_timestamp_url {
+        signing.windows_timestamp_url = Some(url);
+    }
+    let signing = signing.resolve_paths(&dir);
     let options = BuildOptions {
         target: target.as_ref().map(|target| target.triple.clone()),
         out: flags.out,
         quiet: flags.quiet,
+        signing,
     };
     let built = build::build_project(&project, &options, flags.profile).map_err(Error::failure)?;
     if !flags.quiet {
@@ -534,6 +572,7 @@ mod tests {
             vec!["build", "--mode"],
             vec!["build", "--mode", "turbo"],
             vec!["build", "--profile", "fast"],
+            vec!["build", "--windows-password", "secret"],
             vec!["build", "--target", "not-a-target"],
             vec!["check", "extra"],
             vec!["check", "--target"],
@@ -574,6 +613,34 @@ mod tests {
             assert_eq!(error.exit_code(), 2, "{invocation:?}: {error}");
             assert!(matches!(error, Error::Usage(_)), "{invocation:?}: {error:?}");
         }
+    }
+
+    #[test]
+    fn build_signing_flags_parse_and_passwords_stay_in_the_environment() {
+        let flags = match parse_build_flags(
+            &args(&[
+                "--macos-identity",
+                "Developer ID Application: Demo",
+                "--macos-entitlements",
+                "signing/ent.plist",
+                "--windows-certificate",
+                "signing/demo.pfx",
+                "--windows-timestamp-url",
+                "https://timestamp.example.test",
+            ]),
+            "build",
+            false,
+        ) {
+            Ok(flags) => flags,
+            Err(error) => panic!("parse failed: {error}"),
+        };
+        assert_eq!(flags.macos_identity.as_deref(), Some("Developer ID Application: Demo"));
+        assert_eq!(flags.macos_entitlements, Some(PathBuf::from("signing/ent.plist")));
+        assert_eq!(flags.windows_certificate, Some(PathBuf::from("signing/demo.pfx")));
+        assert_eq!(
+            flags.windows_timestamp_url.as_deref(),
+            Some("https://timestamp.example.test")
+        );
     }
 
     #[test]

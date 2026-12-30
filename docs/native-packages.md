@@ -19,8 +19,9 @@ Phases 1–3, the complete Node-API 8 bridge surface, the built-in
 `node-gyp-build` and `bindings` loader shims, `--target` parity for
 `check`/`build`, cross-target hardening, and an initial real-package
 compatibility matrix are implemented, including sibling shared-library staging
-and the public adapter/plugin API for packaged shared libraries; signing
-remains, and the matrix continues for packages outside the N-API bridge.
+and the public adapter/plugin API for packaged shared libraries; platform
+signing is implemented per ADR 028, and the matrix continues for packages
+outside the N-API bridge.
 
 - `crates/deps/src/target.rs` defines `Target` (`triple`, `os`, `cpu`,
   optional `libc`), Rust-triple parsing, and the npm `os`/`cpu`/`libc` list
@@ -100,8 +101,8 @@ remains, and the matrix continues for packages outside the N-API bridge.
   package scripts). A package that declares install scripts but ships a
   target-matching prebuilt asset (for example `bufferutil`) still loads.
 
-Still unimplemented: platform signing. The existing npm pipeline accepts ESM
-and a static CommonJS layer and does not run lifecycle scripts (ADR 026).
+The existing npm pipeline accepts ESM and a static CommonJS layer and does not
+run lifecycle scripts (ADR 026).
 
 Phase 2 is also implemented: `[native.packages]` (`adapter`, `node_api`,
 `addons`, `include`) is parsed and validated in `crates/cli/src/manifest.rs`;
@@ -932,11 +933,17 @@ What still matters operationally:
 - A target with no selected native asset for an adapter that declares one, or
   no target-matching `.node` for a `node_api` package, is a build error naming
   the requirement and target.
-- Rust adapters compiled into the runner inherit its platform
-  signing/notarization story. N-API addons and adapter-loaded shared libraries
-  are embedded and extracted, so they need their own platform handling:
-  macOS hardened-runtime library validation/signing, Windows code signing,
-  SmartScreen reputation and DLL search rules, and Linux loader permissions.
+- Platform signing is implemented by [ADR 028](adr/0028-platform-signing.md):
+  `korvid build` signs the final `[runner][payload][footer]` file after
+  writing it (macOS ad-hoc by default or a Developer ID identity with default
+  hardened-runtime/JIT/library-validation entitlements; Windows opt-in
+  Authenticode via `signtool` and an environment password; Linux unsigned).
+  Rust adapters compiled into the runner inherit the runner signature. N-API
+  addons and adapter-loaded shared libraries keep their original bytes and
+  upstream signatures; macOS's default `disable-library-validation`
+  entitlement lets extracted addons load, while re-signing embedded
+  third-party binaries and macOS app bundles/notarization remain follow-up
+  packaging work. Windows SmartScreen evaluates extracted binaries separately.
   This extraction cost is part of supporting the N-API bridge; adapters
   linked into the runner avoid it. The audited loader must use the
   materialized directory explicitly and must not inherit package-controlled
@@ -1180,8 +1187,9 @@ bridge may add their own vetted Rust crates and audited loader feature.
    and diagnostics), as are the compiled fixture and real-package matrix CI
    jobs, sibling shared-library staging, and the public adapter/plugin
    `NativeAssets`/`NativeLibrary` API with its plugin-scripting coverage.
-   Remaining: signing and additional compatibility-matrix packages not covered
-   by the N-API bridge.
+   Platform signing is implemented per ADR 028. Remaining: additional
+   compatibility-matrix packages not covered by the N-API bridge, and
+   notarization/app-bundle packaging.
 
 ## Research notes
 

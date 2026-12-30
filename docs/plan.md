@@ -102,8 +102,9 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
   prebuilding.
 - **Text input follow-ups**: multi-line (`textarea`), word navigation, undo/redo,
   composition underlines and controlled selection.
-- **Signing/notarization**: deferred (ADR 005); define before a release needs
-  it.
+- **Signing/notarization**: platform signing is implemented in
+  [ADR 028](adr/0028-platform-signing.md) (macOS ad-hoc/Developer ID, opt-in
+  Windows Authenticode); notarization and app-bundle packaging remain open.
 - **Test runner conveniences**: `korvid test --filter <text>` is implemented;
   watch mode, async test timeouts and snapshot testing remain open.
 - **npm dependencies and `package.json` import**: accepted as
