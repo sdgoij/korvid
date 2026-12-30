@@ -75,7 +75,7 @@ export function ResultRow(props) {
   const snippet = stripInlineMarkdown(item.snippet || item.summary || "");
   return div()
     .id("result-" + item.id)
-    .h(88)
+    .h(112)
     .w(WIDTH)
     .px(20)
     .py(10)
@@ -86,9 +86,9 @@ export function ResultRow(props) {
     .borderColor(BORDER)
     .cursorPointer()
     .hover((style) => style.bg(PANEL))
-    .child(div().textLg().textColor(LINK).lineClamp(1).w(percent(100)).minW(0).child(item.title))
-    .child(div().textXs().textColor(URL_COLOR).truncate().w(percent(100)).minW(0).child(item.url))
-    .child(div().textSm().textColor(MUTED).lineClamp(2).w(percent(100)).minW(0).child(snippet))
+    .child(div().textLg().textColor(LINK).lineClamp(1).child(item.title))
+    .child(div().textXs().textColor(URL_COLOR).truncate().child(item.url))
+    .child(div().textSm().textColor(MUTED).lineClamp(2).child(snippet))
     .onClick(() => {
       if (props.onOpen) {
         props.onOpen(item.titleKey);
@@ -214,7 +214,7 @@ function ArticleView(props) {
               }
             }),
         )
-        .child(div().flex1().minW(0).textLg().bold().lineClamp(1).child(article.title)),
+        .child(div().flex1().textLg().bold().lineClamp(1).child(article.title)),
     )
     .child(
       div()
