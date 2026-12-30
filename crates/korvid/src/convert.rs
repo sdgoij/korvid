@@ -71,7 +71,7 @@ fn render_value(value: &Value) -> String {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NodeDesc {
     #[serde(rename = "type")]
@@ -98,7 +98,7 @@ pub(crate) struct NodeDesc {
     pub(crate) props: Map<String, Value>,
 }
 
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct StatesDesc {
     #[serde(default)]
@@ -123,14 +123,14 @@ impl StatesDesc {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct FocusableDesc {
     #[serde(default)]
     tab_index: Option<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum ChildDesc {
     Text(String),
@@ -163,7 +163,7 @@ fn is_input_event(name: &str) -> bool {
 fn is_kit_event(name: &str) -> bool {
     matches!(
         name,
-        "change" | "input" | "submit" | "confirm" | "cancel" | "close" | "resize" | "select" | "toggle"
+        "change" | "input" | "submit" | "confirm" | "cancel" | "close" | "resize" | "select" | "toggle" | "layout"
     )
 }
 

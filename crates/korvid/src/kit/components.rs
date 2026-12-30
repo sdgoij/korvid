@@ -71,6 +71,7 @@ pub(crate) fn build(
             "close" => matches!(component, "Dialog" | "Notification"),
             "resize" => component == "Resizable",
             "select" | "toggle" => component == "Tree",
+            "layout" => component == "Dock",
             _ => true,
         };
         if !allowed {
@@ -81,7 +82,7 @@ pub(crate) fn build(
             ));
         }
     }
-    if !matches!(component, "Popover" | "Resizable" | "Grid") && !node.children.is_empty() {
+    if !matches!(component, "Popover" | "Resizable" | "Grid" | "Dock") && !node.children.is_empty() {
         return Err(ConvertError::new(
             &node.path,
             "children",
@@ -109,6 +110,7 @@ pub(crate) fn build(
         "Table" => crate::kit::table::build_table(node, style, flags, shared, window_id, window, cx),
         "Tree" => crate::kit::tree::build_tree(node, style, flags, shared, window_id, window, cx),
         "CodeEditor" => build_code_editor(node, style, flags, shared, window_id, window, cx),
+        "Dock" => crate::kit::dock::build_dock(node, style, flags, shared, window_id, window, cx),
         other => Err(ConvertError::new(
             &node.path,
             "component",

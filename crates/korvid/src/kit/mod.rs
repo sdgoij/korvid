@@ -4,6 +4,7 @@
 
 pub(crate) mod chart;
 pub(crate) mod components;
+pub(crate) mod dock;
 pub(crate) mod fields;
 pub(crate) mod grid;
 pub(crate) mod select;

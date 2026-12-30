@@ -353,6 +353,25 @@ function KitDemo() {
         .id("editor")
         .onInput((event) => setSubmitted(event.value)),
     )
+    .child(
+      kit("Dock", {
+        panels: [
+          { id: "files", title: "Files" },
+          { id: "editor", title: "Editor", closable: true },
+        ],
+        layout: {
+          center: {
+            split: "horizontal",
+            sizes: [160, null],
+            children: [{ tabs: ["files"] }, { tabs: ["editor"], active: 0 }],
+          },
+        },
+      })
+        .id("dock")
+        .child(div().child("Files"))
+        .child(div().child("Editor"))
+        .onLayout((event) => setClicked(event.layout.center !== undefined)),
+    )
     .child(`checked=${checked} clicked=${clicked} name=${name} submitted=${submitted} selected=${selected}`);
 }
 

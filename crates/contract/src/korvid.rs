@@ -1075,6 +1075,7 @@ events work as on any interactive element."###,
                         "Table",
                         "Tree",
                         "CodeEditor",
+                        "Dock",
                     ],
                     "The gpui-kit component a `kit()` element names.",
                 ),
@@ -1274,6 +1275,59 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                         ro_prop("expanded", "boolean", "Whether the item is now expanded."),
                     ],
                     "Payload handed to `Kit.onToggle` and the kit `onToggle` prop.",
+                ),
+                interface(
+                    "KitDockPanel",
+                    "",
+                    &[],
+                    &[
+                        prop("id", "string", "Stable panel identity, unique across the dock."),
+                        opt_prop("title", "string", "Tab and title text; defaults to `id`."),
+                        opt_prop("closable", "boolean", "Allow the panel to be closed (default true)."),
+                        opt_prop("visible", "boolean", "Show the panel in its group (default true)."),
+                    ],
+                    "One panel of a kit `Dock`; its body is the matching child descriptor.",
+                ),
+                type_alias(
+                    "KitDockNode",
+                    "",
+                    "{ readonly tabs: readonly string[]; readonly active?: number } | { readonly split: 'horizontal' | 'vertical'; readonly children: readonly KitDockNode[]; readonly sizes?: readonly (number | null)[] }",
+                    "One layout node of a kit `Dock`: a tab group or a split of child nodes.",
+                ),
+                interface(
+                    "KitDockRegion",
+                    "",
+                    &[],
+                    &[
+                        prop("layout", "KitDockNode", "Layout inside the dock region."),
+                        opt_prop("size", "number", "Dock size along its axis in pixels."),
+                        opt_prop("open", "boolean", "Whether the dock region is open (default true)."),
+                        opt_prop("collapsible", "boolean", "Allow the dock region to collapse."),
+                    ],
+                    "One side dock (left, right or bottom) of a kit `Dock`.",
+                ),
+                interface(
+                    "KitDockLayout",
+                    "",
+                    &[],
+                    &[
+                        opt_prop("center", "KitDockNode", "Layout of the center region."),
+                        opt_prop("left", "KitDockRegion", "Layout of the left dock."),
+                        opt_prop("right", "KitDockRegion", "Layout of the right dock."),
+                        opt_prop("bottom", "KitDockRegion", "Layout of the bottom dock."),
+                    ],
+                    "Layout of a kit `Dock`; every panel listed in `panels` must appear exactly once.",
+                ),
+                interface(
+                    "KitDockLayoutEvent",
+                    "",
+                    &[],
+                    &[ro_prop(
+                        "layout",
+                        "KitDockLayout",
+                        "Current dock layout in the same schema as the `layout` prop.",
+                    )],
+                    "Payload handed to `Kit.onLayout` and the kit `onLayout` prop after a user rearranges, moves, closes or selects a dock panel.",
                 ),
                 interface(
                     "KitSelectOption",
@@ -1503,6 +1557,16 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                             "Show code editor line numbers (CodeEditor; defaults to `true`).",
                         ),
                         opt_prop(
+                            "panels",
+                            "readonly KitDockPanel[]",
+                            "Panel metadata (Dock; required). Each entry consumes one child as its body.",
+                        ),
+                        opt_prop(
+                            "layout",
+                            "KitDockLayout",
+                            "Initial/controlled dock layout (Dock). Omit for a center tab group of every panel.",
+                        ),
+                        opt_prop(
                             "onClick",
                             "(event: ClickEvent, ctx: EventContext) => void",
                             "Click handler prop, equivalent to `.onClick()`.",
@@ -1526,6 +1590,11 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                             "onToggle",
                             "(event: KitTreeToggleEvent, ctx: EventContext) => void",
                             "Expand/collapse handler prop for Tree, equivalent to `.onToggle()`.",
+                        ),
+                        opt_prop(
+                            "onLayout",
+                            "(event: KitDockLayoutEvent, ctx: EventContext) => void",
+                            "Layout handler prop for Dock, equivalent to `.onLayout()`.",
                         ),
                         opt_prop(
                             "onConfirm",
@@ -1580,7 +1649,7 @@ and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
                         opt_prop(
                             "children",
                             "Child | readonly Child[]",
-                            "Children to append, equivalent to `.child(...)`. Only `Popover` accepts children (as popup content); other kit components reject them at render time.",
+                            "Children to append, equivalent to `.child(...)`. Only `Popover` (popup content), `Resizable`, `Grid` and `Dock` (one body per panel, in order) accept children; other kit components reject them at render time.",
                         ),
                     ],
                     r###"Component props for `kit()`. Only the props the named component
@@ -1594,8 +1663,10 @@ become its popup content. Composite components: `Chart` renders JSON `data`
 (`kind` selects bar/line/area/pie/scatter/radar/radialBar/candlestick),
 `Table` renders `columns` and `rows`, `Tree` renders nested `items` and is
 controlled by `selected` or starts from `defaultSelected` (dispatching `select`
-and `toggle`), and `CodeEditor` is a multi-line code editor dispatching `input`
-with the same `{ value, selection }` payload as `Input`."###,
+and `toggle`), `CodeEditor` is a multi-line code editor dispatching `input`
+with the same `{ value, selection }` payload as `Input`, and `Dock` renders
+`panels` with one child body per panel in `layout` (dispatching `layout` when
+the user rearranges panels)."###,
                 ),
                 interface(
                     "Kit",
@@ -1658,6 +1729,16 @@ with the same `{ value, selection }` payload as `Input`."###,
                             "Called when a Tree item expands or collapses.",
                         ),
                         method(
+                            "onLayout",
+                            "",
+                            &[param(
+                                "handler",
+                                "(event: KitDockLayoutEvent, ctx: EventContext) => void",
+                            )],
+                            "this",
+                            "Called when a Dock user rearranges, moves, closes or selects panels.",
+                        ),
+                        method(
                             "onConfirm",
                             "",
                             &[param("handler", "(event: EventContext) => void")],
@@ -1700,7 +1781,8 @@ requested `checked` back and re-renders; Input, Textarea and CodeEditor keep
 their entity state across re-renders and realm reloads and dispatch
 `input`/`submit` with the same `{value, selection}` payload as the native
 `input()`. Composite components are `Chart`, `Table`, `Tree` (dispatches
-`select`/`toggle`) and `CodeEditor` (`language`, `lineNumbers`, `readonly`).
+`select`/`toggle`), `CodeEditor` (`language`, `lineNumbers`, `readonly`) and
+`Dock` (dispatches `layout`).
 
 ```js
 const [on, setOn] = useState(false);

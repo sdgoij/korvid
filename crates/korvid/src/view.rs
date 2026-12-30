@@ -1197,6 +1197,264 @@ export default async function main(app) {
         cx.run_until_parked();
     }
 
+    #[cfg(feature = "kit")]
+    const KIT_DOCK_VIEW_APP: &str = r#"
+import { div, h, kit, useState } from "korvid";
+
+function Files() {
+  const [count, setCount] = useState(0);
+  return div()
+    .flex()
+    .flexCol()
+    .gap(4)
+    .child("Files panel")
+    .child(
+      div()
+        .id("bump")
+        .child("bump=" + count)
+        .onClick(() => setCount((n) => n + 1)),
+    );
+}
+
+function Editor() {
+  return div().child("Editor panel");
+}
+
+function Terminal() {
+  return div().child("Terminal panel");
+}
+
+function App() {
+  const [layout, setLayout] = useState("none");
+  const [layoutState, setLayoutState] = useState(null);
+  const [events, setEvents] = useState(0);
+  const initialLayout = {
+    center: {
+      split: "horizontal",
+      sizes: [220, null],
+      children: [{ tabs: ["files"] }, { tabs: ["editor"] }],
+    },
+    bottom: { layout: { tabs: ["terminal"] }, size: 140, open: true },
+  };
+  return div()
+    .flex()
+    .flexCol()
+    .size(600, 480)
+    .child(
+      kit("Dock", {
+        panels: [
+          { id: "files", title: "Files" },
+          { id: "editor", title: "Editor", closable: false },
+          { id: "terminal", title: "Terminal" },
+        ],
+        layout: layoutState === null ? initialLayout : layoutState,
+      })
+        .id("dock")
+        .size(600, 440)
+        .child(h(Files))
+        .child(h(Editor))
+        .child(h(Terminal))
+        .onLayout((event) => {
+          setLayout(JSON.stringify(event.layout));
+          setLayoutState(event.layout);
+          setEvents((n) => n + 1);
+        }),
+    )
+    .child("layout=" + layout + ";events=" + events);
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Kit dock", width: 600, height: 480 }, App);
+}
+"#;
+
+    #[cfg(feature = "kit")]
+    #[gpui::test]
+    fn kit_dock_renders_panels_and_reports_user_layout_changes(cx: &mut gpui::TestAppContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", KIT_DOCK_VIEW_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+        redraw(&mut visual);
+
+        let initial = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed: {error}"),
+        };
+        assert!(initial.contains("\"component\":\"Dock\""), "{initial}");
+        assert!(!initial.contains("korvid:"), "unexpected error render: {initial}");
+        assert!(
+            initial.contains("layout=none;events=0"),
+            "programmatic layout apply must not echo onLayout: {initial}"
+        );
+        assert!(
+            shared.element_bounds_json(1, "dock").is_some(),
+            "the dock was not measured"
+        );
+        assert!(
+            shared.element_bounds_json(1, "bump").is_some(),
+            "the active panel body was not rendered"
+        );
+
+        // Panel content runs the normal event/state path.
+        let bump = element_center(&shared, "bump");
+        visual.simulate_click(bump, Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        let clicked = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after panel click: {error}"),
+        };
+        assert!(clicked.contains("bump=1"), "panel click did not reach JS: {clicked}");
+
+        // A user toggling a dock reports the live layout through `onLayout`.
+        redraw(&mut visual);
+        let area = match shared.test_dock_area(1, "dock") {
+            Some(area) => area,
+            None => panic!("dock area was not registered"),
+        };
+        visual.update(|window, cx| {
+            area.update(cx, |area, cx| {
+                area.toggle_dock(gpui_component::dock::DockPlacement::Bottom, window, cx);
+            });
+        });
+        visual.run_until_parked();
+        cx.run_until_parked();
+        let after = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after dock toggle: {error}"),
+        };
+        assert!(
+            after.contains("\\\"open\\\":false"),
+            "dock toggle did not report layout: {after}"
+        );
+        assert!(
+            after.contains("events=1"),
+            "the controlled layout round trip echoed: {after}"
+        );
+        assert!(
+            after.contains("bump=1"),
+            "panel content state lost after layout event: {after}"
+        );
+        // Feeding the reported layout back must settle without another event.
+        redraw(&mut visual);
+        visual.run_until_parked();
+        cx.run_until_parked();
+        let settled = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after controlled apply: {error}"),
+        };
+        assert!(
+            settled.contains("events=1"),
+            "controlled layout replay must not emit again: {settled}"
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    #[cfg(feature = "kit")]
+    #[gpui::test]
+    fn reload_preserves_kit_dock_layout_and_panels(cx: &mut gpui::TestAppContext) {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        };
+        let root = dir.path();
+        let main_path = root.join("src").join("main.js");
+        if let Err(error) = std::fs::create_dir_all(main_path.parent().unwrap_or(root)) {
+            panic!("create src: {error}");
+        }
+        if let Err(error) = std::fs::write(&main_path, KIT_DOCK_VIEW_APP) {
+            panic!("write main.js: {error}");
+        }
+        let config = DiskConfig {
+            root: root.to_path_buf(),
+            name: "dock-demo".to_owned(),
+            entry: "src/main.js".to_owned(),
+            includes: vec!["src/**".to_owned()],
+            fs: None,
+            storage: None,
+            net: None,
+            modules: Default::default(),
+            resolved_imports: Default::default(),
+            package_roots: Vec::new(),
+            node_env: crate::disk::DiskNodeEnv::Development,
+            watch: false,
+            native_assets: Vec::new(),
+        };
+        let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
+        let bundle = match config.load_bundle(Vec::new()) {
+            Ok(bundle) => bundle,
+            Err(error) => panic!("load bundle: {error}"),
+        };
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("prepare: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+        redraw(&mut visual);
+
+        let area = match shared.test_dock_area(1, "dock") {
+            Some(area) => area,
+            None => panic!("dock area was not registered"),
+        };
+        visual.update(|window, cx| {
+            area.update(cx, |area, cx| {
+                area.toggle_dock(gpui_component::dock::DockPlacement::Bottom, window, cx);
+            });
+        });
+        visual.run_until_parked();
+        cx.run_until_parked();
+        redraw(&mut visual);
+        assert!(
+            !shared
+                .test_dock_area(1, "dock")
+                .map(|area| visual
+                    .update(|_window, cx| area.read(cx).is_dock_open(gpui_component::dock::DockPlacement::Bottom)))
+                .unwrap_or(true),
+            "bottom dock should be closed before reload"
+        );
+
+        if let Err(error) = cx.update(|cx| shared.reload(cx, &config, &factory)) {
+            panic!("reload failed: {error}");
+        }
+        cx.run_until_parked();
+        visual.run_until_parked();
+        redraw(&mut visual);
+
+        let reloaded = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render after reload: {error}"),
+        };
+        assert!(reloaded.contains("\"component\":\"Dock\""), "{reloaded}");
+        assert!(
+            shared.element_bounds_json(1, "dock").is_some(),
+            "dock not measured after reload"
+        );
+        let still_closed = shared
+            .test_dock_area(1, "dock")
+            .map(|area| {
+                visual.update(|_window, cx| area.read(cx).is_dock_open(gpui_component::dock::DockPlacement::Bottom))
+            })
+            .unwrap_or(false);
+        assert!(!still_closed, "the live dock layout must survive a realm reload");
+        drop(visual);
+        cx.run_until_parked();
+    }
+
     const OVERFLOW_APP: &str = r#"
 import { div } from "korvid";
 

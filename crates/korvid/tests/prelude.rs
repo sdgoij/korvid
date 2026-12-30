@@ -1853,6 +1853,73 @@ fn kit_composite_components_serialize_props_and_dispatch_events() -> Result<(), 
     Ok(())
 }
 
+const KIT_DOCK_APP: &str = r#"
+import { div, h, kit, useState } from "korvid";
+
+function Files() {
+  return div().child("Files body");
+}
+
+function App() {
+  const [layout, setLayout] = useState("none");
+  return div()
+    .id("root")
+    .child(
+      kit("Dock", {
+        panels: [
+          { id: "files", title: "Files" },
+          { id: "editor", title: "Editor", closable: false, visible: true },
+        ],
+        layout: {
+          center: {
+            split: "horizontal",
+            sizes: [120, null],
+            children: [{ tabs: ["files"], active: 0 }, { tabs: ["editor"] }],
+          },
+        },
+      })
+        .id("dock")
+        .child(h(Files))
+        .child(div().child("Editor body"))
+        .onLayout((event) => setLayout(event.layout.bottom === undefined ? "center-only" : "with-bottom")),
+    )
+    .child("layout=" + layout);
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn kit_dock_serializes_panels_layout_and_dispatches_layout() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, KIT_DOCK_APP)?;
+    resolve_open(&mut context, 1)?;
+    let tree = render(&mut context, 1)?;
+    let dock = &tree["children"][0];
+    assert_eq!(dock["type"], "kit");
+    assert_eq!(dock["props"]["component"], "Dock");
+    assert_eq!(dock["props"]["panels"][0]["id"], "files");
+    assert_eq!(dock["props"]["panels"][1]["closable"], false);
+    assert_eq!(dock["props"]["layout"]["center"]["split"], "horizontal");
+    assert_eq!(dock["props"]["layout"]["center"]["sizes"][0], 120);
+    assert_eq!(dock["children"].as_array().map(Vec::len), Some(2));
+    assert_eq!(dock["children"][0]["children"][0], "Files body");
+    let layout_event = event_id(dock, "layout")?;
+    assert_eq!(tree["children"][1], "layout=none");
+
+    dispatch_json(
+        &mut context,
+        1,
+        layout_event,
+        r#"{"layout":{"center":{"tabs":["files","editor"],"active":1}}}"#,
+    )?;
+    let updated = render(&mut context, 1)?;
+    assert_eq!(updated["children"][1], "layout=center-only");
+    Ok(())
+}
+
 const KIT_LAYOUT_APP: &str = r#"
 import { div, kit, useState } from "korvid";
 
@@ -2024,6 +2091,16 @@ const element = {
       props: { id: "table", columns: [{ key: "a" }], rows: [["1"]] },
       children: [],
     },
+    {
+      type: "Dock",
+      props: {
+        id: "dock",
+        panels: [{ id: "files", title: "Files" }],
+        layout: { center: { tabs: ["files"] } },
+        onLayout() {},
+      },
+      children: [{ type: "div", props: {}, children: ["Files"] }],
+    },
   ],
 };
 globalThis.__kitReactTree = renderer.component(element).__korvidWindowRenderer.render(1);
@@ -2120,6 +2197,15 @@ fn react_adapter_maps_kit_host_types_to_kit_descriptors() -> Result<(), Box<dyn 
     assert_eq!(table["props"]["component"], "Table");
     assert_eq!(table["props"]["columns"][0]["key"], "a");
     assert_eq!(table["props"]["rows"][0][0], "1");
+
+    let dock = &children[11];
+    assert_eq!(dock["type"], "kit");
+    assert_eq!(dock["props"]["component"], "Dock");
+    assert_eq!(dock["props"]["panels"][0]["id"], "files");
+    assert_eq!(dock["props"]["layout"]["center"]["tabs"][0], "files");
+    assert!(event_id(dock, "layout").is_ok(), "dock layout event bound");
+    assert!(dock["props"]["onLayout"].is_null(), "onLayout must not leak");
+    assert_eq!(dock["children"].as_array().map(Vec::len), Some(1));
 
     let errors: Value = global_json(&mut context, "globalThis.__kitReactErrors")?;
     assert!(

@@ -852,7 +852,8 @@ declare module "korvid" {
     | "Chart"
     | "Table"
     | "Tree"
-    | "CodeEditor";
+    | "CodeEditor"
+    | "Dock";
 
   /**
    * Visual variant of a kit `Button`.
@@ -1133,6 +1134,96 @@ declare module "korvid" {
   }
 
   /**
+   * One panel of a kit `Dock`; its body is the matching child descriptor.
+   */
+  export interface KitDockPanel {
+    /**
+     * Stable panel identity, unique across the dock.
+     */
+    id: string;
+
+    /**
+     * Tab and title text; defaults to `id`.
+     */
+    title?: string;
+
+    /**
+     * Allow the panel to be closed (default true).
+     */
+    closable?: boolean;
+
+    /**
+     * Show the panel in its group (default true).
+     */
+    visible?: boolean;
+  }
+
+  /**
+   * One layout node of a kit `Dock`: a tab group or a split of child nodes.
+   */
+  export type KitDockNode = { readonly tabs: readonly string[]; readonly active?: number } | { readonly split: 'horizontal' | 'vertical'; readonly children: readonly KitDockNode[]; readonly sizes?: readonly (number | null)[] };
+
+  /**
+   * One side dock (left, right or bottom) of a kit `Dock`.
+   */
+  export interface KitDockRegion {
+    /**
+     * Layout inside the dock region.
+     */
+    layout: KitDockNode;
+
+    /**
+     * Dock size along its axis in pixels.
+     */
+    size?: number;
+
+    /**
+     * Whether the dock region is open (default true).
+     */
+    open?: boolean;
+
+    /**
+     * Allow the dock region to collapse.
+     */
+    collapsible?: boolean;
+  }
+
+  /**
+   * Layout of a kit `Dock`; every panel listed in `panels` must appear exactly once.
+   */
+  export interface KitDockLayout {
+    /**
+     * Layout of the center region.
+     */
+    center?: KitDockNode;
+
+    /**
+     * Layout of the left dock.
+     */
+    left?: KitDockRegion;
+
+    /**
+     * Layout of the right dock.
+     */
+    right?: KitDockRegion;
+
+    /**
+     * Layout of the bottom dock.
+     */
+    bottom?: KitDockRegion;
+  }
+
+  /**
+   * Payload handed to `Kit.onLayout` and the kit `onLayout` prop after a user rearranges, moves, closes or selects a dock panel.
+   */
+  export interface KitDockLayoutEvent {
+    /**
+     * Current dock layout in the same schema as the `layout` prop.
+     */
+    readonly layout: KitDockLayout;
+  }
+
+  /**
    * One selectable option of a kit `Select` or `Combobox`.
    */
   export interface KitSelectOption {
@@ -1164,8 +1255,10 @@ declare module "korvid" {
    * (`kind` selects bar/line/area/pie/scatter/radar/radialBar/candlestick),
    * `Table` renders `columns` and `rows`, `Tree` renders nested `items` and is
    * controlled by `selected` or starts from `defaultSelected` (dispatching `select`
-   * and `toggle`), and `CodeEditor` is a multi-line code editor dispatching `input`
-   * with the same `{ value, selection }` payload as `Input`.
+   * and `toggle`), `CodeEditor` is a multi-line code editor dispatching `input`
+   * with the same `{ value, selection }` payload as `Input`, and `Dock` renders
+   * `panels` with one child body per panel in `layout` (dispatching `layout` when
+   * the user rearranges panels).
    */
   export interface KitProps {
     /**
@@ -1444,6 +1537,16 @@ declare module "korvid" {
     lineNumbers?: boolean;
 
     /**
+     * Panel metadata (Dock; required). Each entry consumes one child as its body.
+     */
+    panels?: readonly KitDockPanel[];
+
+    /**
+     * Initial/controlled dock layout (Dock). Omit for a center tab group of every panel.
+     */
+    layout?: KitDockLayout;
+
+    /**
      * Click handler prop, equivalent to `.onClick()`.
      */
     onClick?: (event: ClickEvent, ctx: EventContext) => void;
@@ -1467,6 +1570,11 @@ declare module "korvid" {
      * Expand/collapse handler prop for Tree, equivalent to `.onToggle()`.
      */
     onToggle?: (event: KitTreeToggleEvent, ctx: EventContext) => void;
+
+    /**
+     * Layout handler prop for Dock, equivalent to `.onLayout()`.
+     */
+    onLayout?: (event: KitDockLayoutEvent, ctx: EventContext) => void;
 
     /**
      * Confirm handler prop for Dialog, equivalent to `.onConfirm()`.
@@ -1519,7 +1627,7 @@ declare module "korvid" {
     onBlur?: (ctx: EventContext) => void;
 
     /**
-     * Children to append, equivalent to `.child(...)`. Only `Popover` accepts children (as popup content); other kit components reject them at render time.
+     * Children to append, equivalent to `.child(...)`. Only `Popover` (popup content), `Resizable`, `Grid` and `Dock` (one body per panel, in order) accept children; other kit components reject them at render time.
      */
     children?: Child | readonly Child[];
   }
@@ -1532,7 +1640,8 @@ declare module "korvid" {
    * their entity state across re-renders and realm reloads and dispatch
    * `input`/`submit` with the same `{value, selection}` payload as the native
    * `input()`. Composite components are `Chart`, `Table`, `Tree` (dispatches
-   * `select`/`toggle`) and `CodeEditor` (`language`, `lineNumbers`, `readonly`).
+   * `select`/`toggle`), `CodeEditor` (`language`, `lineNumbers`, `readonly`) and
+   * `Dock` (dispatches `layout`).
    *
    * ```js
    * const [on, setOn] = useState(false);
@@ -1578,6 +1687,11 @@ declare module "korvid" {
      * Called when a Tree item expands or collapses.
      */
     onToggle(handler: (event: KitTreeToggleEvent, ctx: EventContext) => void): this;
+
+    /**
+     * Called when a Dock user rearranges, moves, closes or selects panels.
+     */
+    onLayout(handler: (event: KitDockLayoutEvent, ctx: EventContext) => void): this;
 
     /**
      * Called when a Dialog is confirmed.

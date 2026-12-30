@@ -481,10 +481,23 @@ feature by default.
   JavaScript/TypeScript/TSX, JSON, Rust, Python, Markdown, YAML, TOML, HTML, CSS
   and Bash); without it the editor renders plain text with line numbers. Its
   entity state is carried across realm reloads.
+- **`Dock`.** Dockable panel layout backed by `gpui-component`'s `DockArea`.
+  `panels` (required) lists `{ id, title?, closable?, visible? }`; the node's
+  children are the panel bodies matched by order (one child per panel).
+  Optional `layout` maps `tabs` (`{ tabs: [id...], active? }`) and `split`
+  (`{ split: "horizontal" | "vertical", children, sizes? }`) nodes onto
+  `center`, `left`, `right` and `bottom` (`{ layout, size?, open?, collapsible? }`);
+  omit it for one center tab group of every panel. Users can drag tabs, split,
+  resize, close and toggle docks. `onLayout` receives `{ layout }` in the same
+  schema after user edits (pass it back as `layout` to control it; programmatic
+  applies do not echo). Panel bodies are converted from snapshots inside the
+  panel entities, so stateful children survive tab moves; dock state is carried
+  across realm reloads. Nested `Dock` inside a panel is rejected in v1. The
+  design is in `docs/dock.md`.
   The `"korvid/react"` adapter exposes the same registry as React host
   types (`<Button ... />` or `<kit component="Button" ... />`), with
   kit-aware event names (`onChange` -> `change`/`input`, `onConfirm`,
-  `onCancel`, `onClose`, `onResize`, `onSelect`, `onToggle`); see
+  `onCancel`, `onClose`, `onResize`, `onSelect`, `onToggle`, `onLayout`); see
   `docs/react.md`, "Kit host types".
 
 ### Host bridge surface
@@ -796,7 +809,8 @@ handles as its third argument.
    `assets.readText` and canvas painting), `examples/input` (controlled text
    input and submit), `examples/list` (virtualized `uniformList` with
    accessibility) and `examples/kit` (Chart, Table, Tree and CodeEditor kit
-   components) are built by CI in both CLI modes; the assets fixture is
+   components) and `examples/dock` (DockArea panels with `onLayout`) are built
+   by CI in both CLI modes; the assets fixture is
    also rendered and clicked through `Headless`, and the counter, input, list,
    kit and host fixtures carry `korvid test` suites (`tests/*.test.js`). The input,
    list and assets/interaction paths are driven through real GPUI test windows

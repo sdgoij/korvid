@@ -1,6 +1,6 @@
 # Dock panels: ownership design
 
-- Status: Design proposal (not implemented)
+- Status: Implemented (v1) — see "Implementation status" below
 - Date: 2026-12-30
 - Related: [ADR 029](adr/0029-gpui-kit-layers.md),
   [ADR 004](adr/0004-state-model.md),
@@ -447,6 +447,28 @@ the existing event allow-list logic.
   notifying the `DockArea` so its reconcile collapses/restores a group; verify
   whether `cx.notify()` on the panel alone is enough or the area needs
   `cx.notify()`.
+
+## Implementation status (v1)
+
+Steps 1–6 below are implemented:
+
+- `crates/korvid/src/kit/dock.rs` owns parsing/validation, `KitDockPanel`,
+  `KitDockSlot`, layout apply and the `layout_from_state` dump conversion;
+  `HostState::kit_docks` carries slots across realm reloads and prunes them
+  with the other kit state.
+- `Dock` is in the component registry, accepts children (one per panel) and
+  the `layout` event; the prelude/React adapter/contract expose `panels`,
+  `layout` and `onLayout`; `KitDockPanel` bodies render through the normal
+  converter and panel content bounds are retained across cached frames.
+- Programmatic layout applies are masked with a deferred `programmatic` flag
+  until the `DockArea`'s queued `LayoutChanged` effects have been delivered,
+  so applying `layout` never echoes `onLayout`; feeding `onLayout` back into
+  `layout` settles without a second event.
+- `examples/dock` is a small IDE-like demo and `examples/kit` still covers the
+  Phase 3 widgets.
+- Deliberately not in v1: nested `Dock` in a panel (rejected with a
+  diagnostic), `DockSkin` control props (`closeButton`/`panelStyle`), panel
+  toolbars/menus, and per-panel close events (`onLayout` reports closes).
 
 ## Implementation order
 

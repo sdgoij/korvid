@@ -136,9 +136,10 @@ const KIT_COMPONENT_PROPS = {
     "lineNumbers",
     "size",
   ]),
+  Dock: new Set(["panels", "layout"]),
 };
 
-const KIT_CHILD_COMPONENTS = new Set(["Popover", "Resizable", "Grid"]);
+const KIT_CHILD_COMPONENTS = new Set(["Popover", "Resizable", "Grid", "Dock"]);
 const KIT_CHANGE_COMPONENTS = new Set([
   "Checkbox",
   "Switch",
@@ -174,6 +175,7 @@ const KIT_EVENT_KINDS = {
   Resizable: new Set(["resize"]),
   Tree: new Set(["select", "toggle"]),
   CodeEditor: new Set(["input"]),
+  Dock: new Set(["layout"]),
 };
 const KIT_EXTRA_EVENT_PROPS = {
   onConfirm: "confirm",
@@ -182,6 +184,7 @@ const KIT_EXTRA_EVENT_PROPS = {
   onResize: "resize",
   onSelect: "select",
   onToggle: "toggle",
+  onLayout: "layout",
 };
 
 const EVENT_KIND_BY_PROP = new Map([
@@ -321,6 +324,11 @@ const EVENT_SPECS = {
     priority: DISCRETE_EVENT_PRIORITY,
     nativeBubble: false,
     variants: [{ type: "toggle", bubble: "onToggle" }],
+  },
+  layout: {
+    priority: DISCRETE_EVENT_PRIORITY,
+    nativeBubble: false,
+    variants: [{ type: "layout", bubble: "onLayout" }],
   },
 };
 

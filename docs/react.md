@@ -425,16 +425,17 @@ registry (`docs/bindings.md`, "gpui-kit layer"):
 
 - **Components.** Button, Label, Icon, Checkbox, Switch, Input, Textarea,
   Select, Combobox, Tooltip, Popover, Dialog, Notification, Markdown,
-  Resizable, Grid, Chart, Table, Tree and CodeEditor. Each accepts exactly its
-  registry props plus the common
+  Resizable, Grid, Chart, Table, Tree, CodeEditor and Dock. Each accepts exactly
+  its registry props plus the common
   React props (`id`, `style`, `hoverStyle`/`activeStyle`/`focusStyle`/
   `focusVisibleStyle`, `group`, `groupHover`, `focusable`, `tabIndex`),
   accessibility props and supported events. Unknown components, unknown props
   and event props a component does not dispatch fail at render time with a
   path-scoped error (for example `<Button>`, which has no change event,
   rejects `onChange`).
-- **Children.** Only Popover (popup content), Resizable (panels) and Grid
-  (grid areas) accept children; every other kit component rejects them.
+- **Children.** Only Popover (popup content), Resizable (panels), Grid
+  (grid areas) and Dock (one body per panel, in `panels` order) accept
+  children; every other kit component rejects them.
 - **Events.** Generic events (`onClick`, `onAuxClick`, `onMouseDown`,
   `onMouseUp`, `onMouseMove`, `onKeyDown`, `onKeyUp`, `onFocus`, `onBlur`,
   `onScroll`, plus `onMouseEnter`/`onMouseLeave` via hover) attach to the kit
@@ -442,19 +443,22 @@ registry (`docs/bindings.md`, "gpui-kit layer"):
   on Checkbox, Switch, Select, Combobox, Popover and Grid, and to `input` on
   Input/Textarea (which also accept `onSubmit`); CodeEditor accepts `onInput`.
   Tree maps `onSelect`/`onToggle` (payloads `{ id, ids }` and
-  `{ id, expanded }`); Dialog maps `onConfirm`/`onCancel`/`onClose`, Notification
+  `{ id, expanded }`); Dock maps `onLayout` (`{ layout }`, the same schema as
+  the `layout` prop); Dialog maps `onConfirm`/`onCancel`/`onClose`, Notification
   `onClose`, and Resizable `onResize`; payloads are the prelude's
   (`{ checked }`, `{ value }`, `{ open }`, `{ areas }`, `{ sizes }`,
   `{ value, selection }`, `{}`). Event props are lifted into the descriptor
   `events` map and never leak into `props`.
 - **State.** Checkbox/Switch/Select/Combobox/Popover/Grid are controlled (the
   handler updates React state and re-renders with the new prop). Input,
-  Textarea, CodeEditor, Select, Grid and Tree entities live in `HostState`
+  Textarea, CodeEditor, Select, Grid, Tree and Dock entities live in `HostState`
   keyed by element id and are carried across dev realm reloads, so uncontrolled
-  `defaultValue`/`defaultSelected`, selection, tree expansion and grid layout
-  survive a reload the same way primitive `input()` state does.
+  `defaultValue`/`defaultSelected`, selection, tree expansion, dock layout and
+  grid layout survive a reload the same way primitive `input()` state does.
   `Chart` and `Table` are stateless (their props render directly), and a tree
-  should pass `selected` when it wants the selection controlled.
+  should pass `selected` when it wants the selection controlled. A Dock should
+  pass `layout` when it wants the arrangement controlled (feed `onLayout` back
+  into state and pass it back, or ignore the event to keep the live layout).
 
 A typical kit element therefore looks like:
 
@@ -982,7 +986,8 @@ run the app test suites headlessly; the example conformance tests load
    `korvid-refresh` alias, and Rust refresh instrumentation) are implemented.
    The final Phase 2 item from `docs/gpui-kit.md` is done: the adapter maps the
    gpui-kit component registry to `kit` descriptors ("Kit host types"). Phase 3
-   composite components (Chart, Table, Tree, CodeEditor) use the same mapping.
+   composite components (Chart, Table, Tree, CodeEditor, Dock) use the same
+   mapping.
 
 ## Browser and Node API plan
 

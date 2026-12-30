@@ -4,7 +4,7 @@
   implemented (Button, Label, Icon, Checkbox, Switch, Input, Textarea, Select,
   Combobox, Tooltip, Popover, Dialog, Notification, Markdown, Resizable, Grid,
   plus React host-type mapping); Phase 3 components implemented (Chart, Table,
-  Tree, CodeEditor); Dock deferred (see Phase 3)
+  Tree, CodeEditor, Dock v1 — see [docs/dock.md](dock.md))
 - Date: 2026-12-30
 - Related: [ADR 004](adr/0004-state-model.md),
   [ADR 009](adr/0009-runtime-stack.md),
@@ -566,15 +566,16 @@ Status:
    tree-sitter runtime and grammar crates to every binary that enables it.
    `syntect` is not enabled (the code editor uses the tree-sitter path when the
    feature is on and plain text otherwise).
-5. **Dock (deferred).** `gpui-component`'s `DockArea` is built from long-lived
-   `Panel`/`PanelView` entities registered in a dock layout that the user can
-   rearrange, while Korvid's UI tree is a per-frame descriptor pull owned by JS.
-   Bridging the two needs a panel-content ownership story (how a panel renders
-   the current JS child subtree after drag/reopen and how closed panels report
-   back) that is larger than a registry entry. Resizable and Grid already cover
-   the static split/grid layouts; Dock stays out of scope until that ownership
-   design is written. The proposed ownership model is in
-   [`docs/dock.md`](dock.md).
+5. **Dock (done, v1).** `Dock` exposes `gpui-component`'s `DockArea` with
+   JS-owned panel bodies and layout: `panels` metadata plus `layout` (`tabs` /
+   `split` nodes with optional center/left/right/bottom regions), one child
+   body per panel in order, and an `onLayout` event carrying the canonical
+   layout JSON. The `DockArea` and `KitDockPanel` entities live in
+   `HostState` (`kit_docks`) carried across dev reloads; panel bodies convert
+   from per-frame descriptor snapshots inside `KitDockPanel::render`. Nested
+   Dock in a panel is rejected in v1; persistence is prop-driven through
+   `onLayout` -> app storage -> `layout`. The ownership design and v1 notes
+   are in [`docs/dock.md`](dock.md).
 
 ## Risks and open questions
 

@@ -204,6 +204,9 @@ struct HostState {
     /// Stateful gpui-kit trees, carried across realm reloads like `kit_fields`.
     #[cfg(feature = "kit")]
     kit_trees: HashMap<u64, HashMap<String, crate::kit::tree::KitTreeSlot>>,
+    /// Stateful gpui-kit docks, carried across realm reloads like `kit_fields`.
+    #[cfg(feature = "kit")]
+    kit_docks: HashMap<u64, HashMap<String, crate::kit::dock::KitDockSlot>>,
     #[cfg(feature = "kit")]
     kit_fields_used: HashSet<String>,
     list_scroll: HashMap<u64, HashMap<String, gpui::UniformListScrollHandle>>,
@@ -1031,6 +1034,7 @@ impl Shared {
             let mut selects = HashMap::new();
             let mut grids = HashMap::new();
             let mut trees = HashMap::new();
+            let mut docks = HashMap::new();
             for window_id in &new_window_ids {
                 if let Some(entries) = state.kit_fields.remove(window_id) {
                     fields.insert(*window_id, entries);
@@ -1044,8 +1048,11 @@ impl Shared {
                 if let Some(entries) = state.kit_trees.remove(window_id) {
                     trees.insert(*window_id, entries);
                 }
+                if let Some(entries) = state.kit_docks.remove(window_id) {
+                    docks.insert(*window_id, entries);
+                }
             }
-            (fields, selects, grids, trees)
+            (fields, selects, grids, trees, docks)
         };
         old_assets.replace_from(&new_inner.assets);
         {
@@ -1070,6 +1077,7 @@ impl Shared {
                 state.kit_selects = carried_kit_fields.1;
                 state.kit_grids = carried_kit_fields.2;
                 state.kit_trees = carried_kit_fields.3;
+                state.kit_docks = carried_kit_fields.4;
             }
         }
         {
@@ -1811,6 +1819,7 @@ impl Shared {
                 state.kit_selects.remove(&window_id);
                 state.kit_grids.remove(&window_id);
                 state.kit_trees.remove(&window_id);
+                state.kit_docks.remove(&window_id);
             }
             state.list_scroll.remove(&window_id);
             state.scroll.remove(&window_id);
@@ -1956,6 +1965,7 @@ impl Shared {
                 state.kit_selects.remove(&window_id);
                 state.kit_grids.remove(&window_id);
                 state.kit_trees.remove(&window_id);
+                state.kit_docks.remove(&window_id);
             }
             state.list_scroll.remove(&window_id);
             state.scroll.remove(&window_id);
@@ -2000,6 +2010,7 @@ impl Shared {
                     state.kit_selects.remove(&id);
                     state.kit_grids.remove(&id);
                     state.kit_trees.remove(&id);
+                    state.kit_docks.remove(&id);
                 }
                 state.list_scroll.remove(&id);
                 state.scroll.remove(&id);
@@ -2102,6 +2113,21 @@ impl Shared {
             .insert(element_id.to_owned());
     }
 
+    /// Keep recorded bounds alive for elements inside a persistent child view
+    /// (dock panels) that may not re-prepaint on every window frame.
+    #[cfg(feature = "kit")]
+    pub(crate) fn mark_element_bounds_used(&self, window_id: u64, element_ids: &[String]) {
+        if element_ids.is_empty() {
+            return;
+        }
+        let state_rc = self.state();
+        let mut state = state_rc.borrow_mut();
+        let used = state.element_bounds_used.entry(window_id).or_default();
+        for element_id in element_ids {
+            used.insert(element_id.clone());
+        }
+    }
+
     pub(crate) fn element_bounds_json(&self, window_id: u64, element_id: &str) -> Option<String> {
         self.state()
             .borrow()
@@ -2155,6 +2181,9 @@ impl Shared {
                 entries.retain(|element_id, _| used_fields.contains(element_id));
             }
             if let Some(entries) = state.kit_trees.get_mut(&window_id) {
+                entries.retain(|element_id, _| used_fields.contains(element_id));
+            }
+            if let Some(entries) = state.kit_docks.get_mut(&window_id) {
                 entries.retain(|element_id, _| used_fields.contains(element_id));
             }
         }
@@ -2478,6 +2507,42 @@ impl Shared {
             .or_default()
             .insert(element_id.to_owned(), slot);
         tree_state
+    }
+
+    /// Remove a gpui-kit dock slot from the map for this render, marking it
+    /// used so pruning keeps it when the descriptor still names it.
+    #[cfg(feature = "kit")]
+    pub(crate) fn take_kit_dock(&self, window_id: u64, element_id: &str) -> Option<crate::kit::dock::KitDockSlot> {
+        let state_rc = self.state();
+        let mut state = state_rc.borrow_mut();
+        state.kit_fields_used.insert(element_id.to_owned());
+        state.kit_docks.entry(window_id).or_default().remove(element_id)
+    }
+
+    /// Put a synced gpui-kit dock slot back into the map.
+    #[cfg(feature = "kit")]
+    pub(crate) fn put_kit_dock(&self, window_id: u64, element_id: &str, slot: crate::kit::dock::KitDockSlot) {
+        self.state()
+            .borrow_mut()
+            .kit_docks
+            .entry(window_id)
+            .or_default()
+            .insert(element_id.to_owned(), slot);
+    }
+
+    /// Test-only access to a rendered dock area for driving DockArea edits.
+    #[cfg(all(test, feature = "kit"))]
+    pub(crate) fn test_dock_area(
+        &self,
+        window_id: u64,
+        element_id: &str,
+    ) -> Option<gpui::Entity<gpui_component::dock::DockArea>> {
+        self.state()
+            .borrow()
+            .kit_docks
+            .get(&window_id)
+            .and_then(|entries| entries.get(element_id))
+            .map(crate::kit::dock::KitDockSlot::area)
     }
 
     /// The reusable focus handle for a focusable element of a window.
@@ -2940,6 +3005,7 @@ impl Shared {
                 state.kit_selects.remove(&window_id);
                 state.kit_grids.remove(&window_id);
                 state.kit_trees.remove(&window_id);
+                state.kit_docks.remove(&window_id);
             }
             state.list_scroll.remove(&window_id);
             state.scroll.remove(&window_id);
@@ -3757,10 +3823,10 @@ fn load_native_addon(call: &FunctionCall<'_>, shared: &Shared, path: &str) -> Re
     #[cfg(not(feature = "napi8"))]
     {
         let _ = (call, asset);
-        return Err(JsError::new(
+        Err(JsError::new(
             ErrorKind::Error,
             format!("native addon `{path}` cannot be loaded: this runner was built without the `napi8` feature"),
-        ));
+        ))
     }
     #[cfg(feature = "napi8")]
     {

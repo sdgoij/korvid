@@ -360,6 +360,7 @@ fn example_projects_check_cleanly() -> Result<(), String> {
         ("examples/input", "input-demo", 1, FileKind::Js),
         ("examples/list", "list-demo", 1, FileKind::Js),
         ("examples/kit", "kit-demo", 1, FileKind::Js),
+        ("examples/dock", "dock-demo", 1, FileKind::Js),
         // Six app files: main.js, db.js, markdown.js, wikipedia.js, images.js
         // and image-adapter.js.
         ("examples/wiki", "wiki-demo", 6, FileKind::Js),
@@ -593,6 +594,7 @@ fn example_tests_run_through_the_headless_test_runner() -> Result<(), String> {
         ("examples/input", 2),
         ("examples/list", 3),
         ("examples/kit", 2),
+        ("examples/dock", 2),
         ("examples/typescript", 2),
         ("examples/react", 19),
     ] {
