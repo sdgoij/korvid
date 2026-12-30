@@ -845,6 +845,7 @@ const ADDON_SOURCE: &str = r##"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #ifdef _WIN32
 #include <windows.h>
 #define KORVID_EXPORT __declspec(dllexport)
@@ -912,6 +913,27 @@ struct api {
   int (*create_int32)(napi_env, int32_t, napi_value *);
   int (*create_function)(napi_env, const char *, size_t, napi_callback, void *, napi_value *);
   int (*get_cb_info)(napi_env, napi_callback_info, size_t *, napi_value *, napi_value *, void **);
+  int (*create_promise)(napi_env, void **, napi_value *);
+  int (*resolve_deferred)(napi_env, void *, napi_value);
+  int (*create_async_work)(napi_env, napi_value, napi_value, void *, void *, void *, void **);
+  int (*delete_async_work)(napi_env, void *);
+  int (*queue_async_work)(napi_env, void *);
+  int (*cancel_async_work)(napi_env, void *);
+  int (*create_threadsafe_function)(napi_env, napi_value, napi_value, napi_value, size_t, size_t,
+                                    void *, void *, void *, void *, void **);
+  int (*get_threadsafe_function_context)(void *, void **);
+  int (*call_threadsafe_function)(void *, void *, int);
+  int (*acquire_threadsafe_function)(void *);
+  int (*release_threadsafe_function)(void *, int);
+  int (*ref_threadsafe_function)(napi_env, void *);
+  int (*unref_threadsafe_function)(napi_env, void *);
+  int (*async_init)(napi_env, napi_value, napi_value, void **);
+  int (*async_destroy)(napi_env, void *);
+  int (*make_callback)(napi_env, void *, napi_value, napi_value, size_t, const napi_value *, napi_value *);
+  int (*open_callback_scope)(napi_env, napi_value, void *, void **);
+  int (*close_callback_scope)(napi_env, void *);
+  int (*add_async_cleanup_hook)(napi_env, void *, void *, void **);
+  int (*remove_async_cleanup_hook)(void *);
 };
 
 static struct api *g_api;
@@ -956,6 +978,26 @@ static int load_api(struct api *api) {
   LOAD(create_int32, "napi_create_int32");
   LOAD(create_function, "napi_create_function");
   LOAD(get_cb_info, "napi_get_cb_info");
+  LOAD(create_promise, "napi_create_promise");
+  LOAD(resolve_deferred, "napi_resolve_deferred");
+  LOAD(create_async_work, "napi_create_async_work");
+  LOAD(delete_async_work, "napi_delete_async_work");
+  LOAD(queue_async_work, "napi_queue_async_work");
+  LOAD(cancel_async_work, "napi_cancel_async_work");
+  LOAD(create_threadsafe_function, "napi_create_threadsafe_function");
+  LOAD(get_threadsafe_function_context, "napi_get_threadsafe_function_context");
+  LOAD(call_threadsafe_function, "napi_call_threadsafe_function");
+  LOAD(acquire_threadsafe_function, "napi_acquire_threadsafe_function");
+  LOAD(release_threadsafe_function, "napi_release_threadsafe_function");
+  LOAD(ref_threadsafe_function, "napi_ref_threadsafe_function");
+  LOAD(unref_threadsafe_function, "napi_unref_threadsafe_function");
+  LOAD(async_init, "napi_async_init");
+  LOAD(async_destroy, "napi_async_destroy");
+  LOAD(make_callback, "napi_make_callback");
+  LOAD(open_callback_scope, "napi_open_callback_scope");
+  LOAD(close_callback_scope, "napi_close_callback_scope");
+  LOAD(add_async_cleanup_hook, "napi_add_async_cleanup_hook");
+  LOAD(remove_async_cleanup_hook, "napi_remove_async_cleanup_hook");
 #undef LOAD
   return 0;
 }
@@ -984,6 +1026,123 @@ static napi_value ctor_callback(napi_env env, napi_callback_info info) {
   (void)env;
   (void)info;
   return NULL;
+}
+
+struct async_job {
+  int32_t left;
+  int32_t right;
+  int32_t result;
+  void *deferred;
+  void *work;
+};
+
+static void async_execute(napi_env env, void *data) {
+  (void)env;
+  struct async_job *job = (struct async_job *)data;
+  job->result = job->left + job->right;
+}
+
+static void async_complete(napi_env env, int status, void *data) {
+  struct async_job *job = (struct async_job *)data;
+  if (status == 0) {
+    napi_value value = NULL;
+    if (g_api->create_int32(env, job->result, &value) == 0) {
+      g_api->resolve_deferred(env, job->deferred, value);
+    }
+  }
+  g_api->delete_async_work(env, job->work);
+  free(job);
+}
+
+static napi_value async_add_callback(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  if (g_api->get_cb_info(env, info, &argc, argv, NULL, NULL) != 0 || argc < 2) return NULL;
+  int32_t left = 0;
+  int32_t right = 0;
+  if (g_api->get_value_int32(env, argv[0], &left) != 0) return NULL;
+  if (g_api->get_value_int32(env, argv[1], &right) != 0) return NULL;
+  struct async_job *job = (struct async_job *)calloc(1, sizeof(*job));
+  if (!job) return NULL;
+  job->left = left;
+  job->right = right;
+  napi_value promise = NULL;
+  if (g_api->create_promise(env, &job->deferred, &promise) != 0) {
+    free(job);
+    return NULL;
+  }
+  if (g_api->create_async_work(env, NULL, NULL, async_execute, async_complete, job, &job->work) != 0) {
+    free(job);
+    return NULL;
+  }
+  if (g_api->queue_async_work(env, job->work) != 0) {
+    free(job);
+    return NULL;
+  }
+  return promise;
+}
+
+typedef struct {
+  void *deferred;
+  int32_t result;
+} tsfn_job;
+
+static void tsfn_call_js(napi_env env, napi_value js_callback, void *context, void *data) {
+  (void)js_callback;
+  tsfn_job *job = (tsfn_job *)data;
+  if (job == NULL || context != job) {
+    free(job);
+    return;
+  }
+  napi_value value = NULL;
+  if (g_api->create_int32(env, job->result, &value) == 0) {
+    g_api->resolve_deferred(env, job->deferred, value);
+  }
+  free(job);
+}
+
+static napi_value tsfn_add_callback(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  if (g_api->get_cb_info(env, info, &argc, argv, NULL, NULL) != 0 || argc < 2) return NULL;
+  int32_t left = 0;
+  int32_t right = 0;
+  if (g_api->get_value_int32(env, argv[0], &left) != 0) return NULL;
+  if (g_api->get_value_int32(env, argv[1], &right) != 0) return NULL;
+  tsfn_job *job = (tsfn_job *)calloc(1, sizeof(*job));
+  if (!job) return NULL;
+  job->result = left + right;
+  napi_value promise = NULL;
+  if (g_api->create_promise(env, &job->deferred, &promise) != 0) {
+    free(job);
+    return NULL;
+  }
+  void *tsfn = NULL;
+  if (g_api->create_threadsafe_function(env, NULL, NULL, NULL, 0, 1, NULL, NULL, job, tsfn_call_js, &tsfn) != 0) {
+    free(job);
+    return NULL;
+  }
+  void *context = NULL;
+  if (g_api->get_threadsafe_function_context(tsfn, &context) != 0 || context != job) {
+    free(job);
+    return NULL;
+  }
+  g_api->unref_threadsafe_function(env, tsfn);
+  g_api->ref_threadsafe_function(env, tsfn);
+  if (g_api->call_threadsafe_function(tsfn, job, 0) != 0) {
+    free(job);
+    return NULL;
+  }
+  if (g_api->release_threadsafe_function(tsfn, 0) != 0) {
+    free(job);
+    return NULL;
+  }
+  return promise;
+}
+
+static void cleanup_dummy(void *handle, void *data) {
+  (void)handle;
+  (void)data;
 }
 
 static int selftest(struct api *api, napi_env env) {
@@ -1084,6 +1243,23 @@ static int selftest(struct api *api, napi_env env) {
   napi_value instance = NULL;
   if (api->new_instance(env, v, 0, NULL, &instance) != 0) return 46;
   if (api->instanceof(env, instance, v, &flag) != 0 || !flag) return 47;
+
+  void *async_context = NULL;
+  if (api->async_init(env, NULL, NULL, &async_context) != 0 || async_context == NULL) return 48;
+  void *scope = NULL;
+  if (api->open_callback_scope(env, NULL, async_context, &scope) != 0 || scope == NULL) return 49;
+  if (api->close_callback_scope(env, scope) != 0) return 50;
+  if (api->create_object(env, &v) != 0) return 51;
+  if (api->create_string_utf8(env, "(function (x) { return x + 1; })", (size_t)-1, &s) != 0) return 52;
+  if (api->run_script(env, s, &v2) != 0) return 53;
+  if (api->create_int32(env, 4, &num) != 0) return 54;
+  napi_value make_result = NULL;
+  if (api->make_callback(env, async_context, v, v2, 1, &num, &make_result) != 0) return 55;
+  if (api->get_value_int32(env, make_result, &int_value) != 0 || int_value != 5) return 56;
+  if (api->async_destroy(env, async_context) != 0) return 57;
+  void *cleanup_handle = NULL;
+  if (api->add_async_cleanup_hook(env, cleanup_dummy, NULL, &cleanup_handle) != 0 || cleanup_handle == NULL) return 58;
+  if (api->remove_async_cleanup_hook(cleanup_handle) != 0) return 59;
   return 0;
 }
 
@@ -1098,6 +1274,12 @@ KORVID_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value export
   napi_value add = NULL;
   g_api->create_function(env, "add", 2, add_callback, NULL, &add);
   g_api->set_named_property(env, exports, "add", add);
+  napi_value async_add = NULL;
+  g_api->create_function(env, "asyncAdd", 2, async_add_callback, NULL, &async_add);
+  g_api->set_named_property(env, exports, "asyncAdd", async_add);
+  napi_value tsfn_add = NULL;
+  g_api->create_function(env, "tsfnAdd", 2, tsfn_add_callback, NULL, &tsfn_add);
+  g_api->set_named_property(env, exports, "tsfnAdd", tsfn_add);
   int failed = selftest(g_api, env);
   char report[32];
   if (failed == 0) {
@@ -1186,7 +1368,11 @@ node_api = true
 import addon from "addon-pkg";
 
 export default async function main(app) {
-  await app.openWindow({}, () => div().child(addon.greeting + "|" + addon.add(2, 3) + "|napi:" + process.versions.napi + "|" + addon.selftest));
+  let asyncResult = "pending";
+  let tsfnResult = "pending";
+  addon.asyncAdd(4, 5).then((value) => { asyncResult = "a:" + value; });
+  addon.tsfnAdd(6, 7).then((value) => { tsfnResult = "t:" + value; });
+  await app.openWindow({}, () => div().child(addon.greeting + "|" + addon.add(2, 3) + "|napi:" + process.versions.napi + "|" + addon.selftest + "|" + asyncResult + "|" + tsfnResult));
 }
 "#,
     );
@@ -1224,9 +1410,9 @@ export default async function main(app) {
         .into_iter()
         .next()
         .ok_or_else(|| "the addon app must open a window".to_owned())?;
-    let tree = disk_app.render(disk_window)?;
+    let tree = wait_for_tree(&disk_app, disk_window, "hello from addon|5|napi:8|ok|a:9|t:13")?;
     assert!(
-        tree.contains("hello from addon|5|napi:8|ok"),
+        tree.contains("hello from addon|5|napi:8|ok|a:9|t:13"),
         "unexpected disk tree: {tree}"
     );
 
@@ -1244,12 +1430,24 @@ export default async function main(app) {
         .into_iter()
         .next()
         .ok_or_else(|| "the compiled addon app must open a window".to_owned())?;
-    let tree = compiled_app.render(compiled_window)?;
+    let tree = wait_for_tree(&compiled_app, compiled_window, "hello from addon|5|napi:8|ok|a:9|t:13")?;
     assert!(
-        tree.contains("hello from addon|5|napi:8|ok"),
+        tree.contains("hello from addon|5|napi:8|ok|a:9|t:13"),
         "unexpected compiled tree: {tree}"
     );
     Ok(())
+}
+
+fn wait_for_tree(app: &Headless, window: u64, needle: &str) -> Result<String, String> {
+    let mut tree = String::new();
+    for _ in 0..200 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        tree = app.render(window)?;
+        if tree.contains(needle) {
+            return Ok(tree);
+        }
+    }
+    Err(format!("tree did not reach `{needle}`: {tree}"))
 }
 
 fn write_package(store: &deps::Store, name: &str, version: &str, files: &[(&str, &[u8])]) -> Result<(), String> {

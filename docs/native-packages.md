@@ -15,8 +15,8 @@
 
 ## Implementation status
 
-Phase 1 (target model, lockfile platform fields and target-aware install) is
-implemented; later phases are not.
+Phases 1–3 and the complete Node-API 8 bridge surface are implemented; phase 4
+loader shims and cross-target hardening remain.
 
 - `crates/deps/src/target.rs` defines `Target` (`triple`, `os`, `cpu`,
   optional `libc`), Rust-triple parsing, and the npm `os`/`cpu`/`libc` list
@@ -32,15 +32,13 @@ implemented; later phases are not.
 - `korvid install [--offline] [--target <triple>] [--all-targets]` selects
   packages from the lock for one target (host by default) or every platform
   branch. A required package that rejects the selected target is an error;
-  skipped optional packages are counted and warned. No lifecycle scripts run
-  and no native asset or N-API bridge is loaded yet.
+  skipped optional packages are counted and warned. No lifecycle scripts run.
 
-Still unimplemented: adapter-loaded shared libraries, the remaining N-API 8
-entries (18: async work, threadsafe functions, callback scopes and async
-cleanup hooks are named unsupported stubs), `node-gyp-build`/`bindings` loader
-shims, `--target` parity for `check`/`build`, and cross-target hardening. The
-existing npm pipeline accepts ESM and a static CommonJS layer and does not run
-lifecycle scripts (ADR 026).
+Still unimplemented: adapter-loaded shared libraries, `node-gyp-build`/`bindings`
+loader shims, `--target` parity for `check`/`build`, cross-target hardening, and
+running finalizers/cleanup hooks at environment teardown. The existing npm
+pipeline accepts ESM and a static CommonJS layer and does not run lifecycle
+scripts (ADR 026).
 
 Phase 2 is also implemented: `[native.packages]` (`adapter`, `node_api`,
 `addons`, `include`) is parsed and validated in `crates/cli/src/manifest.rs`;
@@ -72,10 +70,14 @@ Phase 3's first load path is implemented:
   functions/callbacks, errors, promises, references, wraps/finalizers and
   buffers/typed arrays, externals, dates, BigInt words, detached ArrayBuffers,
   type tags, `napi_run_script`, `napi_define_class` and external memory
-  accounting; 127 of the 145 entries are implemented and the rest are named
-  unsupported stubs that set a last error. `napi_get_version` reports 8,
-  `napi_get_node_version` reports Node 20.0.0, and `napi_get_uv_event_loop`
-  returns `napi_generic_failure` with an explanatory message.
+  accounting; all 145 Node-API 8 entries are exported. Async work runs its
+  execute callback on a worker thread and delivers completion on the realm
+  thread; threadsafe functions and callback scopes are implemented with a
+  realm-thread pump driven by a 1 ms host timer, and `napi_get_version` reports
+  8. `napi_get_node_version` reports Node 20.0.0, and
+  `napi_get_uv_event_loop` returns `napi_generic_failure` with an explanatory
+  message. Environment teardown/finalizers are not run yet, so registered
+  cleanup hooks and finalizers are retained but not invoked.
 - `node_api = true` packages resolve literal `.node` requires to the selected
   asset's virtual path instead of erroring. `napiLoad` materializes the
   verified bytes into a private digest-keyed cache directory (temporary file +

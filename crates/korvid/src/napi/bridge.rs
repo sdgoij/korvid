@@ -10,10 +10,11 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use slag::{CallbackWindow, ErrorKind, FunctionCall, HostFn, JsError, JsObject, JsValue, PromiseHandles};
 
@@ -27,6 +28,7 @@ thread_local! {
 
 struct Frame {
     call: usize,
+    #[allow(dead_code)]
     env: *mut NapiEnv,
 }
 
@@ -537,6 +539,7 @@ pub(crate) fn keep_library(env: *mut NapiEnv, library: libloading::Library) {
 
 /// Called by the generated stubs for Node-API functions this bridge does not
 /// implement yet: record a named last error and fail the call.
+#[allow(dead_code)]
 pub(crate) unsafe fn unsupported_export(name: &'static str) -> i32 {
     let frame = FRAME.with(|slot| slot.get());
     let env = if frame.is_null() {
@@ -2221,6 +2224,577 @@ pub unsafe extern "C" fn napi_define_class(
         }
         store_out(call, env, result, constructor_value)
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Async work, threadsafe functions and callback scopes
+// ---------------------------------------------------------------------------
+
+struct AsyncWorkState {
+    env: usize,
+    execute: Option<unsafe extern "C" fn(NapiEnvPtr, *mut c_void)>,
+    complete: Option<unsafe extern "C" fn(NapiEnvPtr, i32, *mut c_void)>,
+    data: usize,
+    started: AtomicBool,
+    cancelled: AtomicBool,
+    done: AtomicBool,
+    completed: AtomicBool,
+    status: AtomicI32,
+}
+
+struct AsyncWorkHandle {
+    state: Arc<AsyncWorkState>,
+}
+
+struct AsyncContext {
+    _private: u8,
+}
+
+struct CallbackScope {
+    _private: u8,
+}
+
+#[allow(dead_code)]
+struct AsyncCleanupHook {
+    hook: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    arg: usize,
+    env: usize,
+}
+
+struct TsfnState {
+    env: usize,
+    func_slot: Option<usize>,
+    call_js_cb: Option<unsafe extern "C" fn(NapiEnvPtr, NapiValue, *mut c_void, *mut c_void)>,
+    context: usize,
+    finalize_cb: NapiFinalize,
+    finalize_data: usize,
+    queue: Mutex<VecDeque<usize>>,
+    space: Condvar,
+    threads: AtomicUsize,
+    closing: AtomicBool,
+    finalized: AtomicBool,
+    referenced: AtomicBool,
+    max_queue_size: usize,
+    realm_thread: std::thread::ThreadId,
+}
+
+struct TsfnHandle {
+    state: Arc<TsfnState>,
+}
+
+fn lock_queue<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Give the pump host function to the realm and start a 1 ms timer loop that
+/// re-arms itself while the pump returns `true`.
+fn schedule_poll(call: &Api<'_, '_>, env: *mut NapiEnv, pump: HostFn) -> BResult<()> {
+    let pump_value = call
+        .create_function("__korvid_napi_pump", 0, pump)
+        .map_err(BridgeError::Exception)?;
+    let pump_handle = store_handle(call, env, pump_value)?;
+    let slot = handle_slot(pump_handle)?;
+    let source = format!(
+        "(() => {{ const __pump = __h[{slot}]; const __tick = () => {{ if (__pump()) {{ setTimeout(__tick, 1); }} }}; setTimeout(__tick, 1); }})()"
+    );
+    let _ = eval_js(call, env, &source)?;
+    Ok(())
+}
+
+fn poll_async_work(state: &AsyncWorkState, call: &FunctionCall<'_>) -> Result<JsValue, JsError> {
+    let env_ptr = state.env as *mut NapiEnv;
+    let _frame = FrameGuard::enter(call, env_ptr);
+    let _window = call.enter_callback_window();
+    let api = Api::new(call).map_err(|error| error.into_js_error(env_ptr))?;
+    if !state.done.load(Ordering::SeqCst) {
+        return Ok(JsValue::boolean(true));
+    }
+    if state.completed.swap(true, Ordering::SeqCst) {
+        return Ok(JsValue::boolean(false));
+    }
+    if let Some(complete) = state.complete {
+        let status = state.status.load(Ordering::SeqCst);
+        let start = enter_root_scope(env_ptr);
+        unsafe {
+            complete(env_ptr as NapiEnvPtr, status, state.data as *mut c_void);
+        }
+        leave_scope(&api, env_ptr, start);
+        if let Some(error) = unsafe { (*env_ptr).pending_exception.take() } {
+            return Err(error);
+        }
+    }
+    Ok(JsValue::boolean(false))
+}
+
+fn poll_threadsafe_function(state: &TsfnState, call: &FunctionCall<'_>) -> Result<JsValue, JsError> {
+    let env_ptr = state.env as *mut NapiEnv;
+    let _frame = FrameGuard::enter(call, env_ptr);
+    let _window = call.enter_callback_window();
+    let api = Api::new(call).map_err(|error| error.into_js_error(env_ptr))?;
+    loop {
+        let item = {
+            let mut queue = lock_queue(&state.queue);
+            let item = queue.pop_front();
+            if item.is_some() {
+                state.space.notify_one();
+            }
+            item
+        };
+        let Some(data) = item else {
+            break;
+        };
+        let start = enter_root_scope(env_ptr);
+        let outcome = (|| -> Result<(), JsError> {
+            if let Some(call_js_cb) = state.call_js_cb {
+                let js_callback = match state.func_slot {
+                    Some(slot) => {
+                        let value = load_ref_slot(&api, env_ptr, slot).map_err(|error| error.into_js_error(env_ptr))?;
+                        store_handle(&api, env_ptr, value).map_err(|error| error.into_js_error(env_ptr))?
+                    }
+                    None => ptr::null_mut(),
+                };
+                unsafe {
+                    call_js_cb(
+                        env_ptr as NapiEnvPtr,
+                        js_callback,
+                        state.context as *mut c_void,
+                        data as *mut c_void,
+                    );
+                }
+                if let Some(error) = unsafe { (*env_ptr).pending_exception.take() } {
+                    return Err(error);
+                }
+            } else if let Some(slot) = state.func_slot {
+                let function = load_ref_slot(&api, env_ptr, slot).map_err(|error| error.into_js_error(env_ptr))?;
+                let _ = api.call(&function, &JsValue::undefined(), &[])?;
+            }
+            Ok(())
+        })();
+        leave_scope(&api, env_ptr, start);
+        if let Err(error) = outcome {
+            eprintln!(
+                "korvid: uncaught error in a threadsafe function callback: {}",
+                error.message
+            );
+        }
+    }
+    let closing = state.closing.load(Ordering::SeqCst);
+    let queue_empty = lock_queue(&state.queue).is_empty();
+    if closing && queue_empty {
+        if !state.finalized.swap(true, Ordering::SeqCst) {
+            if let Some(finalize) = state.finalize_cb {
+                unsafe {
+                    finalize(
+                        env_ptr as NapiEnvPtr,
+                        state.finalize_data as *mut c_void,
+                        ptr::null_mut(),
+                    );
+                }
+                if let Some(error) = unsafe { (*env_ptr).pending_exception.take() } {
+                    eprintln!(
+                        "korvid: uncaught error in a threadsafe function finalizer: {}",
+                        error.message
+                    );
+                }
+            }
+            if let Some(slot) = state.func_slot {
+                let _ = store_ref_slot(&api, env_ptr, slot, JsValue::undefined());
+                let env_ref = unsafe { &mut *env_ptr };
+                if let Some(count) = env_ref.ref_counts.get_mut(slot) {
+                    *count = 0;
+                }
+            }
+        }
+        return Ok(JsValue::boolean(false));
+    }
+    Ok(JsValue::boolean(true))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_async_init(
+    env: NapiEnvPtr,
+    _async_resource: NapiValue,
+    _async_resource_name: NapiValue,
+    result: *mut *mut c_void,
+) -> i32 {
+    if env.is_null() || result.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    let context = Box::new(AsyncContext { _private: 0 });
+    unsafe {
+        *result = Box::into_raw(context).cast::<c_void>();
+    }
+    NAPI_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_async_destroy(env: NapiEnvPtr, async_context: *mut c_void) -> i32 {
+    if env.is_null() || async_context.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    drop(unsafe { Box::from_raw(async_context as *mut AsyncContext) });
+    NAPI_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_make_callback(
+    env: NapiEnvPtr,
+    _async_context: *mut c_void,
+    recv: NapiValue,
+    func: NapiValue,
+    argc: usize,
+    argv: *const NapiValue,
+    result: *mut NapiValue,
+) -> i32 {
+    status(with_env(env, |call, env| {
+        if argv.is_null() && argc > 0 {
+            return status_error(NAPI_INVALID_ARG, "argv pointer is null");
+        }
+        let function = load_handle(call, env, func)?;
+        let this = if recv.is_null() {
+            JsValue::undefined()
+        } else {
+            load_handle(call, env, recv)?
+        };
+        let handles = if argc == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(argv, argc).to_vec() }
+        };
+        let mut args = Vec::with_capacity(handles.len());
+        for handle in handles {
+            args.push(load_handle(call, env, handle)?);
+        }
+        let value = call.call(&function, &this, &args).map_err(BridgeError::Exception)?;
+        if result.is_null() {
+            Ok(())
+        } else {
+            store_out(call, env, result, value)
+        }
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_open_callback_scope(
+    env: NapiEnvPtr,
+    _resource_object: NapiValue,
+    _context: *mut c_void,
+    result: *mut *mut c_void,
+) -> i32 {
+    if env.is_null() || result.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    let scope = Box::new(CallbackScope { _private: 0 });
+    unsafe {
+        *result = Box::into_raw(scope).cast::<c_void>();
+    }
+    NAPI_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_close_callback_scope(env: NapiEnvPtr, scope: *mut c_void) -> i32 {
+    if env.is_null() || scope.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    drop(unsafe { Box::from_raw(scope as *mut CallbackScope) });
+    NAPI_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_create_async_work(
+    env: NapiEnvPtr,
+    _async_resource: NapiValue,
+    _async_resource_name: NapiValue,
+    execute: Option<unsafe extern "C" fn(NapiEnvPtr, *mut c_void)>,
+    complete: Option<unsafe extern "C" fn(NapiEnvPtr, i32, *mut c_void)>,
+    data: *mut c_void,
+    result: *mut *mut c_void,
+) -> i32 {
+    if env.is_null() || result.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    let state = Arc::new(AsyncWorkState {
+        env: env as usize,
+        execute,
+        complete,
+        data: data as usize,
+        started: AtomicBool::new(false),
+        cancelled: AtomicBool::new(false),
+        done: AtomicBool::new(false),
+        completed: AtomicBool::new(false),
+        status: AtomicI32::new(NAPI_OK),
+    });
+    let handle = Box::new(AsyncWorkHandle { state });
+    unsafe {
+        *result = Box::into_raw(handle).cast::<c_void>();
+    }
+    NAPI_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_delete_async_work(env: NapiEnvPtr, work: *mut c_void) -> i32 {
+    if env.is_null() || work.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    drop(unsafe { Box::from_raw(work as *mut AsyncWorkHandle) });
+    NAPI_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_queue_async_work(env: NapiEnvPtr, work: *mut c_void) -> i32 {
+    status(with_env(env, |call, env| {
+        if work.is_null() {
+            return status_error(NAPI_INVALID_ARG, "async work is null");
+        }
+        let state = unsafe { Arc::clone(&(*work.cast::<AsyncWorkHandle>()).state) };
+        let worker_state = Arc::clone(&state);
+        let spawned = std::thread::Builder::new()
+            .name("napi-async-work".to_owned())
+            .spawn(move || {
+                if worker_state.cancelled.load(Ordering::SeqCst) {
+                    worker_state.status.store(NAPI_CANCELLED, Ordering::SeqCst);
+                } else {
+                    worker_state.started.store(true, Ordering::SeqCst);
+                    if worker_state.cancelled.load(Ordering::SeqCst) {
+                        worker_state.status.store(NAPI_CANCELLED, Ordering::SeqCst);
+                    } else {
+                        if let Some(execute) = worker_state.execute {
+                            unsafe {
+                                execute(worker_state.env as NapiEnvPtr, worker_state.data as *mut c_void);
+                            }
+                        }
+                        worker_state.status.store(NAPI_OK, Ordering::SeqCst);
+                    }
+                }
+                worker_state.done.store(true, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            return status_error(NAPI_GENERIC_FAILURE, "cannot start async work thread");
+        }
+        let pump_state = Arc::clone(&state);
+        schedule_poll(
+            call,
+            env,
+            Box::new(move |call: &FunctionCall<'_>| poll_async_work(&pump_state, call)),
+        )?;
+        Ok(())
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_cancel_async_work(env: NapiEnvPtr, work: *mut c_void) -> i32 {
+    if env.is_null() || work.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    let handle = unsafe { &*work.cast::<AsyncWorkHandle>() };
+    if handle.state.started.load(Ordering::SeqCst) {
+        return NAPI_GENERIC_FAILURE;
+    }
+    handle.state.cancelled.store(true, Ordering::SeqCst);
+    NAPI_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_create_threadsafe_function(
+    env: NapiEnvPtr,
+    func: NapiValue,
+    _async_resource: NapiValue,
+    _async_resource_name: NapiValue,
+    max_queue_size: usize,
+    initial_thread_count: usize,
+    thread_finalize_data: *mut c_void,
+    thread_finalize_cb: NapiFinalize,
+    context: *mut c_void,
+    call_js_cb: Option<unsafe extern "C" fn(NapiEnvPtr, NapiValue, *mut c_void, *mut c_void)>,
+    result: *mut *mut c_void,
+) -> i32 {
+    status(with_env(env, |call, env| {
+        if result.is_null() {
+            return status_error(NAPI_INVALID_ARG, "result pointer is null");
+        }
+        if func.is_null() && call_js_cb.is_none() {
+            return status_error(NAPI_INVALID_ARG, "threadsafe function needs func or call_js_cb");
+        }
+        let func_slot = if func.is_null() {
+            None
+        } else {
+            let value = load_handle(call, env, func)?;
+            if call_js_cb.is_none() && !value.is_callable() {
+                return status_error(NAPI_FUNCTION_EXPECTED, "threadsafe function callback is not callable");
+            }
+            let env_ref = unsafe { &mut *env };
+            let slot = next_ref_slot(env_ref);
+            env_ref.ref_counts.push(1);
+            store_ref_slot(call, env, slot, value)?;
+            Some(slot)
+        };
+        let state = Arc::new(TsfnState {
+            env: env as usize,
+            func_slot,
+            call_js_cb,
+            context: context as usize,
+            finalize_cb: thread_finalize_cb,
+            finalize_data: thread_finalize_data as usize,
+            queue: Mutex::new(VecDeque::new()),
+            space: Condvar::new(),
+            threads: AtomicUsize::new(initial_thread_count),
+            closing: AtomicBool::new(initial_thread_count == 0),
+            finalized: AtomicBool::new(false),
+            referenced: AtomicBool::new(true),
+            max_queue_size,
+            realm_thread: std::thread::current().id(),
+        });
+        let pump_state = Arc::clone(&state);
+        schedule_poll(
+            call,
+            env,
+            Box::new(move |call: &FunctionCall<'_>| poll_threadsafe_function(&pump_state, call)),
+        )?;
+        let handle = Box::new(TsfnHandle {
+            state: Arc::clone(&state),
+        });
+        unsafe {
+            *result = Box::into_raw(handle).cast::<c_void>();
+        }
+        Ok(())
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_get_threadsafe_function_context(func: *mut c_void, result: *mut *mut c_void) -> i32 {
+    if func.is_null() || result.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    let handle = unsafe { &*func.cast::<TsfnHandle>() };
+    unsafe {
+        *result = handle.state.context as *mut c_void;
+    }
+    NAPI_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_call_threadsafe_function(func: *mut c_void, data: *mut c_void, is_blocking: i32) -> i32 {
+    if func.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    let handle = unsafe { &*func.cast::<TsfnHandle>() };
+    let state = &handle.state;
+    if state.closing.load(Ordering::SeqCst) || state.finalized.load(Ordering::SeqCst) {
+        return NAPI_CLOSING;
+    }
+    let realm_thread = std::thread::current().id() == state.realm_thread;
+    let mut queue = lock_queue(&state.queue);
+    if state.max_queue_size > 0 && queue.len() >= state.max_queue_size {
+        if is_blocking != 0 && !realm_thread {
+            while queue.len() >= state.max_queue_size && !state.closing.load(Ordering::SeqCst) {
+                let (guard, _timeout) = match state.space.wait_timeout(queue, std::time::Duration::from_millis(50)) {
+                    Ok(pair) => pair,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                queue = guard;
+            }
+            if state.closing.load(Ordering::SeqCst) {
+                return NAPI_CLOSING;
+            }
+        } else {
+            return NAPI_QUEUE_FULL;
+        }
+    }
+    if state.closing.load(Ordering::SeqCst) {
+        return NAPI_CLOSING;
+    }
+    queue.push_back(data as usize);
+    NAPI_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_acquire_threadsafe_function(func: *mut c_void) -> i32 {
+    if func.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    let handle = unsafe { &*func.cast::<TsfnHandle>() };
+    let state = &handle.state;
+    if state.closing.load(Ordering::SeqCst) || state.finalized.load(Ordering::SeqCst) {
+        return NAPI_CLOSING;
+    }
+    state.threads.fetch_add(1, Ordering::SeqCst);
+    NAPI_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_release_threadsafe_function(func: *mut c_void, mode: i32) -> i32 {
+    if func.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    let handle = unsafe { &*func.cast::<TsfnHandle>() };
+    let state = &handle.state;
+    let previous = state.threads.fetch_sub(1, Ordering::SeqCst);
+    if previous == 0 {
+        state.threads.store(0, Ordering::SeqCst);
+        return NAPI_INVALID_ARG;
+    }
+    if mode != 0 || previous <= 1 {
+        state.closing.store(true, Ordering::SeqCst);
+    }
+    state.space.notify_all();
+    NAPI_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_ref_threadsafe_function(env: NapiEnvPtr, func: *mut c_void) -> i32 {
+    if env.is_null() || func.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    let handle = unsafe { &*func.cast::<TsfnHandle>() };
+    handle.state.referenced.store(true, Ordering::SeqCst);
+    NAPI_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_unref_threadsafe_function(env: NapiEnvPtr, func: *mut c_void) -> i32 {
+    if env.is_null() || func.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    let handle = unsafe { &*func.cast::<TsfnHandle>() };
+    handle.state.referenced.store(false, Ordering::SeqCst);
+    NAPI_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_add_async_cleanup_hook(
+    env: NapiEnvPtr,
+    hook: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    arg: *mut c_void,
+    remove_handle: *mut *mut c_void,
+) -> i32 {
+    if env.is_null() || hook.is_none() {
+        return NAPI_INVALID_ARG;
+    }
+    let handle = Box::new(AsyncCleanupHook {
+        hook,
+        arg: arg as usize,
+        env: env as usize,
+    });
+    if !remove_handle.is_null() {
+        unsafe {
+            *remove_handle = Box::into_raw(handle).cast::<c_void>();
+        }
+    } else {
+        drop(handle);
+    }
+    NAPI_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_remove_async_cleanup_hook(remove_handle: *mut c_void) -> i32 {
+    if remove_handle.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    drop(unsafe { Box::from_raw(remove_handle as *mut AsyncCleanupHook) });
+    NAPI_OK
 }
 
 // ---------------------------------------------------------------------------

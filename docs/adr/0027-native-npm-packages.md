@@ -104,14 +104,13 @@ stock runner/CLI/generated-host `napi8` dependencies; the exported Node-API 8
 symbol surface (Windows `.drectve`, Unix link flags); the audited `.node`
 loader and bridge (value handling, properties, functions, errors, promises,
 references, buffers, externals, dates, BigInt words, detached ArrayBuffers,
-type tags, scripts and class definition, 127/145 entries with named unsupported
-stubs); `.node`
+type tags, scripts, class definition, async work, threadsafe functions and
+callback scopes, all 145/145 entries); `.node`
 require resolution for `node_api = true` packages; asset materialization into
 a digest-keyed private cache; disk and compiled-build loading (holder hydration
 for snapshots); `process.versions.napi`; and a compiled C fixture conformance
-test. Remaining N-API entries (18 of 145: async work, threadsafe functions,
-callback scopes and async cleanup hooks), `node-gyp-build`/`bindings` shims and
-the rest of phase 4 stay open.
+test. Environment teardown/finalizers (so cleanup hooks and finalizers run),
+`node-gyp-build`/`bindings` shims and the rest of phase 4 stay open.
 
 ## Alternatives considered
 
