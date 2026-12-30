@@ -127,6 +127,7 @@ struct AnalysisJob {
     generation: u64,
     root: PathBuf,
     env: ts::NodeEnv,
+    target: Option<deps::Target>,
     overlay: SourceOverlay,
 }
 
@@ -147,7 +148,7 @@ fn spawn_worker(receiver: Receiver<AnalysisJob>, events: Sender<Event>) {
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
-            let result = analysis::analyze_project(&job.root, job.env, &job.overlay);
+            let result = analysis::analyze_project_with_target(&job.root, job.env, &job.overlay, job.target.as_ref());
             if events
                 .send(Event::Analysis(Box::new(WorkerResult {
                     generation: job.generation,
@@ -488,6 +489,11 @@ struct Server {
     generation: u64,
     jobs: Sender<AnalysisJob>,
     manifest_warned: bool,
+    target: Option<deps::Target>,
+    workspace_diagnostics: bool,
+    trace: bool,
+    supports_watched_files: bool,
+    watch_registered: bool,
 }
 
 impl Server {
@@ -505,6 +511,11 @@ impl Server {
             generation: 0,
             jobs,
             manifest_warned: false,
+            target: None,
+            workspace_diagnostics: false,
+            trace: false,
+            supports_watched_files: false,
+            watch_registered: false,
         }
     }
 
@@ -518,6 +529,9 @@ impl Server {
             return Ok(Flow::Continue);
         };
         let params = object.get("params").cloned().unwrap_or(serde_json::Value::Null);
+        if self.trace {
+            eprintln!("korvid lsp: received {method}");
+        }
 
         if method == "exit" {
             let code = if self.shutdown_requested { 0 } else { 1 };
@@ -554,6 +568,7 @@ impl Server {
             }
             "initialized" => {
                 self.schedule_workspace(writer)?;
+                self.register_watchers(writer)?;
             }
             "textDocument/didOpen" => {
                 match serde_json::from_value::<DidOpenTextDocumentParams>(params) {
@@ -640,8 +655,20 @@ impl Server {
                     send_result(writer, id, serde_json::Value::Null)?;
                 }
             }
-            "workspace/didChangeWatchedFiles" | "workspace/didChangeConfiguration" => {
+            "workspace/didChangeWatchedFiles" => {
                 self.schedule_workspace(writer)?;
+                if let Some(id) = &id {
+                    send_result(writer, id, serde_json::Value::Null)?;
+                }
+            }
+            "workspace/didChangeConfiguration" => {
+                let settings = params.get("settings").cloned().unwrap_or(serde_json::Value::Null);
+                if self.apply_settings(&settings) {
+                    self.snapshot = None;
+                    self.workspace.clear();
+                    self.publish(writer)?;
+                    self.schedule_workspace(writer)?;
+                }
                 if let Some(id) = &id {
                     send_result(writer, id, serde_json::Value::Null)?;
                 }
@@ -682,7 +709,15 @@ impl Server {
                     }
                 }
             },
-            "$/cancelRequest" | "$/setTrace" | "window/workDoneProgress/cancel" => {
+            "$/setTrace" => {
+                if let Some(value) = params.get("value").and_then(serde_json::Value::as_str) {
+                    self.trace = !matches!(value, "off" | "none" | "false");
+                }
+                if let Some(id) = &id {
+                    send_result(writer, id, serde_json::Value::Null)?;
+                }
+            }
+            "$/cancelRequest" | "window/workDoneProgress/cancel" => {
                 if let Some(id) = &id {
                     send_result(writer, id, serde_json::Value::Null)?;
                 }
@@ -702,14 +737,12 @@ impl Server {
         params: &serde_json::Value,
         writer: &mut W,
     ) -> io::Result<Flow> {
+        self.supports_watched_files = params
+            .pointer("/capabilities/workspace/didChangeWatchedFiles/dynamicRegistration")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
         if let Some(options) = params.get("initializationOptions") {
-            let value = options
-                .get("nodeEnv")
-                .or_else(|| options.get("korvid.nodeEnv"))
-                .and_then(serde_json::Value::as_str);
-            if value == Some("production") {
-                self.node_env = ts::NodeEnv::Production;
-            }
+            self.apply_settings(options);
         }
         let root = match resolve_root(params) {
             Ok(root) => normalize_path(&root),
@@ -749,6 +782,123 @@ impl Server {
         Ok(Flow::Continue)
     }
 
+    /// Apply `initializationOptions` or `workspace/didChangeConfiguration`
+    /// settings. Returns whether analysis-affecting settings changed.
+    fn apply_settings(&mut self, settings: &serde_json::Value) -> bool {
+        let Some(object) = settings.as_object() else {
+            return false;
+        };
+        let korvid = object.get("korvid").and_then(serde_json::Value::as_object);
+        let diagnostics = object
+            .get("diagnostics")
+            .or_else(|| korvid.and_then(|korvid| korvid.get("diagnostics")));
+        let mut changed = false;
+
+        let node_env = object
+            .get("nodeEnv")
+            .or_else(|| object.get("korvid.nodeEnv"))
+            .or_else(|| korvid.and_then(|korvid| korvid.get("nodeEnv")))
+            .and_then(serde_json::Value::as_str);
+        if let Some(value) = node_env {
+            let env = match value {
+                "development" => Some(ts::NodeEnv::Development),
+                "production" => Some(ts::NodeEnv::Production),
+                other => {
+                    eprintln!("korvid lsp: unknown korvid.nodeEnv `{other}`; expected development or production");
+                    None
+                }
+            };
+            if let Some(env) = env
+                && env != self.node_env
+            {
+                self.node_env = env;
+                changed = true;
+            }
+        }
+
+        let target = object
+            .get("target")
+            .or_else(|| object.get("korvid.target"))
+            .or_else(|| korvid.and_then(|korvid| korvid.get("target")))
+            .and_then(serde_json::Value::as_str);
+        if let Some(value) = target {
+            match deps::Target::parse(value) {
+                Ok(target) => {
+                    if self.target.as_ref() != Some(&target) {
+                        self.target = Some(target);
+                        changed = true;
+                    }
+                }
+                Err(error) => eprintln!("korvid lsp: invalid korvid.target `{value}`: {error}"),
+            }
+        }
+
+        let workspace = object
+            .get("diagnostics.workspace")
+            .or_else(|| diagnostics.and_then(|diagnostics| diagnostics.get("workspace")))
+            .or_else(|| object.get("korvid.diagnostics.workspace"))
+            .and_then(serde_json::Value::as_bool);
+        if let Some(workspace) = workspace
+            && workspace != self.workspace_diagnostics
+        {
+            self.workspace_diagnostics = workspace;
+            changed = true;
+        }
+
+        let trace = object
+            .get("trace")
+            .or_else(|| object.get("korvid.trace"))
+            .or_else(|| korvid.and_then(|korvid| korvid.get("trace")));
+        match trace {
+            Some(serde_json::Value::Bool(value)) => self.trace = *value,
+            Some(serde_json::Value::String(value)) => {
+                self.trace = !matches!(value.as_str(), "off" | "none" | "false");
+            }
+            _ => {}
+        }
+        changed
+    }
+
+    fn publishable_path(&self, path: &str) -> bool {
+        let resolved = self.resolve_diagnostic_path(path);
+        if self.store.docs.contains_key(&resolved) {
+            return true;
+        }
+        matches!(
+            resolved.file_name().and_then(std::ffi::OsStr::to_str),
+            Some("korvid.toml" | "korvid.lock")
+        )
+    }
+
+    fn register_watchers<W: Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        if !self.supports_watched_files || self.watch_registered || self.root.is_none() {
+            return Ok(());
+        }
+        self.watch_registered = true;
+        let params = serde_json::json!({
+            "registrations": [{
+                "id": "korvid-watched-files",
+                "method": "workspace/didChangeWatchedFiles",
+                "registerOptions": {
+                    "watchers": [
+                        { "globPattern": "**/korvid.toml" },
+                        { "globPattern": "**/korvid.lock" },
+                        { "globPattern": "**/Cargo.toml" },
+                    ]
+                }
+            }]
+        });
+        write_frame(
+            writer,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "korvid-watch",
+                "method": "client/registerCapability",
+                "params": params,
+            }),
+        )
+    }
+
     fn document_source(&self, path: &Path) -> Option<String> {
         if let Some(document) = self.store.docs.get(path) {
             return Some(document.text.clone());
@@ -774,7 +924,7 @@ impl Server {
         if !root.join(MANIFEST_FILE).is_file() && overlay.get(MANIFEST_FILE).is_none() {
             return None;
         }
-        Project::load_with_overlay(root, self.node_env, &overlay).ok()
+        Project::load_with_overlay_target(root, self.node_env, &overlay, self.target.as_ref()).ok()
     }
 
     fn known_file(&self, root: &Path, project: Option<&Project>, relative: &str) -> bool {
@@ -1147,9 +1297,18 @@ impl Server {
         if self.shutdown_requested || result.generation != self.generation {
             return Ok(());
         }
+        if self.trace {
+            eprintln!(
+                "korvid lsp: analysis generation {} produced {} diagnostics",
+                result.generation,
+                result.diagnostics.len()
+            );
+        }
         let mut workspace: BTreeMap<String, Vec<Diagnostic>> = BTreeMap::new();
         for diagnostic in result.diagnostics {
-            workspace.entry(diagnostic.path.clone()).or_default().push(diagnostic);
+            if self.workspace_diagnostics || self.publishable_path(&diagnostic.path) {
+                workspace.entry(diagnostic.path.clone()).or_default().push(diagnostic);
+            }
         }
         self.workspace = workspace;
         self.snapshot = result.project;
@@ -1254,6 +1413,7 @@ impl Server {
             generation: self.generation,
             root,
             env: self.node_env,
+            target: self.target.clone(),
             overlay,
         };
         let _ = self.jobs.send(job);
@@ -1676,5 +1836,63 @@ mod tests {
         server.root = Some(root);
         let target = server.resolve_specifier("demo", Some("src/main.js"), Some(&project));
         assert_eq!(target, Some(package_dir.join("index.js")));
+    }
+
+    #[test]
+    fn settings_accept_flat_and_nested_keys() {
+        let (jobs, _receiver) = mpsc::channel();
+        let mut server = Server::new(jobs);
+        let changed = server.apply_settings(&serde_json::json!({
+            "korvid.nodeEnv": "production",
+            "korvid.target": "x86_64-unknown-linux-gnu",
+            "korvid.diagnostics.workspace": true,
+            "korvid.trace": true,
+        }));
+        assert!(changed);
+        assert_eq!(server.node_env, ts::NodeEnv::Production);
+        assert_eq!(
+            server.target.as_ref().map(|target| target.triple.as_str()),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert!(server.workspace_diagnostics);
+        assert!(server.trace);
+
+        let changed = server.apply_settings(&serde_json::json!({
+            "korvid": {
+                "nodeEnv": "development",
+                "diagnostics": { "workspace": false },
+                "trace": "off",
+            }
+        }));
+        assert!(changed);
+        assert_eq!(server.node_env, ts::NodeEnv::Development);
+        assert!(!server.workspace_diagnostics);
+        assert!(!server.trace);
+
+        // Unknown values keep the previous setting.
+        let changed = server.apply_settings(&serde_json::json!({
+            "nodeEnv": "staging",
+            "target": "not-a-target",
+        }));
+        assert!(!changed);
+        assert_eq!(server.node_env, ts::NodeEnv::Development);
+        assert!(server.target.is_some());
+    }
+
+    #[test]
+    fn workspace_diagnostics_filter_to_open_and_config_files() {
+        let (jobs, _receiver) = mpsc::channel();
+        let mut server = Server::new(jobs);
+        server.root = Some(PathBuf::from("/tmp/korvid-root"));
+        assert!(server.publishable_path("korvid.toml"));
+        assert!(server.publishable_path("korvid.lock"));
+        assert!(!server.publishable_path("src/closed.js"));
+        let open = server
+            .root
+            .as_ref()
+            .map(|root| root.join("src/open.js"))
+            .unwrap_or_default();
+        server.store.open(open, 1, "export const open = 1;\n".to_owned());
+        assert!(server.publishable_path("src/open.js"));
     }
 }

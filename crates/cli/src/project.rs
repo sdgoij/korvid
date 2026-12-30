@@ -167,6 +167,17 @@ impl Project {
         Self::load_inner(root, None, env, None, Some(overlay))
     }
 
+    /// Load a project with unsaved source overrides for an explicit build
+    /// target, as used by the LSP `korvid.target` setting.
+    pub fn load_with_overlay_target(
+        root: &Path,
+        env: ts::NodeEnv,
+        overlay: &SourceOverlay,
+        target: Option<&deps::Target>,
+    ) -> Result<Self, ProjectError> {
+        Self::load_inner(root, None, env, target, Some(overlay))
+    }
+
     /// Load `korvid.toml` against the default dependency store and select
     /// packages and native assets for an explicit build `target`.
     pub fn load_with_target(root: &Path, env: ts::NodeEnv, target: &deps::Target) -> Result<Self, ProjectError> {

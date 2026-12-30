@@ -207,6 +207,21 @@ impl Client {
         response
     }
 
+    fn initialize_with_options(&mut self, root: &Path, options: Value) -> Value {
+        let response = self.request(
+            1,
+            "initialize",
+            json!({
+                "processId": null,
+                "rootUri": path_to_uri(root),
+                "capabilities": {},
+                "initializationOptions": options,
+            }),
+        );
+        self.notify("initialized", json!({}));
+        response
+    }
+
     fn shutdown_and_exit(mut self) -> i32 {
         let response = self.request(999, "shutdown", json!(null));
         assert!(response.get("error").is_none(), "{response}");
@@ -760,5 +775,123 @@ fn hover_shows_contract_signatures_and_member_docs() {
 
     let plain = client.hover(14, &uri, position_of(source, "plain"));
     assert_eq!(plain, Value::Null);
+    assert_eq!(client.shutdown_and_exit(), 0);
+}
+
+#[test]
+fn configuration_switches_workspace_diagnostics_and_node_env_aliases() {
+    let (project, home) = tempdir();
+    let root = canonical(project.path());
+    write_file(
+        project.path(),
+        "korvid.toml",
+        "[package]\nname = \"demo\"\nentry = \"src/main.js\"\n[build]\ninclude = [\"src/**\"]\n[modules]\n\"alias\" = \"src/prod.js\"\n[dev.modules]\n\"alias\" = \"src/dev.js\"\n",
+    );
+    write_file(project.path(), "src/prod.js", "export const mode = \"prod\";\n");
+    write_file(project.path(), "src/dev.js", "export const mode = \"dev\";\n");
+    write_file(project.path(), "src/main.js", "export const main = 1;\n");
+    write_file(project.path(), "src/broken.js", "const broken = ;\n");
+
+    let mut client = Client::spawn(project.path(), home.path());
+    client.initialize_with_options(
+        project.path(),
+        json!({ "korvid": { "nodeEnv": "production", "diagnostics": { "workspace": false } } }),
+    );
+
+    let main_uri = path_to_uri(&root.join("src/main.js"));
+    let broken_uri = path_to_uri(&root.join("src/broken.js"));
+    let source = "import { x } from \"alias\";\nimport \"./missing.js\";\nexport const main = 1;\n";
+    open_document(&mut client, &main_uri, "javascript", source);
+
+    // The closed broken file is not published until workspace diagnostics are enabled.
+    let diagnostics = client.wait_diagnostics(&main_uri, TIMEOUT, |diagnostics| !diagnostics.is_empty());
+    assert_eq!(diagnostics[0].get("code"), Some(&json!("korvid.module")));
+    assert!(
+        !client
+            .pending
+            .iter()
+            .any(|message| { message.pointer("/params/uri").and_then(Value::as_str) == Some(broken_uri.as_str()) }),
+        "{:?}",
+        client.pending
+    );
+
+    let alias_definition = client.definition(10, &main_uri, position_of(source, "alias"));
+    assert_eq!(
+        alias_definition.get("uri"),
+        Some(&json!(path_to_uri(&root.join("src/prod.js")))),
+        "{alias_definition}"
+    );
+    client.notify(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": { "korvid": { "nodeEnv": "development", "diagnostics": { "workspace": true } } } }),
+    );
+    let alias_definition = client.definition(11, &main_uri, position_of(source, "alias"));
+    assert_eq!(
+        alias_definition.get("uri"),
+        Some(&json!(path_to_uri(&root.join("src/dev.js")))),
+        "{alias_definition}"
+    );
+
+    let diagnostics = client.wait_diagnostics(&broken_uri, TIMEOUT, |diagnostics| !diagnostics.is_empty());
+    assert_eq!(diagnostics[0].get("code"), Some(&json!("korvid.syntax")));
+    assert_eq!(client.shutdown_and_exit(), 0);
+}
+
+#[test]
+fn watched_file_notifications_republish_disk_errors() {
+    let (project, home) = tempdir();
+    let root = canonical(project.path());
+    minimal_project(project.path());
+    write_file(project.path(), "src/broken.js", "export const broken = 1;\n");
+    let mut client = Client::spawn(project.path(), home.path());
+    client.initialize_with_options(project.path(), json!({ "korvid.diagnostics.workspace": true }));
+    let broken_uri = path_to_uri(&root.join("src/broken.js"));
+    write_file(project.path(), "src/broken.js", "const broken = ;\n");
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": broken_uri, "type": 2 }] }),
+    );
+    let diagnostics = client.wait_diagnostics(&broken_uri, TIMEOUT, |diagnostics| !diagnostics.is_empty());
+    assert_eq!(diagnostics[0].get("code"), Some(&json!("korvid.syntax")));
+    assert_eq!(client.shutdown_and_exit(), 0);
+}
+
+#[test]
+fn dynamic_watched_file_registration_is_requested_when_supported() {
+    let (project, home) = tempdir();
+    minimal_project(project.path());
+    let mut client = Client::spawn(project.path(), home.path());
+    let response = client.request(
+        1,
+        "initialize",
+        json!({
+            "processId": null,
+            "rootUri": path_to_uri(&canonical(project.path())),
+            "capabilities": {
+                "workspace": {
+                    "didChangeWatchedFiles": { "dynamicRegistration": true }
+                }
+            },
+        }),
+    );
+    assert!(response.get("result").is_some(), "{response}");
+    client.notify("initialized", json!({}));
+    let registration = client
+        .wait_for(
+            |message| message.get("method").and_then(Value::as_str) == Some("client/registerCapability"),
+            TIMEOUT,
+        )
+        .unwrap_or_else(|| panic!("no client/registerCapability request"));
+    let registrations = registration
+        .pointer("/params/registrations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        registrations.iter().any(|registration| {
+            registration.get("method").and_then(Value::as_str) == Some("workspace/didChangeWatchedFiles")
+        }),
+        "{registration}"
+    );
     assert_eq!(client.shutdown_and_exit(), 0);
 }

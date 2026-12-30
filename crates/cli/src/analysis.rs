@@ -196,7 +196,18 @@ pub struct ProjectAnalysis {
 /// and keep the loaded project for completion/definition/hover queries.
 /// Never runs `korvid install`, a build, or app code.
 pub fn analyze_project(root: &Path, env: ts::NodeEnv, overlay: &SourceOverlay) -> ProjectAnalysis {
-    let project = match Project::load_with_overlay(root, env, overlay) {
+    analyze_project_with_target(root, env, overlay, None)
+}
+
+/// Run the full project check for an optional build target (the LSP
+/// `korvid.target` setting).
+pub fn analyze_project_with_target(
+    root: &Path,
+    env: ts::NodeEnv,
+    overlay: &SourceOverlay,
+    target: Option<&deps::Target>,
+) -> ProjectAnalysis {
+    let project = match Project::load_with_overlay_target(root, env, overlay, target) {
         Ok(project) => project,
         Err(error) => {
             return ProjectAnalysis {

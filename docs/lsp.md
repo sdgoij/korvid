@@ -1,11 +1,13 @@
 # LSP server: design proposal
 
-- Status: Phases 1–2 implemented (`korvid lsp`: lifecycle, incremental document
-  sync over a source overlay, structured diagnostics, import-specifier
-  completion, contract-backed module/member completion and hover, and
-  go-to-definition for relative, alias, package and `"korvid"` modules;
-  `"korvid"` modules define to the project's `korvid.d.ts` when present);
-  workspace polish and a virtual declaration document are proposed
+- Status: Phases 1–2 and workspace polish implemented (`korvid lsp`:
+  lifecycle, incremental document sync over a source overlay, structured
+  diagnostics, import-specifier completion, contract-backed module/member
+  completion and hover, go-to-definition for relative, alias, package and
+  `"korvid"` modules, configuration for `nodeEnv`/`target`/workspace
+  diagnostics/trace, and watched-file reanalysis; `"korvid"` modules define to
+  the project's `korvid.d.ts` when present); a virtual declaration document
+  and an optional `korvid-lsp` binary split remain proposed
 - Date: 2026-12-30
 - Related: [ADR 006](adr/0006-js-module-resolution.md),
   [ADR 016](adr/0016-disk-execution-and-live-reload.md),
