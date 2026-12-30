@@ -671,7 +671,7 @@ export default async function main(app) {
     }
 
     const MEDIA_APP: &str = r#"
-import { canvas, div, img, path, rgb, svg } from "korvid";
+import { assets, canvas, div, img, path, rgb, svg } from "korvid";
 
 function App() {
   return div()
@@ -679,6 +679,7 @@ function App() {
     .flexCol()
     .size(400, 300)
     .child(img("assets/pixel.png").size(10, 10).objectFit("cover"))
+    .child(img().data(assets.read("assets/pixel.png"), "image/png").size(10, 10))
     .child(svg("icons/check.svg").size(10, 10))
     .child(
       canvas({
@@ -751,14 +752,17 @@ export default async function main(app) {
             Some(children) => children,
             None => panic!("root has no children: {json}"),
         };
-        assert_eq!(children.len(), 3, "unexpected tree: {json}");
+        assert_eq!(children.len(), 4, "unexpected tree: {json}");
         assert_eq!(children[0]["type"], "img");
         assert_eq!(children[0]["props"]["src"], "assets/pixel.png");
         assert_eq!(children[0]["props"]["objectFit"], "cover");
-        assert_eq!(children[1]["type"], "svg");
-        assert_eq!(children[1]["props"]["path"], "icons/check.svg");
-        assert_eq!(children[2]["type"], "canvas");
-        let paint_id = match children[2]["props"]["paint"].as_u64() {
+        assert_eq!(children[1]["type"], "img");
+        assert_eq!(children[1]["props"]["mimeType"], "image/png");
+        assert!(children[1]["props"]["data"].is_string(), "{json}");
+        assert_eq!(children[2]["type"], "svg");
+        assert_eq!(children[2]["props"]["path"], "icons/check.svg");
+        assert_eq!(children[3]["type"], "canvas");
+        let paint_id = match children[3]["props"]["paint"].as_u64() {
             Some(id) => id,
             None => panic!("canvas has no paint handler id: {json}"),
         };

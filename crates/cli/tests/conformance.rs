@@ -332,6 +332,8 @@ fn example_projects_check_cleanly() -> Result<(), String> {
         ("examples/host", "host-demo", 1, FileKind::Js),
         ("examples/input", "input-demo", 1, FileKind::Js),
         ("examples/list", "list-demo", 1, FileKind::Js),
+        // Four app files: main.js, db.js, markdown.js and wikipedia.js.
+        ("examples/wiki", "wiki-demo", 4, FileKind::Js),
         ("examples/typescript", "typescript-demo", 2, FileKind::Js),
         // Eight app files (src/*.js/.jsx including refresh.js and
         // refresh.prod.js) plus eight reachable production package files:

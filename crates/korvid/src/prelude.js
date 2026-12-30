@@ -3827,8 +3827,37 @@ const OBJECT_FITS = ["cover", "contain", "fill", "none", "scale-down"];
 class ImgElement extends InteractiveBase {
   constructor(src) {
     super("img");
-    requireString(src, "img");
-    this._props = { src: src };
+    this._props = {};
+    if (src !== undefined) {
+      requireString(src, "img");
+      this._props.src = src;
+    }
+  }
+
+  _setSource(key, value) {
+    delete this._props.src;
+    delete this._props.externalPath;
+    delete this._props.data;
+    delete this._props.mimeType;
+    this._props[key] = value;
+  }
+
+  externalPath(path) {
+    requireString(path, "img.externalPath");
+    this._setSource("externalPath", path);
+    return this;
+  }
+
+  data(data, mimeType = undefined) {
+    if (!(data instanceof Uint8Array)) {
+      throw new TypeError("korvid: img.data expects a Uint8Array");
+    }
+    this._setSource("data", encodeBase64(data));
+    if (mimeType !== undefined) {
+      requireString(mimeType, "img.data mimeType");
+      this._props.mimeType = mimeType;
+    }
+    return this;
   }
 
   objectFit(fit) {
@@ -3878,6 +3907,10 @@ class CanvasElement extends ElementBase {
 }
 
 export function img(path) {
+  if (path === undefined) {
+    return new ImgElement();
+  }
+  requireString(path, "img");
   return new ImgElement(path);
 }
 

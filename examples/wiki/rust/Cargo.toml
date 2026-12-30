@@ -1,0 +1,15 @@
+[package]
+name = "wiki-demo-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# The host runtime pin the CLI mirrors into the generated static host. It is
+# optional because the plugin's one implementation targets `korvid-plugin`.
+korvid = { path = "../../../crates/korvid", optional = true }
+korvid-plugin = { path = "../../../crates/plugin" }
+rusqlite = { version = "0.40", features = ["bundled"] }
+base64 = "0.23"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

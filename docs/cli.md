@@ -955,8 +955,10 @@ and on `korvid` to host stock dev/run/test in process (ADR 023).
   escaping paths, unknown keys/capabilities.
 - **Example apps**: `examples/counter`, `examples/typescript` (in-process
   TypeScript erasure), `examples/input` (controlled text input and submit),
-  `examples/list` (virtualized `uniformList`), `examples/assets`
-  and `examples/host` are built in CI with the stock runner on all supported
+  `examples/list` (virtualized `uniformList`), `examples/assets`,
+  `examples/wiki` (host plugin with SQLite FTS5, Wikipedia ingestion and
+  endless-scroll results) and `examples/host` are built in CI with the stock
+  runner on all supported
   targets and with the host plugin on the host. A headless
   smoke path is desirable: a runner `--check`/`--smoke` mode that loads the
   snapshot, evaluates the entry module and renders the first frame without

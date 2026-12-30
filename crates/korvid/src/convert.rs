@@ -4,15 +4,16 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use accesskit::{Action as A11yAction, ActionData, ScrollHint, ScrollUnit};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Background, Bounds, BoxShadow, ClickEvent, Corners, CursorStyle, Edges, FontWeight, Hsla,
-    KeyDownEvent, KeyUpEvent, Length, Modifiers, MouseButton, MouseMoveEvent, NavigationDirection, ObjectFit,
-    Orientation, PaintQuad, Path as GpuiPath, PathBuilder, Pixels, Point, Refineable, Rgba, Role, ScrollDelta,
-    ScrollEvent, SharedString, Stateful, StyleRefinement, Styled, TextAlign, Toggled, Window, auto, canvas, div, fill,
-    img, point, px, relative, rems, size as gpui_size, svg, transparent_black, uniform_list,
+    AnyElement, App, Background, Bounds, BoxShadow, ClickEvent, Corners, CursorStyle, Edges, FontWeight, Hsla, Image,
+    ImageFormat, KeyDownEvent, KeyUpEvent, Length, Modifiers, MouseButton, MouseMoveEvent, NavigationDirection,
+    ObjectFit, Orientation, PaintQuad, Path as GpuiPath, PathBuilder, Pixels, Point, Refineable, Rgba, Role,
+    ScrollDelta, ScrollEvent, SharedString, Stateful, StyleRefinement, Styled, TextAlign, Toggled, Window, auto,
+    canvas, div, fill, img, point, px, relative, rems, size as gpui_size, svg, transparent_black, uniform_list,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -287,7 +288,7 @@ fn build_img(
 ) -> Result<AnyElement, ConvertError> {
     ensure_leaf(node)?;
     for key in node.props.keys() {
-        if !matches!(key.as_str(), "src" | "objectFit") {
+        if !matches!(key.as_str(), "src" | "externalPath" | "data" | "mimeType" | "objectFit") {
             return Err(ConvertError::new(
                 &node.path,
                 key,
@@ -295,37 +296,108 @@ fn build_img(
             ));
         }
     }
-    let src = match node.props.get("src") {
-        Some(Value::String(src)) if !src.is_empty() => src.clone(),
-        Some(value) => {
-            return Err(ConvertError::wrong_type(
-                &node.path,
-                "src",
-                "a non-empty asset path",
-                value,
-            ));
-        }
-        None => {
-            return Err(ConvertError::new(&node.path, "src", "img requires an asset path"));
-        }
-    };
-    if !shared.assets().has(&src) {
+    let sources = ["src", "externalPath", "data"]
+        .iter()
+        .filter(|key| node.props.contains_key(**key))
+        .count();
+    if sources != 1 {
         return Err(ConvertError::new(
             &node.path,
-            "src",
-            format!("asset `{src}` is not in the snapshot"),
+            "props",
+            "img requires exactly one of `src`, `externalPath` or `data`",
+        ));
+    }
+    let mut element = if let Some(value) = node.props.get("src") {
+        let src = match value {
+            Value::String(src) if !src.is_empty() => src.clone(),
+            other => {
+                return Err(ConvertError::wrong_type(
+                    &node.path,
+                    "src",
+                    "a non-empty asset path",
+                    other,
+                ));
+            }
+        };
+        if !shared.assets().has(&src) {
+            return Err(ConvertError::new(
+                &node.path,
+                "src",
+                format!("asset `{src}` is not in the snapshot"),
+            ));
+        }
+        img(src)
+    } else if let Some(value) = node.props.get("externalPath") {
+        let path = decode_string(value, &node.path, "externalPath")?;
+        if path.is_empty() {
+            return Err(ConvertError::new(
+                &node.path,
+                "externalPath",
+                "expected a non-empty file path",
+            ));
+        }
+        img(std::path::PathBuf::from(path))
+    } else {
+        let encoded = decode_string(node.props.get("data").unwrap_or(&Value::Null), &node.path, "data")?;
+        let bytes = base64::decode(&encoded)
+            .map_err(|error| ConvertError::new(&node.path, "data", format!("invalid base64 image data: {error}")))?;
+        if bytes.is_empty() {
+            return Err(ConvertError::new(&node.path, "data", "image data must not be empty"));
+        }
+        let format = match node.props.get("mimeType") {
+            Some(value) => {
+                let mime = decode_string(value, &node.path, "mimeType")?;
+                ImageFormat::from_mime_type(mime.trim().to_ascii_lowercase().as_str()).ok_or_else(|| {
+                    ConvertError::new(&node.path, "mimeType", format!("unsupported image MIME type `{mime}`"))
+                })?
+            }
+            None => sniff_image_format(&bytes).ok_or_else(|| {
+                ConvertError::new(
+                    &node.path,
+                    "data",
+                    "cannot determine the image format; pass mimeType (for example \"image/png\")",
+                )
+            })?,
+        };
+        img(Arc::new(Image::from_bytes(format, bytes)))
+    };
+    if node.props.contains_key("mimeType") && !node.props.contains_key("data") {
+        return Err(ConvertError::new(
+            &node.path,
+            "mimeType",
+            "mimeType is only valid with `data`",
         ));
     }
     let object_fit = match node.props.get("objectFit") {
         Some(value) => Some(decode_object_fit(value, &node.path)?),
         None => None,
     };
-    let mut element = img(src);
     element.style().refine(&style);
     if let Some(fit) = object_fit {
         element = element.object_fit(fit);
     }
     decorate_interactive(element, node, &flags, shared, window_id, window, cx)
+}
+
+fn sniff_image_format(bytes: &[u8]) -> Option<ImageFormat> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(ImageFormat::Png)
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(ImageFormat::Jpeg)
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(ImageFormat::Gif)
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(ImageFormat::Webp)
+    } else if bytes.starts_with(b"BM") {
+        Some(ImageFormat::Bmp)
+    } else {
+        let head = &bytes[..bytes.len().min(1024)];
+        std::str::from_utf8(head).ok().and_then(|text| {
+            let text = text.trim_start();
+            (text.starts_with("<svg") || (text.starts_with("<?xml") && text.contains("<svg")))
+                .then_some(ImageFormat::Svg)
+        })
+    }
 }
 
 fn build_svg(
@@ -3105,5 +3177,19 @@ mod tests {
                 .message
                 .contains("unsupported uniformList property `height`")
         );
+    }
+
+    #[test]
+    fn sniffs_inline_image_formats_from_headers() {
+        assert_eq!(sniff_image_format(b"\x89PNG\r\n\x1a\nrest"), Some(ImageFormat::Png));
+        assert_eq!(sniff_image_format(&[0xFF, 0xD8, 0xFF, 0xE0]), Some(ImageFormat::Jpeg));
+        assert_eq!(sniff_image_format(b"GIF89a-rest"), Some(ImageFormat::Gif));
+        assert_eq!(sniff_image_format(b"RIFF1234WEBP-rest"), Some(ImageFormat::Webp));
+        assert_eq!(sniff_image_format(b"BMrest"), Some(ImageFormat::Bmp));
+        assert_eq!(
+            sniff_image_format(br##"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"/>"##),
+            Some(ImageFormat::Svg)
+        );
+        assert_eq!(sniff_image_format(b"plain text"), None);
     }
 }

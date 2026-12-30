@@ -1,0 +1,11 @@
+[package]
+name = "wiki-demo"
+version = "0.1.0"
+entry = "src/main.js"
+
+[build]
+include = ["src/**"]
+
+[capabilities]
+fs = true
+net = ["en.wikipedia.org", "upload.wikimedia.org"]

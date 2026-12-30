@@ -147,6 +147,31 @@ export function existsSync(path) {
   }
 }
 
+export function accessSync(path, mode = undefined) {
+  hostFs().statSync(String(path));
+}
+
+export function access(path, mode = undefined, callback = undefined) {
+  let realMode = mode;
+  let realCallback = callback;
+  if (typeof realMode === "function") {
+    realCallback = realMode;
+    realMode = undefined;
+  }
+  if (typeof realCallback !== "function") {
+    throw new TypeError("fs.access: callback must be a function");
+  }
+  Promise.resolve().then(function () {
+    try {
+      accessSync(path, realMode);
+    } catch (error) {
+      realCallback(error);
+      return;
+    }
+    realCallback(null);
+  });
+}
+
 export function readFile(path, options = undefined, callback = undefined) {
   let realOptions = options;
   let realCallback = callback;
@@ -238,6 +263,8 @@ export default {
   statSync: statSync,
   lstatSync: lstatSync,
   existsSync: existsSync,
+  accessSync: accessSync,
+  access: access,
   readFile: readFile,
   writeFile: writeFile,
   promises: promises,

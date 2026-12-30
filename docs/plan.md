@@ -243,3 +243,8 @@ runs treat the request as a no-op. List decorations are exposed through
 `UniformListDecoration`), and `korvid test` views have
 `materializeList(id, start?, end?)` to render virtualized rows into
 `TestNode`s for queries and `dispatch`.
+
+The Wikipedia SearchIndex example (`examples/wiki`) combines a Rust host plugin
+using bundled SQLite with FTS5, a network-gated Wikipedia client, HTML to
+Markdown conversion with image storage in SQLite BLOBs, inline `img().data`
+rendering, and endless-scroll `uniformList` search results with article reading.

@@ -1168,7 +1168,24 @@ uniformList()
                     "Img",
                     "",
                     &["InteractiveElement"],
-                    &[method("objectFit", "", &[param("fit", "ObjectFit")], "this", "")],
+                    &[
+                        method("objectFit", "", &[param("fit", "ObjectFit")], "this", ""),
+                        method(
+                            "externalPath",
+                            "",
+                            &[param("path", "string")],
+                            "this",
+                            "Load an image from a path on disk instead of the snapshot asset store.",
+                        ),
+                        method(
+                            "data",
+                            "",
+                            &[param("data", "Uint8Array"), opt_param("mimeType", "string")],
+                            "this",
+                            r###"Render inline image bytes (for example a downloaded image). The format
+is taken from `mimeType` when given, otherwise sniffed from the bytes."###,
+                        ),
+                    ],
                     "",
                 ),
                 interface(
@@ -1884,10 +1901,10 @@ by project-relative logical path with forward slashes."###,
                 function(
                     "img",
                     "",
-                    &[param("path", "string")],
+                    &[opt_param("path", "string")],
                     "Img",
                     r###"An image from the snapshot asset store (e.g. `img("assets/logo.png")`).
-Remote URLs are not part of this contract yet."###,
+Omit the path to build the source with `externalPath()` or `data()` instead."###,
                 ),
                 function(
                     "svg",

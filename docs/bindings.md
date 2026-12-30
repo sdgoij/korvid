@@ -150,7 +150,8 @@ etc. The d.ts is the only place users see types; the internal wire shape can
 change freely.
 
 `props` carries element-specific data and is validated by the converter:
-`img` takes `{ src, objectFit? }`, `svg` takes exactly one of `{ path }`,
+`img` takes exactly one of `{ src }`, `{ externalPath }` or `{ data, mimeType? }`
+plus `objectFit?`, `svg` takes exactly one of `{ path }`,
 `{ externalPath }` or `{ data }` (base64-encoded SVG bytes), `canvas`
 takes `{ paint: handlerId }` where the id is registered in the same handler
 table as event callbacks, and `input` takes `{ value?, defaultValue?,
@@ -172,8 +173,10 @@ Inside `Render for JsView`:
    - `text`/string children → GPUI text styled by the parent's text style
      (strings and numbers become text, matching GPUI's `IntoElement` for
      strings);
-   - `img` → `gpui::img(src)` with `.object_fit(...)` when `objectFit` is set;
-     `src` must name an asset in the snapshot;
+   - `img` → `gpui::img(...)` with `.object_fit(...)` when `objectFit` is set;
+     `src` must name an asset in the snapshot, `externalPath` loads a path on
+     disk, and `data` decodes base64 bytes into a GPUI `Image` using `mimeType`
+     or a magic-byte sniff;
    - `svg` → `gpui::svg()` with `.path(asset)`, `.external_path(path)` or
      `.data(bytes)`; `path` must exist in the snapshot, `data` is decoded from
      base64 in the descriptor, and SVGs default to a black text colour because
@@ -608,9 +611,10 @@ handles as its third argument.
   `assets.list()`.
 - `img(path)` and `svg(path)` resolve through a GPUI `AssetSource`
   implementation backed by the same snapshot bytes, so images and icons are
-  embedded in the executable without extraction. `svg()` without a path can
-  instead load from a path on disk (`externalPath`) or inline bytes (`data`,
-  for example `assets.read("icons/check.svg")`). External URLs are not in v1.
+  embedded in the executable without extraction. `img()` and `svg()` without a
+  path can instead load from a path on disk (`externalPath`) or inline bytes
+  (`data`, for example `assets.read("icons/check.svg")` or a downloaded image).
+  Remote image URLs are not fetched by `img()` itself.
 - `.wasm` files are registered as `ModuleSourceKind::Bytes` modules and can be
   imported directly:
   ```js

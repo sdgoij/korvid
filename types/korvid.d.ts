@@ -944,6 +944,17 @@ declare module "korvid" {
 
   export interface Img extends InteractiveElement {
     objectFit(fit: ObjectFit): this;
+
+    /**
+     * Load an image from a path on disk instead of the snapshot asset store.
+     */
+    externalPath(path: string): this;
+
+    /**
+     * Render inline image bytes (for example a downloaded image). The format
+     * is taken from `mimeType` when given, otherwise sniffed from the bytes.
+     */
+    data(data: Uint8Array, mimeType?: string): this;
   }
 
   export interface Svg extends Element {
@@ -1537,9 +1548,9 @@ declare module "korvid" {
 
   /**
    * An image from the snapshot asset store (e.g. `img("assets/logo.png")`).
-   * Remote URLs are not part of this contract yet.
+   * Omit the path to build the source with `externalPath()` or `data()` instead.
    */
-  export function img(path: string): Img;
+  export function img(path?: string): Img;
 
   /**
    * An SVG from the snapshot asset store (e.g. `svg("icons/check.svg")`).
