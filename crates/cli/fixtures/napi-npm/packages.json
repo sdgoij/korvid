@@ -38,6 +38,27 @@
       "loader": "literal-node",
       "os": ["darwin"],
       "cpu": ["arm64"]
+    },
+    {
+      "name": "piper-phonemize-win-x64",
+      "version": "1.6.1",
+      "tarball": "https://registry.npmjs.org/piper-phonemize-win-x64/-/piper-phonemize-win-x64-1.6.1.tgz",
+      "integrity": "sha512-zL8yoOKcpGfw8jYWxxJqkmAwV9ONPKDeSUn6ttAL0bJ6CUykHGfw0KZFB1Hju5/4gwrEjqYeoQxYcMbEoCWLGQ==",
+      "license": "GPL-3.0-or-later",
+      "loader": "literal-node",
+      "os": ["win32"],
+      "cpu": ["x64"]
+    },
+    {
+      "name": "piper-phonemize-linux-x64",
+      "version": "1.6.1",
+      "tarball": "https://registry.npmjs.org/piper-phonemize-linux-x64/-/piper-phonemize-linux-x64-1.6.1.tgz",
+      "integrity": "sha512-M4O2YZnQGvxcox1WKRQ0TUfldxrx4qV57VnnvH3vjSGhepQZmjvOGi1dMm5sw9X8tQ89FsZWVGLLhFHtEDOQew==",
+      "license": "GPL-3.0-or-later",
+      "loader": "literal-node",
+      "os": ["linux"],
+      "cpu": ["x64"],
+      "libc": ["glibc"]
     }
   ]
 }

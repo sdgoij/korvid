@@ -83,7 +83,7 @@ struct SharedInner {
     assets: Assets,
     source_maps: BTreeMap<String, ts::SourceMap>,
     name: String,
-    native_assets: Vec<NativeAssetFile>,
+    native_assets: Rc<Vec<NativeAssetFile>>,
 }
 
 /// The entry module a prepared host will run: source that must be evaluated,
@@ -406,7 +406,7 @@ impl Shared {
                 assets: Assets::from_bundle(bundle),
                 source_maps,
                 name: bundle.name().to_owned(),
-                native_assets: bundle.native_assets().to_vec(),
+                native_assets: Rc::new(bundle.native_assets().to_vec()),
             })),
         };
 
@@ -1228,7 +1228,7 @@ impl Shared {
             .cloned()
     }
 
-    fn native_assets(&self) -> Vec<NativeAssetFile> {
+    fn native_assets(&self) -> Rc<Vec<NativeAssetFile>> {
         self.inner.borrow().native_assets.clone()
     }
 
@@ -3096,8 +3096,11 @@ fn native_napi_load(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue,
 
 fn native_napi_load_addon(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let directory = asset_path(call, "napiLoadAddon")?;
-    let assets: Vec<crate::native::NativeAsset> =
-        shared.native_assets().into_iter().map(|native| native.asset).collect();
+    let assets: Vec<crate::native::NativeAsset> = shared
+        .native_assets()
+        .iter()
+        .map(|native| native.asset.clone())
+        .collect();
     let selected = crate::native::select_addon_for_directory(&assets, &directory)
         .map_err(|message| JsError::new(ErrorKind::Error, format!("napiLoadAddon: {message}")))?;
     load_native_addon(call, shared, &selected.path)
@@ -3136,8 +3139,9 @@ fn load_native_addon(call: &FunctionCall<'_>, shared: &Shared, path: &str) -> Re
     }
     #[cfg(feature = "napi8")]
     {
+        let all_assets = shared.native_assets();
         let materialized = native
-            .materialize(&shared.app_name())
+            .materialize_with_package(&shared.app_name(), &all_assets)
             .map_err(|message| JsError::new(ErrorKind::Error, format!("native addon `{path}`: {message}")))?;
         let state_rc = shared.state();
         let mut env_slot = state_rc.borrow_mut().napi_env.take();

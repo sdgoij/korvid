@@ -242,15 +242,7 @@ impl NativeAssetFile {
     /// when its content matches the recorded digest.
     pub fn materialize(&self, app_name: &str) -> Result<PathBuf, String> {
         let digest = &self.asset.digest;
-        if !self.asset.digest_is_well_formed() {
-            return Err(format!("native asset `{}` has a malformed digest", self.asset.path));
-        }
-        if sha256_hex(&self.bytes) != *digest {
-            return Err(format!(
-                "native asset `{}` failed SHA-256 verification",
-                self.asset.path
-            ));
-        }
+        validate_asset(self)?;
         let file_name = self
             .asset
             .path
@@ -262,27 +254,110 @@ impl NativeAssetFile {
             .join("korvid-napi")
             .join(cache_segment(app_name))
             .join(digest);
-        let target = directory.join(&file_name);
-        if cached_matches(&target, &self.bytes, digest) {
-            return Ok(target);
+        materialize_file(&directory, &file_name, &self.bytes, digest, &self.asset.path)
+    }
+
+    /// Materialize this asset together with the other admitted assets of its
+    /// package, preserving package-relative paths so sibling shared libraries
+    /// sit beside the addon for `$ORIGIN`/load-directory lookup. A package with
+    /// a single asset uses the plain per-asset cache path.
+    pub fn materialize_with_package(&self, app_name: &str, assets: &[NativeAssetFile]) -> Result<PathBuf, String> {
+        let package_assets: Vec<&NativeAssetFile> = assets
+            .iter()
+            .filter(|file| file.asset.package == self.asset.package)
+            .collect();
+        if package_assets.len() <= 1 {
+            return self.materialize(app_name);
         }
-        std::fs::create_dir_all(&directory)
-            .map_err(|error| format!("cannot create native cache `{}`: {error}", directory.display()))?;
-        let temporary = directory.join(format!(".{file_name}.{}.tmp", std::process::id()));
-        std::fs::write(&temporary, &self.bytes)
-            .map_err(|error| format!("cannot write native cache `{}`: {error}", temporary.display()))?;
-        match std::fs::rename(&temporary, &target) {
-            Ok(()) => Ok(target),
-            Err(error) => {
-                let _ = std::fs::remove_file(&temporary);
-                if cached_matches(&target, &self.bytes, digest) {
-                    Ok(target)
-                } else {
-                    Err(format!(
-                        "cannot move native addon into cache `{}`: {error}",
-                        target.display()
-                    ))
-                }
+        let mut entries: Vec<(String, &NativeAssetFile)> = Vec::with_capacity(package_assets.len());
+        for file in package_assets {
+            entries.push((package_relative_path(&file.asset)?, file));
+        }
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut manifest = String::new();
+        for (relative, file) in &entries {
+            manifest.push_str(relative);
+            manifest.push('\0');
+            manifest.push_str(&file.asset.digest);
+            manifest.push('\n');
+        }
+        let group_digest = sha256_hex(manifest.as_bytes());
+        let directory = std::env::temp_dir()
+            .join("korvid-napi")
+            .join(cache_segment(app_name))
+            .join(&group_digest);
+        for (relative, file) in &entries {
+            validate_asset(file)?;
+            materialize_file(&directory, relative, &file.bytes, &file.asset.digest, &file.asset.path)?;
+        }
+        let requested = package_relative_path(&self.asset)?;
+        Ok(directory.join(requested))
+    }
+}
+
+fn validate_asset(file: &NativeAssetFile) -> Result<(), String> {
+    if !file.asset.digest_is_well_formed() {
+        return Err(format!("native asset `{}` has a malformed digest", file.asset.path));
+    }
+    if sha256_hex(&file.bytes) != file.asset.digest {
+        return Err(format!(
+            "native asset `{}` failed SHA-256 verification",
+            file.asset.path
+        ));
+    }
+    Ok(())
+}
+
+fn package_relative_path(asset: &NativeAsset) -> Result<String, String> {
+    let root = asset.package_root().ok_or_else(|| {
+        format!(
+            "native asset `{}` has an invalid package key `{}`",
+            asset.path, asset.package
+        )
+    })?;
+    asset
+        .path
+        .strip_prefix(&root)
+        .filter(|relative| !relative.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("native asset `{}` is not inside package root `{root}`", asset.path))
+}
+
+fn materialize_file(
+    directory: &Path,
+    relative: &str,
+    bytes: &[u8],
+    digest: &str,
+    label: &str,
+) -> Result<PathBuf, String> {
+    let target = directory.join(relative);
+    if cached_matches(&target, bytes, digest) {
+        return Ok(target);
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create native cache `{}`: {error}", parent.display()))?;
+    }
+    let file_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(cache_segment)
+        .unwrap_or_else(|| "addon.node".to_owned());
+    let directory = target.parent().unwrap_or(directory);
+    let temporary = directory.join(format!(".{file_name}.{}.tmp", std::process::id()));
+    std::fs::write(&temporary, bytes)
+        .map_err(|error| format!("cannot write native cache `{}`: {error}", temporary.display()))?;
+    match std::fs::rename(&temporary, &target) {
+        Ok(()) => Ok(target),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            if cached_matches(&target, bytes, digest) {
+                Ok(target)
+            } else {
+                Err(format!(
+                    "cannot move native asset `{label}` into cache `{}`: {error}",
+                    target.display()
+                ))
             }
         }
     }
@@ -346,5 +421,45 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("multiple admitted"), "{error}");
+    }
+
+    #[test]
+    fn materialize_with_package_stages_sibling_shared_libraries() -> Result<(), String> {
+        let app = format!("native-stage-test-{}", std::process::id());
+        let cache_root = std::env::temp_dir().join("korvid-napi").join(cache_segment(&app));
+        let root = "node_modules/.korvid/piper@1.0.0/node_modules/piper";
+        let addon_file = NativeAssetFile {
+            asset: NativeAsset {
+                path: format!("{root}/piper.node"),
+                package: "piper@1.0.0".to_owned(),
+                kind: NativeAssetKind::NodeAddon,
+                target: None,
+                digest: sha256_hex(b"addon"),
+                source: None,
+            },
+            bytes: b"addon".to_vec(),
+        };
+        let library_file = NativeAssetFile {
+            asset: NativeAsset {
+                path: format!("{root}/libpiper.so"),
+                package: "piper@1.0.0".to_owned(),
+                kind: NativeAssetKind::DynamicLibrary,
+                target: None,
+                digest: sha256_hex(b"library"),
+                source: None,
+            },
+            bytes: b"library".to_vec(),
+        };
+        let single = addon_file.materialize(&app)?;
+        let staged = addon_file.materialize_with_package(&app, &[addon_file.clone(), library_file])?;
+        assert_ne!(single, staged);
+        assert!(staged.ends_with("piper.node"));
+        let sibling = staged
+            .parent()
+            .ok_or_else(|| "staged addon has no parent directory".to_owned())?
+            .join("libpiper.so");
+        assert_eq!(std::fs::read(&sibling).map_err(|error| error.to_string())?, b"library");
+        let _ = std::fs::remove_dir_all(&cache_root);
+        Ok(())
     }
 }

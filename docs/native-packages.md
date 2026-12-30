@@ -18,9 +18,10 @@
 Phases 1–3, the complete Node-API 8 bridge surface, the built-in
 `node-gyp-build` and `bindings` loader shims, `--target` parity for
 `check`/`build`, cross-target hardening, and an initial real-package
-compatibility matrix are implemented; phase 4 adapter-loaded shared libraries
-and signing remain, and the matrix continues for packages outside the N-API
-bridge.
+compatibility matrix are implemented, including sibling shared-library staging
+for native packages; the public adapter/plugin API for packaged shared
+libraries and signing remain, and the matrix continues for packages outside the
+N-API bridge.
 
 - `crates/deps/src/target.rs` defines `Target` (`triple`, `os`, `cpu`,
   optional `libc`), Rust-triple parsing, and the npm `os`/`cpu`/`libc` list
@@ -65,18 +66,27 @@ bridge.
   `KORVID_NATIVE_MATRIX=1`; the default gate stays offline). Pinned tarball
   URLs and SHA-512 SRIs live in `crates/cli/fixtures/napi-npm/packages.json`;
   missing tarballs are fetched into `cache/` only when the matrix is enabled.
-  It loads `bufferutil@4.3.0` through the built-in `node-gyp-build` shim and
+  It loads `bufferutil@4.3.0` through the built-in `node-gyp-build` shim,
   `@reckona/mreact-router-native-<platform>@0.0.235` through a literal `.node`
-  require in disk and compiled builds. The `bindings` path stays covered by the
-  compiled C fixture because packages using that loader normally compile during
-  install and ship no prebuilt `.node`.
+  require, and `piper-phonemize-*@1.6.1` through a literal `.node` beside a
+  sibling shared library (Windows x64 and Linux x64 glibc) in disk and compiled
+  builds. The `bindings` path stays covered by the compiled C fixture because
+  packages using that loader normally compile during install and ship no
+  prebuilt `.node`.
 - Legacy N-API module registration (`napi_module_register` / `NAPI_MODULE`) is
   cached per addon path: the CRT initializer runs only on the first load of a
   library, so a second realm in the same process (reload or a compiled run)
   reuses the registered module pointer instead of reporting a missing
   registration.
+- Sibling shared libraries selected with `include` are staged into the addon's
+  cache directory with their package-relative paths preserved
+  (`NativeAssetFile::materialize_with_package`): packages with multiple native
+  assets share an aggregate-digest directory so `$ORIGIN`/`RPATH` and Windows'
+  addon-directory search find the library beside the addon. Single-asset
+  packages keep the plain per-asset digest cache.
 
-Still unimplemented: adapter-loaded shared libraries and platform signing.
+Still unimplemented: the public adapter/plugin API for loading packaged shared
+libraries and platform signing.
 The existing npm pipeline accepts ESM and a static CommonJS layer and does not
 run lifecycle scripts (ADR 026).
 
@@ -624,10 +634,12 @@ NativeAsset {
   Loading never searches `PATH`, the current directory, or an npm package
   tree directly. On Windows a `LoadLibraryEx` call uses an explicit load
   directory and only the system directory fallback; on Unix `dlopen` uses the
-  materialized absolute path. This loader boundary is a small audited module
-  with a scoped `unsafe` allowance, like ADR 024's plugin loader. Adapters
-  implemented as Rust crates linked into the runner do not need it; the
-  N-API bridge and any future shared-library adapter do.
+  materialized absolute path. Assets of the same package are staged together
+  under an aggregate-digest directory so sibling shared libraries are adjacent
+  to the addon at the package-relative layout. This loader boundary is a small
+  audited module with a scoped `unsafe` allowance, like ADR 024's plugin loader.
+  Adapters implemented as Rust crates linked into the runner do not need it;
+  the N-API bridge and any future shared-library adapter do.
 
 ### Adapter contract
 
@@ -1142,14 +1154,16 @@ bridge may add their own vetted Rust crates and audited loader feature.
    policy), add `node-gyp-build` and `bindings` loader shims, and build a matrix
    of pinned real prebuilt packages. The first real-package matrix is implemented
    (`bufferutil` via `node-gyp-build`, `@reckona/mreact-router-native` via
-   literal `.node`, opt-in in `native-matrix` CI); keep extending it and keep
-   v9/v10 and V8/NAN addons as named unsupported cases until explicitly added.
+   literal `.node`, `piper-phonemize` via literal `.node` + sibling shared
+   library, opt-in in `native-matrix` CI); keep extending it and keep v9/v10 and
+   V8/NAN addons as named unsupported cases until explicitly added.
 5. **Cross-target hardening and adapter fallback.**
    Cross-target hardening is implemented (runner capability metadata/checks,
    adapter asset requirement errors, fat Mach-O slice validation, native size
    and diagnostics), as are the compiled fixture and real-package matrix CI
-   jobs. Remaining: adapter-loaded shared libraries, signing, and additional
-   compatibility-matrix packages not covered by the N-API bridge.
+   jobs, as is sibling shared-library staging for native packages. Remaining:
+   the public adapter/plugin API for packaged shared libraries, signing, and
+   additional compatibility-matrix packages not covered by the N-API bridge.
 
 ## Research notes
 

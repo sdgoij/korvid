@@ -128,12 +128,16 @@ MSVC) and runs the disk/compiled addon tests with `KORVID_REQUIRE_C_COMPILER=1`.
 The initial real-package compatibility matrix runs in the `native-matrix` CI
 job via `just test-native-matrix` (opt-in; default gate stays offline) over
 pinned tarballs in `crates/cli/fixtures/napi-npm/packages.json`, covering
-`node-gyp-build` (`bufferutil`) and literal `.node`
-(`@reckona/mreact-router-native`) loaders in disk and compiled builds. Legacy
+`node-gyp-build` (`bufferutil`), literal `.node`
+(`@reckona/mreact-router-native`), and literal `.node` with a sibling shared
+library (`piper-phonemize`) loaders in disk and compiled builds. Legacy
 `napi_module_register` modules are cached per addon path so a second realm in
 the same process can call their init function again; `bindings` stays covered
-by the compiled C fixture because those packages ship no prebuilds. The rest of
-phase 4 (adapter-loaded shared libraries and signing) stays open.
+by the compiled C fixture because those packages ship no prebuilds. Sibling
+shared libraries selected with `include` are staged into the addon's cache
+directory with package-relative paths preserved. The rest of phase 4 (the
+public adapter/plugin API for packaged shared libraries and signing) stays
+open.
 
 ## Alternatives considered
 

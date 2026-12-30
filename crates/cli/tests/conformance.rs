@@ -1825,11 +1825,20 @@ fn run_native_matrix_disk_and_compiled(
 ) -> Result<(), String> {
     let asset = &project
         .native_assets
-        .first()
-        .ok_or_else(|| "the native matrix project selected no native assets".to_owned())?
+        .iter()
+        .find(|entry| entry.asset.kind == korvid::NativeAssetKind::NodeAddon)
+        .ok_or_else(|| "the native matrix project selected no Node-API addon".to_owned())?
         .asset;
+    let package_assets = project
+        .native_assets
+        .iter()
+        .filter(|entry| entry.asset.package == asset.package)
+        .count();
+    let verify_cache = package_assets == 1;
 
-    reset_native_cache(app_name, asset);
+    if verify_cache {
+        reset_native_cache(app_name, asset);
+    }
     let disk_bundle = disk_config(root, project)
         .load_bundle(Vec::new())
         .map_err(|error| error.to_string())?;
@@ -1842,15 +1851,19 @@ fn run_native_matrix_disk_and_compiled(
     let tree = wait_for_tree(&disk_app, disk_window, needle)?;
     assert!(tree.contains(needle), "unexpected disk tree: {tree}");
     drop(disk_app);
-    assert_native_loaded(app_name, asset)?;
+    if verify_cache {
+        assert_native_loaded(app_name, asset)?;
+    }
 
-    reset_native_cache(app_name, asset);
+    if verify_cache {
+        reset_native_cache(app_name, asset);
+    }
     let program = compile::compile_project(project).map_err(|error| error.to_string())?;
     let snapshot_bytes = snapshot::encode_snapshot(project, cli::runners::host_target(), Some(&program))
         .map_err(|error| error.to_string())?;
     let payload = &snapshot_bytes[..snapshot_bytes.len() - snapshot::FOOTER_LEN];
     let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
-    assert_eq!(parsed.native_assets.len(), 1);
+    assert_eq!(parsed.native_assets.len(), project.native_assets.len());
     let compiled_bundle = parsed.into_bundle(root, Vec::new());
     let compiled_app =
         Headless::launch(&compiled_bundle).map_err(|error| format!("compiled native matrix run failed: {error}"))?;
@@ -1862,7 +1875,9 @@ fn run_native_matrix_disk_and_compiled(
     let tree = wait_for_tree(&compiled_app, compiled_window, needle)?;
     assert!(tree.contains(needle), "unexpected compiled tree: {tree}");
     drop(compiled_app);
-    assert_native_loaded(app_name, asset)?;
+    if verify_cache {
+        assert_native_loaded(app_name, asset)?;
+    }
     Ok(())
 }
 
@@ -1966,6 +1981,55 @@ fn native_matrix_literal_node_package_runs() -> Result<(), String> {
     assert_eq!(project.native_assets.len(), 1, "{:?}", project.native_assets);
     check::verify_project(&project).map_err(|error| error.to_string())?;
     run_native_matrix_disk_and_compiled(root, &project, app_name, "&lt;a&gt;,b&amp;c|72,101,108,108,111")
+}
+
+fn shared_library_matrix_package() -> Option<(&'static str, &'static str)> {
+    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some(("piper-phonemize-win-x64", "piper_phonemize_core.dll"))
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")) {
+        Some(("piper-phonemize-linux-x64", "libpiper_phonemize_core.so"))
+    } else {
+        None
+    }
+}
+
+#[test]
+fn native_matrix_shared_library_package_runs() -> Result<(), String> {
+    if !native_matrix_enabled() {
+        eprintln!("skipping native matrix test: set KORVID_NATIVE_MATRIX=1 (just test-native-matrix)");
+        return Ok(());
+    }
+    let Some((package_name, library_glob)) = shared_library_matrix_package() else {
+        eprintln!("skipping shared-library matrix test: no pinned package for this host target");
+        return Ok(());
+    };
+    let package = native_matrix_package(package_name)?;
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let root = dir.path();
+    let store = deps::Store::open(cache.path());
+    extract_native_matrix_package(&store, &package)?;
+    let app_name = "napi-matrix-shared-library";
+    let manifest = format!(
+        "[package]\nname = \"{app_name}\"\nentry = \"src/main.js\"\n\n[build]\ninclude = [\"src/**\"]\n\n[capabilities]\nfs = false\n\n[dependencies]\n\"{package_name}\" = \"{}\"\n\n[native.packages.\"{package_name}\"]\nnode_api = true\ninclude = [\"{library_glob}\"]\n",
+        package.version
+    );
+    write(root, "korvid.toml", manifest.as_bytes());
+    let source = format!(
+        "import {{ div }} from \"korvid\";\nimport piper from \"{package_name}\";\n\nexport default async function main(app) {{\n  await app.openWindow({{}}, () => div().child(\"piper-\" + piper.getVersionStr()));\n}}\n"
+    );
+    write(root, "src/main.js", source.as_bytes());
+    write_lockfile(
+        root,
+        &[(package_name, &package.version)],
+        &[],
+        vec![native_matrix_locked(&package, &[])],
+    )?;
+    let project =
+        Project::load_with_store_env(root, &store, cli::NodeEnv::Production).map_err(|error| error.to_string())?;
+    assert_eq!(project.native_assets.len(), 2, "{:?}", project.native_assets);
+    check::verify_project(&project).map_err(|error| error.to_string())?;
+    run_native_matrix_disk_and_compiled(root, &project, app_name, "piper-1.6.1")
 }
 
 fn wait_for_tree(app: &Headless, window: u64, needle: &str) -> Result<String, String> {
