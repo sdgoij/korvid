@@ -43,6 +43,7 @@ fn main() {
         Ok(dir) => PathBuf::from(dir),
         Err(error) => panic!("CARGO_MANIFEST_DIR is not set: {error}"),
     };
+    emit_napi_exports(&manifest_dir, &host);
     let workspace = match manifest_dir.parent().and_then(Path::parent) {
         Some(root) => root.to_path_buf(),
         None => panic!("crates/cli must live under the workspace root"),
@@ -131,6 +132,50 @@ fn main() {
     if let Err(error) = std::fs::write(out_dir.join("runners.rs"), table) {
         panic!("cannot write the runner table: {error}");
     }
+}
+
+/// Export the Node-API 8 symbol surface from the CLI binary and its tests on
+/// Unix targets (ADR 027). The in-process dev/run host and the conformance
+/// fixtures embed `korvid`; `dlopen` resolves addon imports from those final
+/// executables. On Windows the `korvid` crate's `.drectve` export directives
+/// apply to every linking binary, so only Unix needs per-binary flags.
+fn emit_napi_exports(manifest_dir: &Path, target: &str) {
+    if target.contains("windows") {
+        return;
+    }
+    let exports_path = manifest_dir.join("..").join("korvid").join("napi_exports.txt");
+    println!("cargo:rerun-if-changed={}", exports_path.display());
+    let flag = if target.contains("apple") {
+        let out_dir = match env::var_os("OUT_DIR") {
+            Some(dir) => PathBuf::from(dir),
+            None => panic!("OUT_DIR is not set"),
+        };
+        let text = match std::fs::read_to_string(&exports_path) {
+            Ok(text) => text,
+            Err(error) => panic!("cannot read {}: {error}", exports_path.display()),
+        };
+        let mut list = String::new();
+        for name in text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        {
+            list.push('_');
+            list.push_str(name);
+            list.push('\n');
+        }
+        let list_path = out_dir.join("napi_exports_list");
+        if let Err(error) = std::fs::write(&list_path, list) {
+            panic!("cannot write exported symbol list: {error}");
+        }
+        format!("-Wl,-exported_symbols_list,{}", list_path.display())
+    } else if target.contains("linux") || target.contains("freebsd") {
+        "-Wl,--export-dynamic".to_owned()
+    } else {
+        return;
+    };
+    println!("cargo:rustc-link-arg-bins={flag}");
+    println!("cargo:rustc-link-arg-tests={flag}");
 }
 
 fn cargo_command(cargo: &std::ffi::OsStr, runner_target_dir: &Path, cargo_profile: &str, target: &str) -> Command {

@@ -102,7 +102,9 @@ Phase 3's first load path is implemented:
   functions generated from the pinned Node headers) is exported from the
   runner executable on all targets: Windows `.drectve` export directives in
   `crates/korvid/build.rs`, and `--export-dynamic` / exported-symbol lists in
-  `crates/runner/build.rs` plus the generated host crate's `build.rs`.
+  `crates/runner/build.rs`, the generated host crate's `build.rs`, and
+  `crates/cli/build.rs` for the CLI binary and conformance-test executables
+  (the in-process dev/run host also loads addons).
 - `crates/korvid/src/napi/` implements the bridge: an audited `loader.rs`
   boundary (absolute path, explicit Windows DLL search flags, version
   negotiation via `node_api_module_get_api_version_v1`, `napi_register_module_v1`
