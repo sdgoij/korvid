@@ -182,6 +182,32 @@ fn compiled_node_builtins_round_trip_and_launch() -> Result<(), String> {
 }
 
 #[test]
+fn compiled_napi_loader_shim_is_a_builtin_not_a_host_module() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    write(
+        dir.path(),
+        "korvid.toml",
+        b"[package]\nname = \"demo\"\n[build]\ninclude = [\"src/**\"]\n[capabilities]\nfs = false\n",
+    );
+    write(
+        dir.path(),
+        "src/main.js",
+        b"import { div } from \"korvid\";\nimport { loadPackageAddon } from \"korvid/napi-loader\";\nexport default async function main(app) {\n  await app.openWindow({}, () => div().child(typeof loadPackageAddon));\n}\n",
+    );
+    let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot = snapshot::encode_snapshot(&project, "x86_64-pc-windows-msvc", Some(&program))
+        .map_err(|error| error.to_string())?;
+    let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    let bundle = parsed.into_bundle(dir.path(), Vec::new());
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let tree = app.render(1).map_err(|error| error.to_string())?;
+    assert!(tree.contains("function"), "unexpected tree: {tree}");
+    Ok(())
+}
+
+#[test]
 fn compiled_web_host_apis_round_trip_and_launch() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
     write(

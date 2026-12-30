@@ -243,6 +243,8 @@ fn verify_js(
         if specifier == "korvid"
             || specifier == "korvid/react"
             || specifier == "korvid/test"
+            || korvid::adapters::is_adapter_module(&specifier)
+            || korvid::adapters::is_loader_module(&specifier)
             || crate::paths::is_node_builtin(&specifier)
         {
             continue;

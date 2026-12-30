@@ -410,6 +410,7 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
                         || specifier == "korvid/react"
                         || specifier == "korvid/test"
                         || korvid::adapters::is_adapter_module(&specifier)
+                        || korvid::adapters::is_loader_module(&specifier)
                         || paths::is_node_builtin(&specifier)
                         || specifier.starts_with("./")
                         || specifier.starts_with("../")
