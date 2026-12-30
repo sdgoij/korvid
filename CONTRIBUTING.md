@@ -55,6 +55,7 @@ tests, its ADRs, and the documentation that describes them are one commit.
 just gate       # fmt, clippy, deny, types, test, doc — the whole contract
 just fast       # fmt, clippy, types, test — the inner loop, not the gate
 just test-crate korvid
+just test-napi  # compile the C N-API fixture addon and load it (disk + compiled); needs a C compiler
 just test-long  # release mode, the ignored cases included
 just types      # regenerate-check types/korvid.d.ts, then strict tsc over it + types/api-usage.ts
 just types-fix  # regenerate types/korvid.d.ts from crates/contract/src/korvid.rs

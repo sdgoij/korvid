@@ -1364,6 +1364,10 @@ fn compile_fixture_addon(target: &Path) -> Result<bool, String> {
         std::fs::create_dir_all(parent).map_err(|error| format!("create {}: {error}", parent.display()))?;
     }
     std::fs::write(&source, ADDON_SOURCE).map_err(|error| format!("write addon source: {error}"))?;
+    #[cfg(windows)]
+    if compile_fixture_addon_msvc(&source, target)? {
+        return Ok(true);
+    }
     let candidates: &[(&str, &[&str])] = if cfg!(windows) {
         &[("gcc", &["-shared", "-O2"]), ("clang", &["-shared", "-O2"])]
     } else if cfg!(target_os = "macos") {
@@ -1390,7 +1394,45 @@ fn compile_fixture_addon(target: &Path) -> Result<bool, String> {
             Err(_) => continue,
         }
     }
+    if std::env::var_os("KORVID_REQUIRE_C_COMPILER").is_some() {
+        return Err(format!(
+            "no C compiler available to build the native addon fixture at {}",
+            source.display()
+        ));
+    }
     Ok(false)
+}
+
+#[cfg(windows)]
+fn compile_fixture_addon_msvc(source: &Path, target: &Path) -> Result<bool, String> {
+    let Some(parent) = target.parent() else {
+        return Err(format!("addon target `{}` has no parent directory", target.display()));
+    };
+    let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
+        return Err(format!("addon target `{}` is not valid UTF-8", target.display()));
+    };
+    let output = std::process::Command::new("cl")
+        .args(["/nologo", "/LD", "/O2"])
+        .arg(format!("/Fe:{name}"))
+        .arg(source)
+        .current_dir(parent)
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            if target.is_file() {
+                return Ok(true);
+            }
+            let fallback = target.with_extension("dll");
+            if fallback.is_file() {
+                std::fs::rename(&fallback, target)
+                    .map_err(|error| format!("rename {}: {error}", fallback.display()))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        Ok(_) => Ok(false),
+        Err(_) => Ok(false),
+    }
 }
 
 #[test]

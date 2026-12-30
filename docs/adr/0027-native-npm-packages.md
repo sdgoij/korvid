@@ -122,9 +122,11 @@ rejects a target-specific asset that does not match the build target.
 Cross-target hardening covers embedded runner Node-API capability metadata and
 build/check capability errors, adapter/include asset requirement errors naming
 the target, target-slice validation for fat Mach-O files, and native asset
-size/diagnostics in check, build summaries and doctor. The rest of phase 4
-(adapter-loaded shared libraries, real-package coverage, signing and platform
-CI) stays open.
+size/diagnostics in check, build summaries and doctor. The `native-fixture` CI
+job compiles the C fixture addon with the platform toolchain (gcc/clang or
+MSVC) and runs the disk/compiled addon tests with `KORVID_REQUIRE_C_COMPILER=1`.
+The rest of phase 4 (adapter-loaded shared libraries, real-package coverage and
+signing) stays open.
 
 ## Alternatives considered
 

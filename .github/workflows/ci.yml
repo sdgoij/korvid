@@ -70,3 +70,47 @@ jobs:
         run: npm install -g typescript@5.7.3
       - name: Run the gate
         run: just gate
+
+  native-fixture:
+    name: Native fixture (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # The C fixture addon is compiled per platform and loaded through the
+        # Node-API bridge in both disk and compiled builds.
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show
+      # GPUI's Linux backend links fontconfig, X11 and Wayland even though the
+      # fixture test only exercises the headless host.
+      - name: Install the Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libfontconfig-dev libwayland-dev libx11-xcb-dev \
+            libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Set up the MSVC environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Point rustc at the MSVC linker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cl = (Get-Command cl.exe -CommandType Application | Select-Object -First 1).Source
+          $link = Join-Path (Split-Path $cl) 'link.exe'
+          if (-not (Test-Path $link)) { throw "no MSVC link.exe beside $cl" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$link" >> $env:GITHUB_ENV
+      - uses: Swatinem/rust-cache@v2
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: "1.59.0"
+      - name: Run the native addon fixture tests
+        env:
+          KORVID_REQUIRE_C_COMPILER: "1"
+        run: just test-napi

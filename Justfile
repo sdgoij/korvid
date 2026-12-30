@@ -51,6 +51,13 @@ test:
 test-crate crate:
     {{cargo}} test -p {{crate}}
 
+# Compile the C N-API fixture with the platform toolchain and load it through
+# the bridge in disk and compiled builds. Set KORVID_REQUIRE_C_COMPILER=1 to
+# fail instead of skipping when no compiler is available.
+test-napi:
+    {{cargo}} test -p cli --test conformance napi_addon_loads_in_disk_and_compiled_builds
+    {{cargo}} test -p cli --test conformance bindings_shim_loads_admitted_addon_in_disk_and_compiled_builds
+
 # Doc tests. There are none yet; the recipe exists so a broken example fails.
 doc:
     {{cargo}} test --workspace --doc

@@ -54,9 +54,14 @@ CI remain.
   slices are skipped). `check` and `build` report native asset counts and
   sizes; `check` also lists active native packages/adapters and their execution
   mode, and `doctor` reports runner Node-API capabilities.
+- The dedicated `native-fixture` platform CI job compiles the C fixture addon
+  with the platform toolchain (gcc/clang or MSVC) and runs the disk and
+  compiled addon tests through `just test-napi` with
+  `KORVID_REQUIRE_C_COMPILER=1`; a missing compiler fails the job instead of
+  skipping.
 
 Still unimplemented: adapter-loaded shared libraries, real-package coverage,
-and platform signing/CI. The existing npm pipeline accepts ESM and a static
+and platform signing. The existing npm pipeline accepts ESM and a static
 CommonJS layer and does not run lifecycle scripts (ADR 026).
 
 Phase 2 is also implemented: `[native.packages]` (`adapter`, `node_api`,
@@ -976,13 +981,14 @@ All tests must be network-free and must not execute untrusted npm binaries.
     status/exception mapping, property access, buffers/typed arrays, promise
     settlement, async-work completion ordering, threadsafe-function queues,
     finalizers, and environment cleanup against the bridge's internal API;
-  - a dedicated platform CI job compiles a **minimal C N-API fixture addon**
-    with the platform toolchain and loads it through the bridge, covering
-    literal `.node` require, exports mapping, callbacks, a buffer, a promise
-    or async work, a threadsafe call, and a finalizer. Exercise both a
-    node-gyp-style delay-load fixture on Windows and a napi-rs-style
-    current-image lookup fixture; build them per target rather than committing
-    binaries where possible;
+  - a dedicated platform CI job (`native-fixture`) compiles a **minimal C N-API
+    fixture addon** with the platform toolchain (gcc/clang or MSVC) and loads
+    it through the bridge via `just test-napi`, covering literal `.node`
+    require, exports mapping, callbacks, a buffer, a promise or async work, a
+    threadsafe call, and a finalizer. The fixture uses current-image lookup on
+    Windows and `dlsym` on Unix so no import library is needed; a separate
+    node-gyp-style delay-load fixture on Windows remains open; build fixtures
+    per target rather than committing binaries where possible;
   - test loader-shim fixtures (`node-gyp-build`-style directory layout and
     `bindings`) in disk and compiled builds, and a package with an unrecognized
     loader; the latter must fail with an actionable diagnostic;
@@ -991,8 +997,9 @@ All tests must be network-free and must not execute untrusted npm binaries.
     `napi_env` use, and digest/path failures before load.
 - **Platform CI**
   - the default gate does not load npm-supplied binaries. N-API positive
-    tests live in the dedicated platform job above and use only the compiled
-    fixture; real-package compatibility is tracked in a separate matrix of
+    tests use only the compiled fixture and run in the `native-fixture` job on
+    Linux/Windows/macOS with the platform C toolchain; real-package
+    compatibility is tracked in a separate matrix of
     pinned, prefetched package tarballs.
 
 Existing gates (`just gate`, workspace tests, `tsc`, doc tests) continue to
