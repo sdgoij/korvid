@@ -320,6 +320,124 @@ export default async function main(app) {
         cx.run_until_parked();
     }
 
+    #[cfg(feature = "kit")]
+    const KIT_COMPONENTS_APP: &str = r#"
+import { div, kit, useState } from "korvid";
+
+function App() {
+  const [count, setCount] = useState(0);
+  const [enabled, setEnabled] = useState(false);
+  const [state, setState] = useState("idle");
+  return div()
+    .flex()
+    .flexCol()
+    .gap(8)
+    .size(400, 300)
+    .child(kit("Label", { text: "Kit components" }).id("title"))
+    .child(kit("Icon", { path: "icons/search.svg", size: "sm" }).id("icon"))
+    .child(
+      kit("Button", { label: "Click", variant: "primary" })
+        .id("save")
+        .onClick(() => setCount((n) => n + 1)),
+    )
+    .child(
+      kit("Checkbox", { label: "Enable", checked: enabled })
+        .id("check")
+        .onChange((event) => {
+          setEnabled(event.checked);
+          setState(event.checked ? "on" : "off");
+        }),
+    )
+    .child(
+      kit("Switch", { label: "Mode", checked: enabled })
+        .id("switch")
+        .onChange((event) => setState(event.checked ? "on" : "off")),
+    )
+    .child("clicks=" + count + ";state=" + state);
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Kit components", width: 400, height: 300 }, App);
+}
+"#;
+
+    #[cfg(feature = "kit")]
+    fn element_center(shared: &Shared, element_id: &str) -> gpui::Point<gpui::Pixels> {
+        let json = match shared.element_bounds_json(1, element_id) {
+            Some(json) => json,
+            None => panic!("element `{element_id}` was not measured"),
+        };
+        let bounds: serde_json::Value = match serde_json::from_str(&json) {
+            Ok(value) => value,
+            Err(error) => panic!("invalid bounds JSON: {error}: {json}"),
+        };
+        let x = bounds["origin"]["x"].as_f64().unwrap_or(0.0) as f32
+            + bounds["size"]["width"].as_f64().unwrap_or(0.0) as f32 / 2.0;
+        let y = bounds["origin"]["y"].as_f64().unwrap_or(0.0) as f32
+            + bounds["size"]["height"].as_f64().unwrap_or(0.0) as f32 / 2.0;
+        point(px(x), px(y))
+    }
+
+    #[cfg(feature = "kit")]
+    #[gpui::test]
+    fn kit_components_render_and_route_clicks_and_changes(cx: &mut gpui::TestAppContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", KIT_COMPONENTS_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+        redraw(&mut visual);
+
+        let initial = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed: {error}"),
+        };
+        assert!(
+            initial.contains("\"type\":\"kit\""),
+            "unexpected initial tree: {initial}"
+        );
+        assert!(initial.contains("\"component\":\"Button\""), "{initial}");
+        assert!(initial.contains("clicks=0;state=idle"), "{initial}");
+        assert!(
+            shared.element_bounds_json(1, "save").is_some(),
+            "the button was not laid out"
+        );
+
+        let button = element_center(&shared, "save");
+        visual.simulate_click(button, Modifiers::none());
+        visual.run_until_parked();
+        let after_click = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after click: {error}"),
+        };
+        assert!(
+            after_click.contains("clicks=1"),
+            "click did not reach JS: {after_click}"
+        );
+
+        redraw(&mut visual);
+        let check = element_center(&shared, "check");
+        visual.simulate_click(check, Modifiers::none());
+        visual.run_until_parked();
+        let after_toggle = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after checkbox click: {error}"),
+        };
+        assert!(
+            after_toggle.contains("state=on"),
+            "checkbox change did not reach JS: {after_toggle}"
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
     const OVERFLOW_APP: &str = r#"
 import { div } from "korvid";
 

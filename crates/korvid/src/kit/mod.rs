@@ -2,6 +2,8 @@
 //! `gpui-component` for a GPUI application, the `korvid/kit` theme state and
 //! the normalization of the JS theme input.
 
+pub(crate) mod components;
+
 use gpui::{App, Hsla, Rgba, WindowAppearance, px};
 use gpui_base::ScrollbarMode;
 use gpui_component::theme::{Theme as ComponentTheme, ThemeMode};

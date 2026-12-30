@@ -1,9 +1,14 @@
-// The built-in "korvid/kit" module: theme configuration for the gpui-kit
-// layers (ADR 029). State is owned by the host (it survives dev realm reloads);
-// this module caches the effective theme and notifies local listeners.
+// The built-in "korvid/kit" module: theme configuration and component
+// builders for the gpui-kit layers (ADR 029). State is owned by the host (it
+// survives dev realm reloads); this module caches the effective theme and
+// notifies local listeners.
 //
 // Module evaluation stays host-free (ADR 017): the bridge is only touched by
 // the exported functions and the host notification callback.
+
+import { kit } from "korvid";
+
+export { kit };
 
 const listeners = new Set();
 let current = null;

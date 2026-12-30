@@ -30,7 +30,7 @@ pub(crate) struct ConvertError {
 }
 
 impl ConvertError {
-    fn new(path: &str, property: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(path: &str, property: &str, message: impl Into<String>) -> Self {
         Self {
             path: path.to_owned(),
             property: property.to_owned(),
@@ -38,11 +38,11 @@ impl ConvertError {
         }
     }
 
-    fn invalid(path: &str, property: &str, value: &Value) -> Self {
+    pub(crate) fn invalid(path: &str, property: &str, value: &Value) -> Self {
         Self::new(path, property, format!("invalid value {}", render_value(value)))
     }
 
-    fn wrong_type(path: &str, property: &str, expected: &str, value: &Value) -> Self {
+    pub(crate) fn wrong_type(path: &str, property: &str, expected: &str, value: &Value) -> Self {
         Self::new(
             path,
             property,
@@ -71,36 +71,36 @@ fn render_value(value: &Value) -> String {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NodeDesc {
+pub(crate) struct NodeDesc {
     #[serde(rename = "type")]
-    kind: String,
-    path: String,
-    id: String,
+    pub(crate) kind: String,
+    pub(crate) path: String,
+    pub(crate) id: String,
     #[serde(default)]
-    style: Map<String, Value>,
+    pub(crate) style: Map<String, Value>,
     #[serde(default)]
-    events: BTreeMap<String, u64>,
+    pub(crate) events: BTreeMap<String, u64>,
     #[serde(default)]
-    children: Vec<ChildDesc>,
+    pub(crate) children: Vec<ChildDesc>,
     #[serde(default)]
-    states: StatesDesc,
+    pub(crate) states: StatesDesc,
     #[serde(default)]
-    focusable: Option<FocusableDesc>,
+    pub(crate) focusable: Option<FocusableDesc>,
     #[serde(default)]
-    group: Option<String>,
+    pub(crate) group: Option<String>,
     #[serde(default)]
-    accessibility: Option<Map<String, Value>>,
+    pub(crate) accessibility: Option<Map<String, Value>>,
     #[serde(default, rename = "a11yActions")]
-    a11y_actions: BTreeMap<String, u64>,
+    pub(crate) a11y_actions: BTreeMap<String, u64>,
     #[serde(default)]
-    props: Map<String, Value>,
+    pub(crate) props: Map<String, Value>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StatesDesc {
+pub(crate) struct StatesDesc {
     #[serde(default)]
     hover: Option<Map<String, Value>>,
     #[serde(default)]
@@ -123,16 +123,16 @@ impl StatesDesc {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FocusableDesc {
+pub(crate) struct FocusableDesc {
     #[serde(default)]
     tab_index: Option<i64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
-enum ChildDesc {
+pub(crate) enum ChildDesc {
     Text(String),
     Element(Box<NodeDesc>),
 }
@@ -158,6 +158,10 @@ fn is_supported_event(name: &str) -> bool {
 
 fn is_input_event(name: &str) -> bool {
     matches!(name, "input" | "submit")
+}
+
+fn is_kit_event(name: &str) -> bool {
+    name == "change"
 }
 
 /// Build the GPUI element tree for one rendered window from the prelude's
@@ -197,7 +201,7 @@ fn build_node(
 ) -> Result<AnyElement, ConvertError> {
     if !matches!(
         node.kind.as_str(),
-        "div" | "text" | "img" | "svg" | "canvas" | "input" | "uniformList"
+        "div" | "text" | "img" | "svg" | "canvas" | "input" | "uniformList" | "kit"
     ) {
         return Err(ConvertError::new(
             &node.path,
@@ -206,7 +210,9 @@ fn build_node(
         ));
     }
     for event in node.events.keys() {
-        let allowed = is_supported_event(event) || (node.kind == "input" && is_input_event(event));
+        let allowed = is_supported_event(event)
+            || (node.kind == "input" && is_input_event(event))
+            || (node.kind == "kit" && is_kit_event(event));
         if !allowed {
             return Err(ConvertError::new(
                 &node.path,
@@ -235,6 +241,7 @@ fn build_node(
         "canvas" => build_canvas(node, style, flags, shared)?,
         "input" => build_input(node, style, flags, shared, window_id, window, cx)?,
         "uniformList" => build_uniform_list(node, style, flags, shared, window_id, window, cx)?,
+        "kit" => build_kit(node, style, flags, shared, window_id, window, cx)?,
         _ => {
             return Err(ConvertError::new(
                 &node.path,
@@ -255,6 +262,38 @@ fn ensure_leaf(node: &NodeDesc) -> Result<(), ConvertError> {
         ));
     }
     Ok(())
+}
+
+#[cfg(feature = "kit")]
+fn build_kit(
+    node: &NodeDesc,
+    style: StyleRefinement,
+    flags: StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    ensure_leaf(node)?;
+    crate::kit::components::build(node, style, &flags, shared, window_id, window, cx)
+}
+
+#[cfg(not(feature = "kit"))]
+fn build_kit(
+    node: &NodeDesc,
+    _style: StyleRefinement,
+    _flags: StyleFlags,
+    _shared: &Shared,
+    _window_id: u64,
+    _window: &mut Window,
+    _cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    ensure_leaf(node)?;
+    Err(ConvertError::new(
+        &node.path,
+        "type",
+        "kit components require the `kit` Cargo feature",
+    ))
 }
 
 fn build_box(
@@ -1186,7 +1225,7 @@ fn build_input(
     Ok(stateful.into_any_element())
 }
 
-fn has_interactivity(node: &NodeDesc, flags: &StyleFlags) -> bool {
+pub(crate) fn has_interactivity(node: &NodeDesc, flags: &StyleFlags) -> bool {
     !node.events.is_empty()
         || !node.states.is_empty()
         || node.focusable.is_some()
@@ -1199,7 +1238,7 @@ fn has_interactivity(node: &NodeDesc, flags: &StyleFlags) -> bool {
         || flags.overflow_y_scroll
 }
 
-fn decorate_interactive<E>(
+pub(crate) fn decorate_interactive<E>(
     element: E,
     node: &NodeDesc,
     flags: &StyleFlags,
@@ -1839,7 +1878,7 @@ fn decode_state_style(map: &Map<String, Value>, path: &str, property: &str) -> R
 }
 
 #[derive(Debug, Default)]
-struct StyleFlags {
+pub(crate) struct StyleFlags {
     occlude: bool,
     block_mouse_except_scroll: bool,
     overflow_y_scroll: bool,
@@ -2087,7 +2126,7 @@ fn decode_style(map: &Map<String, Value>, path: &str) -> Result<(StyleRefinement
     Ok((style, flags))
 }
 
-fn decode_string(value: &Value, path: &str, property: &str) -> Result<String, ConvertError> {
+pub(crate) fn decode_string(value: &Value, path: &str, property: &str) -> Result<String, ConvertError> {
     value
         .as_str()
         .map(str::to_owned)
@@ -2124,7 +2163,7 @@ fn unit_component(value: &Value, path: &str, property: &str) -> Result<f32, Conv
     Ok(number)
 }
 
-fn decode_color(value: &Value, path: &str, property: &str) -> Result<Hsla, ConvertError> {
+pub(crate) fn decode_color(value: &Value, path: &str, property: &str) -> Result<Hsla, ConvertError> {
     let object = value
         .as_object()
         .ok_or_else(|| ConvertError::wrong_type(path, property, "a colour object", value))?;

@@ -1053,6 +1053,170 @@ events work as on any interactive element."###,
                     "A single-line native text input (see `Input`).",
                 ),
                 string_union(
+                    "KitComponent",
+                    &["Button", "Label", "Icon", "Checkbox", "Switch"],
+                    "The gpui-kit component a `kit()` element names.",
+                ),
+                string_union(
+                    "KitButtonVariant",
+                    &[
+                        "default",
+                        "primary",
+                        "secondary",
+                        "danger",
+                        "warning",
+                        "success",
+                        "info",
+                        "ghost",
+                        "link",
+                        "text",
+                    ],
+                    "Visual variant of a kit `Button`.",
+                ),
+                string_union(
+                    "KitSize",
+                    &["xs", "sm", "md", "lg"],
+                    "Size token shared by kit components.",
+                ),
+                interface(
+                    "KitChangeEvent",
+                    "",
+                    &[],
+                    &[prop("checked", "boolean", "The checked value the control requests.")],
+                    "Payload handed to `Kit.onChange` and the kit `onChange` prop.",
+                ),
+                interface(
+                    "KitProps",
+                    "",
+                    &[],
+                    &[
+                        opt_prop("label", "string", "Text label (Button, Checkbox, Switch)."),
+                        opt_prop("text", "string", "Label text (Label, required)."),
+                        opt_prop("secondary", "string", "Secondary muted text (Label)."),
+                        opt_prop("masked", "boolean", "Mask the label text (Label)."),
+                        opt_prop(
+                            "selectable",
+                            "boolean",
+                            "Let the label join window text selection (Label).",
+                        ),
+                        opt_prop(
+                            "path",
+                            "string",
+                            "Bundled icon asset path, for example `icons/search.svg` (Icon).",
+                        ),
+                        opt_prop("data", "string", "Base64-encoded SVG bytes (Icon)."),
+                        opt_prop("color", "Color", "Icon colour."),
+                        opt_prop("icon", "string", "Leading icon asset path (Button)."),
+                        opt_prop("variant", "KitButtonVariant", "Button visual variant."),
+                        opt_prop("outline", "boolean", "Draw the outlined button style (Button)."),
+                        opt_prop("disabled", "boolean", "Disable the control (Button, Checkbox, Switch)."),
+                        opt_prop(
+                            "loading",
+                            "boolean",
+                            "Show a loading spinner and ignore clicks (Button).",
+                        ),
+                        opt_prop("compact", "boolean", "Reduce button padding (Button)."),
+                        opt_prop("checked", "boolean", "Controlled checked value (Checkbox, Switch)."),
+                        opt_prop("indeterminate", "boolean", "Show the mixed state (Checkbox)."),
+                        opt_prop("size", "KitSize", "Control size token."),
+                        opt_prop(
+                            "onClick",
+                            "(event: ClickEvent, ctx: EventContext) => void",
+                            "Click handler prop, equivalent to `.onClick()`.",
+                        ),
+                        opt_prop(
+                            "onChange",
+                            "(event: KitChangeEvent, ctx: EventContext) => void",
+                            "Change handler prop for Checkbox and Switch, equivalent to `.onChange()`.",
+                        ),
+                        opt_prop(
+                            "onHover",
+                            "(hovered: boolean, ctx: EventContext) => void",
+                            "Hover handler prop, equivalent to `.onHover()`.",
+                        ),
+                        opt_prop(
+                            "onKeyDown",
+                            "(event: KeyDownEvent, ctx: EventContext) => void",
+                            "Key-down handler prop, equivalent to `.onKeyDown()`.",
+                        ),
+                        opt_prop(
+                            "onKeyUp",
+                            "(event: KeyUpEvent, ctx: EventContext) => void",
+                            "Key-up handler prop, equivalent to `.onKeyUp()`.",
+                        ),
+                        opt_prop(
+                            "onFocus",
+                            "(ctx: EventContext) => void",
+                            "Focus handler prop, equivalent to `.onFocus()`.",
+                        ),
+                        opt_prop(
+                            "onBlur",
+                            "(ctx: EventContext) => void",
+                            "Blur handler prop, equivalent to `.onBlur()`.",
+                        ),
+                        opt_prop(
+                            "children",
+                            "Child | readonly Child[]",
+                            "Children to append, equivalent to `.child(...)`. Kit components are leaves, so supported components reject children at render time.",
+                        ),
+                    ],
+                    r###"Component props for `kit()`. Only the props the named component
+understands are accepted; unknown component names and props are conversion
+diagnostics."###,
+                ),
+                interface(
+                    "Kit",
+                    "",
+                    &["InteractiveElement"],
+                    &[
+                        method(
+                            "child",
+                            "",
+                            &[rest_param("children", "Child[]")],
+                            "this",
+                            "Append one or more children. Returns `this` for chaining.",
+                        ),
+                        method(
+                            "children",
+                            "",
+                            &[param("children", "readonly Child[]")],
+                            "this",
+                            "Append an array of children.",
+                        ),
+                        method(
+                            "prop",
+                            "",
+                            &[param("name", "string"), param("value", "unknown")],
+                            "this",
+                            "Set a component prop; `undefined` removes it.",
+                        ),
+                        method(
+                            "onChange",
+                            "",
+                            &[param("handler", "(event: KitChangeEvent, ctx: EventContext) => void")],
+                            "this",
+                            "Called when a Checkbox or Switch requests a new checked value.",
+                        ),
+                    ],
+                    r###"A declarative gpui-kit component (`kit("Button", { label: "Save" })`).
+Style and interaction methods behave like those of other elements. Controlled
+controls (Checkbox, Switch) only change when the `change` handler writes the
+requested `checked` back and re-renders.
+
+```js
+const [on, setOn] = useState(false);
+kit("Switch", { label: "Enabled", checked: on })
+  .onChange((event) => setOn(event.checked));
+```"###,
+                ),
+                function(
+                    "kit",
+                    "",
+                    &[param("component", "KitComponent"), opt_param("props", "KitProps")],
+                    "Kit",
+                    "Create a gpui-kit component element (see `Kit`).",
+                ),
+                string_union(
                     "ListScrollStrategy",
                     &["top", "center", "bottom", "nearest"],
                     "Where `scrollListToItem` places the target item in the list viewport.",
@@ -2266,6 +2430,7 @@ Refresh runtime for development hot replacement."###,
         module(
             "korvid/kit",
             &[
+                import(&["Kit", "KitComponent", "KitProps"], "korvid"),
                 string_union(
                     "ThemeMode",
                     &["light", "dark", "system"],
@@ -2366,6 +2531,13 @@ fields or invalid colours/modes."###,
                     "() => void",
                     r###"Subscribe to theme changes (from `setTheme` or a platform appearance
 change while the mode is system). Returns an unsubscribe function."###,
+                ),
+                function(
+                    "kit",
+                    "",
+                    &[param("component", "KitComponent"), opt_param("props", "KitProps")],
+                    "Kit",
+                    "Create a gpui-kit component element; re-exported from `\"korvid\"` (see `Kit`).",
                 ),
             ],
         ),

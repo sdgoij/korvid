@@ -61,6 +61,44 @@ export default async function main(app) {
 }
 "#;
 
+const KIT_APP: &str = r#"
+import { div, kit, useState } from "korvid";
+
+function App() {
+  const [on, setOn] = useState(false);
+  return div()
+    .id("root")
+    .child(
+      kit("Checkbox", { label: "Enable", checked: on })
+        .id("check")
+        .onChange((event) => setOn(event.checked)),
+    )
+    .child("on=" + on);
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Kit", width: 400, height: 300 }, App);
+}
+"#;
+
+#[test]
+fn kit_nodes_render_as_descriptors_and_route_change_events() -> Result<(), String> {
+    let app = launch(KIT_APP).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    let checkbox = &tree["children"][0];
+    assert_eq!(checkbox["type"], "kit");
+    assert_eq!(checkbox["props"]["component"], "Checkbox");
+    assert_eq!(checkbox["props"]["label"], "Enable");
+    assert_eq!(checkbox["props"]["checked"], false);
+    assert_eq!(texts(&tree), vec!["on=false"]);
+    let change = handler(&tree, 0, "change")?;
+    app.dispatch(1, change, r#"{"checked":true}"#)?;
+    let after = parse(&app.render(1)?);
+    assert_eq!(after["children"][0]["props"]["checked"], true);
+    assert_eq!(texts(&after), vec!["on=true"]);
+    Ok(())
+}
+
 #[test]
 fn renders_clicks_pumps_effects_and_applies_window_actions() -> Result<(), String> {
     let app = launch(COUNTER_APP).map_err(|error| error.to_string())?;

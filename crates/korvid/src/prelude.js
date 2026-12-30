@@ -4020,6 +4020,98 @@ export function uniformList() {
 }
 
 // ---------------------------------------------------------------------------
+// gpui-kit components (ADR 029)
+// ---------------------------------------------------------------------------
+
+// Event props accepted by kit(component, props). The label is the element
+// method of the same name; the second entry selects the context-only
+// handler shape (focus/blur receive `ctx` rather than an event).
+const KIT_EVENT_PROPS = {
+  onClick: ["click", "event"],
+  onChange: ["change", "event"],
+  onHover: ["hover", "event"],
+  onKeyDown: ["keyDown", "event"],
+  onKeyUp: ["keyUp", "event"],
+  onFocus: ["focus", "context"],
+  onBlur: ["blur", "context"],
+};
+
+class KitElement extends InteractiveBase {
+  constructor(component) {
+    super("kit");
+    requireString(component, "kit component");
+    if (component.length === 0) {
+      throw new TypeError("korvid: kit component must be a non-empty string");
+    }
+    this._props = { component: component };
+  }
+
+  prop(name, value) {
+    requireString(name, "kit.prop name");
+    if (name === "component") {
+      throw new Error("korvid: kit component cannot be changed after construction");
+    }
+    if (value === undefined) {
+      delete this._props[name];
+      return this;
+    }
+    this._props[name] = value;
+    return this;
+  }
+
+  child(...children) {
+    for (const child of children) {
+      this._children.push(child);
+    }
+    return this;
+  }
+
+  children(children) {
+    this._children.push(children);
+    return this;
+  }
+
+  onChange(handler) {
+    return this._onEvent("change", handler, "onChange");
+  }
+}
+
+export function kit(component, props) {
+  const element = new KitElement(component);
+  if (props === undefined || props === null) {
+    return element;
+  }
+  if (typeof props !== "object" || Array.isArray(props)) {
+    throw new TypeError("korvid: kit expects props to be an object or null");
+  }
+  for (const key of Object.keys(props)) {
+    const value = props[key];
+    if (value === undefined) {
+      continue;
+    }
+    if (key === "component") {
+      throw new Error("korvid: kit takes the component as its first argument, not as a prop");
+    }
+    const event = KIT_EVENT_PROPS[key];
+    if (event !== undefined) {
+      if (typeof value !== "function") {
+        throw new TypeError("korvid: kit " + key + " expects a function");
+      }
+      if (event[1] === "context") {
+        element._onContextEvent(event[0], value, key);
+      } else {
+        element._onEvent(event[0], value, key);
+      }
+    } else if (key === "children") {
+      element.children(value);
+    } else {
+      element._props[key] = value;
+    }
+  }
+  return element;
+}
+
+// ---------------------------------------------------------------------------
 // Paths (for canvas painting)
 // ---------------------------------------------------------------------------
 

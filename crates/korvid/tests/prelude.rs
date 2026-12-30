@@ -180,6 +180,11 @@ fn context() -> Result<Context, Box<dyn Error>> {
         include_str!("../src/react_module.js").as_bytes(),
         ModuleSourceKind::Js,
     );
+    context.add_module_source(
+        "korvid/kit",
+        include_str!("../src/kit_module.js").as_bytes(),
+        ModuleSourceKind::Js,
+    );
     add_node_modules(&mut context);
     Ok(context)
 }
@@ -1350,6 +1355,130 @@ globalThis.__korvid_test_probe = Object.keys(globalThis.__korvid_test).sort();
             "the test runtime exports `{name}` but types/korvid.d.ts does not declare it"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn kit_module_exports_are_declared_in_the_contract() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let probe = r#"
+import * as ns from "korvid/kit";
+globalThis.__korvid_kit_probe = Object.keys(ns).sort();
+"#;
+    evaluate(&mut context, "probe-kit.js", probe)?;
+    let runtime_names: Vec<String> = serde_json::from_str(
+        &context
+            .eval("JSON.stringify(globalThis.__korvid_kit_probe)")?
+            .as_string()
+            .ok_or("probe text")?,
+    )?;
+    assert_eq!(runtime_names, ["getTheme", "kit", "onThemeChange", "setTheme"]);
+    let declared = declared_value_names(DTS);
+    for name in &runtime_names {
+        assert!(
+            declared.contains(name),
+            "the kit module exports `{name}` but types/korvid.d.ts does not declare it"
+        );
+    }
+    Ok(())
+}
+
+const KIT_COMPONENTS_APP: &str = r#"
+import { div, kit as baseKit, useState } from "korvid";
+import { kit } from "korvid/kit";
+
+function App() {
+  const [checked, setChecked] = useState(false);
+  const [clicks, setClicks] = useState(0);
+  return div()
+    .id("root")
+    .child(kit("Label", { text: "Hello", secondary: "world" }).id("title"))
+    .child(kit("Icon", { path: "icons/check.svg", size: "sm" }).id("icon"))
+    .child(
+      kit("Button", { label: "Save", variant: "primary", icon: "icons/check.svg" })
+        .id("save")
+        .onClick(() => setClicks((n) => n + 1)),
+    )
+    .child(
+      kit("Checkbox", { label: "Enable", checked, onChange: (event) => setChecked(event.checked) }).id("check"),
+    )
+    .child(
+      kit("Switch", { label: "Mode", checked }).id("mode").onChange((event) => setChecked(event.checked)),
+    )
+    .child("same=" + (baseKit === kit) + ";checked=" + checked + ";clicks=" + clicks);
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn kit_builder_serializes_component_nodes_and_dispatches_events() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, KIT_COMPONENTS_APP)?;
+    resolve_open(&mut context, 1)?;
+    let tree = render(&mut context, 1)?;
+    let label = &tree["children"][0];
+    assert_eq!(label["type"], "kit");
+    assert_eq!(label["id"], "title");
+    assert_eq!(label["props"]["component"], "Label");
+    assert_eq!(label["props"]["text"], "Hello");
+    assert_eq!(label["props"]["secondary"], "world");
+    let icon = &tree["children"][1];
+    assert_eq!(icon["props"]["component"], "Icon");
+    assert_eq!(icon["props"]["path"], "icons/check.svg");
+    let button = &tree["children"][2];
+    assert_eq!(button["props"]["component"], "Button");
+    assert_eq!(button["props"]["variant"], "primary");
+    let click = handler_id(button)?;
+    let checkbox = &tree["children"][3];
+    assert_eq!(checkbox["props"]["component"], "Checkbox");
+    assert_eq!(checkbox["props"]["checked"], false);
+    let change = event_id(checkbox, "change")?;
+    let switch = &tree["children"][4];
+    assert_eq!(switch["props"]["component"], "Switch");
+    assert_eq!(tree["children"][5], "same=true;checked=false;clicks=0");
+
+    dispatch(&mut context, 1, click)?;
+    dispatch_json(&mut context, 1, change, r#"{"checked":true}"#)?;
+    let updated = render(&mut context, 1)?;
+    assert_eq!(updated["children"][3]["props"]["checked"], true);
+    assert_eq!(updated["children"][4]["props"]["checked"], true);
+    assert_eq!(updated["children"][5], "same=true;checked=true;clicks=1");
+    Ok(())
+}
+
+#[test]
+fn kit_builder_validates_components_and_props() -> Result<(), Box<dyn Error>> {
+    let empty = start_app_error(
+        r#"import { kit } from "korvid";
+export default function main() {
+  kit("");
+}"#,
+    )?;
+    assert!(empty.contains("non-empty string"), "{empty}");
+    let component_prop = start_app_error(
+        r#"import { kit } from "korvid";
+export default function main() {
+  kit("Button", { component: "Label" });
+}"#,
+    )?;
+    assert!(component_prop.contains("first argument"), "{component_prop}");
+    let non_function = start_app_error(
+        r#"import { kit } from "korvid";
+export default function main() {
+  kit("Button", { onClick: 1 });
+}"#,
+    )?;
+    assert!(non_function.contains("expects a function"), "{non_function}");
+    let bad_props = start_app_error(
+        r#"import { kit } from "korvid";
+export default function main() {
+  kit("Button", 5);
+}"#,
+    )?;
+    assert!(bad_props.contains("object or null"), "{bad_props}");
     Ok(())
 }
 

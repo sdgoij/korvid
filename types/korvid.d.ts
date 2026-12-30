@@ -830,6 +830,212 @@ declare module "korvid" {
   export function input(): Input;
 
   /**
+   * The gpui-kit component a `kit()` element names.
+   */
+  export type KitComponent = "Button" | "Label" | "Icon" | "Checkbox" | "Switch";
+
+  /**
+   * Visual variant of a kit `Button`.
+   */
+  export type KitButtonVariant =
+    | "default"
+    | "primary"
+    | "secondary"
+    | "danger"
+    | "warning"
+    | "success"
+    | "info"
+    | "ghost"
+    | "link"
+    | "text";
+
+  /**
+   * Size token shared by kit components.
+   */
+  export type KitSize = "xs" | "sm" | "md" | "lg";
+
+  /**
+   * Payload handed to `Kit.onChange` and the kit `onChange` prop.
+   */
+  export interface KitChangeEvent {
+    /**
+     * The checked value the control requests.
+     */
+    checked: boolean;
+  }
+
+  /**
+   * Component props for `kit()`. Only the props the named component
+   * understands are accepted; unknown component names and props are conversion
+   * diagnostics.
+   */
+  export interface KitProps {
+    /**
+     * Text label (Button, Checkbox, Switch).
+     */
+    label?: string;
+
+    /**
+     * Label text (Label, required).
+     */
+    text?: string;
+
+    /**
+     * Secondary muted text (Label).
+     */
+    secondary?: string;
+
+    /**
+     * Mask the label text (Label).
+     */
+    masked?: boolean;
+
+    /**
+     * Let the label join window text selection (Label).
+     */
+    selectable?: boolean;
+
+    /**
+     * Bundled icon asset path, for example `icons/search.svg` (Icon).
+     */
+    path?: string;
+
+    /**
+     * Base64-encoded SVG bytes (Icon).
+     */
+    data?: string;
+
+    /**
+     * Icon colour.
+     */
+    color?: Color;
+
+    /**
+     * Leading icon asset path (Button).
+     */
+    icon?: string;
+
+    /**
+     * Button visual variant.
+     */
+    variant?: KitButtonVariant;
+
+    /**
+     * Draw the outlined button style (Button).
+     */
+    outline?: boolean;
+
+    /**
+     * Disable the control (Button, Checkbox, Switch).
+     */
+    disabled?: boolean;
+
+    /**
+     * Show a loading spinner and ignore clicks (Button).
+     */
+    loading?: boolean;
+
+    /**
+     * Reduce button padding (Button).
+     */
+    compact?: boolean;
+
+    /**
+     * Controlled checked value (Checkbox, Switch).
+     */
+    checked?: boolean;
+
+    /**
+     * Show the mixed state (Checkbox).
+     */
+    indeterminate?: boolean;
+
+    /**
+     * Control size token.
+     */
+    size?: KitSize;
+
+    /**
+     * Click handler prop, equivalent to `.onClick()`.
+     */
+    onClick?: (event: ClickEvent, ctx: EventContext) => void;
+
+    /**
+     * Change handler prop for Checkbox and Switch, equivalent to `.onChange()`.
+     */
+    onChange?: (event: KitChangeEvent, ctx: EventContext) => void;
+
+    /**
+     * Hover handler prop, equivalent to `.onHover()`.
+     */
+    onHover?: (hovered: boolean, ctx: EventContext) => void;
+
+    /**
+     * Key-down handler prop, equivalent to `.onKeyDown()`.
+     */
+    onKeyDown?: (event: KeyDownEvent, ctx: EventContext) => void;
+
+    /**
+     * Key-up handler prop, equivalent to `.onKeyUp()`.
+     */
+    onKeyUp?: (event: KeyUpEvent, ctx: EventContext) => void;
+
+    /**
+     * Focus handler prop, equivalent to `.onFocus()`.
+     */
+    onFocus?: (ctx: EventContext) => void;
+
+    /**
+     * Blur handler prop, equivalent to `.onBlur()`.
+     */
+    onBlur?: (ctx: EventContext) => void;
+
+    /**
+     * Children to append, equivalent to `.child(...)`. Kit components are leaves, so supported components reject children at render time.
+     */
+    children?: Child | readonly Child[];
+  }
+
+  /**
+   * A declarative gpui-kit component (`kit("Button", { label: "Save" })`).
+   * Style and interaction methods behave like those of other elements. Controlled
+   * controls (Checkbox, Switch) only change when the `change` handler writes the
+   * requested `checked` back and re-renders.
+   *
+   * ```js
+   * const [on, setOn] = useState(false);
+   * kit("Switch", { label: "Enabled", checked: on })
+   *   .onChange((event) => setOn(event.checked));
+   * ```
+   */
+  export interface Kit extends InteractiveElement {
+    /**
+     * Append one or more children. Returns `this` for chaining.
+     */
+    child(...children: Child[]): this;
+
+    /**
+     * Append an array of children.
+     */
+    children(children: readonly Child[]): this;
+
+    /**
+     * Set a component prop; `undefined` removes it.
+     */
+    prop(name: string, value: unknown): this;
+
+    /**
+     * Called when a Checkbox or Switch requests a new checked value.
+     */
+    onChange(handler: (event: KitChangeEvent, ctx: EventContext) => void): this;
+  }
+
+  /**
+   * Create a gpui-kit component element (see `Kit`).
+   */
+  export function kit(component: KitComponent, props?: KitProps): Kit;
+
+  /**
    * Where `scrollListToItem` places the target item in the list viewport.
    */
   export type ListScrollStrategy = "top" | "center" | "bottom" | "nearest";
@@ -1855,6 +2061,8 @@ declare module "korvid/react" {
 }
 
 declare module "korvid/kit" {
+  import { Kit, KitComponent, KitProps } from "korvid";
+
   /**
    * Requested appearance. `"system"` follows the platform window appearance.
    */
@@ -1999,4 +2207,9 @@ declare module "korvid/kit" {
    * change while the mode is system). Returns an unsubscribe function.
    */
   export function onThemeChange(listener: (theme: Theme) => void): () => void;
+
+  /**
+   * Create a gpui-kit component element; re-exported from `"korvid"` (see `Kit`).
+   */
+  export function kit(component: KitComponent, props?: KitProps): Kit;
 }

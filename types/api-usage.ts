@@ -43,7 +43,7 @@ import {
   white,
 } from "korvid";
 import { dispatch, expect, render, test } from "korvid/test";
-import { getTheme, onThemeChange, setTheme } from "korvid/kit";
+import { getTheme, kit, onThemeChange, setTheme } from "korvid/kit";
 
 interface LabelProps {
   textContent: string;
@@ -218,6 +218,31 @@ function Accessible() {
 }
 
 void Accessible;
+
+function KitDemo() {
+  const [checked, setChecked] = useState(false);
+  const [clicked, setClicked] = useState(false);
+  return vFlex()
+    .gap(8)
+    .child(kit("Label", { text: "Save changes", secondary: "optional" }))
+    .child(kit("Icon", { path: "icons/check.svg", size: "sm", color: white() }))
+    .child(
+      kit("Button", { label: "Save", variant: "primary", icon: "icons/check.svg", size: "md" })
+        .id("save")
+        .onClick(() => setClicked(true)),
+    )
+    .child(
+      kit("Switch", { label: "Enabled", checked })
+        .onChange((event) => setChecked(event.checked)),
+    )
+    .child(
+      kit("Checkbox", { label: "Remember me", checked, onChange: (event) => setChecked(event.checked) })
+        .prop("indeterminate", false),
+    )
+    .child(`checked=${checked} clicked=${clicked}`);
+}
+
+void KitDemo;
 
 const data: Child = null;
 void data;

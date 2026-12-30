@@ -45,7 +45,8 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
 - installs native functions on a hidden `globalThis.__korvid` object;
 - registers the JS prelude as the built-in `"korvid"` ES module
   (`Context::add_module_source("korvid", include_str!(...), ModuleSourceKind::Js)`),
-  the `"korvid/react"` adapter, `"korvid/kit"` theme module and `"korvid/test"`
+  the `"korvid/react"` adapter, `"korvid/kit"` theme and component module and
+  `"korvid/test"`
   modules, and the built-in
   `node:` modules (`node:assert`, `node:buffer`, `node:events`, `node:fs`,
   `node:fs/promises`, `node:path`, `node:process`, `node:url`, `node:util`) as
@@ -412,6 +413,20 @@ feature by default.
   (`"scrolling"`, `"hover"`, `"always"`), and returns the effective theme.
   Listeners run synchronously after `setTheme` and when the platform appearance
   changes while the mode is `"system"`; the theme state survives realm reloads.
+- **Components.** `kit(component, props)` (exported from `"korvid"` and
+  re-exported from `"korvid/kit"`) creates a `"kit"` descriptor resolved by the
+  Rust component registry. Supported components are `Button` (`label`, `icon`,
+  `variant`, `outline`, `disabled`, `loading`, `compact`, `size`), `Label`
+  (`text`, `secondary`, `masked`, `selectable`), `Icon` (`path` or `data`,
+  `size`, `color`), `Checkbox` (`label`, `checked`, `indeterminate`, `disabled`,
+  `size`) and `Switch` (`label`, `checked`, `disabled`, `size`). Style and
+  interaction methods (focus, states, generic events, accessibility) work like
+  any other element; `onClick` / `onChange` / `onHover` / `onKeyDown` /
+  `onKeyUp` / `onFocus` / `onBlur` may also be passed in the props object.
+  Checkbox and Switch are controlled: clicking dispatches `change` with
+  `{ checked }` and the widget only changes once JS writes the new `checked`
+  prop and re-renders. Unknown component names or props are path-scoped
+  conversion diagnostics. Kit nodes are leaves; child content is rejected.
 
 ### Host bridge surface
 
