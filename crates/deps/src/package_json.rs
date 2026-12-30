@@ -31,6 +31,7 @@ pub struct PackageJson {
     pub os: Option<Vec<String>>,
     pub cpu: Option<Vec<String>>,
     pub libc: Option<Vec<String>>,
+    pub scripts: BTreeMap<String, String>,
 }
 
 impl PackageJson {
@@ -38,6 +39,16 @@ impl PackageJson {
     /// fields.
     pub fn parse(text: &str) -> Result<Self, DepError> {
         serde_json::from_str(text).map_err(|error| DepError::PackageJson(error.to_string()))
+    }
+
+    /// The install-time lifecycle script names this package declares, in npm's
+    /// deterministic order (`preinstall`, `install`, `postinstall`). Empty
+    /// script values are ignored.
+    pub fn lifecycle_scripts(&self) -> Vec<&str> {
+        ["preinstall", "install", "postinstall"]
+            .into_iter()
+            .filter(|name| self.scripts.get(*name).is_some_and(|script| !script.trim().is_empty()))
+            .collect()
     }
 }
 
@@ -143,6 +154,18 @@ mod tests {
         );
         assert_eq!(parsed.cpu.as_deref(), Some(["x64".to_owned()].as_slice()));
         assert_eq!(parsed.libc.as_deref(), Some(["glibc".to_owned()].as_slice()));
+    }
+
+    #[test]
+    fn lifecycle_scripts_are_reported_in_install_order() {
+        let parsed = PackageJson::parse(
+            r#"{"scripts":{"postinstall":"node-gyp rebuild","preinstall":"echo pre","install":"  ","build":"tsc"}}"#,
+        )
+        .unwrap_or_else(|error| panic!("package.json should parse: {error}"));
+        assert_eq!(parsed.lifecycle_scripts(), ["preinstall", "postinstall"]);
+        let none = PackageJson::parse(r#"{"scripts":{"test":"mocha"}}"#)
+            .unwrap_or_else(|error| panic!("package.json should parse: {error}"));
+        assert!(none.lifecycle_scripts().is_empty());
     }
 
     #[test]

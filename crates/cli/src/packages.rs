@@ -159,6 +159,10 @@ pub enum PackageError {
     },
     #[error("package `{package}` has no `.node` addon matching target `{target}`")]
     NativeAddonMissingForTarget { package: String, target: String },
+    #[error(
+        "package `{package}` declares lifecycle script(s) {scripts}; Korvid does not run package scripts; use a prebuilt package, WASM build, or adapter"
+    )]
+    LifecycleScriptRequired { package: String, scripts: String },
     #[error("{requirement} needs `{patterns}` for target `{target}`; run `korvid install --target {target}`")]
     NativeAssetsMissingForTarget {
         requirement: String,
@@ -1237,6 +1241,13 @@ impl<'a> GraphBuilder<'a> {
                 });
             };
             if !instance.file_set.contains(&relative_base) {
+                let scripts = instance.package_json.lifecycle_scripts();
+                if !scripts.is_empty() {
+                    return Err(PackageError::LifecycleScriptRequired {
+                        package: key.to_owned(),
+                        scripts: scripts.join(", "),
+                    });
+                }
                 return Err(PackageError::Resolution {
                     package: key.to_owned(),
                     specifier: specifier.to_owned(),
@@ -3516,5 +3527,53 @@ addon-pkg = "1.0.0"
             other => panic!("unexpected error variant: {other}"),
         }
         assert!(error.to_string().contains("[native.packages]"), "{error}");
+    }
+
+    #[test]
+    fn missing_script_generated_addon_names_lifecycle_scripts() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+addon-pkg = "1.0.0"
+
+[native.packages.addon-pkg]
+node_api = true
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("addon-pkg", "1.0.0")],
+            &[],
+            vec![locked_package("addon-pkg", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "addon-pkg",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"addon-pkg","version":"1.0.0","main":"index.js","scripts":{"install":"node-gyp rebuild","postinstall":"node install.js"}}"#,
+                ),
+                ("index.js", b"module.exports = require('./build/addon.node');\n"),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import value from 'addon-pkg';\n")];
+        let error = match build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development) {
+            Ok(_) => panic!("a missing script-built addon should fail"),
+            Err(error) => error,
+        };
+        match &error {
+            PackageError::LifecycleScriptRequired { package, scripts } => {
+                assert_eq!(package, "addon-pkg@1.0.0");
+                assert_eq!(scripts, "install, postinstall");
+            }
+            other => panic!("unexpected error variant: {other}"),
+        }
+        let message = error.to_string();
+        assert!(message.contains("install, postinstall"), "{message}");
+        assert!(message.contains("does not run package scripts"), "{message}");
     }
 }

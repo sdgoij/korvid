@@ -76,6 +76,7 @@ pub(crate) fn select_native_assets(
                 });
             }
             let files = packages::collect_package_files(&dir, &key)?;
+            let legacy_scripts = package_lifecycle_scripts(&dir);
             let prefix = format!("{VIRTUAL_ROOT}{key}/node_modules/{name}/");
             let mut package_selected: BTreeMap<String, ProjectNativeAsset> = BTreeMap::new();
 
@@ -112,6 +113,12 @@ pub(crate) fn select_native_assets(
                         }
                     }
                     if matched == 0 {
+                        if let Some(scripts) = &legacy_scripts {
+                            return Err(PackageError::LifecycleScriptRequired {
+                                package: key,
+                                scripts: scripts.clone(),
+                            });
+                        }
                         return Err(PackageError::NativeAddonMissingForTarget {
                             package: key,
                             target: target.triple.clone(),
@@ -205,6 +212,12 @@ pub(crate) fn select_native_assets(
             }
 
             if package_selected.is_empty() && !compiled_patterns.is_empty() {
+                if let Some(scripts) = &legacy_scripts {
+                    return Err(PackageError::LifecycleScriptRequired {
+                        package: key,
+                        scripts: scripts.clone(),
+                    });
+                }
                 let requirement = match &adapter {
                     Some(NativeAdapterRef::Builtin(id)) => format!("adapter `builtin:{id}` for `{key}`"),
                     Some(NativeAdapterRef::Module(path)) => format!("adapter `module:{path}` for `{key}`"),
@@ -222,6 +235,17 @@ pub(crate) fn select_native_assets(
         }
     }
     Ok(selected.into_values().collect())
+}
+
+fn package_lifecycle_scripts(dir: &std::path::Path) -> Option<String> {
+    let text = fs::read_to_string(dir.join("package.json")).ok()?;
+    let package = deps::PackageJson::parse(&text).ok()?;
+    let scripts = package.lifecycle_scripts();
+    if scripts.is_empty() {
+        None
+    } else {
+        Some(scripts.join(", "))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -860,6 +884,58 @@ mod tests {
             }
             other => panic!("unexpected error: {other}"),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_scripts_are_named_when_a_missing_addon_was_never_built() -> Result<(), String> {
+        let (_dir, store) = temp_store();
+        let lockfile = lockfile("script-pkg", "1.0.0");
+        write_package(
+            &store,
+            "script-pkg",
+            "1.0.0",
+            &[(
+                "package.json",
+                br#"{"name":"script-pkg","version":"1.0.0","scripts":{"install":"node-gyp rebuild","postinstall":"echo done"}}"#,
+            )],
+        );
+        let manifest = manifest(
+            "[package]\nname = \"demo\"\n[dependencies]\nscript-pkg = \"1.0.0\"\n[native.packages.script-pkg]\nnode_api = true\n",
+        );
+        let windows = target("x86_64-pc-windows-msvc");
+        let error = match select_native_assets(&manifest, &lockfile, &store, &windows) {
+            Ok(_) => panic!("a script-built package with no prebuilt addon must fail"),
+            Err(error) => error,
+        };
+        match &error {
+            PackageError::LifecycleScriptRequired { package, scripts } => {
+                assert_eq!(package, "script-pkg@1.0.0");
+                assert_eq!(scripts, "install, postinstall");
+            }
+            other => panic!("unexpected error variant: {other}"),
+        }
+        let message = error.to_string();
+        assert!(message.contains("install, postinstall"), "{message}");
+        assert!(message.contains("does not run package scripts"), "{message}");
+
+        let addon = pe(0x8664, true);
+        write_package(
+            &store,
+            "script-pkg",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"script-pkg","version":"1.0.0","scripts":{"install":"node-gyp-build"}}"#,
+                ),
+                ("prebuilds/win32-x64/addon.node", &addon),
+            ],
+        );
+        let assets = select_native_assets(&manifest, &lockfile, &store, &windows)
+            .map_err(|error| format!("a package with a prebuilt addon must still load: {error}"))?;
+        assert_eq!(assets.len(), 1);
+        assert!(assets[0].asset.path.ends_with("addon.node"));
         Ok(())
     }
 

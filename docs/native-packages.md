@@ -93,6 +93,12 @@ remains, and the matrix continues for packages outside the N-API bridge.
   `call_c_string`). The native-fixture conformance test covers a plugin
   listing/reading/materializing an included library and loading it in disk and
   compiled builds.
+- Lifecycle script diagnostics: `deps::PackageJson::lifecycle_scripts`
+  recognises `preinstall`/`install`/`postinstall`. When a script-built `.node`
+  artifact or an `include`/adapter asset is missing, loading fails with
+  `LifecycleScriptRequired` naming the scripts (and says Korvid does not run
+  package scripts). A package that declares install scripts but ships a
+  target-matching prebuilt asset (for example `bufferutil`) still loads.
 
 Still unimplemented: platform signing. The existing npm pipeline accepts ESM
 and a static CommonJS layer and does not run lifecycle scripts (ADR 026).

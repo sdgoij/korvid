@@ -140,8 +140,10 @@ the admitted assets through `HostBuilder::on_native_assets` and
 `korvid_plugin::PluginHost::on_native_assets` (plugin ABI v2), using the public
 `NativeAssets` view and the audited `NativeLibrary` loader; a compiled C
 shared-library fixture verifies plugin registration, materialization and
-loading in disk and compiled builds. Of phase 4 only platform signing remains
-open.
+loading in disk and compiled builds. Lifecycle script diagnostics name
+`preinstall`/`install`/`postinstall` when a script-built native artifact is
+missing, while packages with target-matching prebuilt assets still load. Of
+phase 4 only platform signing remains open.
 
 ## Alternatives considered
 
