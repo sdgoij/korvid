@@ -60,8 +60,15 @@ test("the app searches the local index, lists results and opens an article", asy
   expect(rows.length).toBe(1);
   expect(rows[0].text).toContain(title);
   dispatch(rows[0], "click");
+  await settle();
+  view.refresh();
   expect(view.text()).toContain("Quantum widgets are indexed locally.");
   expect(view.find("back")).not.toBeNull();
   dispatch(view.find("back"), "click");
   expect(view.text()).toContain("1 result");
+
+  dispatch(view.find("search"), "input", { value: "", selection: { start: 0, end: 0 } });
+  view.refresh();
+  expect(view.text()).toContain("Type a topic and press Enter");
+  expect(view.text()).not.toContain("1 result");
 });

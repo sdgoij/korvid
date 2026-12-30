@@ -246,7 +246,8 @@ runs treat the request as a no-op. List decorations are exposed through
 
 The Wikipedia SearchIndex example (`examples/wiki`) combines a Rust host plugin
 using bundled SQLite with FTS5, a network-gated Wikipedia client, HTML to
-Markdown conversion, image resizing to WebP through the `@napi-rs/image` native
-npm package (opt-in `node_api` platform packages with a project adapter) and
-storage in SQLite BLOBs, inline `img().data` rendering, and endless-scroll
-`uniformList` search results with article reading.
+Markdown conversion, original images stored in SQLite BLOBs with resized WebP
+display variants cached through the `@napi-rs/image` native npm package (opt-in
+`node_api` platform packages with a project adapter), inline `img().data`
+rendering, and endless-scroll `uniformList` search results with a scrollbar
+overlay and article reading.

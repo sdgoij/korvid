@@ -57,6 +57,13 @@ CREATE TABLE IF NOT EXISTS images (
     mime TEXT NOT NULL DEFAULT '',
     data BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS image_variants (
+    image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+    variant TEXT NOT NULL,
+    mime TEXT NOT NULL DEFAULT '',
+    data BLOB NOT NULL,
+    PRIMARY KEY (image_id, variant)
+);
 "#;
 
 static CONNECTIONS: OnceLock<Mutex<HashMap<String, Connection>>> = OnceLock::new();
@@ -65,10 +72,7 @@ fn connections() -> &'static Mutex<HashMap<String, Connection>> {
     CONNECTIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn with_connection<T>(
-    path: &str,
-    action: impl FnOnce(&mut Connection) -> Result<T, String>,
-) -> Result<T, String> {
+fn with_connection<T>(path: &str, action: impl FnOnce(&mut Connection) -> Result<T, String>) -> Result<T, String> {
     let mut map = connections()
         .lock()
         .map_err(|_| "wiki_db connection lock poisoned".to_owned())?;
@@ -81,8 +85,7 @@ fn with_connection<T>(
                     .map_err(|error| format!("create database directory `{}`: {error}", parent.display()))?;
             }
         }
-        let connection =
-            Connection::open(path).map_err(|error| format!("open sqlite database `{path}`: {error}"))?;
+        let connection = Connection::open(path).map_err(|error| format!("open sqlite database `{path}`: {error}"))?;
         connection
             .execute_batch(SCHEMA)
             .map_err(|error| format!("initialise sqlite schema: {error}"))?;
@@ -235,25 +238,27 @@ fn get_article(connection: &mut Connection, key: &str) -> Result<Value, String> 
     };
 
     let mut statement = connection
-        .prepare("SELECT url, alt, mime, data FROM images WHERE article_id = ?1 ORDER BY id")
+        .prepare("SELECT id, url, alt, mime, data FROM images WHERE article_id = ?1 ORDER BY id")
         .map_err(|error| format!("prepare image lookup: {error}"))?;
     let rows = statement
         .query_map(params![id], |row| {
             Ok((
-                row.get::<_, String>(0)?,
+                row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, Vec<u8>>(3)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Vec<u8>>(4)?,
             ))
         })
         .map_err(|error| format!("load article images: {error}"))?;
     let mut images = Vec::new();
     for row in rows {
-        let (image_url, alt, mime, data) = row.map_err(|error| format!("read image row: {error}"))?;
+        let (image_id, image_url, alt, mime, data) = row.map_err(|error| format!("read image row: {error}"))?;
         if data.is_empty() {
             continue;
         }
         images.push(json!({
+            "id": image_id,
             "url": image_url,
             "alt": alt,
             "mime": mime,
@@ -271,6 +276,53 @@ fn get_article(connection: &mut Connection, key: &str) -> Result<Value, String> 
         "updatedAt": updated_at,
         "images": images,
     }))
+}
+
+fn get_image_variant(connection: &mut Connection, image_id: i64, variant: &str) -> Result<Value, String> {
+    let row: Option<(String, Vec<u8>)> = connection
+        .query_row(
+            "SELECT mime, data FROM image_variants WHERE image_id = ?1 AND variant = ?2",
+            params![image_id, variant],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| format!("load image variant `{variant}` for image {image_id}: {error}"))?;
+    Ok(match row {
+        Some((mime, data)) => json!({
+            "mime": mime,
+            "dataBase64": BASE64.encode(&data),
+        }),
+        None => Value::Null,
+    })
+}
+
+fn put_image_variant(
+    connection: &mut Connection,
+    image_id: i64,
+    variant: &str,
+    mime: &str,
+    data: &[u8],
+) -> Result<Value, String> {
+    if variant.is_empty() {
+        return Err("image variant name is empty".to_owned());
+    }
+    if data.is_empty() {
+        return Err("image variant data is empty".to_owned());
+    }
+    let transaction = connection
+        .transaction()
+        .map_err(|error| format!("begin image variant transaction: {error}"))?;
+    transaction
+        .execute(
+            "INSERT INTO image_variants (image_id, variant, mime, data) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(image_id, variant) DO UPDATE SET mime = excluded.mime, data = excluded.data",
+            params![image_id, variant, mime, data],
+        )
+        .map_err(|error| format!("store image variant `{variant}` for image {image_id}: {error}"))?;
+    transaction
+        .commit()
+        .map_err(|error| format!("commit image variant for image {image_id}: {error}"))?;
+    Ok(json!({ "imageId": image_id, "variant": variant, "bytes": data.len() }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -400,6 +452,17 @@ fn arg_usize(call: &PluginCall<'_>, index: usize, label: &str) -> Result<usize, 
     Ok(value as usize)
 }
 
+fn arg_i64(call: &PluginCall<'_>, index: usize, label: &str) -> Result<i64, String> {
+    let value = call
+        .arg(index)
+        .and_then(|value| call.number_of(value))
+        .ok_or_else(|| format!("wiki_db: {label} must be a number"))?;
+    if !value.is_finite() || value < 0.0 || value > i64::MAX as f64 {
+        return Err(format!("wiki_db: {label} must be a non-negative integer"));
+    }
+    Ok(value as i64)
+}
+
 fn handle_open(call: &PluginCall<'_>) -> Result<PluginValue, String> {
     let path = arg_string(call, 0, "path")?;
     let count = with_connection(&path, |connection| {
@@ -438,6 +501,31 @@ fn handle_get_article(call: &PluginCall<'_>) -> Result<PluginValue, String> {
     Ok(call.value_string(&text))
 }
 
+fn handle_get_image_variant(call: &PluginCall<'_>) -> Result<PluginValue, String> {
+    let path = arg_string(call, 0, "path")?;
+    let image_id = arg_i64(call, 1, "imageId")?;
+    let variant = arg_string(call, 2, "variant")?;
+    let found = with_connection(&path, |connection| get_image_variant(connection, image_id, &variant))?;
+    let text = serde_json::to_string(&found).map_err(|error| format!("encode image variant: {error}"))?;
+    Ok(call.value_string(&text))
+}
+
+fn handle_put_image_variant(call: &PluginCall<'_>) -> Result<PluginValue, String> {
+    let path = arg_string(call, 0, "path")?;
+    let image_id = arg_i64(call, 1, "imageId")?;
+    let variant = arg_string(call, 2, "variant")?;
+    let mime = arg_string(call, 3, "mime")?;
+    let encoded = arg_string(call, 4, "dataBase64")?;
+    let bytes = BASE64
+        .decode(encoded.as_bytes())
+        .map_err(|error| format!("invalid image variant base64: {error}"))?;
+    let result = with_connection(&path, |connection| {
+        put_image_variant(connection, image_id, &variant, &mime, &bytes)
+    })?;
+    let text = serde_json::to_string(&result).map_err(|error| format!("encode image variant result: {error}"))?;
+    Ok(call.value_string(&text))
+}
+
 fn handle_ingest_article(call: &PluginCall<'_>) -> Result<PluginValue, String> {
     let path = arg_string(call, 0, "path")?;
     let payload = arg_string(call, 1, "payload")?;
@@ -457,6 +545,8 @@ impl Plugin for WikiDemo {
             module.export_fn("existingTitles", 2, handle_existing_titles)?;
             module.export_fn("getArticle", 2, handle_get_article)?;
             module.export_fn("ingestArticle", 2, handle_ingest_article)?;
+            module.export_fn("getImageVariant", 3, handle_get_image_variant)?;
+            module.export_fn("putImageVariant", 5, handle_put_image_variant)?;
             Ok(())
         })?;
         Ok(())

@@ -37,8 +37,17 @@ test("wiki_db stores articles, images and full-text matches", () => {
   expect(article.title).toBe(title);
   expect(article.markdown).toContain("search indexing");
   expect(article.images.length).toBe(1);
+  expect(article.images[0].id).not.toBeUndefined();
   expect(article.images[0].mime).toBe("image/png");
   expect(article.images[0].bytes.length).toBe(4);
+
+  const imageId = article.images[0].id;
+  store.putImageVariant(imageId, "thumb", "image/webp", new Uint8Array([1, 2, 3]));
+  const variant = store.getImageVariant(imageId, "thumb");
+  expect(variant).not.toBeNull();
+  expect(variant.mime).toBe("image/webp");
+  expect(variant.bytes.length).toBe(3);
+  expect(store.getImageVariant(imageId, "other")).toBeNull();
 
   const updated = {
     title: title,
@@ -53,6 +62,7 @@ test("wiki_db stores articles, images and full-text matches", () => {
   const after = store.getArticle(key);
   expect(after.markdown).toContain("nebula");
   expect(after.images.length).toBe(0);
+  expect(store.getImageVariant(imageId, "thumb")).toBeNull();
   expect(store.search("quantum widget", 10, 0).items.some((item) => item.titleKey === key)).toBe(false);
   expect(store.search("nebula " + suffix, 10, 0).items.length).toBe(1);
 });

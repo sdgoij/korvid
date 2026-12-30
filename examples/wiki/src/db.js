@@ -5,8 +5,10 @@ import { Buffer } from "node:buffer";
 import {
   existingTitles as hostExistingTitles,
   getArticle as hostGetArticle,
+  getImageVariant as hostGetImageVariant,
   ingestArticle as hostIngestArticle,
   openDb,
+  putImageVariant as hostPutImageVariant,
   searchArticles,
 } from "wiki_db";
 
@@ -22,13 +24,17 @@ function ensureOpen() {
   }
 }
 
+function decodeBytes(dataBase64) {
+  return new Uint8Array(Buffer.from(dataBase64, "base64"));
+}
+
 function decodeImage(image) {
-  const bytes = new Uint8Array(Buffer.from(image.dataBase64, "base64"));
   return {
+    id: image.id,
     url: image.url,
     alt: image.alt || "",
     mime: image.mime && image.mime.length > 0 ? image.mime : undefined,
-    bytes: bytes,
+    bytes: decodeBytes(image.dataBase64),
   };
 }
 
@@ -78,5 +84,23 @@ export const store = {
   ingestArticle(record) {
     ensureOpen();
     return JSON.parse(hostIngestArticle(dbPath, JSON.stringify(record)));
+  },
+
+  getImageVariant(imageId, variant) {
+    ensureOpen();
+    const found = JSON.parse(hostGetImageVariant(dbPath, Number(imageId), String(variant)));
+    if (found === null || found === undefined) {
+      return null;
+    }
+    return {
+      mime: found.mime && found.mime.length > 0 ? found.mime : undefined,
+      bytes: decodeBytes(found.dataBase64),
+    };
+  },
+
+  putImageVariant(imageId, variant, mime, bytes) {
+    ensureOpen();
+    const encoded = Buffer.from(bytes).toString("base64");
+    return JSON.parse(hostPutImageVariant(dbPath, Number(imageId), String(variant), String(mime || ""), encoded));
   },
 };

@@ -170,24 +170,11 @@ export async function buildIngestRecord(title, options = {}) {
   for (const image of article.images.slice(0, limit)) {
     try {
       const downloaded = await fetchImage(image.url, options);
-      let bytes = downloaded.bytes;
-      let mime = downloaded.mime;
-      if (typeof options.transformImage === "function") {
-        try {
-          const transformed = await options.transformImage(bytes, mime);
-          if (transformed && transformed.bytes instanceof Uint8Array) {
-            bytes = transformed.bytes;
-            mime = transformed.mime === undefined ? mime : transformed.mime;
-          }
-        } catch (error) {
-          // Keep the original bytes when the optional native transform fails.
-        }
-      }
       images.push({
         url: image.url,
         alt: image.alt,
-        mime: mime,
-        dataBase64: bytesToBase64(bytes),
+        mime: downloaded.mime,
+        dataBase64: bytesToBase64(downloaded.bytes),
       });
     } catch (error) {
       // A missing image should not discard an otherwise useful article.

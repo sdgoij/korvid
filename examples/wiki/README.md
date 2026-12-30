@@ -10,10 +10,12 @@ Wikipedia, ingesting any missing articles into the local index.
 - `[capabilities] net` restricted to `en.wikipedia.org` and
   `upload.wikimedia.org`.
 - Article HTML converted to Markdown in JS (`src/markdown.js`), with related
-  images downloaded, resized to WebP through the `@napi-rs/image` native npm
-  package, and stored as SQLite BLOBs (ADR 027: the package entry is replaced
-  by the project adapter `src/image-adapter.js`, which loads the admitted
-  platform addon through the Node-API bridge).
+  images downloaded and stored in their original format as SQLite BLOBs. The
+  article view resizes an image to a WebP display variant through the
+  `@napi-rs/image` native npm package on first use and caches that variant in
+  SQLite (ADR 027: the package entry is replaced by the project adapter
+  `src/image-adapter.js`, which loads the admitted platform addon through the
+  Node-API bridge).
 - `img().data(bytes, mimeType)` rendering downloaded images from the database.
 - A Google-style results list built with `uniformList()` and endless scrolling
   (`onScroll` loads the next page from the local index).

@@ -1,6 +1,6 @@
-import { div, h, img, input, rgb, uniformList, useRef, useState } from "korvid";
+import { div, h, img, input, percent, rgb, uniformList, useRef, useState } from "korvid";
 import { store } from "./db.js";
-import { resizeImage } from "./images.js";
+import { displayImage } from "./images.js";
 import { markdownBlocks, stripInlineMarkdown } from "./markdown.js";
 import { ingestMissingFromWikipedia } from "./wikipedia.js";
 
@@ -86,14 +86,49 @@ export function ResultRow(props) {
     .borderColor(BORDER)
     .cursorPointer()
     .hover((style) => style.bg(PANEL))
-    .child(div().textLg().textColor(LINK).lineClamp(1).child(item.title))
-    .child(div().textXs().textColor(URL_COLOR).truncate().child(item.url))
-    .child(div().textSm().textColor(MUTED).lineClamp(2).child(snippet))
+    .child(div().textLg().textColor(LINK).lineClamp(1).w(percent(100)).minW(0).child(item.title))
+    .child(div().textXs().textColor(URL_COLOR).truncate().w(percent(100)).minW(0).child(item.url))
+    .child(div().textSm().textColor(MUTED).lineClamp(2).w(percent(100)).minW(0).child(snippet))
     .onClick(() => {
       if (props.onOpen) {
         props.onOpen(item.titleKey);
       }
     });
+}
+
+function ResultScrollbar(info) {
+  const viewportHeight = Number(info.bounds.size.height);
+  const contentHeight = Number(info.itemCount) * Number(info.itemHeight);
+  if (!(viewportHeight > 0) || !(contentHeight > viewportHeight)) {
+    return div();
+  }
+  const maxScroll = contentHeight - viewportHeight;
+  const offset = Math.min(Math.max(-Number(info.scrollOffset.y), 0), maxScroll);
+  const thumbHeight = Math.max(28, (viewportHeight * viewportHeight) / contentHeight);
+  const thumbTop = (viewportHeight - thumbHeight) * (offset / maxScroll);
+  return div()
+    .w(percent(100))
+    .h(percent(100))
+    .child(
+      div()
+        .absolute()
+        .top(0)
+        .right(2)
+        .w(8)
+        .h(percent(100))
+        .rounded(4)
+        .bg(rgb(0x1f2937))
+        .child(
+          div()
+            .absolute()
+            .top(thumbTop)
+            .left(0)
+            .w(8)
+            .h(thumbHeight)
+            .rounded(4)
+            .bg(rgb(0x4b5563)),
+        ),
+    );
 }
 
 function markdownBlockElement(block, index) {
@@ -179,7 +214,7 @@ function ArticleView(props) {
               }
             }),
         )
-        .child(div().flex1().textLg().bold().lineClamp(1).child(article.title)),
+        .child(div().flex1().minW(0).textLg().bold().lineClamp(1).child(article.title)),
     )
     .child(
       div()
@@ -212,6 +247,7 @@ export function App(props) {
   const tokenRef = useRef(0);
   const loadingMoreRef = useRef(false);
   const scrollAccum = useRef(0);
+  const articleTokenRef = useRef(0);
 
   function applyPage(first) {
     itemsRef.current = first.items;
@@ -219,6 +255,28 @@ export function App(props) {
     hasMoreRef.current = first.hasMore;
     setItems(first.items);
     setHasMore(first.hasMore);
+  }
+
+  function handleInput(value) {
+    const text = String(value === undefined || value === null ? "" : value);
+    setQuery(text);
+    if (text.trim().length > 0) {
+      return;
+    }
+    tokenRef.current += 1;
+    queryRef.current = "";
+    loadingMoreRef.current = false;
+    scrollAccum.current = 0;
+    itemsRef.current = [];
+    offsetRef.current = 0;
+    hasMoreRef.current = false;
+    setItems([]);
+    setHasMore(false);
+    setBusy(false);
+    setLoadingMore(false);
+    setArticle(null);
+    setMode("home");
+    setStatus("Type a topic and press Enter to search Wikipedia.");
   }
 
   function submit(value) {
@@ -261,7 +319,6 @@ export function App(props) {
     try {
       const stats = await ingestMissingFromWikipedia(term, store, {
         fetch: fetchOption,
-        transformImage: resizeImage,
         isCancelled: () => tokenRef.current !== token,
         onProgress: (title, current, total) => {
           if (tokenRef.current !== token) {
@@ -345,17 +402,38 @@ export function App(props) {
     }
   }
 
-  function openArticle(key) {
+  async function openArticle(key) {
+    const token = articleTokenRef.current + 1;
+    articleTokenRef.current = token;
+    let found;
     try {
-      const found = store.getArticle(key);
-      if (found === null) {
-        setStatus("Article “" + key + "” is not in the local index.");
-        return;
-      }
-      setArticle(found);
-      setMode("article");
+      found = store.getArticle(key);
     } catch (error) {
       setStatus("Could not load article: " + errorText(error));
+      return;
+    }
+    if (found === null) {
+      setStatus("Article “" + key + "” is not in the local index.");
+      return;
+    }
+    try {
+      const display = await Promise.all(
+        found.images.map((image) => displayImage(store, image)),
+      );
+      if (articleTokenRef.current !== token) {
+        return;
+      }
+      const images = found.images.map((image, index) => ({
+        ...image,
+        mime: display[index].mime || image.mime,
+        bytes: display[index].bytes,
+      }));
+      setArticle({ ...found, images: images });
+      setMode("article");
+    } catch (error) {
+      if (articleTokenRef.current === token) {
+        setStatus("Could not prepare article images: " + errorText(error));
+      }
     }
   }
 
@@ -379,7 +457,7 @@ export function App(props) {
       .bg(BG)
       .textColor(FG)
       .child(div().text2xl().bold().child("Wikipedia SearchIndex"))
-      .child(h(SearchBar, { value: query, onInput: (value) => setQuery(value), onSubmit: submit }))
+      .child(h(SearchBar, { value: query, onInput: handleInput, onSubmit: submit }))
       .child(div().id("status").textSm().textColor(MUTED).w(560).textCenter().child(status));
   }
 
@@ -401,6 +479,7 @@ export function App(props) {
           .role("list")
           .ariaLabel("Search results")
           .renderItem((index) => h(ResultRow, { item: items[index], onOpen: openArticle }))
+          .decorate(ResultScrollbar)
           .onScroll(onListScroll);
 
   const footer = loadingMore
@@ -424,7 +503,7 @@ export function App(props) {
         .gap(8)
         .p(20)
         .w(WIDTH)
-        .child(h(SearchBar, { value: query, onInput: (value) => setQuery(value), onSubmit: submit }))
+        .child(h(SearchBar, { value: query, onInput: handleInput, onSubmit: submit }))
         .child(div().id("status").textSm().textColor(MUTED).child(status))
         .child(div().id("list-footer").textXs().textColor(MUTED).child(footer)),
     )
