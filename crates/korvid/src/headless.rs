@@ -75,3 +75,9 @@ impl Headless {
         self.dispatch(window_id, handler_id, &convert::click_event_json(&event))
     }
 }
+
+impl Drop for Headless {
+    fn drop(&mut self) {
+        self.shared.teardown_native();
+    }
+}

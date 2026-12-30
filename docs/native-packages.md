@@ -36,9 +36,8 @@ loader shims and cross-target hardening remain.
 
 Still unimplemented: adapter-loaded shared libraries, the `bindings`
 per-importer shim (it now reports a named diagnostic), `--target` parity for
-`check`/`build`, cross-target hardening, and running finalizers/cleanup hooks at
-environment teardown. The existing npm pipeline accepts ESM and a static
-CommonJS layer and does not run lifecycle scripts (ADR 026).
+`check`/`build`, and cross-target hardening. The existing npm pipeline accepts
+ESM and a static CommonJS layer and does not run lifecycle scripts (ADR 026).
 
 Phase 2 is also implemented: `[native.packages]` (`adapter`, `node_api`,
 `addons`, `include`) is parsed and validated in `crates/cli/src/manifest.rs`;
@@ -76,8 +75,10 @@ Phase 3's first load path is implemented:
   realm-thread pump driven by a 1 ms host timer, and `napi_get_version` reports
   8. `napi_get_node_version` reports Node 20.0.0, and
   `napi_get_uv_event_loop` returns `napi_generic_failure` with an explanatory
-  message. Environment teardown/finalizers are not run yet, so registered
-  cleanup hooks and finalizers are retained but not invoked.
+  message. Realm teardown runs environment cleanup hooks, async cleanup hooks,
+  the instance finalizer, wrap finalizers and `napi_add_finalizer` records on
+  reload, headless drop and app exit; loaded addon libraries stay mapped for
+  the process lifetime.
 - The built-in `node-gyp-build` shim (`korvid/napi-loader`) is implemented: a
   `node_api = true` package's `require('node-gyp-build')` resolves to the shim
   without needing the loader package's JavaScript, selects the package's

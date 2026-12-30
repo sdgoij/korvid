@@ -869,6 +869,17 @@ impl Shared {
         Ok(())
     }
 
+    pub(crate) fn teardown_native(&self) {
+        let state_rc = self.state();
+        let pointer = state_rc.borrow_mut().napi_env.take();
+        #[cfg(feature = "napi8")]
+        if let Some(pointer) = pointer {
+            crate::napi::destroy_env(pointer);
+        }
+        #[cfg(not(feature = "napi8"))]
+        let _ = pointer;
+    }
+
     fn commit_reload(&self, cx: &mut App, new_shared: &Shared) {
         let new_inner = new_shared.inner.borrow().clone();
         let (old_state, old_assets) = {
@@ -930,6 +941,15 @@ impl Shared {
             // Keep fetch ids unique across the realm swap so a late completion
             // from the old realm cannot settle a new request with the same id.
             state.next_fetch_id = next_fetch_id;
+        }
+        {
+            let pointer = old_state.borrow_mut().napi_env.take();
+            #[cfg(feature = "napi8")]
+            if let Some(pointer) = pointer {
+                crate::napi::destroy_env(pointer);
+            }
+            #[cfg(not(feature = "napi8"))]
+            let _ = pointer;
         }
         *self.inner.borrow_mut() = SharedInner {
             engine: new_inner.engine.clone(),

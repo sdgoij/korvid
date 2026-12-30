@@ -934,6 +934,9 @@ struct api {
   int (*close_callback_scope)(napi_env, void *);
   int (*add_async_cleanup_hook)(napi_env, void *, void *, void **);
   int (*remove_async_cleanup_hook)(void *);
+  int (*get_value_string_utf8)(napi_env, napi_value, char *, size_t, size_t *);
+  int (*add_env_cleanup_hook)(napi_env, void (*)(void *), void *);
+  int (*add_finalizer)(napi_env, napi_value, void *, void *, void *, void **);
 };
 
 static struct api *g_api;
@@ -998,6 +1001,9 @@ static int load_api(struct api *api) {
   LOAD(close_callback_scope, "napi_close_callback_scope");
   LOAD(add_async_cleanup_hook, "napi_add_async_cleanup_hook");
   LOAD(remove_async_cleanup_hook, "napi_remove_async_cleanup_hook");
+  LOAD(get_value_string_utf8, "napi_get_value_string_utf8");
+  LOAD(add_env_cleanup_hook, "napi_add_env_cleanup_hook");
+  LOAD(add_finalizer, "napi_add_finalizer");
 #undef LOAD
   return 0;
 }
@@ -1145,6 +1151,61 @@ static void cleanup_dummy(void *handle, void *data) {
   (void)data;
 }
 
+struct teardown_probe {
+  char *hook_path;
+  char *final_path;
+};
+
+static void write_marker(const char *path, const char *text) {
+  FILE *file = fopen(path, "wb");
+  if (file) {
+    fputs(text, file);
+    fclose(file);
+  }
+}
+
+static void cleanup_probe_cb(void *arg) {
+  struct teardown_probe *probe = (struct teardown_probe *)arg;
+  if (probe) {
+    write_marker(probe->hook_path, "hook");
+    free(probe->hook_path);
+  }
+}
+
+static void finalizer_probe_cb(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  struct teardown_probe *probe = (struct teardown_probe *)data;
+  if (probe) {
+    write_marker(probe->final_path, "finalizer");
+    free(probe->final_path);
+    free(probe);
+  }
+}
+
+static napi_value teardown_probe_callback(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  if (g_api->get_cb_info(env, info, &argc, argv, NULL, NULL) != 0 || argc < 2) return NULL;
+  char *paths[2] = {NULL, NULL};
+  for (int index = 0; index < 2; index++) {
+    size_t length = 0;
+    if (g_api->get_value_string_utf8(env, argv[index], NULL, 0, &length) != 0) return NULL;
+    paths[index] = (char *)malloc(length + 1);
+    if (!paths[index]) return NULL;
+    if (g_api->get_value_string_utf8(env, argv[index], paths[index], length + 1, NULL) != 0) return NULL;
+  }
+  struct teardown_probe *probe = (struct teardown_probe *)calloc(1, sizeof(*probe));
+  if (!probe) return NULL;
+  probe->hook_path = paths[0];
+  probe->final_path = paths[1];
+  if (g_api->add_env_cleanup_hook(env, cleanup_probe_cb, probe) != 0) return NULL;
+  napi_value target = NULL;
+  if (g_api->create_object(env, &target) != 0) return NULL;
+  if (g_api->add_finalizer(env, target, probe, finalizer_probe_cb, NULL, NULL) != 0) return NULL;
+  return NULL;
+}
+
 static int selftest(struct api *api, napi_env env) {
   napi_value v = NULL, v2 = NULL, s = NULL, num = NULL;
   bool flag = false;
@@ -1280,6 +1341,9 @@ KORVID_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value export
   napi_value tsfn_add = NULL;
   g_api->create_function(env, "tsfnAdd", 2, tsfn_add_callback, NULL, &tsfn_add);
   g_api->set_named_property(env, exports, "tsfnAdd", tsfn_add);
+  napi_value teardown_probe = NULL;
+  g_api->create_function(env, "teardownProbe", 2, teardown_probe_callback, NULL, &teardown_probe);
+  g_api->set_named_property(env, exports, "teardownProbe", teardown_probe);
   int failed = selftest(g_api, env);
   char report[32];
   if (failed == 0) {
@@ -1361,21 +1425,16 @@ addon-pkg = "1.0.0"
 node_api = true
 "#,
     );
-    write(
-        root,
-        "src/main.js",
-        br#"import { div } from "korvid";
-import addon from "addon-pkg";
-
-export default async function main(app) {
-  let asyncResult = "pending";
-  let tsfnResult = "pending";
-  addon.asyncAdd(4, 5).then((value) => { asyncResult = "a:" + value; });
-  addon.tsfnAdd(6, 7).then((value) => { tsfnResult = "t:" + value; });
-  await app.openWindow({}, () => div().child(addon.greeting + "|" + addon.add(2, 3) + "|napi:" + process.versions.napi + "|" + addon.selftest + "|" + asyncResult + "|" + tsfnResult));
-}
-"#,
+    let hook_marker = root.join("hook-marker.txt");
+    let final_marker = root.join("final-marker.txt");
+    let hook_literal = serde_json::to_string(&hook_marker.to_string_lossy().into_owned())
+        .map_err(|error| format!("encode hook path: {error}"))?;
+    let final_literal = serde_json::to_string(&final_marker.to_string_lossy().into_owned())
+        .map_err(|error| format!("encode finalizer path: {error}"))?;
+    let app_source = format!(
+        "import {{ div }} from \"korvid\";\nimport addon from \"addon-pkg\";\n\nexport default async function main(app) {{\n  let asyncResult = \"pending\";\n  let tsfnResult = \"pending\";\n  addon.teardownProbe({hook_literal}, {final_literal});\n  addon.asyncAdd(4, 5).then((value) => {{ asyncResult = \"a:\" + value; }});\n  addon.tsfnAdd(6, 7).then((value) => {{ tsfnResult = \"t:\" + value; }});\n  await app.openWindow({{}}, () => div().child(addon.greeting + \"|\" + addon.add(2, 3) + \"|napi:\" + process.versions.napi + \"|\" + addon.selftest + \"|\" + asyncResult + \"|\" + tsfnResult));\n}}\n"
     );
+    write(root, "src/main.js", app_source.as_bytes());
     write_package(
         &store,
         "addon-pkg",
@@ -1422,6 +1481,14 @@ export default async function main(app) {
         tree.contains("hello from addon|5|napi:8|ok|a:9|t:13"),
         "unexpected disk tree: {tree}"
     );
+    drop(disk_app);
+    let hook_contents = std::fs::read_to_string(&hook_marker).map_err(|error| format!("read hook marker: {error}"))?;
+    assert_eq!(hook_contents, "hook");
+    let final_contents =
+        std::fs::read_to_string(&final_marker).map_err(|error| format!("read finalizer marker: {error}"))?;
+    assert_eq!(final_contents, "finalizer");
+    std::fs::remove_file(&hook_marker).map_err(|error| format!("remove hook marker: {error}"))?;
+    std::fs::remove_file(&final_marker).map_err(|error| format!("remove finalizer marker: {error}"))?;
 
     let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
     let snapshot_bytes = snapshot::encode_snapshot(&project, cli::runners::host_target(), Some(&program))
@@ -1442,6 +1509,12 @@ export default async function main(app) {
         tree.contains("hello from addon|5|napi:8|ok|a:9|t:13"),
         "unexpected compiled tree: {tree}"
     );
+    drop(compiled_app);
+    let hook_contents = std::fs::read_to_string(&hook_marker).map_err(|error| format!("read hook marker: {error}"))?;
+    assert_eq!(hook_contents, "hook");
+    let final_contents =
+        std::fs::read_to_string(&final_marker).map_err(|error| format!("read finalizer marker: {error}"))?;
+    assert_eq!(final_contents, "finalizer");
     Ok(())
 }
 

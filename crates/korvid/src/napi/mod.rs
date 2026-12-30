@@ -11,7 +11,7 @@ pub(crate) mod abi;
 pub(crate) mod bridge;
 pub(crate) mod loader;
 
-pub(crate) use bridge::{load_addon_module, supported_version};
+pub(crate) use bridge::{destroy_env, load_addon_module, supported_version};
 
 include!(concat!(env!("OUT_DIR"), "/napi_stubs.rs"));
 

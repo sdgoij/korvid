@@ -231,6 +231,8 @@ pub(crate) struct NapiEnv {
     externals: HashMap<u64, *mut c_void>,
     type_tags: HashMap<u64, NapiTypeTag>,
     external_memory: i64,
+    async_cleanup_hooks: Vec<*mut AsyncCleanupHook>,
+    tearing_down: AtomicBool,
     pub(crate) libraries: Vec<libloading::Library>,
 }
 
@@ -452,6 +454,8 @@ pub(crate) fn create_env(call: &FunctionCall<'_>) -> BResult<*mut NapiEnv> {
         externals: HashMap::new(),
         type_tags: HashMap::new(),
         external_memory: 0,
+        async_cleanup_hooks: Vec::new(),
+        tearing_down: AtomicBool::new(false),
         libraries: Vec::new(),
     });
     Ok(Box::into_raw(env))
@@ -2254,11 +2258,11 @@ struct CallbackScope {
     _private: u8,
 }
 
-#[allow(dead_code)]
 struct AsyncCleanupHook {
     hook: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
     arg: usize,
     env: usize,
+    removed: AtomicBool,
 }
 
 struct TsfnState {
@@ -2777,13 +2781,16 @@ pub unsafe extern "C" fn napi_add_async_cleanup_hook(
         hook,
         arg: arg as usize,
         env: env as usize,
+        removed: AtomicBool::new(false),
     });
+    let pointer = Box::into_raw(handle);
+    unsafe {
+        (*env.cast::<NapiEnv>()).async_cleanup_hooks.push(pointer);
+    }
     if !remove_handle.is_null() {
         unsafe {
-            *remove_handle = Box::into_raw(handle).cast::<c_void>();
+            *remove_handle = pointer.cast::<c_void>();
         }
-    } else {
-        drop(handle);
     }
     NAPI_OK
 }
@@ -2793,8 +2800,75 @@ pub unsafe extern "C" fn napi_remove_async_cleanup_hook(remove_handle: *mut c_vo
     if remove_handle.is_null() {
         return NAPI_INVALID_ARG;
     }
-    drop(unsafe { Box::from_raw(remove_handle as *mut AsyncCleanupHook) });
+    let pointer = remove_handle as *mut AsyncCleanupHook;
+    let handle = unsafe { &*pointer };
+    handle.removed.store(true, Ordering::SeqCst);
+    let env = handle.env as *mut NapiEnv;
+    if !env.is_null() {
+        let env_ref = unsafe { &mut *env };
+        env_ref.async_cleanup_hooks.retain(|candidate| *candidate != pointer);
+        if env_ref.tearing_down.load(Ordering::SeqCst) {
+            return NAPI_OK;
+        }
+    }
+    drop(unsafe { Box::from_raw(pointer) });
     NAPI_OK
+}
+
+/// Tear down an environment: run cleanup hooks, instance/wrap/standalone
+/// finalizers, and keep loaded addon libraries process-global (ADR 027).
+/// Callbacks run without an active JS frame; they receive the env for
+/// compatibility but Node-API calls that need a callback frame fail cleanly.
+pub(crate) fn destroy_env(pointer: usize) {
+    let env = pointer as *mut NapiEnv;
+    if env.is_null() {
+        return;
+    }
+    let env_ref = unsafe { &mut *env };
+    env_ref.tearing_down.store(true, Ordering::SeqCst);
+    let cleanup_hooks = std::mem::take(&mut env_ref.cleanup_hooks);
+    for hook in cleanup_hooks {
+        if let Some(function) = hook.function {
+            unsafe {
+                function(hook.arg);
+            }
+        }
+    }
+    let async_hooks = std::mem::take(&mut env_ref.async_cleanup_hooks);
+    for record in async_hooks {
+        let handle = unsafe { &*record };
+        if !handle.removed.load(Ordering::SeqCst)
+            && let Some(function) = handle.hook
+        {
+            unsafe {
+                function(record.cast::<c_void>(), handle.arg as *mut c_void);
+            }
+        }
+        drop(unsafe { Box::from_raw(record) });
+    }
+    if let Some(finalize) = env_ref.instance_finalize.take() {
+        unsafe {
+            finalize(env as NapiEnvPtr, env_ref.instance_data, env_ref.instance_hint);
+        }
+    }
+    let wraps = std::mem::take(&mut env_ref.wraps);
+    for (_, record) in wraps {
+        if let Some(finalize) = record.finalize {
+            unsafe {
+                finalize(env as NapiEnvPtr, record.native, record.hint);
+            }
+        }
+    }
+    let finalizers = std::mem::take(&mut env_ref.finalizers);
+    for record in finalizers {
+        if let Some(finalize) = record.finalize {
+            unsafe {
+                finalize(env as NapiEnvPtr, record.data, record.hint);
+            }
+        }
+    }
+    let libraries = std::mem::take(&mut env_ref.libraries);
+    std::mem::forget(libraries);
 }
 
 // ---------------------------------------------------------------------------

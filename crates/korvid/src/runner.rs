@@ -643,6 +643,7 @@ pub(crate) fn run_with(application: gpui::Application, bundle: Bundle, host: Hos
     application.run(move |cx| {
         shared_for_run.launch(cx, entry_module);
     });
+    shared.teardown_native();
     match shared.take_fatal() {
         Some(message) => Err(RunnerError::Startup(message)),
         None => Ok(()),

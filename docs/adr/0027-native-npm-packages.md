@@ -111,9 +111,11 @@ a digest-keyed private cache; disk and compiled-build loading (holder hydration
 for snapshots); `process.versions.napi`; and a compiled C fixture conformance
 test. The built-in `node-gyp-build` shim selects an admitted addon by package
 virtual root and loads it through the bridge; `bindings` reports a named
-unsupported diagnostic. Environment teardown/finalizers (so cleanup hooks and
-finalizers run), the `bindings` per-importer shim and the rest of phase 4 stay
-open.
+unsupported diagnostic. Realm teardown runs environment and async cleanup
+hooks, the instance finalizer, wrap finalizers and `napi_add_finalizer` records
+on reload, headless drop and app exit (loaded libraries stay mapped for the
+process lifetime). The `bindings` per-importer shim and the rest of phase 4
+stay open.
 
 ## Alternatives considered
 
