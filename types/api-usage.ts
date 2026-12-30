@@ -222,6 +222,8 @@ void Accessible;
 function KitDemo() {
   const [checked, setChecked] = useState(false);
   const [clicked, setClicked] = useState(false);
+  const [name, setName] = useState("");
+  const [submitted, setSubmitted] = useState("");
   return vFlex()
     .gap(8)
     .child(kit("Label", { text: "Save changes", secondary: "optional" }))
@@ -232,6 +234,17 @@ function KitDemo() {
         .onClick(() => setClicked(true)),
     )
     .child(
+      kit("Input", { value: name, placeholder: "Name", cleanable: true })
+        .id("name")
+        .onInput((event: InputEvent) => setName(event.value))
+        .onSubmit((event: InputEvent) => setSubmitted(event.value)),
+    )
+    .child(
+      kit("Textarea", { defaultValue: "notes", placeholder: "Notes", readonly: false })
+        .id("notes")
+        .onInput((event: InputEvent) => setSubmitted(event.value)),
+    )
+    .child(
       kit("Switch", { label: "Enabled", checked })
         .onChange((event) => setChecked(event.checked)),
     )
@@ -239,7 +252,7 @@ function KitDemo() {
       kit("Checkbox", { label: "Remember me", checked, onChange: (event) => setChecked(event.checked) })
         .prop("indeterminate", false),
     )
-    .child(`checked=${checked} clicked=${clicked}`);
+    .child(`checked=${checked} clicked=${clicked} name=${name} submitted=${submitted}`);
 }
 
 void KitDemo;

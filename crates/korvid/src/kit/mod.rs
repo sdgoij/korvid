@@ -3,6 +3,7 @@
 //! the normalization of the JS theme input.
 
 pub(crate) mod components;
+pub(crate) mod fields;
 
 use gpui::{App, Hsla, Rgba, WindowAppearance, px};
 use gpui_base::ScrollbarMode;

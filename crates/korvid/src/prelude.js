@@ -4029,6 +4029,8 @@ export function uniformList() {
 const KIT_EVENT_PROPS = {
   onClick: ["click", "event"],
   onChange: ["change", "event"],
+  onInput: ["input", "event"],
+  onSubmit: ["submit", "event"],
   onHover: ["hover", "event"],
   onKeyDown: ["keyDown", "event"],
   onKeyUp: ["keyUp", "event"],
@@ -4073,6 +4075,14 @@ class KitElement extends InteractiveBase {
 
   onChange(handler) {
     return this._onEvent("change", handler, "onChange");
+  }
+
+  onInput(handler) {
+    return this._onEvent("input", handler, "onInput");
+  }
+
+  onSubmit(handler) {
+    return this._onEvent("submit", handler, "onSubmit");
   }
 }
 

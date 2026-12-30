@@ -1,7 +1,8 @@
 # gpui-kit integration: design proposal
 
 - Status: Accepted by [ADR 029](adr/0029-gpui-kit-layers.md); Phases 0–1
-  implemented; Phase 2 in progress (Button, Label, Icon, Checkbox, Switch)
+  implemented; Phase 2 in progress (Button, Label, Icon, Checkbox, Switch,
+  Input, Textarea)
 - Date: 2026-12-30
 - Related: [ADR 004](adr/0004-state-model.md),
   [ADR 009](adr/0009-runtime-stack.md),

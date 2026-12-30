@@ -1054,7 +1054,7 @@ events work as on any interactive element."###,
                 ),
                 string_union(
                     "KitComponent",
-                    &["Button", "Label", "Icon", "Checkbox", "Switch"],
+                    &["Button", "Label", "Icon", "Checkbox", "Switch", "Input", "Textarea"],
                     "The gpui-kit component a `kit()` element names.",
                 ),
                 string_union(
@@ -1093,7 +1093,32 @@ events work as on any interactive element."###,
                         opt_prop("label", "string", "Text label (Button, Checkbox, Switch)."),
                         opt_prop("text", "string", "Label text (Label, required)."),
                         opt_prop("secondary", "string", "Secondary muted text (Label)."),
-                        opt_prop("masked", "boolean", "Mask the label text (Label)."),
+                        opt_prop(
+                            "masked",
+                            "boolean",
+                            "Mask the label text (Label) or hide the typed value (Input).",
+                        ),
+                        opt_prop(
+                            "value",
+                            "string",
+                            "Controlled text value (Input, Textarea; mutually exclusive with `defaultValue`).",
+                        ),
+                        opt_prop(
+                            "defaultValue",
+                            "string",
+                            "Initial text for an uncontrolled field (Input, Textarea; mutually exclusive with `value`).",
+                        ),
+                        opt_prop("placeholder", "string", "Placeholder text (Input, Textarea)."),
+                        opt_prop(
+                            "readonly",
+                            "boolean",
+                            "Keep the field focusable and copyable but reject edits (Input, Textarea).",
+                        ),
+                        opt_prop(
+                            "cleanable",
+                            "boolean",
+                            "Show a clear button while the field has text (Input).",
+                        ),
                         opt_prop(
                             "selectable",
                             "boolean",
@@ -1109,7 +1134,11 @@ events work as on any interactive element."###,
                         opt_prop("icon", "string", "Leading icon asset path (Button)."),
                         opt_prop("variant", "KitButtonVariant", "Button visual variant."),
                         opt_prop("outline", "boolean", "Draw the outlined button style (Button)."),
-                        opt_prop("disabled", "boolean", "Disable the control (Button, Checkbox, Switch)."),
+                        opt_prop(
+                            "disabled",
+                            "boolean",
+                            "Disable the control (Button, Checkbox, Switch, Input, Textarea).",
+                        ),
                         opt_prop(
                             "loading",
                             "boolean",
@@ -1128,6 +1157,16 @@ events work as on any interactive element."###,
                             "onChange",
                             "(event: KitChangeEvent, ctx: EventContext) => void",
                             "Change handler prop for Checkbox and Switch, equivalent to `.onChange()`.",
+                        ),
+                        opt_prop(
+                            "onInput",
+                            "(event: InputEvent, ctx: EventContext) => void",
+                            "Input handler prop for Input and Textarea, equivalent to `.onInput()`.",
+                        ),
+                        opt_prop(
+                            "onSubmit",
+                            "(event: InputEvent, ctx: EventContext) => void",
+                            "Submit handler prop for Input and Textarea, equivalent to `.onSubmit()`.",
                         ),
                         opt_prop(
                             "onHover",
@@ -1197,16 +1236,35 @@ diagnostics."###,
                             "this",
                             "Called when a Checkbox or Switch requests a new checked value.",
                         ),
+                        method(
+                            "onInput",
+                            "",
+                            &[param("handler", "(event: InputEvent, ctx: EventContext) => void")],
+                            "this",
+                            "Called after user edits in an Input or Textarea.",
+                        ),
+                        method(
+                            "onSubmit",
+                            "",
+                            &[param("handler", "(event: InputEvent, ctx: EventContext) => void")],
+                            "this",
+                            "Called when Enter is pressed in an Input, or Ctrl/Cmd+Enter in a Textarea.",
+                        ),
                     ],
                     r###"A declarative gpui-kit component (`kit("Button", { label: "Save" })`).
 Style and interaction methods behave like those of other elements. Controlled
 controls (Checkbox, Switch) only change when the `change` handler writes the
-requested `checked` back and re-renders.
+requested `checked` back and re-renders; Input and Textarea keep their entity
+state across re-renders and realm reloads and dispatch `input`/`submit` with
+the same `{value, selection}` payload as the native `input()`.
 
 ```js
 const [on, setOn] = useState(false);
+const [name, setName] = useState("");
 kit("Switch", { label: "Enabled", checked: on })
   .onChange((event) => setOn(event.checked));
+kit("Input", { value: name, placeholder: "Your name" })
+  .onInput((event) => setName(event.value));
 ```"###,
                 ),
                 function(

@@ -190,6 +190,12 @@ struct HostState {
     focus_used: HashSet<String>,
     inputs: HashMap<u64, HashMap<String, Entity<TextInputState>>>,
     inputs_used: HashSet<String>,
+    /// Stateful gpui-kit text fields (`Input`, `Textarea`), keyed by window
+    /// and element id and carried across realm reloads like `inputs`.
+    #[cfg(feature = "kit")]
+    kit_fields: HashMap<u64, HashMap<String, crate::kit::fields::KitFieldSlot>>,
+    #[cfg(feature = "kit")]
+    kit_fields_used: HashSet<String>,
     list_scroll: HashMap<u64, HashMap<String, gpui::UniformListScrollHandle>>,
     scroll: HashMap<u64, HashMap<String, gpui::ScrollHandle>>,
     scroll_used: HashSet<String>,
@@ -1008,6 +1014,17 @@ impl Shared {
         };
         #[cfg(feature = "kit")]
         let carried_kit_theme = old_state.borrow().kit_theme.clone();
+        #[cfg(feature = "kit")]
+        let carried_kit_fields = {
+            let mut state = old_state.borrow_mut();
+            let mut fields = HashMap::new();
+            for window_id in &new_window_ids {
+                if let Some(entries) = state.kit_fields.remove(window_id) {
+                    fields.insert(*window_id, entries);
+                }
+            }
+            fields
+        };
         old_assets.replace_from(&new_inner.assets);
         {
             let old_epoch = old_state.borrow().frame_epoch;
@@ -1027,6 +1044,7 @@ impl Shared {
             #[cfg(feature = "kit")]
             {
                 state.kit_theme = carried_kit_theme;
+                state.kit_fields = carried_kit_fields;
             }
         }
         {
@@ -1762,6 +1780,8 @@ impl Shared {
             state.windows.remove(&window_id);
             state.focus.remove(&window_id);
             state.inputs.remove(&window_id);
+            #[cfg(feature = "kit")]
+            state.kit_fields.remove(&window_id);
             state.list_scroll.remove(&window_id);
             state.scroll.remove(&window_id);
             state.element_bounds.remove(&window_id);
@@ -1900,6 +1920,8 @@ impl Shared {
             state.windows.remove(&window_id);
             state.focus.remove(&window_id);
             state.inputs.remove(&window_id);
+            #[cfg(feature = "kit")]
+            state.kit_fields.remove(&window_id);
             state.list_scroll.remove(&window_id);
             state.scroll.remove(&window_id);
             state.element_bounds.remove(&window_id);
@@ -1937,6 +1959,8 @@ impl Shared {
                 state.windows.remove(&id);
                 state.focus.remove(&id);
                 state.inputs.remove(&id);
+                #[cfg(feature = "kit")]
+                state.kit_fields.remove(&id);
                 state.list_scroll.remove(&id);
                 state.scroll.remove(&id);
             }
@@ -2000,6 +2024,8 @@ impl Shared {
         state.in_frame_window = Some(window_id);
         state.focus_used.clear();
         state.inputs_used.clear();
+        #[cfg(feature = "kit")]
+        state.kit_fields_used.clear();
         state.scroll_used.clear();
         if let Some(used) = state.element_bounds_used.remove(&window_id) {
             let mut remove_map = false;
@@ -2076,6 +2102,13 @@ impl Shared {
         if let Some(entries) = state.inputs.get_mut(&window_id) {
             entries.retain(|element_id, _| used_inputs.contains(element_id));
         }
+        #[cfg(feature = "kit")]
+        {
+            let used_fields = std::mem::take(&mut state.kit_fields_used);
+            if let Some(entries) = state.kit_fields.get_mut(&window_id) {
+                entries.retain(|element_id, _| used_fields.contains(element_id));
+            }
+        }
         let used_scroll = std::mem::take(&mut state.scroll_used);
         if let Some(entries) = state.scroll.get_mut(&window_id) {
             entries.retain(|element_id, _| used_scroll.contains(element_id));
@@ -2119,6 +2152,50 @@ impl Shared {
             .or_default()
             .insert(element_id.to_owned(), entity.clone());
         entity
+    }
+
+    /// The gpui-kit field state for a window element, created on first render
+    /// and retained across frames and realm reloads so text, selection and
+    /// focus survive. A component change for the same id replaces the slot.
+    #[cfg(feature = "kit")]
+    pub(crate) fn kit_field_for(
+        &self,
+        window_id: u64,
+        element_id: &str,
+        spec: crate::kit::fields::KitFieldSpec,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> crate::kit::fields::KitFieldHandle {
+        let existing = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            state.kit_fields_used.insert(element_id.to_owned());
+            let fields = state.kit_fields.entry(window_id).or_default();
+            match fields.get(element_id) {
+                Some(slot) if slot.kind() == spec.kind => Some((slot.handle(), slot.events())),
+                Some(_) => {
+                    fields.remove(element_id);
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some((handle, events)) = existing {
+            let input = spec.input_handler;
+            let submit = spec.submit_handler;
+            events.update(cx, |this, _cx| this.set_handlers(input, submit));
+            crate::kit::fields::sync_field(&handle, &spec, window, cx);
+            return handle;
+        }
+        let slot = crate::kit::fields::create_slot(self.clone(), window_id, &spec, window, cx);
+        let handle = slot.handle();
+        self.state()
+            .borrow_mut()
+            .kit_fields
+            .entry(window_id)
+            .or_default()
+            .insert(element_id.to_owned(), slot);
+        handle
     }
 
     /// The reusable focus handle for a focusable element of a window.
@@ -2575,6 +2652,8 @@ impl Shared {
             state.windows.remove(&window_id);
             state.focus.remove(&window_id);
             state.inputs.remove(&window_id);
+            #[cfg(feature = "kit")]
+            state.kit_fields.remove(&window_id);
             state.list_scroll.remove(&window_id);
             state.scroll.remove(&window_id);
             state.element_bounds.remove(&window_id);

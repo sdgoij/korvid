@@ -438,6 +438,247 @@ export default async function main(app) {
         cx.run_until_parked();
     }
 
+    #[cfg(feature = "kit")]
+    const KIT_FIELDS_APP: &str = r#"
+import { div, kit, useState } from "korvid";
+
+function App() {
+  const [name, setName] = useState("");
+  const [submitted, setSubmitted] = useState("none");
+  return div()
+    .flex()
+    .flexCol()
+    .gap(8)
+    .size(400, 300)
+    .child(
+      kit("Input", { value: name, placeholder: "Name" })
+        .id("name")
+        .onInput((event) => setName(event.value))
+        .onSubmit((event) => setSubmitted(event.value)),
+    )
+    .child(kit("Textarea", { defaultValue: "draft" }).id("notes"))
+    .child("name=" + name + ";submitted=" + submitted);
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Kit fields", width: 400, height: 300 }, App);
+}
+"#;
+
+    #[cfg(feature = "kit")]
+    #[gpui::test]
+    fn kit_input_edits_and_submits_through_js(cx: &mut gpui::TestAppContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", KIT_FIELDS_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+        redraw(&mut visual);
+
+        let initial = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed: {error}"),
+        };
+        assert!(initial.contains("\"component\":\"Input\""), "{initial}");
+        assert!(initial.contains("name=;submitted=none"), "{initial}");
+
+        let input = element_center(&shared, "name");
+        visual.simulate_click(input, Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        redraw(&mut visual);
+        visual.simulate_input("Ada");
+        cx.run_until_parked();
+        let typed = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after typing: {error}"),
+        };
+        assert!(typed.contains("name=Ada"), "typing did not reach JS: {typed}");
+
+        redraw(&mut visual);
+        visual.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let submitted = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed after submit: {error}"),
+        };
+        assert!(
+            submitted.contains("submitted=Ada"),
+            "submit did not reach JS: {submitted}"
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    #[cfg(feature = "kit")]
+    const KIT_RELOAD_INPUT_V1: &str = r#"
+import { div, kit, useState } from "korvid";
+
+function App() {
+  const [typed, setTyped] = useState("none");
+  const [selection, setSelection] = useState("none");
+  return div()
+    .flex()
+    .flexCol()
+    .size(400, 300)
+    .child(
+      kit("Input", { defaultValue: "" })
+        .id("field")
+        .w(300)
+        .onInput((event) => {
+          setTyped(event.value);
+          setSelection(event.selection.start + "-" + event.selection.end);
+        }),
+    )
+    .child("version=one")
+    .child("typed=" + typed)
+    .child("selection=" + selection);
+}
+
+export default function main(app) {
+  app.openWindow({ title: "Reload kit input", width: 400, height: 300 }, App);
+}
+"#;
+
+    #[cfg(feature = "kit")]
+    const KIT_RELOAD_INPUT_V2: &str = r#"
+import { div, kit, useState } from "korvid";
+
+function App() {
+  const [typed, setTyped] = useState("none");
+  const [selection, setSelection] = useState("none");
+  return div()
+    .flex()
+    .flexCol()
+    .size(400, 300)
+    .child(
+      kit("Input", { defaultValue: "other" })
+        .id("field")
+        .w(300)
+        .onInput((event) => {
+          setTyped(event.value);
+          setSelection(event.selection.start + "-" + event.selection.end);
+        }),
+    )
+    .child("version=two")
+    .child("typed=" + typed)
+    .child("selection=" + selection);
+}
+
+export default function main(app) {
+  app.openWindow({ title: "Reload kit input", width: 400, height: 300 }, App);
+}
+"#;
+
+    #[cfg(feature = "kit")]
+    #[gpui::test]
+    fn reload_preserves_kit_input_text_caret_and_focus(cx: &mut gpui::TestAppContext) {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        };
+        let root = dir.path();
+        let main_path = root.join("src").join("main.js");
+        if let Err(error) = std::fs::create_dir_all(main_path.parent().unwrap_or(root)) {
+            panic!("create src: {error}");
+        }
+        let write = |source: &str| {
+            if let Err(error) = std::fs::write(&main_path, source) {
+                panic!("write main.js: {error}");
+            }
+        };
+        write(KIT_RELOAD_INPUT_V1);
+        let config = DiskConfig {
+            root: root.to_path_buf(),
+            name: "demo".to_owned(),
+            entry: "src/main.js".to_owned(),
+            includes: vec!["src/**".to_owned()],
+            fs: None,
+            storage: None,
+            net: None,
+            modules: Default::default(),
+            resolved_imports: Default::default(),
+            package_roots: Vec::new(),
+            node_env: crate::disk::DiskNodeEnv::Development,
+            watch: false,
+            native_assets: Vec::new(),
+        };
+        let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
+        let bundle = match config.load_bundle(Vec::new()) {
+            Ok(bundle) => bundle,
+            Err(error) => panic!("load bundle: {error}"),
+        };
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("prepare: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let window_handle = windows[0];
+        let mut visual = VisualTestContext::from_window(window_handle, cx);
+        visual.run_until_parked();
+        redraw(&mut visual);
+
+        let field = element_center(&shared, "field");
+        visual.simulate_click(field, Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        redraw(&mut visual);
+        visual.simulate_input("hi");
+        cx.run_until_parked();
+        let typed = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render after typing: {error}"),
+        };
+        assert!(typed.contains("typed=hi"), "{typed}");
+        assert!(typed.contains("selection=2-2"), "{typed}");
+        redraw(&mut visual);
+        visual.simulate_keystrokes("left");
+        cx.run_until_parked();
+
+        write(KIT_RELOAD_INPUT_V2);
+        if let Err(error) = cx.update(|cx| shared.reload(cx, &config, &factory)) {
+            panic!("reload failed: {error}");
+        }
+        cx.run_until_parked();
+        visual.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "the window is reused, not reopened");
+        assert_eq!(windows[0], window_handle, "same GPUI window survives reload");
+        let reloaded = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render after reload: {error}"),
+        };
+        assert!(reloaded.contains("version=two"), "{reloaded}");
+        assert!(reloaded.contains("typed=hi"), "hook state must survive: {reloaded}");
+        assert!(reloaded.contains("\"component\":\"Input\""), "{reloaded}");
+
+        redraw(&mut visual);
+        cx.run_until_parked();
+        visual.simulate_input("!");
+        cx.run_until_parked();
+        let edited = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render after reload edit: {error}"),
+        };
+        assert!(
+            edited.contains("typed=h!i"),
+            "kit input text and caret must survive reload: {edited}"
+        );
+        assert!(edited.contains("selection=2-2"), "{edited}");
+        drop(visual);
+        cx.run_until_parked();
+    }
+
     const OVERFLOW_APP: &str = r#"
 import { div } from "korvid";
 

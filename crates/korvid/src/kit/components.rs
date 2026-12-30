@@ -4,12 +4,15 @@
 //! Stateless widgets (Button, Label, Icon) convert directly. Controlled
 //! widgets (Checkbox, Switch) report the requested value through the
 //! `change` event; the JS side owns the checked value and re-renders with
-//! the new `checked` prop.
+//! the new `checked` prop. Stateful text fields (Input, Textarea) live in
+//! `kit::fields` and dispatch `input`/`submit` with the native `InputEvent`
+//! payload.
 
 use gpui::prelude::*;
 use gpui::{AnyElement, App, SharedString, Styled, Window};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::checkbox::Checkbox;
+use gpui_component::input::{Input, Textarea};
 use gpui_component::label::Label;
 use gpui_component::switch::Switch;
 use gpui_component::{Disableable, Icon, Sizable, Size};
@@ -17,6 +20,7 @@ use serde_json::Value;
 
 use crate::convert::{self, ConvertError, NodeDesc, StyleFlags};
 use crate::host::Shared;
+use crate::kit::fields::{KitFieldHandle, KitFieldKind, KitFieldSpec};
 
 /// Build the element for a `kit` node. `style` is applied to the widget
 /// itself; interaction (focus, generic events, states, accessibility) is
@@ -48,12 +52,28 @@ pub(crate) fn build(
             ));
         }
     };
+    for event in node.events.keys() {
+        match event.as_str() {
+            "change" if matches!(component, "Checkbox" | "Switch") => {}
+            "input" | "submit" if matches!(component, "Input" | "Textarea") => {}
+            "change" | "input" | "submit" => {
+                return Err(ConvertError::new(
+                    &node.path,
+                    "events",
+                    format!("kit component `{component}` does not support `{event}` events"),
+                ));
+            }
+            _ => {}
+        }
+    }
     match component {
         "Button" => build_button(node, style, flags, shared, window_id, window, cx),
         "Label" => build_label(node, style, flags, shared, window_id, window, cx),
         "Icon" => build_icon(node, style, flags, shared, window_id, window, cx),
         "Checkbox" => build_checkbox(node, style, flags, shared, window_id, window, cx),
         "Switch" => build_switch(node, style, flags, shared, window_id, window, cx),
+        "Input" => build_input(node, style, flags, shared, window_id, window, cx),
+        "Textarea" => build_textarea(node, style, flags, shared, window_id, window, cx),
         other => Err(ConvertError::new(
             &node.path,
             "component",
@@ -398,4 +418,140 @@ fn build_switch(
 
 fn change_event_json(checked: bool) -> String {
     format!("{{\"checked\":{checked}}}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_input(
+    node: &NodeDesc,
+    style: gpui::StyleRefinement,
+    flags: &StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    check_props(
+        node,
+        "Input",
+        &[
+            "value",
+            "defaultValue",
+            "placeholder",
+            "disabled",
+            "masked",
+            "readonly",
+            "cleanable",
+            "size",
+        ],
+    )?;
+    let value = string_prop(node, "value")?;
+    let default_value = string_prop(node, "defaultValue")?;
+    if value.is_some() && default_value.is_some() {
+        return Err(ConvertError::new(
+            &node.path,
+            "value",
+            "Input cannot set both `value` and `defaultValue`",
+        ));
+    }
+    let disabled = bool_prop(node, "disabled")?.unwrap_or(false);
+    let masked = bool_prop(node, "masked")?.unwrap_or(false);
+    let readonly = bool_prop(node, "readonly")?.unwrap_or(false);
+    let cleanable = bool_prop(node, "cleanable")?.unwrap_or(false);
+    let spec = KitFieldSpec {
+        kind: KitFieldKind::Input,
+        value,
+        default_value,
+        placeholder: string_prop(node, "placeholder")?.unwrap_or_default(),
+        masked,
+        input_handler: node.events.get("input").copied(),
+        submit_handler: node.events.get("submit").copied(),
+    };
+    let handle = shared.kit_field_for(window_id, &node.id, spec, window, cx);
+    let state = match handle {
+        KitFieldHandle::Input(state) => state,
+        KitFieldHandle::Textarea(_) => {
+            return Err(ConvertError::new(&node.path, "component", "kit field kind mismatch"));
+        }
+    };
+    let mut input = Input::new(&state)
+        .disabled(disabled)
+        .readonly(readonly)
+        .cleanable(cleanable);
+    if let Some(size) = size_prop(node)? {
+        input = input.with_size(size);
+    }
+    input.style().refine(&style);
+    let mut decoration = node.clone();
+    decoration.events.remove("input");
+    decoration.events.remove("submit");
+    wrap_with_interactivity(
+        input.into_any_element(),
+        &decoration,
+        flags,
+        shared,
+        window_id,
+        window,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_textarea(
+    node: &NodeDesc,
+    style: gpui::StyleRefinement,
+    flags: &StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    check_props(
+        node,
+        "Textarea",
+        &["value", "defaultValue", "placeholder", "disabled", "readonly", "size"],
+    )?;
+    let value = string_prop(node, "value")?;
+    let default_value = string_prop(node, "defaultValue")?;
+    if value.is_some() && default_value.is_some() {
+        return Err(ConvertError::new(
+            &node.path,
+            "value",
+            "Textarea cannot set both `value` and `defaultValue`",
+        ));
+    }
+    let disabled = bool_prop(node, "disabled")?.unwrap_or(false);
+    let readonly = bool_prop(node, "readonly")?.unwrap_or(false);
+    let spec = KitFieldSpec {
+        kind: KitFieldKind::Textarea,
+        value,
+        default_value,
+        placeholder: string_prop(node, "placeholder")?.unwrap_or_default(),
+        masked: false,
+        input_handler: node.events.get("input").copied(),
+        submit_handler: node.events.get("submit").copied(),
+    };
+    let handle = shared.kit_field_for(window_id, &node.id, spec, window, cx);
+    let state = match handle {
+        KitFieldHandle::Textarea(state) => state,
+        KitFieldHandle::Input(_) => {
+            return Err(ConvertError::new(&node.path, "component", "kit field kind mismatch"));
+        }
+    };
+    let mut textarea = Textarea::new(&state).disabled(disabled).readonly(readonly);
+    if let Some(size) = size_prop(node)? {
+        textarea = textarea.with_size(size);
+    }
+    textarea.style().refine(&style);
+    let mut decoration = node.clone();
+    decoration.events.remove("input");
+    decoration.events.remove("submit");
+    wrap_with_interactivity(
+        textarea.into_any_element(),
+        &decoration,
+        flags,
+        shared,
+        window_id,
+        window,
+        cx,
+    )
 }

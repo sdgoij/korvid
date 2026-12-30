@@ -832,7 +832,14 @@ declare module "korvid" {
   /**
    * The gpui-kit component a `kit()` element names.
    */
-  export type KitComponent = "Button" | "Label" | "Icon" | "Checkbox" | "Switch";
+  export type KitComponent =
+    | "Button"
+    | "Label"
+    | "Icon"
+    | "Checkbox"
+    | "Switch"
+    | "Input"
+    | "Textarea";
 
   /**
    * Visual variant of a kit `Button`.
@@ -886,9 +893,34 @@ declare module "korvid" {
     secondary?: string;
 
     /**
-     * Mask the label text (Label).
+     * Mask the label text (Label) or hide the typed value (Input).
      */
     masked?: boolean;
+
+    /**
+     * Controlled text value (Input, Textarea; mutually exclusive with `defaultValue`).
+     */
+    value?: string;
+
+    /**
+     * Initial text for an uncontrolled field (Input, Textarea; mutually exclusive with `value`).
+     */
+    defaultValue?: string;
+
+    /**
+     * Placeholder text (Input, Textarea).
+     */
+    placeholder?: string;
+
+    /**
+     * Keep the field focusable and copyable but reject edits (Input, Textarea).
+     */
+    readonly?: boolean;
+
+    /**
+     * Show a clear button while the field has text (Input).
+     */
+    cleanable?: boolean;
 
     /**
      * Let the label join window text selection (Label).
@@ -926,7 +958,7 @@ declare module "korvid" {
     outline?: boolean;
 
     /**
-     * Disable the control (Button, Checkbox, Switch).
+     * Disable the control (Button, Checkbox, Switch, Input, Textarea).
      */
     disabled?: boolean;
 
@@ -966,6 +998,16 @@ declare module "korvid" {
     onChange?: (event: KitChangeEvent, ctx: EventContext) => void;
 
     /**
+     * Input handler prop for Input and Textarea, equivalent to `.onInput()`.
+     */
+    onInput?: (event: InputEvent, ctx: EventContext) => void;
+
+    /**
+     * Submit handler prop for Input and Textarea, equivalent to `.onSubmit()`.
+     */
+    onSubmit?: (event: InputEvent, ctx: EventContext) => void;
+
+    /**
      * Hover handler prop, equivalent to `.onHover()`.
      */
     onHover?: (hovered: boolean, ctx: EventContext) => void;
@@ -1000,12 +1042,17 @@ declare module "korvid" {
    * A declarative gpui-kit component (`kit("Button", { label: "Save" })`).
    * Style and interaction methods behave like those of other elements. Controlled
    * controls (Checkbox, Switch) only change when the `change` handler writes the
-   * requested `checked` back and re-renders.
+   * requested `checked` back and re-renders; Input and Textarea keep their entity
+   * state across re-renders and realm reloads and dispatch `input`/`submit` with
+   * the same `{value, selection}` payload as the native `input()`.
    *
    * ```js
    * const [on, setOn] = useState(false);
+   * const [name, setName] = useState("");
    * kit("Switch", { label: "Enabled", checked: on })
    *   .onChange((event) => setOn(event.checked));
+   * kit("Input", { value: name, placeholder: "Your name" })
+   *   .onInput((event) => setName(event.value));
    * ```
    */
   export interface Kit extends InteractiveElement {
@@ -1028,6 +1075,16 @@ declare module "korvid" {
      * Called when a Checkbox or Switch requests a new checked value.
      */
     onChange(handler: (event: KitChangeEvent, ctx: EventContext) => void): this;
+
+    /**
+     * Called after user edits in an Input or Textarea.
+     */
+    onInput(handler: (event: InputEvent, ctx: EventContext) => void): this;
+
+    /**
+     * Called when Enter is pressed in an Input, or Ctrl/Cmd+Enter in a Textarea.
+     */
+    onSubmit(handler: (event: InputEvent, ctx: EventContext) => void): this;
   }
 
   /**

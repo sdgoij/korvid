@@ -1482,6 +1482,64 @@ export default function main() {
     Ok(())
 }
 
+const KIT_FIELDS_APP: &str = r#"
+import { div, kit, useState } from "korvid";
+
+function App() {
+  const [name, setName] = useState("");
+  const [notes, setNotes] = useState("initial");
+  const [submitted, setSubmitted] = useState("none");
+  return div()
+    .id("root")
+    .child(
+      kit("Input", { value: name, placeholder: "Name" })
+        .id("name")
+        .onInput((event) => setName(event.value))
+        .onSubmit((event) => setSubmitted(event.value)),
+    )
+    .child(
+      kit("Textarea", { defaultValue: "draft", placeholder: "Notes" })
+        .id("notes")
+        .onInput((event) => setNotes(event.value)),
+    )
+    .child("name=" + name + ";notes=" + notes + ";submitted=" + submitted);
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn kit_fields_serialize_props_and_dispatch_input_and_submit() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, KIT_FIELDS_APP)?;
+    resolve_open(&mut context, 1)?;
+    let tree = render(&mut context, 1)?;
+    let input = &tree["children"][0];
+    assert_eq!(input["type"], "kit");
+    assert_eq!(input["props"]["component"], "Input");
+    assert_eq!(input["props"]["value"], "");
+    assert_eq!(input["props"]["placeholder"], "Name");
+    let input_handler = event_id(input, "input")?;
+    let submit_handler = event_id(input, "submit")?;
+    let textarea = &tree["children"][1];
+    assert_eq!(textarea["props"]["component"], "Textarea");
+    assert_eq!(textarea["props"]["defaultValue"], "draft");
+    assert_eq!(textarea["props"]["placeholder"], "Notes");
+    let textarea_handler = event_id(textarea, "input")?;
+    assert_eq!(tree["children"][2], "name=;notes=initial;submitted=none");
+
+    let payload = r#"{"value":"Ada","selection":{"start":3,"end":3}}"#;
+    dispatch_json(&mut context, 1, input_handler, payload)?;
+    dispatch_json(&mut context, 1, submit_handler, payload)?;
+    dispatch_json(&mut context, 1, textarea_handler, payload)?;
+    let updated = render(&mut context, 1)?;
+    assert_eq!(updated["children"][2], "name=Ada;notes=Ada;submitted=Ada");
+    assert_eq!(updated["children"][0]["props"]["value"], "Ada");
+    Ok(())
+}
+
 const STYLED_EVENTS_APP: &str = r#"
 import { div, red, blue, green, hsla } from "korvid";
 

@@ -419,14 +419,21 @@ feature by default.
   `variant`, `outline`, `disabled`, `loading`, `compact`, `size`), `Label`
   (`text`, `secondary`, `masked`, `selectable`), `Icon` (`path` or `data`,
   `size`, `color`), `Checkbox` (`label`, `checked`, `indeterminate`, `disabled`,
-  `size`) and `Switch` (`label`, `checked`, `disabled`, `size`). Style and
-  interaction methods (focus, states, generic events, accessibility) work like
-  any other element; `onClick` / `onChange` / `onHover` / `onKeyDown` /
-  `onKeyUp` / `onFocus` / `onBlur` may also be passed in the props object.
+  `size`), `Switch` (`label`, `checked`, `disabled`, `size`), `Input` (`value`
+  or `defaultValue`, `placeholder`, `disabled`, `masked`, `readonly`,
+  `cleanable`, `size`) and `Textarea` (`value` or `defaultValue`, `placeholder`,
+  `disabled`, `readonly`, `size`). Style and interaction methods (focus, states,
+  generic events, accessibility) work like any other element; `onClick` /
+  `onChange` / `onInput` / `onSubmit` / `onHover` / `onKeyDown` / `onKeyUp` /
+  `onFocus` / `onBlur` may also be passed in the props object.
   Checkbox and Switch are controlled: clicking dispatches `change` with
   `{ checked }` and the widget only changes once JS writes the new `checked`
-  prop and re-renders. Unknown component names or props are path-scoped
-  conversion diagnostics. Kit nodes are leaves; child content is rejected.
+  prop and re-renders. Input and Textarea keep a per-element entity in
+  `HostState` (carried across realm reloads) and dispatch `input` with the same
+  `{ value, selection }` payload as `input()`; `submit` fires on Enter in an
+  Input and on Ctrl/Cmd+Enter in a Textarea. Unknown component names or props
+  are path-scoped conversion diagnostics. Kit nodes are leaves; child content
+  is rejected.
 
 ### Host bridge surface
 
