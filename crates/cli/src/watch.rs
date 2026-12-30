@@ -155,6 +155,25 @@ fn path_relevant(root: &Path, plugin_dir: Option<&Path>, path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    /// FSEvents can replay events from before the stream started. Wait for a
+    /// restart notification and then a quiet period so later assertions see
+    /// only the edits they make themselves.
+    fn settle_restart_watcher(watcher: &RestartWatcher) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw = false;
+        loop {
+            if !saw && Instant::now() >= deadline {
+                return Err("no startup restart notification".to_owned());
+            }
+            match watcher.recv_timeout(Duration::from_millis(400)) {
+                Ok(()) => saw = true,
+                Err(RecvTimeoutError::Timeout) if saw => return Ok(()),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err("watcher stopped".to_owned()),
+            }
+        }
+    }
+
     #[test]
     fn restart_watcher_reports_manifest_changes_and_ignores_js() -> Result<(), String> {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
@@ -168,6 +187,12 @@ mod tests {
         std::fs::write(root.join("src").join("main.js"), "export default function main() {}")
             .map_err(|error| error.to_string())?;
         let watcher = restart_watcher(root, None)?;
+        std::fs::write(
+            root.join("korvid.toml"),
+            "[package]\nname = \"demo\"\n[build]\ninclude = [\"src/**\", \"src/setup.js\"]\n",
+        )
+        .map_err(|error| error.to_string())?;
+        settle_restart_watcher(&watcher)?;
         std::fs::write(
             root.join("src").join("main.js"),
             "export default function main() { /* edited */ }",
@@ -201,6 +226,12 @@ mod tests {
         .map_err(|error| error.to_string())?;
         let plugin_dir = root.join("plugin");
         let watcher = restart_watcher(root, Some(&plugin_dir))?;
+        std::fs::write(
+            plugin_dir.join("src").join("lib.rs"),
+            "pub fn korvid_plugin() { /* setup */ }",
+        )
+        .map_err(|error| error.to_string())?;
+        settle_restart_watcher(&watcher)?;
         std::fs::write(
             plugin_dir.join("src").join("lib.rs"),
             "pub fn korvid_plugin() { /* edited */ }",
