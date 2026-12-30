@@ -168,6 +168,10 @@ pub fn build_stock(project: &Project, options: &BuildOptions) -> Result<BuiltApp
 /// 028). Appending the payload invalidates any pre-existing macOS signature.
 pub(crate) fn apply_signing(built: &mut BuiltApp, config: &SigningConfig) -> Result<(), BuildError> {
     if let Some(plan) = signing::plan_signing(&built.path, &built.target, config)? {
+        if signing::Platform::of(&built.target) == signing::Platform::Macos {
+            let appended_len = built.output_len.saturating_sub(built.runner_len);
+            signing::prepare_macos_output(&built.path, appended_len)?;
+        }
         signing::execute(&plan, &built.path)?;
         built.signed = Some(plan.description);
     }

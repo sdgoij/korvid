@@ -195,6 +195,20 @@ pub enum SignError {
         #[source]
         source: std::io::Error,
     },
+    #[error("cannot read `{path}`: {source}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot write `{path}`: {source}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot prepare `{path}` for macOS signing: {message}")]
+    Prepare { path: PathBuf, message: String },
     #[error("cannot run signing tool `{program}`: {source}")]
     Spawn {
         program: PathBuf,
@@ -341,6 +355,24 @@ fn plan_windows(path: &Path, config: &SigningConfig) -> Result<Option<SigningPla
         description: format!("Windows certificate `{}`", certificate.display()),
         artifacts: Vec::new(),
     }))
+}
+
+/// Fold the appended payload into `__LINKEDIT` and remove any old linker
+/// signature before codesigning a macOS output. macOS `codesign` strict
+/// validation rejects trailing bytes outside the Mach-O segments.
+pub(crate) fn prepare_macos_output(path: &Path, appended_len: usize) -> Result<(), SignError> {
+    let bytes = std::fs::read(path).map_err(|source| SignError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let prepared = crate::macho::embed_appended_payload(bytes, appended_len).map_err(|error| SignError::Prepare {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })?;
+    std::fs::write(path, &prepared).map_err(|source| SignError::Write {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Execute a planned signing invocation, writing and cleaning up temporary
@@ -545,6 +577,26 @@ mod tests {
             Err(error) => error,
         };
         assert!(matches!(error, SignError::MissingEntitlements { .. }), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn macos_output_preparation_rejects_missing_and_non_macho_files() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let missing = dir.path().join("missing");
+        let error = match prepare_macos_output(&missing, 4) {
+            Ok(()) => panic!("a missing output must fail"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, SignError::Read { .. }), "{error}");
+        let bad = dir.path().join("bad");
+        std::fs::write(&bad, b"not a mach-o").map_err(|error| error.to_string())?;
+        let error = match prepare_macos_output(&bad, 4) {
+            Ok(()) => panic!("a non-Mach-O output must fail"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, SignError::Prepare { .. }), "{error}");
+        assert!(error.to_string().contains("cannot prepare"), "{error}");
         Ok(())
     }
 

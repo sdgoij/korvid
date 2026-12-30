@@ -11,6 +11,7 @@ pub mod glob;
 pub mod host;
 pub mod import;
 pub mod install;
+mod macho;
 pub mod manifest;
 mod module;
 pub mod native;

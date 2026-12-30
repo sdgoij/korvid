@@ -566,8 +566,12 @@ lighter runner variant (no JIT) can be added later if size becomes a problem.
 2. Select the runner for the host target (or `--target`).
 3. Write `runner_bytes + payload + footer` to `dist/<name>[.exe]`, set the
    executable bit on Unix, then sign the completed file ([ADR 028](adr/0028-platform-signing.md)).
-   On a macOS host signing is ad-hoc (`codesign --sign -`) by default, or a
-   Developer ID via `--macos-identity` / `KORVID_MACOS_SIGN_IDENTITY`; Windows
+   For a macOS output the appended bytes are folded into the Mach-O
+   `__LINKEDIT` segment and the runner's linker signature is removed before
+   `codesign` runs, because macOS strict validation rejects bytes trailing
+   outside the image. On a macOS host signing is ad-hoc (`codesign --sign -`)
+   by default, or a Developer ID via `--macos-identity` /
+   `KORVID_MACOS_SIGN_IDENTITY`; Windows
    signing is opt-in via `--windows-certificate` / `KORVID_WINDOWS_SIGN_CERTIFICATE`
    with the password only in `KORVID_WINDOWS_SIGN_PASSWORD`; Linux outputs are
    unsigned. Cross-target macOS/Windows builds stay unsigned unless explicit
