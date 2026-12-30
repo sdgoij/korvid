@@ -951,6 +951,79 @@ export default async function main(app) {
         cx.run_until_parked();
     }
 
+    #[cfg(feature = "kit")]
+    const KIT_LAYOUT_VIEW_APP: &str = r#"
+import { div, kit } from "korvid";
+
+function App() {
+  return div()
+    .flex()
+    .flexCol()
+    .size(400, 300)
+    .child(
+      kit("Resizable", { orientation: "horizontal", sizes: [150, 100] })
+        .id("split")
+        .child(div().id("left").child("Left"))
+        .child(div().id("right").child("Right")),
+    )
+    .child(
+      kit("Grid", {
+        columns: 4,
+        areas: [
+          { id: "a", col: 0, row: 0, colSpan: 2 },
+          { id: "b", col: 2, row: 0 },
+        ],
+      })
+        .id("grid")
+        .child(div().id("a").child("A"))
+        .child(div().id("b").child("B")),
+    )
+    .child(div().size(400, 120));
+}
+
+export default async function main(app) {
+  await app.openWindow({ title: "Kit layout", width: 400, height: 300 }, App);
+}
+"#;
+
+    #[cfg(feature = "kit")]
+    #[gpui::test]
+    fn kit_resizable_and_grid_render(cx: &mut gpui::TestAppContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", KIT_LAYOUT_VIEW_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+        redraw(&mut visual);
+
+        let rendered = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render failed: {error}"),
+        };
+        assert!(
+            rendered.contains("\"component\":\"Resizable\""),
+            "unexpected render: {rendered}"
+        );
+        assert!(
+            rendered.contains("\"component\":\"Grid\""),
+            "unexpected render: {rendered}"
+        );
+        assert!(!rendered.contains("korvid:"), "unexpected error render: {rendered}");
+        assert!(
+            shared.element_bounds_json(1, "grid").is_some(),
+            "the grid was not measured"
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
     const OVERFLOW_APP: &str = r#"
 import { div } from "korvid";
 

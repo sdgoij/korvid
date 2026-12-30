@@ -198,6 +198,9 @@ struct HostState {
     /// realm reloads like `kit_fields`.
     #[cfg(feature = "kit")]
     kit_selects: HashMap<u64, HashMap<String, crate::kit::select::KitSelectSlot>>,
+    /// Stateful gpui-kit grids, carried across realm reloads like `kit_fields`.
+    #[cfg(feature = "kit")]
+    kit_grids: HashMap<u64, HashMap<String, crate::kit::grid::KitGridSlot>>,
     #[cfg(feature = "kit")]
     kit_fields_used: HashSet<String>,
     list_scroll: HashMap<u64, HashMap<String, gpui::UniformListScrollHandle>>,
@@ -1023,6 +1026,7 @@ impl Shared {
             let mut state = old_state.borrow_mut();
             let mut fields = HashMap::new();
             let mut selects = HashMap::new();
+            let mut grids = HashMap::new();
             for window_id in &new_window_ids {
                 if let Some(entries) = state.kit_fields.remove(window_id) {
                     fields.insert(*window_id, entries);
@@ -1030,8 +1034,11 @@ impl Shared {
                 if let Some(entries) = state.kit_selects.remove(window_id) {
                     selects.insert(*window_id, entries);
                 }
+                if let Some(entries) = state.kit_grids.remove(window_id) {
+                    grids.insert(*window_id, entries);
+                }
             }
-            (fields, selects)
+            (fields, selects, grids)
         };
         old_assets.replace_from(&new_inner.assets);
         {
@@ -1054,6 +1061,7 @@ impl Shared {
                 state.kit_theme = carried_kit_theme;
                 state.kit_fields = carried_kit_fields.0;
                 state.kit_selects = carried_kit_fields.1;
+                state.kit_grids = carried_kit_fields.2;
             }
         }
         {
@@ -1793,6 +1801,7 @@ impl Shared {
             {
                 state.kit_fields.remove(&window_id);
                 state.kit_selects.remove(&window_id);
+                state.kit_grids.remove(&window_id);
             }
             state.list_scroll.remove(&window_id);
             state.scroll.remove(&window_id);
@@ -1936,6 +1945,7 @@ impl Shared {
             {
                 state.kit_fields.remove(&window_id);
                 state.kit_selects.remove(&window_id);
+                state.kit_grids.remove(&window_id);
             }
             state.list_scroll.remove(&window_id);
             state.scroll.remove(&window_id);
@@ -1978,6 +1988,7 @@ impl Shared {
                 {
                     state.kit_fields.remove(&id);
                     state.kit_selects.remove(&id);
+                    state.kit_grids.remove(&id);
                 }
                 state.list_scroll.remove(&id);
                 state.scroll.remove(&id);
@@ -2129,6 +2140,9 @@ impl Shared {
             if let Some(entries) = state.kit_selects.get_mut(&window_id) {
                 entries.retain(|element_id, _| used_fields.contains(element_id));
             }
+            if let Some(entries) = state.kit_grids.get_mut(&window_id) {
+                entries.retain(|element_id, _| used_fields.contains(element_id));
+            }
         }
         let used_scroll = std::mem::take(&mut state.scroll_used);
         if let Some(entries) = state.scroll.get_mut(&window_id) {
@@ -2274,6 +2288,79 @@ impl Shared {
             .or_default()
             .insert(element_id.to_owned(), slot);
         handle
+    }
+
+    /// The gpui-kit grid state for a window element, created on first render
+    /// and retained across frames and realm reloads. Rules and areas are synced
+    /// only when the descriptor changes them, so user drags/resizes survive.
+    #[cfg(feature = "kit")]
+    pub(crate) fn kit_grid_for(
+        &self,
+        window_id: u64,
+        element_id: &str,
+        spec: crate::kit::grid::KitGridSpec,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<gpui_base::grid_layout::GridLayoutState> {
+        let existing = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            state.kit_fields_used.insert(element_id.to_owned());
+            state
+                .kit_grids
+                .entry(window_id)
+                .or_default()
+                .get(element_id)
+                .map(|slot| {
+                    (
+                        slot.state(),
+                        slot.events(),
+                        slot.columns(),
+                        slot.draggable(),
+                        slot.resizable(),
+                        slot.applied_areas().to_vec(),
+                    )
+                })
+        };
+        if let Some((grid_state, events, columns, draggable, resizable, applied)) = existing {
+            let change = spec.change_handler;
+            events.update(cx, |this, _cx| this.set_change_handler(change));
+            if columns != spec.columns {
+                grid_state.update(cx, |state, cx| state.set_cols(spec.columns, cx));
+            }
+            if draggable != spec.draggable {
+                grid_state.update(cx, |state, cx| state.set_draggable(spec.draggable, cx));
+            }
+            if resizable != spec.resizable {
+                grid_state.update(cx, |state, cx| state.set_resizable(spec.resizable, cx));
+            }
+            if applied != spec.areas {
+                let areas: Vec<gpui_base::grid_layout::GridArea> =
+                    spec.areas.iter().map(crate::kit::grid::KitGridArea::to_area).collect();
+                grid_state.update(cx, |state, cx| state.set_areas(areas, cx));
+            }
+            {
+                let state_rc = self.state();
+                let mut state = state_rc.borrow_mut();
+                if let Some(slot) = state
+                    .kit_grids
+                    .get_mut(&window_id)
+                    .and_then(|entries| entries.get_mut(element_id))
+                {
+                    slot.update_meta(&spec);
+                }
+            }
+            return grid_state;
+        }
+        let slot = crate::kit::grid::create_slot(self.clone(), window_id, &spec, window, cx);
+        let grid_state = slot.state();
+        self.state()
+            .borrow_mut()
+            .kit_grids
+            .entry(window_id)
+            .or_default()
+            .insert(element_id.to_owned(), slot);
+        grid_state
     }
 
     /// The reusable focus handle for a focusable element of a window.
@@ -2734,6 +2821,7 @@ impl Shared {
             {
                 state.kit_fields.remove(&window_id);
                 state.kit_selects.remove(&window_id);
+                state.kit_grids.remove(&window_id);
             }
             state.list_scroll.remove(&window_id);
             state.scroll.remove(&window_id);

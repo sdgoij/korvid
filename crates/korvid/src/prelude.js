@@ -4032,6 +4032,7 @@ const KIT_EVENT_PROPS = {
   onConfirm: ["confirm", "event"],
   onCancel: ["cancel", "event"],
   onClose: ["close", "event"],
+  onResize: ["resize", "event"],
   onInput: ["input", "event"],
   onSubmit: ["submit", "event"],
   onHover: ["hover", "event"],
@@ -4090,6 +4091,10 @@ class KitElement extends InteractiveBase {
 
   onClose(handler) {
     return this._onEvent("close", handler, "onClose");
+  }
+
+  onResize(handler) {
+    return this._onEvent("resize", handler, "onResize");
   }
 
   onInput(handler) {

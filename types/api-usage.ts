@@ -294,6 +294,26 @@ function KitDemo() {
       kit("Markdown", { text: "# Title\n\nSee [docs](https://example.com)", selectable: true, scrollable: false })
         .id("md"),
     )
+    .child(
+      kit("Resizable", { orientation: "horizontal", sizes: [120, 80] })
+        .id("split")
+        .child(div().child("Left"))
+        .child(div().child("Right"))
+        .onResize((event) => setClicked(event.sizes.length > 1)),
+    )
+    .child(
+      kit("Grid", {
+        columns: 4,
+        areas: [
+          { id: "a", col: 0, row: 0, colSpan: 2 },
+          { id: "b", col: 2, row: 0 },
+        ],
+      })
+        .id("grid")
+        .child(div().child("A"))
+        .child(div().child("B"))
+        .onChange((event) => setClicked((event.areas?.length ?? 0) > 0)),
+    )
     .child(`checked=${checked} clicked=${clicked} name=${name} submitted=${submitted} selected=${selected}`);
 }
 

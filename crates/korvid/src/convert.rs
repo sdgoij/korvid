@@ -161,7 +161,10 @@ fn is_input_event(name: &str) -> bool {
 }
 
 fn is_kit_event(name: &str) -> bool {
-    matches!(name, "change" | "input" | "submit" | "confirm" | "cancel" | "close")
+    matches!(
+        name,
+        "change" | "input" | "submit" | "confirm" | "cancel" | "close" | "resize"
+    )
 }
 
 /// Build the GPUI element tree for one rendered window from the prelude's

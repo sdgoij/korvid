@@ -9,15 +9,17 @@
 //! payload.
 
 use gpui::prelude::*;
-use gpui::{Anchor, AnyElement, App, Context, SharedString, Styled, Window};
+use gpui::{Anchor, AnyElement, App, Context, SharedString, Styled, Window, px, rems};
 use gpui_component::WindowExt as _;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::combobox::Combobox;
+use gpui_component::grid_layout::{GridItem, grid_layout};
 use gpui_component::input::{Input, Textarea};
 use gpui_component::label::Label;
 use gpui_component::notification::{Notification, NotificationType};
 use gpui_component::popover::{Popover, PopoverState};
+use gpui_component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_component::select::Select;
 use gpui_component::switch::Switch;
 use gpui_component::text::TextView;
@@ -27,6 +29,7 @@ use serde_json::Value;
 use crate::convert::{self, ConvertError, NodeDesc, StyleFlags};
 use crate::host::Shared;
 use crate::kit::fields::{KitFieldHandle, KitFieldKind, KitFieldSpec};
+use crate::kit::grid::{KitGridArea, KitGridSpec};
 use crate::kit::select::{KitOption, KitSelectHandle, KitSelectKind, KitSelectSpec};
 
 /// Build the element for a `kit` node. `style` is applied to the widget
@@ -65,6 +68,7 @@ pub(crate) fn build(
             "input" | "submit" => matches!(component, "Input" | "Textarea"),
             "confirm" | "cancel" => component == "Dialog",
             "close" => matches!(component, "Dialog" | "Notification"),
+            "resize" => component == "Resizable",
             _ => true,
         };
         if !allowed {
@@ -75,7 +79,7 @@ pub(crate) fn build(
             ));
         }
     }
-    if component != "Popover" && !node.children.is_empty() {
+    if !matches!(component, "Popover" | "Resizable" | "Grid") && !node.children.is_empty() {
         return Err(ConvertError::new(
             &node.path,
             "children",
@@ -97,6 +101,8 @@ pub(crate) fn build(
         "Dialog" => build_dialog(node, style, flags, shared, window_id, window, cx),
         "Notification" => build_notification(node, style, flags, shared, window_id, window, cx),
         "Markdown" => build_markdown(node, style, flags, shared, window_id, window, cx),
+        "Resizable" => build_resizable(node, style, flags, shared, window_id, window, cx),
+        "Grid" => build_grid(node, style, flags, shared, window_id, window, cx),
         other => Err(ConvertError::new(
             &node.path,
             "component",
@@ -1195,4 +1201,294 @@ fn build_markdown(
         .scrollable(scrollable);
     gpui::Styled::style(&mut view).refine(&style);
     wrap_with_interactivity(view.into_any_element(), node, flags, shared, window_id, window, cx)
+}
+
+fn unsigned_prop(node: &NodeDesc, key: &str, default: usize) -> Result<usize, ConvertError> {
+    let Some(value) = node.props.get(key) else {
+        return Ok(default);
+    };
+    let number = value
+        .as_u64()
+        .ok_or_else(|| ConvertError::wrong_type(&node.path, key, "a non-negative integer", value))?;
+    usize::try_from(number).map_err(|_| ConvertError::new(&node.path, key, "value is too large"))
+}
+
+fn parse_areas(node: &NodeDesc) -> Result<Vec<KitGridArea>, ConvertError> {
+    let Some(value) = node.props.get("areas") else {
+        return Err(ConvertError::new(&node.path, "areas", "Grid requires `areas`"));
+    };
+    let Some(array) = value.as_array() else {
+        return Err(ConvertError::wrong_type(
+            &node.path,
+            "areas",
+            "an array of grid areas",
+            value,
+        ));
+    };
+    let mut areas: Vec<KitGridArea> = Vec::with_capacity(array.len());
+    for (index, entry) in array.iter().enumerate() {
+        let Some(object) = entry.as_object() else {
+            return Err(ConvertError::new(
+                &node.path,
+                "areas",
+                format!("area {index} must be an object"),
+            ));
+        };
+        for key in object.keys() {
+            if !matches!(key.as_str(), "id" | "col" | "row" | "colSpan" | "rowSpan" | "locked") {
+                return Err(ConvertError::new(
+                    &node.path,
+                    "areas",
+                    format!("unsupported area property `{key}` at index {index}"),
+                ));
+            }
+        }
+        let id = match object.get("id") {
+            Some(Value::String(id)) if !id.is_empty() => id.clone(),
+            Some(Value::String(_)) => {
+                return Err(ConvertError::new(
+                    &node.path,
+                    "areas",
+                    format!("area {index} id must not be empty"),
+                ));
+            }
+            Some(other) => {
+                return Err(ConvertError::wrong_type(&node.path, "areas", "a string `id`", other));
+            }
+            None => {
+                return Err(ConvertError::new(
+                    &node.path,
+                    "areas",
+                    format!("area {index} requires `id`"),
+                ));
+            }
+        };
+        if areas.iter().any(|existing| existing.id == id) {
+            return Err(ConvertError::new(
+                &node.path,
+                "areas",
+                format!("duplicate area id `{id}`"),
+            ));
+        }
+        let field = |key: &str, default: usize| -> Result<usize, ConvertError> {
+            match object.get(key) {
+                None | Some(Value::Null) => Ok(default),
+                Some(value) => {
+                    let number = value.as_u64().ok_or_else(|| {
+                        ConvertError::wrong_type(&node.path, "areas", &format!("a non-negative integer `{key}`"), value)
+                    })?;
+                    usize::try_from(number)
+                        .map_err(|_| ConvertError::new(&node.path, "areas", format!("`{key}` is too large")))
+                }
+            }
+        };
+        let col = field("col", 0)?;
+        let row = field("row", 0)?;
+        let col_span = field("colSpan", 1)?.max(1);
+        let row_span = field("rowSpan", 1)?.max(1);
+        let locked = match object.get("locked") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(other) => {
+                return Err(ConvertError::wrong_type(
+                    &node.path,
+                    "areas",
+                    "a boolean `locked`",
+                    other,
+                ));
+            }
+        };
+        areas.push(KitGridArea {
+            id,
+            col,
+            row,
+            col_span,
+            row_span,
+            locked,
+        });
+    }
+    Ok(areas)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_resizable(
+    node: &NodeDesc,
+    style: gpui::StyleRefinement,
+    flags: &StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    check_props(node, "Resizable", &["orientation", "sizes"])?;
+    let orientation = string_prop(node, "orientation")?.unwrap_or_else(|| "horizontal".to_owned());
+    let horizontal = match orientation.as_str() {
+        "horizontal" => true,
+        "vertical" => false,
+        other => {
+            return Err(ConvertError::new(
+                &node.path,
+                "orientation",
+                format!("unknown orientation `{other}`; expected horizontal or vertical"),
+            ));
+        }
+    };
+    let sizes = match node.props.get("sizes") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let Some(array) = value.as_array() else {
+                return Err(ConvertError::wrong_type(
+                    &node.path,
+                    "sizes",
+                    "an array of pixel sizes",
+                    value,
+                ));
+            };
+            let mut numbers = Vec::with_capacity(array.len());
+            for item in array {
+                let number = item
+                    .as_f64()
+                    .ok_or_else(|| ConvertError::wrong_type(&node.path, "sizes", "a number", item))?;
+                if !number.is_finite() || number < 0.0 {
+                    return Err(ConvertError::new(
+                        &node.path,
+                        "sizes",
+                        "sizes must be finite and non-negative",
+                    ));
+                }
+                numbers.push(number as f32);
+            }
+            Some(numbers)
+        }
+    };
+    if let Some(sizes) = &sizes
+        && sizes.len() != node.children.len()
+    {
+        return Err(ConvertError::new(
+            &node.path,
+            "sizes",
+            "`sizes` must have one entry per child",
+        ));
+    }
+    let mut group = if horizontal {
+        h_resizable(node.id.clone())
+    } else {
+        v_resizable(node.id.clone())
+    };
+    for (index, child) in node.children.iter().enumerate() {
+        let element = match child {
+            crate::convert::ChildDesc::Text(text) => gpui::div().child(text.clone()).into_any_element(),
+            crate::convert::ChildDesc::Element(child) => {
+                crate::convert::build_node(child, shared, window_id, window, cx, None)?
+            }
+        };
+        let mut panel = resizable_panel().child(element);
+        if let Some(sizes) = &sizes {
+            panel = panel.size(px(sizes[index]));
+        }
+        group = group.child(panel);
+    }
+    if let Some(&handler_id) = node.events.get("resize") {
+        let shared = shared.clone();
+        group = group.on_resize(move |state, _window, cx| {
+            let sizes: Vec<f32> = state.read(cx).sizes().iter().map(|size| f32::from(*size)).collect();
+            let payload = serde_json::json!({ "sizes": sizes }).to_string();
+            shared.dispatch(window_id, handler_id, &payload, cx);
+        });
+    }
+    let mut wrapper = gpui::div();
+    wrapper.style().refine(&style);
+    let wrapper = wrapper.child(group);
+    let mut decoration = node.clone();
+    decoration.events.remove("resize");
+    decoration.children.clear();
+    wrap_with_interactivity(
+        wrapper.into_any_element(),
+        &decoration,
+        flags,
+        shared,
+        window_id,
+        window,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_grid(
+    node: &NodeDesc,
+    style: gpui::StyleRefinement,
+    flags: &StyleFlags,
+    shared: &Shared,
+    window_id: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<AnyElement, ConvertError> {
+    check_props(
+        node,
+        "Grid",
+        &["columns", "draggable", "resizable", "rowHeight", "areas"],
+    )?;
+    let areas = parse_areas(node)?;
+    if areas.len() != node.children.len() {
+        return Err(ConvertError::new(
+            &node.path,
+            "areas",
+            "`areas` must have one entry per child",
+        ));
+    }
+    let columns = unsigned_prop(node, "columns", 12)?;
+    if columns == 0 {
+        return Err(ConvertError::new(&node.path, "columns", "columns must be at least 1"));
+    }
+    let draggable = bool_prop(node, "draggable")?.unwrap_or(true);
+    let resizable = bool_prop(node, "resizable")?.unwrap_or(true);
+    let row_height = match node.props.get("rowHeight") {
+        None | Some(Value::Null) => 40.0f32,
+        Some(value) => {
+            let number = value
+                .as_f64()
+                .ok_or_else(|| ConvertError::wrong_type(&node.path, "rowHeight", "a number", value))?;
+            if !number.is_finite() || number <= 0.0 {
+                return Err(ConvertError::new(
+                    &node.path,
+                    "rowHeight",
+                    "rowHeight must be a positive number",
+                ));
+            }
+            number as f32
+        }
+    };
+    let spec = KitGridSpec {
+        columns,
+        draggable,
+        resizable,
+        areas: areas.clone(),
+        change_handler: node.events.get("change").copied(),
+    };
+    let state = shared.kit_grid_for(window_id, &node.id, spec, window, cx);
+    let mut grid = grid_layout(node.id.clone(), &state, cx).row_height(rems(row_height / 16.0));
+    for (index, child) in node.children.iter().enumerate() {
+        let mut item = GridItem::new(SharedString::from(areas[index].id.clone()));
+        item = match child {
+            crate::convert::ChildDesc::Text(text) => item.child(text.clone()),
+            crate::convert::ChildDesc::Element(child) => {
+                let element = crate::convert::build_node(child, shared, window_id, window, cx, None)?;
+                item.child(element)
+            }
+        };
+        grid = grid.item(item);
+    }
+    grid.style().refine(&style);
+    let mut decoration = node.clone();
+    decoration.events.remove("change");
+    decoration.children.clear();
+    wrap_with_interactivity(
+        grid.into_any_element(),
+        &decoration,
+        flags,
+        shared,
+        window_id,
+        window,
+        cx,
+    )
 }

@@ -433,12 +433,17 @@ feature by default.
   pushes a toast with `message`, `title`, `kind` (`info`/`success`/`warning`/
   `error`), `placement` and `autohide`, dispatching `click`/`close`. `Markdown`
   renders `text` as Markdown (`.selectable()` default `true`, `.scrollable()`
-  default `false`); links open through `App::open_url` by default.
+  default `false`); links open through `App::open_url` by default. `Resizable`
+  lays its children out as draggable panels (`orientation`, optional `sizes`
+  pixels one per child; dispatches `resize` `{ sizes }`). `Grid` lays its
+  children out as `GridArea`s (`areas` one per child with `id`/`col`/`row`/
+  `colSpan`/`rowSpan`/`locked`, plus `columns` default 12, `rowHeight` default 40,
+  `draggable`, `resizable`; dispatches `change` `{ areas }`).
   Style and interaction methods (focus, states,
   generic events, accessibility) work like any other element; `onClick` /
-  `onChange` / `onConfirm` / `onCancel` / `onClose` / `onInput` / `onSubmit` /
-  `onHover` / `onKeyDown` / `onKeyUp` / `onFocus` / `onBlur` may also be passed
-  in the props object.
+  `onChange` / `onConfirm` / `onCancel` / `onClose` / `onResize` / `onInput` /
+  `onSubmit` / `onHover` / `onKeyDown` / `onKeyUp` / `onFocus` / `onBlur` may also
+  be passed in the props object.
   Checkbox and Switch are controlled: clicking dispatches `change` with
   `{ checked }` and the widget only changes once JS writes the new `checked`
   prop and re-renders. Input and Textarea keep a per-element entity in
@@ -449,7 +454,7 @@ feature by default.
   cleared option dispatches `change` with `{ value }`. Their states are carried
   across reloads and their option lists are synced in place when they change.
   Unknown component names or props are path-scoped conversion diagnostics. Only
-  `Popover` accepts children (as popup content); other kit components reject
+  `Popover`, `Resizable` and `Grid` accept children; other kit components reject
   them.
 
 ### Host bridge surface

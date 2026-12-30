@@ -846,7 +846,9 @@ declare module "korvid" {
     | "Popover"
     | "Dialog"
     | "Notification"
-    | "Markdown";
+    | "Markdown"
+    | "Resizable"
+    | "Grid";
 
   /**
    * Visual variant of a kit `Button`.
@@ -887,9 +889,59 @@ declare module "korvid" {
   export type KitNotificationKind = "info" | "success" | "warning" | "error";
 
   /**
+   * Axis of a Resizable panel group.
+   */
+  export type KitOrientation = "horizontal" | "vertical";
+
+  /**
+   * Payload handed to `Kit.onResize` and the kit `onResize` prop.
+   */
+  export interface KitResizeEvent {
+    /**
+     * Current panel sizes in pixels.
+     */
+    sizes: readonly number[];
+  }
+
+  /**
+   * One area of a kit `Grid`, in zero-based grid cells.
+   */
+  export interface KitGridArea {
+    /**
+     * Stable item identity, paired with a child by order.
+     */
+    id: string;
+
+    /**
+     * Leading column, zero-based (default 0).
+     */
+    col?: number;
+
+    /**
+     * Top row, zero-based (default 0).
+     */
+    row?: number;
+
+    /**
+     * Columns covered (default 1).
+     */
+    colSpan?: number;
+
+    /**
+     * Rows covered (default 1).
+     */
+    rowSpan?: number;
+
+    /**
+     * Keep the item fixed (default false).
+     */
+    locked?: boolean;
+  }
+
+  /**
    * Payload handed to `Kit.onChange` and the kit `onChange` prop. Checkbox
    * and Switch send `{ checked }`; Select and Combobox send `{ value }` (a string or
-   * `null` when cleared); Popover sends `{ open }`.
+   * `null` when cleared); Popover sends `{ open }`; Grid sends `{ areas }`.
    */
   export interface KitChangeEvent {
     /**
@@ -906,6 +958,11 @@ declare module "korvid" {
      * Open state reported by a Popover's `change` event.
      */
     open?: boolean;
+
+    /**
+     * Committed grid layout reported by a Grid's `change` event.
+     */
+    areas?: readonly KitGridArea[];
   }
 
   /**
@@ -1115,14 +1172,54 @@ declare module "korvid" {
     autohide?: boolean;
 
     /**
+     * Panel group axis (Resizable; defaults to `horizontal`).
+     */
+    orientation?: KitOrientation;
+
+    /**
+     * Initial panel sizes in pixels, one per child (Resizable).
+     */
+    sizes?: readonly number[];
+
+    /**
+     * Grid column count (Grid; defaults to 12).
+     */
+    columns?: number;
+
+    /**
+     * Allow dragging items (Grid; defaults to `true`).
+     */
+    draggable?: boolean;
+
+    /**
+     * Allow resizing items (Grid; defaults to `true`).
+     */
+    resizable?: boolean;
+
+    /**
+     * Grid row height in pixels (Grid; defaults to 40).
+     */
+    rowHeight?: number;
+
+    /**
+     * Grid areas, one per child in order (Grid; required).
+     */
+    areas?: readonly KitGridArea[];
+
+    /**
      * Click handler prop, equivalent to `.onClick()`.
      */
     onClick?: (event: ClickEvent, ctx: EventContext) => void;
 
     /**
-     * Change handler prop, equivalent to `.onChange()`. Checkbox and Switch receive `{ checked }`; Select and Combobox receive `{ value }`; Popover receives `{ open }`.
+     * Change handler prop, equivalent to `.onChange()`. Checkbox and Switch receive `{ checked }`; Select and Combobox receive `{ value }`; Popover receives `{ open }`; Grid receives `{ areas }`.
      */
     onChange?: (event: KitChangeEvent, ctx: EventContext) => void;
+
+    /**
+     * Resize handler prop for Resizable, equivalent to `.onResize()`.
+     */
+    onResize?: (event: KitResizeEvent, ctx: EventContext) => void;
 
     /**
      * Confirm handler prop for Dialog, equivalent to `.onConfirm()`.
@@ -1214,9 +1311,14 @@ declare module "korvid" {
     prop(name: string, value: unknown): this;
 
     /**
-     * Called when a Checkbox, Switch, Select, Combobox or Popover reports a change.
+     * Called when a Checkbox, Switch, Select, Combobox, Popover or Grid reports a change.
      */
     onChange(handler: (event: KitChangeEvent, ctx: EventContext) => void): this;
+
+    /**
+     * Called when a Resizable panel group changes panel sizes.
+     */
+    onResize(handler: (event: KitResizeEvent, ctx: EventContext) => void): this;
 
     /**
      * Called when a Dialog is confirmed.

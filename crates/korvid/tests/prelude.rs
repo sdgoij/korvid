@@ -1753,6 +1753,80 @@ fn kit_markdown_serializes_props() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+const KIT_LAYOUT_APP: &str = r#"
+import { div, kit, useState } from "korvid";
+
+function App() {
+  const [sizes, setSizes] = useState("none");
+  const [areas, setAreas] = useState("none");
+  return div()
+    .id("root")
+    .child(
+      kit("Resizable", { orientation: "horizontal", sizes: [120, 80] })
+        .id("split")
+        .child(div().child("Left"))
+        .child(div().child("Right"))
+        .onResize((event) => setSizes(event.sizes.join(","))),
+    )
+    .child(
+      kit("Grid", {
+        columns: 4,
+        areas: [
+          { id: "a", col: 0, row: 0, colSpan: 2 },
+          { id: "b", col: 2, row: 0, locked: true },
+        ],
+      })
+        .id("grid")
+        .child(div().child("A"))
+        .child(div().child("B"))
+        .onChange((event) => setAreas(event.areas.map((area) => area.id).join(","))),
+    )
+    .child("sizes=" + sizes + ";areas=" + areas);
+}
+
+export default async function main(app) {
+  await app.openWindow({}, App);
+}
+"#;
+
+#[test]
+fn kit_resizable_and_grid_serialize_layout_and_dispatch_events() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    start_app(&mut context, KIT_LAYOUT_APP)?;
+    resolve_open(&mut context, 1)?;
+    let tree = render(&mut context, 1)?;
+    let resizable = &tree["children"][0];
+    assert_eq!(resizable["type"], "kit");
+    assert_eq!(resizable["props"]["component"], "Resizable");
+    assert_eq!(resizable["props"]["orientation"], "horizontal");
+    assert_eq!(resizable["props"]["sizes"][0], 120);
+    assert_eq!(resizable["props"]["sizes"][1], 80);
+    assert_eq!(resizable["children"].as_array().map(Vec::len), Some(2));
+    let resize = event_id(resizable, "resize")?;
+    let grid = &tree["children"][1];
+    assert_eq!(grid["props"]["component"], "Grid");
+    assert_eq!(grid["props"]["columns"], 4);
+    assert_eq!(grid["props"]["areas"][0]["id"], "a");
+    assert_eq!(grid["props"]["areas"][0]["colSpan"], 2);
+    assert_eq!(grid["props"]["areas"][1]["locked"], true);
+    assert_eq!(grid["children"].as_array().map(Vec::len), Some(2));
+    assert_eq!(tree["children"][2], "sizes=none;areas=none");
+
+    dispatch_json(&mut context, 1, resize, r#"{"sizes":[150,50]}"#)?;
+    let tree = render(&mut context, 1)?;
+    assert_eq!(tree["children"][2], "sizes=150,50;areas=none");
+    let grid_change = event_id(&tree["children"][1], "change")?;
+    dispatch_json(
+        &mut context,
+        1,
+        grid_change,
+        r#"{"areas":[{"id":"a","col":0,"row":0,"colSpan":3,"rowSpan":1,"locked":false},{"id":"b","col":3,"row":0,"colSpan":1,"rowSpan":1,"locked":true}]}"#,
+    )?;
+    let updated = render(&mut context, 1)?;
+    assert_eq!(updated["children"][2], "sizes=150,50;areas=a,b");
+    Ok(())
+}
+
 const STYLED_EVENTS_APP: &str = r#"
 import { div, red, blue, green, hsla } from "korvid";
 
