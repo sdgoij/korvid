@@ -895,3 +895,50 @@ fn dynamic_watched_file_registration_is_requested_when_supported() {
     );
     assert_eq!(client.shutdown_and_exit(), 0);
 }
+
+#[test]
+fn korvid_definitions_fall_back_to_the_embedded_virtual_declaration() {
+    let (project, home) = tempdir();
+    let root = canonical(project.path());
+    minimal_project(project.path());
+    let uri = path_to_uri(&root.join("src/main.js"));
+    let source = "import { div } from \"korvid\";\nconst el = div();\n";
+    let mut client = Client::spawn(project.path(), home.path());
+    client.initialize(project.path());
+    open_document(&mut client, &uri, "javascript", source);
+
+    let virtual_uri = "korvid://embedded/korvid.d.ts";
+    let specifier = client.definition(20, &uri, position_of(source, "korvid"));
+    assert_eq!(specifier.get("uri"), Some(&json!(virtual_uri)), "{specifier}");
+    let symbol = client.definition(21, &uri, position_of(source, "div"));
+    assert_eq!(symbol.get("uri"), Some(&json!(virtual_uri)), "{symbol}");
+
+    let content = client.request(22, "workspace/textDocumentContent", json!({ "uri": virtual_uri }));
+    let text = content
+        .pointer("/result/text")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(text.contains("declare module \"korvid\""), "{content}");
+    assert!(text.contains("function div"), "{content}");
+
+    // Clients may open the virtual document; it needs no disk path and must
+    // not produce diagnostics or errors.
+    client.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": virtual_uri,
+                "languageId": "typescript",
+                "version": 1,
+                "text": text,
+            }
+        }),
+    );
+    client.notify(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": virtual_uri } }),
+    );
+    let missing = client.request(23, "workspace/textDocumentContent", json!({ "uri": uri }));
+    assert_eq!(missing.pointer("/error/code"), Some(&json!(-32602)), "{missing}");
+    assert_eq!(client.shutdown_and_exit(), 0);
+}

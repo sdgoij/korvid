@@ -5,9 +5,9 @@
   diagnostics, import-specifier completion, contract-backed module/member
   completion and hover, go-to-definition for relative, alias, package and
   `"korvid"` modules, configuration for `nodeEnv`/`target`/workspace
-  diagnostics/trace, and watched-file reanalysis; `"korvid"` modules define to
-  the project's `korvid.d.ts` when present); a virtual declaration document
-  and an optional `korvid-lsp` binary split remain proposed
+  diagnostics/trace, watched-file reanalysis, and the virtual
+  `korvid://embedded/korvid.d.ts` declaration document when the project has no
+  `korvid.d.ts`); an optional `korvid-lsp` binary split remains proposed
 - Date: 2026-12-30
 - Related: [ADR 006](adr/0006-js-module-resolution.md),
   [ADR 016](adr/0016-disk-execution-and-live-reload.md),
@@ -298,9 +298,11 @@ Diagnostic policy:
 - **Go-to-definition:** relative and alias imports resolve to project files;
   package imports resolve through `ResolvedImports`/`PackageRoot` to the
   immutable store path (read-only); `"korvid"` modules resolve to the
-  project's `korvid.d.ts` when present or to a server-provided virtual document
-  backed by the embedded `types/korvid.d.ts`. Definition targets work for both
-  saved and overlay files.
+  project's `korvid.d.ts` when present or to the server-provided virtual
+  document `korvid://embedded/korvid.d.ts`, whose content is the embedded
+  `types/korvid.d.ts` (served through `workspace/textDocumentContent`; the
+  server also accepts its `didOpen`/`didClose` notifications without writing
+  it to disk). Definition targets work for both saved and overlay files.
 - **API completion and hover:** build a small completion index directly from
   `contract::CONTRACT` (module names, exported functions/constants/types,
   interface members, string-union values and doc comments), not by

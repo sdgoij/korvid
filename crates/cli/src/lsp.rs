@@ -41,6 +41,10 @@ const SERVER_NOT_INITIALIZED: i32 = -32002;
 
 const DEBOUNCE: Duration = Duration::from_millis(150);
 
+/// Virtual declaration document served when the project has no `korvid.d.ts`.
+const VIRTUAL_KORVID_DTS_URI: &str = "korvid://embedded/korvid.d.ts";
+const EMBEDDED_KORVID_DTS: &str = include_str!("../../../types/korvid.d.ts");
+
 /// Run the stdio JSON-RPC server. Returns the process exit code: `0` after a
 /// clean `shutdown`/`exit` pair, `1` for `exit` before `shutdown`.
 pub fn serve() -> Result<u8, Error> {
@@ -573,15 +577,24 @@ impl Server {
             "textDocument/didOpen" => {
                 match serde_json::from_value::<DidOpenTextDocumentParams>(params) {
                     Ok(params) => {
-                        match uri_to_path(params.text_document.uri.as_str()).map(|path| normalize_path(&path)) {
-                            Ok(path) => {
-                                self.store
-                                    .open(path.clone(), params.text_document.version, params.text_document.text);
-                                self.update_local(&path);
-                                self.publish(writer)?;
-                                self.schedule_workspace(writer)?;
+                        let uri = params.text_document.uri.as_str().to_owned();
+                        if is_virtual_korvid_dts(&uri) {
+                            // The embedded declaration is served through
+                            // `workspace/textDocumentContent`.
+                        } else {
+                            match uri_to_path(&uri).map(|path| normalize_path(&path)) {
+                                Ok(path) => {
+                                    self.store.open(
+                                        path.clone(),
+                                        params.text_document.version,
+                                        params.text_document.text,
+                                    );
+                                    self.update_local(&path);
+                                    self.publish(writer)?;
+                                    self.schedule_workspace(writer)?;
+                                }
+                                Err(error) => eprintln!("korvid lsp: didOpen: {error}"),
                             }
-                            Err(error) => eprintln!("korvid lsp: didOpen: {error}"),
                         }
                     }
                     Err(error) => eprintln!("korvid lsp: invalid didOpen params: {error}"),
@@ -593,7 +606,9 @@ impl Server {
             "textDocument/didChange" => {
                 match serde_json::from_value::<DidChangeTextDocumentParams>(params) {
                     Ok(params) => {
-                        if let Ok(path) = uri_to_path(params.text_document.uri.as_str()) {
+                        let uri = params.text_document.uri.as_str().to_owned();
+                        if is_virtual_korvid_dts(&uri) {
+                        } else if let Ok(path) = uri_to_path(&uri) {
                             let path = normalize_path(&path);
                             if self
                                 .store
@@ -616,7 +631,9 @@ impl Server {
             "textDocument/didClose" => {
                 match serde_json::from_value::<DidCloseTextDocumentParams>(params) {
                     Ok(params) => {
-                        if let Ok(path) = uri_to_path(params.text_document.uri.as_str()) {
+                        let uri = params.text_document.uri.as_str().to_owned();
+                        if is_virtual_korvid_dts(&uri) {
+                        } else if let Ok(path) = uri_to_path(&uri) {
                             let path = normalize_path(&path);
                             self.store.close(&path);
                             self.local.remove(&path);
@@ -648,8 +665,11 @@ impl Server {
             }
             "textDocument/didSave" => {
                 if let Ok(params) = serde_json::from_value::<DidSaveTextDocumentParams>(params) {
-                    let _ = uri_to_path(params.text_document.uri.as_str());
-                    self.schedule_workspace(writer)?;
+                    let uri = params.text_document.uri.as_str().to_owned();
+                    if !is_virtual_korvid_dts(&uri) {
+                        let _ = uri_to_path(&uri);
+                        self.schedule_workspace(writer)?;
+                    }
                 }
                 if let Some(id) = &id {
                     send_result(writer, id, serde_json::Value::Null)?;
@@ -673,6 +693,18 @@ impl Server {
                     send_result(writer, id, serde_json::Value::Null)?;
                 }
             }
+            "workspace/textDocumentContent" => match self.handle_document_content(&params) {
+                Ok(result) => {
+                    if let Some(id) = &id {
+                        send_result(writer, id, result)?;
+                    }
+                }
+                Err(message) => {
+                    if let Some(id) = &id {
+                        send_error(writer, id, INVALID_PARAMS, &message)?;
+                    }
+                }
+            },
             "textDocument/completion" => match self.handle_completion(&params) {
                 Ok(result) => {
                     if let Some(id) = &id {
@@ -945,6 +977,24 @@ impl Server {
         }
     }
 
+    fn korvid_definition_location(&self) -> serde_json::Value {
+        match self.korvid_types_path() {
+            Some(path) => location_json(&path),
+            None => location_json_uri(VIRTUAL_KORVID_DTS_URI),
+        }
+    }
+
+    fn handle_document_content(&self, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let uri = params
+            .get("uri")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "missing `uri`".to_owned())?;
+        if is_virtual_korvid_dts(uri) {
+            return Ok(serde_json::json!({ "text": EMBEDDED_KORVID_DTS }));
+        }
+        Err(format!("`{uri}` is not a virtual korvid document"))
+    }
+
     fn resolve_project_file(&self, root: &Path, project: Option<&Project>, target: &str) -> Option<PathBuf> {
         if target.starts_with(VIRTUAL_ROOT) {
             let project = project?;
@@ -1125,6 +1175,9 @@ impl Server {
     fn handle_completion(&self, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         let params: CompletionParams = parse_params(params)?;
         let uri = params.text_document_position.text_document.uri.as_str();
+        if is_virtual_korvid_dts(uri) {
+            return Ok(serde_json::json!([]));
+        }
         let path = normalize_path(&uri_to_path(uri)?);
         let source = self
             .document_source(&path)
@@ -1180,6 +1233,9 @@ impl Server {
     fn handle_hover(&self, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         let params: HoverParams = parse_params(params)?;
         let uri = params.text_document_position_params.text_document.uri.as_str();
+        if is_virtual_korvid_dts(uri) {
+            return Ok(serde_json::Value::Null);
+        }
         let path = normalize_path(&uri_to_path(uri)?);
         let source = self
             .document_source(&path)
@@ -1232,6 +1288,9 @@ impl Server {
         let params: GotoDefinitionParams = parse_params(params)?;
         let position = params.text_document_position_params.position;
         let uri = params.text_document_position_params.text_document.uri.as_str();
+        if is_virtual_korvid_dts(uri) {
+            return Ok(serde_json::Value::Null);
+        }
         let path = normalize_path(&uri_to_path(uri)?);
         let source = self
             .document_source(&path)
@@ -1254,6 +1313,9 @@ impl Server {
                 specifier_from_scan(&source, relative, offset)
             });
         if let Some(specifier) = specifier {
+            if specifier == "korvid" || specifier.starts_with("korvid/") {
+                return Ok(self.korvid_definition_location());
+            }
             return match self.resolve_specifier(&specifier, importer_relative.as_deref(), project) {
                 Some(target) => Ok(location_json(&target)),
                 None => Ok(serde_json::Value::Null),
@@ -1265,10 +1327,8 @@ impl Server {
                 let module = match binding {
                     features::Binding::Named { module, .. } | features::Binding::Namespace { module } => module,
                 };
-                if module.starts_with("korvid")
-                    && let Some(target) = self.korvid_types_path()
-                {
-                    return Ok(location_json(&target));
+                if module.starts_with("korvid") {
+                    return Ok(self.korvid_definition_location());
                 }
             }
         }
@@ -1474,8 +1534,21 @@ fn member_completion(member: &api::MemberInfo) -> CompletionItem {
     }
 }
 
+fn is_virtual_korvid_dts(uri: &str) -> bool {
+    match lsp_types::Uri::from_str(uri) {
+        Ok(parsed) => {
+            parsed.scheme().map(|scheme| scheme.as_str()) == Some("korvid") && parsed.path().as_str() == "/korvid.d.ts"
+        }
+        Err(_) => false,
+    }
+}
+
 fn location_json(path: &Path) -> serde_json::Value {
-    let Ok(uri) = lsp_types::Uri::from_str(&path_to_uri(path)) else {
+    location_json_uri(&path_to_uri(path))
+}
+
+fn location_json_uri(uri: &str) -> serde_json::Value {
+    let Ok(uri) = lsp_types::Uri::from_str(uri) else {
         return serde_json::Value::Null;
     };
     let range = lsp_types::Range::new(
@@ -1836,6 +1909,15 @@ mod tests {
         server.root = Some(root);
         let target = server.resolve_specifier("demo", Some("src/main.js"), Some(&project));
         assert_eq!(target, Some(package_dir.join("index.js")));
+    }
+
+    #[test]
+    fn virtual_korvid_dts_uri_identifies_the_embedded_declaration() {
+        assert!(is_virtual_korvid_dts("korvid://embedded/korvid.d.ts"));
+        assert!(!is_virtual_korvid_dts("korvid://embedded/other.d.ts"));
+        assert!(!is_virtual_korvid_dts("file:///tmp/korvid.d.ts"));
+        assert!(EMBEDDED_KORVID_DTS.contains("declare module \"korvid\""));
+        assert!(EMBEDDED_KORVID_DTS.contains("function div"));
     }
 
     #[test]
