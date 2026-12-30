@@ -1,4 +1,4 @@
-import { div, h, img, input, percent, rgb, uniformList, useRef, useState } from "korvid";
+import { div, h, img, input, rgb, uniformList, useRef, useState } from "korvid";
 import { store } from "./db.js";
 import { displayImage } from "./images.js";
 import { markdownBlocks, stripInlineMarkdown } from "./markdown.js";
@@ -75,7 +75,7 @@ export function ResultRow(props) {
   const snippet = stripInlineMarkdown(item.snippet || item.summary || "");
   return div()
     .id("result-" + item.id)
-    .h(112)
+    .h(128)
     .w(WIDTH)
     .px(20)
     .py(10)
@@ -86,9 +86,9 @@ export function ResultRow(props) {
     .borderColor(BORDER)
     .cursorPointer()
     .hover((style) => style.bg(PANEL))
-    .child(div().textLg().textColor(LINK).lineClamp(1).child(item.title))
-    .child(div().textXs().textColor(URL_COLOR).truncate().child(item.url))
-    .child(div().textSm().textColor(MUTED).lineClamp(2).child(snippet))
+    .child(div().textLg().textColor(LINK).lineClamp(1).flexShrink(0).child(item.title))
+    .child(div().textXs().textColor(URL_COLOR).truncate().flexShrink(0).child(item.url))
+    .child(div().textSm().textColor(MUTED).lineClamp(2).flexShrink(0).child(snippet))
     .onClick(() => {
       if (props.onOpen) {
         props.onOpen(item.titleKey);
@@ -97,25 +97,33 @@ export function ResultRow(props) {
 }
 
 function ResultScrollbar(info) {
+  const viewportWidth = Number(info.bounds.size.width);
   const viewportHeight = Number(info.bounds.size.height);
   const contentHeight = Number(info.itemCount) * Number(info.itemHeight);
   if (!(viewportHeight > 0) || !(contentHeight > viewportHeight)) {
     return div();
   }
   const maxScroll = contentHeight - viewportHeight;
-  const offset = Math.min(Math.max(-Number(info.scrollOffset.y), 0), maxScroll);
+  const scrollTop = -Number(info.scrollOffset.y);
+  const offset = Math.min(Math.max(scrollTop, 0), maxScroll);
   const thumbHeight = Math.max(28, (viewportHeight * viewportHeight) / contentHeight);
   const thumbTop = (viewportHeight - thumbHeight) * (offset / maxScroll);
+  // Decorations are positioned in content space (origin shifted by
+  // scrollOffset); offset the overlay by the scroll distance so it stays
+  // pinned to the visible list bounds.
   return div()
-    .w(percent(100))
-    .h(percent(100))
+    .absolute()
+    .top(scrollTop)
+    .left(0)
+    .w(viewportWidth)
+    .h(viewportHeight)
     .child(
       div()
         .absolute()
         .top(0)
         .right(2)
         .w(8)
-        .h(percent(100))
+        .h(viewportHeight)
         .rounded(4)
         .bg(rgb(0x1f2937))
         .child(
