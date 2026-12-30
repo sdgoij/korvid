@@ -36,11 +36,11 @@ implemented; later phases are not.
   and no native asset or N-API bridge is loaded yet.
 
 Still unimplemented: adapter-loaded shared libraries, the remaining N-API 8
-entries (async work, threadsafe functions and callback scopes are named
-unsupported stubs), `node-gyp-build`/`bindings` loader shims, `--target` parity
-for `check`/`build`, and cross-target hardening. The existing npm pipeline
-accepts ESM and a static CommonJS layer and does not run lifecycle scripts
-(ADR 026).
+entries (18: async work, threadsafe functions, callback scopes and async
+cleanup hooks are named unsupported stubs), `node-gyp-build`/`bindings` loader
+shims, `--target` parity for `check`/`build`, and cross-target hardening. The
+existing npm pipeline accepts ESM and a static CommonJS layer and does not run
+lifecycle scripts (ADR 026).
 
 Phase 2 is also implemented: `[native.packages]` (`adapter`, `node_api`,
 `addons`, `include`) is parsed and validated in `crates/cli/src/manifest.rs`;
@@ -70,8 +70,10 @@ Phase 3's first load path is implemented:
   negotiation via `node_api_module_get_api_version_v1`, `napi_register_module_v1`
   and legacy `napi_module_register`), handle scopes, values, properties,
   functions/callbacks, errors, promises, references, wraps/finalizers and
-  buffers/typed arrays; 106 of the 145 entries are implemented and the rest are
-  named unsupported stubs that set a last error. `napi_get_version` reports 8,
+  buffers/typed arrays, externals, dates, BigInt words, detached ArrayBuffers,
+  type tags, `napi_run_script`, `napi_define_class` and external memory
+  accounting; 127 of the 145 entries are implemented and the rest are named
+  unsupported stubs that set a last error. `napi_get_version` reports 8,
   `napi_get_node_version` reports Node 20.0.0, and `napi_get_uv_event_loop`
   returns `napi_generic_failure` with an explanatory message.
 - `node_api = true` packages resolve literal `.node` requires to the selected

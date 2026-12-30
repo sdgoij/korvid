@@ -840,9 +840,11 @@ fn locked_package(name: &str, version: &str, dependencies: &[(&str, &str)], dev:
     }
 }
 
-const ADDON_SOURCE: &str = r#"
+const ADDON_SOURCE: &str = r##"
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #ifdef _WIN32
 #include <windows.h>
 #define KORVID_EXPORT __declspec(dllexport)
@@ -859,53 +861,256 @@ typedef void *napi_env;
 typedef void *napi_value;
 typedef void *napi_callback_info;
 typedef napi_value (*napi_callback)(napi_env, napi_callback_info);
-typedef int (*create_string_utf8_fn)(napi_env, const char *, size_t, napi_value *);
-typedef int (*set_named_property_fn)(napi_env, napi_value, const char *, napi_value);
-typedef int (*create_function_fn)(napi_env, const char *, size_t, napi_callback, void *, napi_value *);
-typedef int (*get_cb_info_fn)(napi_env, napi_callback_info, size_t *, napi_value *, napi_value *, void **);
-typedef int (*get_value_int32_fn)(napi_env, napi_value, int32_t *);
-typedef int (*create_int32_fn)(napi_env, int32_t, napi_value *);
+typedef struct {
+  const char *utf8name;
+  napi_value name;
+  napi_callback method;
+  napi_callback getter;
+  napi_callback setter;
+  napi_value value;
+  uint32_t attributes;
+  void *data;
+} napi_property_descriptor;
+typedef struct {
+  uint64_t lower;
+  uint64_t upper;
+} napi_type_tag;
 
-static create_string_utf8_fn p_create_string_utf8;
-static set_named_property_fn p_set_named_property;
-static create_function_fn p_create_function;
-static get_cb_info_fn p_get_cb_info;
-static get_value_int32_fn p_get_value_int32;
-static create_int32_fn p_create_int32;
+struct api {
+  int (*create_string_utf8)(napi_env, const char *, size_t, napi_value *);
+  int (*get_value_string_utf16)(napi_env, napi_value, uint16_t *, size_t, size_t *);
+  int (*create_symbol)(napi_env, napi_value, napi_value *);
+  int (*type_of)(napi_env, napi_value, int *);
+  int (*create_object)(napi_env, napi_value *);
+  int (*set_named_property)(napi_env, napi_value, const char *, napi_value);
+  int (*get_named_property)(napi_env, napi_value, const char *, napi_value *);
+  int (*has_own_property)(napi_env, napi_value, napi_value, bool *);
+  int (*create_bigint_words)(napi_env, int, size_t, const uint64_t *, napi_value *);
+  int (*get_value_bigint_words)(napi_env, napi_value, int *, size_t *, uint64_t *);
+  int (*create_date)(napi_env, double, napi_value *);
+  int (*is_date)(napi_env, napi_value, bool *);
+  int (*get_date_value)(napi_env, napi_value, double *);
+  int (*create_external)(napi_env, void *, void *, void *, napi_value *);
+  int (*get_value_external)(napi_env, napi_value, void **);
+  int (*create_external_arraybuffer)(napi_env, void *, size_t, void *, void *, napi_value *);
+  int (*get_arraybuffer_info)(napi_env, napi_value, void **, size_t *);
+  int (*create_external_buffer)(napi_env, size_t, void *, void *, void *, napi_value *);
+  int (*get_buffer_info)(napi_env, napi_value, void **, size_t *);
+  int (*create_arraybuffer)(napi_env, size_t, void **, napi_value *);
+  int (*detach_arraybuffer)(napi_env, napi_value);
+  int (*is_detached_arraybuffer)(napi_env, napi_value, bool *);
+  int (*type_tag_object)(napi_env, napi_value, const napi_type_tag *);
+  int (*check_object_type_tag)(napi_env, napi_value, const napi_type_tag *, bool *);
+  int (*run_script)(napi_env, napi_value, napi_value *);
+  int (*adjust_external_memory)(napi_env, int64_t, int64_t *);
+  int (*define_class)(napi_env, const char *, size_t, napi_callback, void *, size_t,
+                      const napi_property_descriptor *, napi_value *);
+  int (*new_instance)(napi_env, napi_value, size_t, const napi_value *, napi_value *);
+  int (*instanceof)(napi_env, napi_value, napi_value, bool *);
+  int (*call_function)(napi_env, napi_value, napi_value, size_t, const napi_value *, napi_value *);
+  int (*get_value_int32)(napi_env, napi_value, int32_t *);
+  int (*create_int32)(napi_env, int32_t, napi_value *);
+  int (*create_function)(napi_env, const char *, size_t, napi_callback, void *, napi_value *);
+  int (*get_cb_info)(napi_env, napi_callback_info, size_t *, napi_value *, napi_value *, void **);
+};
+
+static struct api *g_api;
+
+static int load_api(struct api *api) {
+#define LOAD(field, name)                                                   \
+  do {                                                                      \
+    *(void **)(&api->field) = korvid_lookup(name);                          \
+    if (!api->field) return -1;                                             \
+  } while (0)
+  LOAD(create_string_utf8, "napi_create_string_utf8");
+  LOAD(get_value_string_utf16, "napi_get_value_string_utf16");
+  LOAD(create_symbol, "napi_create_symbol");
+  LOAD(type_of, "napi_typeof");
+  LOAD(create_object, "napi_create_object");
+  LOAD(set_named_property, "napi_set_named_property");
+  LOAD(get_named_property, "napi_get_named_property");
+  LOAD(has_own_property, "napi_has_own_property");
+  LOAD(create_bigint_words, "napi_create_bigint_words");
+  LOAD(get_value_bigint_words, "napi_get_value_bigint_words");
+  LOAD(create_date, "napi_create_date");
+  LOAD(is_date, "napi_is_date");
+  LOAD(get_date_value, "napi_get_date_value");
+  LOAD(create_external, "napi_create_external");
+  LOAD(get_value_external, "napi_get_value_external");
+  LOAD(create_external_arraybuffer, "napi_create_external_arraybuffer");
+  LOAD(get_arraybuffer_info, "napi_get_arraybuffer_info");
+  LOAD(create_external_buffer, "napi_create_external_buffer");
+  LOAD(get_buffer_info, "napi_get_buffer_info");
+  LOAD(create_arraybuffer, "napi_create_arraybuffer");
+  LOAD(detach_arraybuffer, "napi_detach_arraybuffer");
+  LOAD(is_detached_arraybuffer, "napi_is_detached_arraybuffer");
+  LOAD(type_tag_object, "napi_type_tag_object");
+  LOAD(check_object_type_tag, "napi_check_object_type_tag");
+  LOAD(run_script, "napi_run_script");
+  LOAD(adjust_external_memory, "napi_adjust_external_memory");
+  LOAD(define_class, "napi_define_class");
+  LOAD(new_instance, "napi_new_instance");
+  LOAD(instanceof, "napi_instanceof");
+  LOAD(call_function, "napi_call_function");
+  LOAD(get_value_int32, "napi_get_value_int32");
+  LOAD(create_int32, "napi_create_int32");
+  LOAD(create_function, "napi_create_function");
+  LOAD(get_cb_info, "napi_get_cb_info");
+#undef LOAD
+  return 0;
+}
 
 static napi_value add_callback(napi_env env, napi_callback_info info) {
   size_t argc = 2;
   napi_value argv[2];
-  if (p_get_cb_info(env, info, &argc, argv, NULL, NULL) != 0 || argc < 2) return NULL;
+  if (g_api->get_cb_info(env, info, &argc, argv, NULL, NULL) != 0 || argc < 2) return NULL;
   int32_t left = 0;
   int32_t right = 0;
-  if (p_get_value_int32(env, argv[0], &left) != 0) return NULL;
-  if (p_get_value_int32(env, argv[1], &right) != 0) return NULL;
+  if (g_api->get_value_int32(env, argv[0], &left) != 0) return NULL;
+  if (g_api->get_value_int32(env, argv[1], &right) != 0) return NULL;
   napi_value result = NULL;
-  if (p_create_int32(env, left + right, &result) != 0) return NULL;
+  if (g_api->create_int32(env, left + right, &result) != 0) return NULL;
   return result;
 }
 
-KORVID_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
-  p_create_string_utf8 = (create_string_utf8_fn)korvid_lookup("napi_create_string_utf8");
-  p_set_named_property = (set_named_property_fn)korvid_lookup("napi_set_named_property");
-  p_create_function = (create_function_fn)korvid_lookup("napi_create_function");
-  p_get_cb_info = (get_cb_info_fn)korvid_lookup("napi_get_cb_info");
-  p_get_value_int32 = (get_value_int32_fn)korvid_lookup("napi_get_value_int32");
-  p_create_int32 = (create_int32_fn)korvid_lookup("napi_create_int32");
-  if (!p_create_string_utf8 || !p_set_named_property || !p_create_function || !p_get_cb_info ||
-      !p_get_value_int32 || !p_create_int32) {
-    return NULL;
+static napi_value seven_callback(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_value result = NULL;
+  if (g_api->create_int32(env, 7, &result) != 0) return NULL;
+  return result;
+}
+
+static napi_value ctor_callback(napi_env env, napi_callback_info info) {
+  (void)env;
+  (void)info;
+  return NULL;
+}
+
+static int selftest(struct api *api, napi_env env) {
+  napi_value v = NULL, v2 = NULL, s = NULL, num = NULL;
+  bool flag = false;
+  int64_t memory = 0;
+  int kind = 0;
+  int32_t int_value = 0;
+  uint16_t units[16];
+  size_t count = 0;
+  double date_value = 0;
+  void *pointer = NULL;
+  size_t length = 0;
+
+  if (api->adjust_external_memory(env, 100, &memory) != 0 || memory < 100) return 1;
+
+  if (api->create_string_utf8(env, "h\xc3\xa9llo", (size_t)-1, &s) != 0) return 2;
+  if (api->get_value_string_utf16(env, s, NULL, 0, &count) != 0 || count != 5) return 3;
+  if (api->get_value_string_utf16(env, s, units, 16, &count) != 0 || count != 5 || units[0] != 'h' ||
+      units[1] != 0xe9 || units[5] != 0) {
+    return 4;
   }
+
+  if (api->create_symbol(env, s, &v) != 0) return 5;
+  if (api->type_of(env, v, &kind) != 0 || kind != 5) return 6;
+  if (api->create_symbol(env, NULL, &v) != 0) return 7;
+
+  uint64_t words[2] = {0x1122334455667788ULL, 1ULL};
+  if (api->create_bigint_words(env, 0, 2, words, &v) != 0) return 8;
+  count = 2;
+  kind = -1;
+  uint64_t out[2] = {0, 0};
+  if (api->get_value_bigint_words(env, v, &kind, &count, out) != 0 || kind != 0 || count != 2 ||
+      out[0] != words[0] || out[1] != words[1]) {
+    return 9;
+  }
+  if (api->create_bigint_words(env, 1, 1, words, &v) != 0) return 10;
+  count = 1;
+  kind = -1;
+  if (api->get_value_bigint_words(env, v, &kind, &count, out) != 0 || kind != 1 || count != 1 ||
+      out[0] != words[0]) {
+    return 11;
+  }
+
+  if (api->create_object(env, &v) != 0) return 12;
+  if (api->create_string_utf8(env, "own", (size_t)-1, &s) != 0) return 13;
+  if (api->create_int32(env, 1, &num) != 0) return 14;
+  if (api->set_named_property(env, v, "own", num) != 0) return 15;
+  if (api->has_own_property(env, v, s, &flag) != 0 || !flag) return 16;
+  if (api->create_string_utf8(env, "missing", (size_t)-1, &s) != 0) return 17;
+  if (api->has_own_property(env, v, s, &flag) != 0 || flag) return 18;
+
+  if (api->create_date(env, 1700000000000.0, &v) != 0) return 19;
+  if (api->is_date(env, v, &flag) != 0 || !flag) return 20;
+  if (api->get_date_value(env, v, &date_value) != 0 || date_value != 1700000000000.0) return 21;
+  if (api->create_object(env, &v2) != 0) return 22;
+  if (api->is_date(env, v2, &flag) != 0 || flag) return 23;
+
+  int marker = 7;
+  if (api->create_external(env, &marker, NULL, NULL, &v) != 0) return 24;
+  if (api->type_of(env, v, &kind) != 0 || kind != 8) return 25;
+  if (api->get_value_external(env, v, &pointer) != 0 || pointer != &marker) return 26;
+
+  char extbuf[4] = {'a', 'b', 'c', 'd'};
+  if (api->create_external_buffer(env, 4, extbuf, NULL, NULL, &v) != 0) return 27;
+  pointer = NULL;
+  length = 0;
+  if (api->get_buffer_info(env, v, &pointer, &length) != 0 || length != 4 || pointer == NULL) return 28;
+  if (api->create_external_arraybuffer(env, extbuf, 4, NULL, NULL, &v) != 0) return 29;
+  pointer = NULL;
+  length = 0;
+  if (api->get_arraybuffer_info(env, v, &pointer, &length) != 0 || length != 4 || pointer == NULL) return 30;
+
+  if (api->create_arraybuffer(env, 8, &pointer, &v) != 0) return 31;
+  if (api->is_detached_arraybuffer(env, v, &flag) != 0 || flag) return 32;
+  if (api->detach_arraybuffer(env, v) != 0) return 33;
+  if (api->is_detached_arraybuffer(env, v, &flag) != 0 || !flag) return 34;
+
+  napi_type_tag tag = {0x1234, 0x5678};
+  napi_type_tag other = {0x1234, 0x5679};
+  if (api->create_object(env, &v) != 0) return 35;
+  if (api->type_tag_object(env, v, &tag) != 0) return 36;
+  if (api->check_object_type_tag(env, v, &tag, &flag) != 0 || !flag) return 37;
+  if (api->check_object_type_tag(env, v, &other, &flag) != 0 || flag) return 38;
+
+  if (api->create_string_utf8(env, "1 + 2", (size_t)-1, &s) != 0) return 39;
+  if (api->run_script(env, s, &v) != 0) return 40;
+  if (api->get_value_int32(env, v, &int_value) != 0 || int_value != 3) return 41;
+
+  napi_property_descriptor descriptor = {0};
+  descriptor.utf8name = "seven";
+  descriptor.method = seven_callback;
+  descriptor.attributes = (1u << 0) | (1u << 2) | (1u << 10);
+  if (api->define_class(env, "Counter", (size_t)-1, ctor_callback, NULL, 1, &descriptor, &v) != 0) return 42;
+  if (api->get_named_property(env, v, "seven", &v2) != 0) return 43;
+  if (api->call_function(env, v, v2, 0, NULL, &num) != 0) return 44;
+  if (api->get_value_int32(env, num, &int_value) != 0 || int_value != 7) return 45;
+  napi_value instance = NULL;
+  if (api->new_instance(env, v, 0, NULL, &instance) != 0) return 46;
+  if (api->instanceof(env, instance, v, &flag) != 0 || !flag) return 47;
+  return 0;
+}
+
+static struct api g_api_storage;
+
+KORVID_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
+  g_api = &g_api_storage;
+  if (load_api(g_api) != 0) return NULL;
   napi_value greeting = NULL;
-  p_create_string_utf8(env, "hello from addon", 16, &greeting);
-  p_set_named_property(env, exports, "greeting", greeting);
+  g_api->create_string_utf8(env, "hello from addon", 16, &greeting);
+  g_api->set_named_property(env, exports, "greeting", greeting);
   napi_value add = NULL;
-  p_create_function(env, "add", 2, add_callback, NULL, &add);
-  p_set_named_property(env, exports, "add", add);
+  g_api->create_function(env, "add", 2, add_callback, NULL, &add);
+  g_api->set_named_property(env, exports, "add", add);
+  int failed = selftest(g_api, env);
+  char report[32];
+  if (failed == 0) {
+    snprintf(report, sizeof(report), "ok");
+  } else {
+    snprintf(report, sizeof(report), "fail:%d", failed);
+  }
+  napi_value selftest_value = NULL;
+  g_api->create_string_utf8(env, report, (size_t)-1, &selftest_value);
+  g_api->set_named_property(env, exports, "selftest", selftest_value);
   return exports;
 }
-"#;
+"##;
 
 fn compile_fixture_addon(target: &Path) -> Result<bool, String> {
     let source = target.with_extension("c");
@@ -981,7 +1186,7 @@ node_api = true
 import addon from "addon-pkg";
 
 export default async function main(app) {
-  await app.openWindow({}, () => div().child(addon.greeting + "|" + addon.add(2, 3) + "|napi:" + process.versions.napi));
+  await app.openWindow({}, () => div().child(addon.greeting + "|" + addon.add(2, 3) + "|napi:" + process.versions.napi + "|" + addon.selftest));
 }
 "#,
     );
@@ -1021,7 +1226,7 @@ export default async function main(app) {
         .ok_or_else(|| "the addon app must open a window".to_owned())?;
     let tree = disk_app.render(disk_window)?;
     assert!(
-        tree.contains("hello from addon|5|napi:8"),
+        tree.contains("hello from addon|5|napi:8|ok"),
         "unexpected disk tree: {tree}"
     );
 
@@ -1041,7 +1246,7 @@ export default async function main(app) {
         .ok_or_else(|| "the compiled addon app must open a window".to_owned())?;
     let tree = compiled_app.render(compiled_window)?;
     assert!(
-        tree.contains("hello from addon|5|napi:8"),
+        tree.contains("hello from addon|5|napi:8|ok"),
         "unexpected compiled tree: {tree}"
     );
     Ok(())

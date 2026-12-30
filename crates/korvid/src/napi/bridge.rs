@@ -143,6 +143,10 @@ impl<'a, 'c> Api<'a, 'c> {
         self.window.get_property(object, key)
     }
 
+    fn own_property_kind(&self, object: JsValue, key: JsValue) -> Result<Option<slag::OwnProperty>, JsError> {
+        self.window.own_property_kind(object, key)
+    }
+
     fn has_property(&self, object: JsValue, key: JsValue) -> Result<bool, JsError> {
         self.window.has_property(object, key)
     }
@@ -222,6 +226,9 @@ pub(crate) struct NapiEnv {
     next_ref: usize,
     wraps: HashMap<u64, WrapRecord>,
     finalizers: Vec<FinalizerRecord>,
+    externals: HashMap<u64, *mut c_void>,
+    type_tags: HashMap<u64, NapiTypeTag>,
+    external_memory: i64,
     pub(crate) libraries: Vec<libloading::Library>,
 }
 
@@ -440,6 +447,9 @@ pub(crate) fn create_env(call: &FunctionCall<'_>) -> BResult<*mut NapiEnv> {
         next_ref: 0,
         wraps: HashMap::new(),
         finalizers: Vec::new(),
+        externals: HashMap::new(),
+        type_tags: HashMap::new(),
+        external_memory: 0,
         libraries: Vec::new(),
     });
     Ok(Box::into_raw(env))
@@ -904,6 +914,9 @@ pub unsafe extern "C" fn napi_typeof(env: NapiEnvPtr, value: NapiValue, result: 
             return status_error(NAPI_INVALID_ARG, "result pointer is null");
         }
         let value = load_handle(call, env, value)?;
+        let external = value
+            .as_object()
+            .is_some_and(|object| unsafe { (*env).externals.contains_key(&object.id()) });
         let kind = if value.is_undefined() {
             NAPI_UNDEFINED
         } else if value.is_null() {
@@ -916,6 +929,8 @@ pub unsafe extern "C" fn napi_typeof(env: NapiEnvPtr, value: NapiValue, result: 
             NAPI_STRING
         } else if value.is_big_int() {
             NAPI_BIGINT
+        } else if external {
+            NAPI_EXTERNAL
         } else if value.is_callable() {
             NAPI_FUNCTION
         } else if value.is_object() {
@@ -1052,6 +1067,64 @@ pub unsafe extern "C" fn napi_get_value_string_utf8(
     }))
 }
 
+fn write_utf16_out(units: &[u16], buf: *mut u16, bufsize: usize, result: *mut usize) -> BResult<()> {
+    if !result.is_null() {
+        unsafe {
+            *result = units.len();
+        }
+    }
+    if buf.is_null() || bufsize == 0 {
+        return Ok(());
+    }
+    let copy_len = units.len().min(bufsize - 1);
+    unsafe {
+        ptr::copy_nonoverlapping(units.as_ptr(), buf, copy_len);
+        *buf.add(copy_len) = 0;
+        if !result.is_null() {
+            *result = copy_len;
+        }
+    }
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_get_value_string_utf16(
+    env: NapiEnvPtr,
+    value: NapiValue,
+    buf: *mut u16,
+    bufsize: usize,
+    result: *mut usize,
+) -> i32 {
+    status(with_env(env, |call, env| {
+        let value = load_handle(call, env, value)?;
+        let Some(text) = value.as_string() else {
+            return status_error(NAPI_STRING_EXPECTED, "value is not a string");
+        };
+        let units: Vec<u16> = text.encode_utf16().collect();
+        write_utf16_out(&units, buf, bufsize, result)
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_create_symbol(env: NapiEnvPtr, description: NapiValue, result: *mut NapiValue) -> i32 {
+    status(with_env(env, |call, env| {
+        if result.is_null() {
+            return status_error(NAPI_INVALID_ARG, "result pointer is null");
+        }
+        let symbol = if description.is_null() {
+            eval_js(call, env, "Symbol()")?
+        } else {
+            let slot = handle_slot(description)?;
+            let handle = load_handle(call, env, description)?;
+            if !handle.is_string() {
+                return status_error(NAPI_STRING_EXPECTED, "symbol description is not a string");
+            }
+            eval_js(call, env, &format!("Symbol(__h[{slot}])"))?
+        };
+        store_out(call, env, result, symbol)
+    }))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_value_string_latin1(
     env: NapiEnvPtr,
@@ -1139,6 +1212,109 @@ pub unsafe extern "C" fn napi_get_value_bigint_uint64(
         }
         unsafe {
             *result = converted;
+        }
+        Ok(())
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_create_bigint_words(
+    env: NapiEnvPtr,
+    sign_bit: i32,
+    word_count: usize,
+    words: *const u64,
+    result: *mut NapiValue,
+) -> i32 {
+    status(with_env(env, |call, env| {
+        if result.is_null() {
+            return status_error(NAPI_INVALID_ARG, "result pointer is null");
+        }
+        if sign_bit != 0 && sign_bit != 1 {
+            return status_error(NAPI_INVALID_ARG, "sign_bit must be 0 or 1");
+        }
+        if words.is_null() && word_count > 0 {
+            return status_error(NAPI_INVALID_ARG, "words pointer is null");
+        }
+        let slices = if word_count == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(words, word_count) }
+        };
+        let mut hex = String::with_capacity(word_count * 16);
+        for word in slices.iter().rev() {
+            hex.push_str(&format!("{word:016x}"));
+        }
+        let hex = hex.trim_start_matches('0');
+        let literal = if hex.is_empty() {
+            "0n".to_owned()
+        } else if sign_bit == 0 {
+            format!("BigInt(\"0x{hex}\")")
+        } else {
+            format!("-BigInt(\"0x{hex}\")")
+        };
+        let value = eval_js(call, env, &literal)?;
+        store_out(call, env, result, value)
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_get_value_bigint_words(
+    env: NapiEnvPtr,
+    value: NapiValue,
+    sign_bit: *mut i32,
+    word_count: *mut usize,
+    words: *mut u64,
+) -> i32 {
+    status(with_env(env, |call, env| {
+        if word_count.is_null() {
+            return status_error(NAPI_INVALID_ARG, "word_count pointer is null");
+        }
+        let slot = handle_slot(value)?;
+        let handle = load_handle(call, env, value)?;
+        if !handle.is_big_int() {
+            return status_error(NAPI_BIGINT_EXPECTED, "value is not a bigint");
+        }
+        let sign = eval_js(call, env, &format!("__h[{slot}] < 0n"))?;
+        let negative = sign.as_boolean().unwrap_or(false);
+        let magnitude = eval_js(
+            call,
+            env,
+            &format!("(__h[{slot}] < 0n ? -__h[{slot}] : __h[{slot}]).toString(16)"),
+        )?;
+        let hex = magnitude.as_string().unwrap_or_else(|| "0".to_owned());
+        let hex = hex.trim_start_matches('0');
+        let mut required_words: Vec<u64> = Vec::new();
+        if !hex.is_empty() {
+            let mut padded = String::new();
+            let remainder = hex.len() % 16;
+            if remainder != 0 {
+                padded.extend(std::iter::repeat_n('0', 16 - remainder));
+            }
+            padded.push_str(hex);
+            for chunk in padded.as_bytes().chunks(16).rev() {
+                let chunk = std::str::from_utf8(chunk).unwrap_or("0");
+                required_words.push(u64::from_str_radix(chunk, 16).unwrap_or(0));
+            }
+        }
+        if required_words.is_empty() {
+            required_words.push(0);
+        }
+        if !sign_bit.is_null() {
+            unsafe {
+                *sign_bit = i32::from(negative);
+            }
+        }
+        let capacity = unsafe { *word_count };
+        if !words.is_null() {
+            let to_write = capacity.min(required_words.len());
+            for (index, word) in required_words.iter().take(to_write).enumerate() {
+                unsafe {
+                    *words.add(index) = *word;
+                }
+            }
+        }
+        unsafe {
+            *word_count = required_words.len();
         }
         Ok(())
     }))
@@ -1236,6 +1412,60 @@ pub unsafe extern "C" fn napi_has_property(
         let key = load_handle(call, env, key)?;
         let value = call.has_property(object, key).map_err(BridgeError::Exception)?;
         store_bool_out(result, value)
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_has_own_property(
+    env: NapiEnvPtr,
+    object: NapiValue,
+    key: NapiValue,
+    result: *mut bool,
+) -> i32 {
+    status(with_env(env, |call, env| {
+        if result.is_null() {
+            return status_error(NAPI_INVALID_ARG, "result pointer is null");
+        }
+        let object = load_handle(call, env, object)?;
+        if !object.is_object() {
+            return status_error(NAPI_OBJECT_EXPECTED, "value is not an object");
+        }
+        let key = load_handle(call, env, key)?;
+        let own = call
+            .own_property_kind(object, key)
+            .map_err(BridgeError::Exception)?
+            .is_some();
+        store_bool_out(result, own)
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_instanceof(
+    env: NapiEnvPtr,
+    object: NapiValue,
+    constructor: NapiValue,
+    result: *mut bool,
+) -> i32 {
+    status(with_env(env, |call, env| {
+        if result.is_null() {
+            return status_error(NAPI_INVALID_ARG, "result pointer is null");
+        }
+        let object_slot = handle_slot(object)?;
+        let object_value = load_handle(call, env, object)?;
+        if !object_value.is_object() {
+            return status_error(NAPI_OBJECT_EXPECTED, "value is not an object");
+        }
+        let constructor_slot = handle_slot(constructor)?;
+        let constructor_value = load_handle(call, env, constructor)?;
+        if !constructor_value.is_callable() {
+            return status_error(NAPI_FUNCTION_EXPECTED, "constructor is not a function");
+        }
+        let instance = eval_js(
+            call,
+            env,
+            &format!("__h[{object_slot}] instanceof __h[{constructor_slot}]"),
+        )?;
+        store_bool_out(result, instance.as_boolean().unwrap_or(false))
     }))
 }
 
@@ -1415,48 +1645,58 @@ pub unsafe extern "C" fn napi_define_properties(
         };
         let descriptors = unsafe { std::slice::from_raw_parts(properties, property_count) };
         for descriptor in descriptors {
-            let key = if !descriptor.utf8name.is_null() {
-                unsafe { read_utf8(descriptor.utf8name, NAPI_AUTO_LENGTH) }.unwrap_or_default()
-            } else if !descriptor.name.is_null() {
-                unsafe { to_string_value(call, env, descriptor.name) }?
-            } else {
-                return status_error(NAPI_INVALID_ARG, "property descriptor has no name");
-            };
-            let writable = descriptor.attributes & NAPI_WRITABLE != 0;
-            let enumerable = descriptor.attributes & NAPI_ENUMERABLE != 0;
-            let configurable = descriptor.attributes & NAPI_CONFIGURABLE != 0;
-            if let Some(method) = descriptor.method {
-                let function = unsafe { callback_function(env, Some(method), descriptor.data) }?;
-                let value = call
-                    .create_function(&key, 0, function)
-                    .map_err(BridgeError::Exception)?;
-                target
-                    .define(&key, value, writable, enumerable, configurable)
-                    .map_err(BridgeError::Exception)?;
-            } else if descriptor.getter.is_some() || descriptor.setter.is_some() {
-                let getter = match descriptor.getter {
-                    Some(getter) => Some(unsafe { callback_function(env, Some(getter), descriptor.data) }?),
-                    None => None,
-                };
-                let setter = match descriptor.setter {
-                    Some(setter) => Some(unsafe { callback_function(env, Some(setter), descriptor.data) }?),
-                    None => None,
-                };
-                call.define_accessor(&target, &key, getter, setter)
-                    .map_err(BridgeError::Exception)?;
-            } else if !descriptor.value.is_null() {
-                let value = load_handle(call, env, descriptor.value)?;
-                target
-                    .define(&key, value, writable, enumerable, configurable)
-                    .map_err(BridgeError::Exception)?;
-            } else {
-                target
-                    .define(&key, JsValue::undefined(), writable, enumerable, configurable)
-                    .map_err(BridgeError::Exception)?;
-            }
+            unsafe { define_descriptor(call, env, &target, descriptor) }?;
         }
         Ok(())
     }))
+}
+
+unsafe fn define_descriptor(
+    call: &Api<'_, '_>,
+    env: *mut NapiEnv,
+    target: &slag::JsObject,
+    descriptor: &NapiPropertyDescriptor,
+) -> BResult<()> {
+    let key = if !descriptor.utf8name.is_null() {
+        unsafe { read_utf8(descriptor.utf8name, NAPI_AUTO_LENGTH) }.unwrap_or_default()
+    } else if !descriptor.name.is_null() {
+        unsafe { to_string_value(call, env, descriptor.name) }?
+    } else {
+        return status_error(NAPI_INVALID_ARG, "property descriptor has no name");
+    };
+    let writable = descriptor.attributes & NAPI_WRITABLE != 0;
+    let enumerable = descriptor.attributes & NAPI_ENUMERABLE != 0;
+    let configurable = descriptor.attributes & NAPI_CONFIGURABLE != 0;
+    if let Some(method) = descriptor.method {
+        let function = unsafe { callback_function(env, Some(method), descriptor.data) }?;
+        let value = call
+            .create_function(&key, 0, function)
+            .map_err(BridgeError::Exception)?;
+        target
+            .define(&key, value, writable, enumerable, configurable)
+            .map_err(BridgeError::Exception)?;
+    } else if descriptor.getter.is_some() || descriptor.setter.is_some() {
+        let getter = match descriptor.getter {
+            Some(getter) => Some(unsafe { callback_function(env, Some(getter), descriptor.data) }?),
+            None => None,
+        };
+        let setter = match descriptor.setter {
+            Some(setter) => Some(unsafe { callback_function(env, Some(setter), descriptor.data) }?),
+            None => None,
+        };
+        call.define_accessor(target, &key, getter, setter)
+            .map_err(BridgeError::Exception)?;
+    } else if !descriptor.value.is_null() {
+        let value = load_handle(call, env, descriptor.value)?;
+        target
+            .define(&key, value, writable, enumerable, configurable)
+            .map_err(BridgeError::Exception)?;
+    } else {
+        target
+            .define(&key, JsValue::undefined(), writable, enumerable, configurable)
+            .map_err(BridgeError::Exception)?;
+    }
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
@@ -1488,6 +1728,319 @@ pub unsafe extern "C" fn napi_get_array_length(env: NapiEnvPtr, value: NapiValue
         let length = length.as_number().unwrap_or(0.0) as u32;
         unsafe {
             *result = length;
+        }
+        Ok(())
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Externals, dates, buffers, type tags and scripts
+// ---------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_create_external(
+    env: NapiEnvPtr,
+    data: *mut c_void,
+    finalize_cb: NapiFinalize,
+    finalize_hint: *mut c_void,
+    result: *mut NapiValue,
+) -> i32 {
+    status(with_env(env, |call, env| {
+        if result.is_null() {
+            return status_error(NAPI_INVALID_ARG, "result pointer is null");
+        }
+        let object = call.create_object().map_err(BridgeError::Exception)?;
+        let id = object.id();
+        unsafe {
+            let env_ref = &mut *env;
+            env_ref.externals.insert(id, data);
+            if finalize_cb.is_some() {
+                env_ref.finalizers.push(FinalizerRecord {
+                    object_id: id,
+                    data,
+                    finalize: finalize_cb,
+                    hint: finalize_hint,
+                });
+            }
+        }
+        store_out(call, env, result, object.as_value())
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_get_value_external(env: NapiEnvPtr, value: NapiValue, result: *mut *mut c_void) -> i32 {
+    status(with_env(env, |call, env| {
+        if result.is_null() {
+            return status_error(NAPI_INVALID_ARG, "result pointer is null");
+        }
+        let value = load_handle(call, env, value)?;
+        let Some(object) = value.as_object() else {
+            return status_error(NAPI_INVALID_ARG, "value is not an external");
+        };
+        let Some(pointer) = (unsafe { (*env).externals.get(&object.id()).copied() }) else {
+            return status_error(NAPI_INVALID_ARG, "value is not an external");
+        };
+        unsafe {
+            *result = pointer;
+        }
+        Ok(())
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_external_buffer_common(
+    env: *mut NapiEnv,
+    call: &Api<'_, '_>,
+    source: *const c_void,
+    length: usize,
+    finalize_cb: NapiFinalize,
+    finalize_hint: *mut c_void,
+    result: *mut NapiValue,
+    array_buffer: bool,
+) -> BResult<()> {
+    if result.is_null() {
+        return status_error(NAPI_INVALID_ARG, "result pointer is null");
+    }
+    if source.is_null() && length > 0 {
+        return status_error(NAPI_INVALID_ARG, "data pointer is null");
+    }
+    let constructor = if array_buffer { "ArrayBuffer" } else { "Uint8Array" };
+    let value = eval_js(call, env, &format!("new {constructor}({length})"))?;
+    let Some((pointer, byte_length)) = (unsafe { buffer_pointer_and_length(&value) }) else {
+        return status_error(NAPI_GENERIC_FAILURE, "cannot allocate external buffer");
+    };
+    let copy_len = byte_length.min(length);
+    if !source.is_null() && copy_len > 0 {
+        unsafe {
+            ptr::copy_nonoverlapping(source.cast::<u8>(), pointer, copy_len);
+        }
+    }
+    if finalize_cb.is_some()
+        && let Some(object) = value.as_object()
+    {
+        unsafe {
+            (*env).finalizers.push(FinalizerRecord {
+                object_id: object.id(),
+                data: source.cast_mut(),
+                finalize: finalize_cb,
+                hint: finalize_hint,
+            });
+        }
+    }
+    store_out(call, env, result, value)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_create_external_arraybuffer(
+    env: NapiEnvPtr,
+    data: *mut c_void,
+    byte_length: usize,
+    finalize_cb: NapiFinalize,
+    finalize_hint: *mut c_void,
+    result: *mut NapiValue,
+) -> i32 {
+    status(with_env(env, |call, env| unsafe {
+        create_external_buffer_common(env, call, data, byte_length, finalize_cb, finalize_hint, result, true)
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_create_external_buffer(
+    env: NapiEnvPtr,
+    length: usize,
+    data: *mut c_void,
+    finalize_cb: NapiFinalize,
+    finalize_hint: *mut c_void,
+    result: *mut NapiValue,
+) -> i32 {
+    status(with_env(env, |call, env| unsafe {
+        create_external_buffer_common(env, call, data, length, finalize_cb, finalize_hint, result, false)
+    }))
+}
+
+fn js_number_literal(value: f64) -> String {
+    if value.is_nan() {
+        "NaN".to_owned()
+    } else if value == f64::INFINITY {
+        "Infinity".to_owned()
+    } else if value == f64::NEG_INFINITY {
+        "-Infinity".to_owned()
+    } else {
+        format!("{value:?}")
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_create_date(env: NapiEnvPtr, time: f64, result: *mut NapiValue) -> i32 {
+    status(with_env(env, |call, env| {
+        if result.is_null() {
+            return status_error(NAPI_INVALID_ARG, "result pointer is null");
+        }
+        let value = eval_js(call, env, &format!("new Date({})", js_number_literal(time)))?;
+        store_out(call, env, result, value)
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_is_date(env: NapiEnvPtr, value: NapiValue, result: *mut bool) -> i32 {
+    status(with_env(env, |call, env| {
+        let slot = handle_slot(value)?;
+        let is_date = eval_js(call, env, &format!("__h[{slot}] instanceof Date"))?;
+        store_bool_out(result, is_date.as_boolean().unwrap_or(false))
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_get_date_value(env: NapiEnvPtr, value: NapiValue, result: *mut f64) -> i32 {
+    status(with_env(env, |call, env| {
+        if result.is_null() {
+            return status_error(NAPI_INVALID_ARG, "result pointer is null");
+        }
+        let slot = handle_slot(value)?;
+        let is_date = eval_js(call, env, &format!("__h[{slot}] instanceof Date"))?;
+        if !is_date.as_boolean().unwrap_or(false) {
+            return status_error(NAPI_DATE_EXPECTED, "value is not a Date");
+        }
+        let time = eval_js(call, env, &format!("__h[{slot}].getTime()"))?;
+        let Some(time) = time.as_number() else {
+            return status_error(NAPI_GENERIC_FAILURE, "Date value is not a number");
+        };
+        unsafe {
+            *result = time;
+        }
+        Ok(())
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_detach_arraybuffer(env: NapiEnvPtr, arraybuffer: NapiValue) -> i32 {
+    status(with_env(env, |call, env| {
+        let slot = handle_slot(arraybuffer)?;
+        let value = load_handle(call, env, arraybuffer)?;
+        if slag::typed_array_info(&value).is_some() {
+            return status_error(NAPI_ARRAYBUFFER_EXPECTED, "value is not an ArrayBuffer");
+        }
+        let Some(info) = slag::buffer_info(&value) else {
+            return status_error(NAPI_ARRAYBUFFER_EXPECTED, "value is not an ArrayBuffer");
+        };
+        if info.is_shared {
+            return status_error(
+                NAPI_DETACHABLE_ARRAYBUFFER_EXPECTED,
+                "SharedArrayBuffer cannot be detached",
+            );
+        }
+        if info.detached {
+            return Ok(());
+        }
+        if info.has_detach_key {
+            return status_error(
+                NAPI_DETACHABLE_ARRAYBUFFER_EXPECTED,
+                "ArrayBuffer has a detach key and cannot be detached",
+            );
+        }
+        let _ = eval_js(call, env, &format!("__h[{slot}].transfer()"))?;
+        Ok(())
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_is_detached_arraybuffer(env: NapiEnvPtr, value: NapiValue, result: *mut bool) -> i32 {
+    status(with_env(env, |call, env| {
+        if result.is_null() {
+            return status_error(NAPI_INVALID_ARG, "result pointer is null");
+        }
+        let value = load_handle(call, env, value)?;
+        if slag::typed_array_info(&value).is_some() {
+            return status_error(NAPI_ARRAYBUFFER_EXPECTED, "value is not an ArrayBuffer");
+        }
+        let Some(info) = slag::buffer_info(&value) else {
+            return status_error(NAPI_ARRAYBUFFER_EXPECTED, "value is not an ArrayBuffer");
+        };
+        store_bool_out(result, info.detached)
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_type_tag_object(env: NapiEnvPtr, value: NapiValue, type_tag: *const NapiTypeTag) -> i32 {
+    status(with_env(env, |call, env| {
+        if type_tag.is_null() {
+            return status_error(NAPI_INVALID_ARG, "type_tag pointer is null");
+        }
+        let value = load_handle(call, env, value)?;
+        let Some(object) = value.as_object() else {
+            return status_error(NAPI_OBJECT_EXPECTED, "value is not an object");
+        };
+        let tag = unsafe { *type_tag };
+        if unsafe { (*env).type_tags.insert(object.id(), tag) }.is_some() {
+            return status_error(NAPI_INVALID_ARG, "object already has a type tag");
+        }
+        Ok(())
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_check_object_type_tag(
+    env: NapiEnvPtr,
+    value: NapiValue,
+    type_tag: *const NapiTypeTag,
+    result: *mut bool,
+) -> i32 {
+    status(with_env(env, |call, env| {
+        if type_tag.is_null() || result.is_null() {
+            return status_error(NAPI_INVALID_ARG, "pointer is null");
+        }
+        let value = load_handle(call, env, value)?;
+        let Some(object) = value.as_object() else {
+            return status_error(NAPI_OBJECT_EXPECTED, "value is not an object");
+        };
+        let tag = unsafe { *type_tag };
+        let matched = unsafe { (*env).type_tags.get(&object.id()) }.is_some_and(|stored| *stored == tag);
+        store_bool_out(result, matched)
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_run_script(env: NapiEnvPtr, script: NapiValue, result: *mut NapiValue) -> i32 {
+    status(with_env(env, |call, env| {
+        if result.is_null() {
+            return status_error(NAPI_INVALID_ARG, "result pointer is null");
+        }
+        let script = load_handle(call, env, script)?;
+        let Some(source) = script.as_string() else {
+            return status_error(NAPI_STRING_EXPECTED, "script is not a string");
+        };
+        let value = call.eval(&source).map_err(BridgeError::Exception)?;
+        store_out(call, env, result, value)
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_adjust_external_memory(
+    env: NapiEnvPtr,
+    change_in_bytes: i64,
+    adjusted_value: *mut i64,
+) -> i32 {
+    status(with_env(env, |_call, env| {
+        let env_ref = unsafe { &mut *env };
+        env_ref.external_memory = env_ref.external_memory.saturating_add(change_in_bytes);
+        if !adjusted_value.is_null() {
+            unsafe {
+                *adjusted_value = env_ref.external_memory;
+            }
+        }
+        Ok(())
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_fatal_exception(env: NapiEnvPtr, err: NapiValue) -> i32 {
+    status(with_env(env, |call, env| {
+        let value = load_handle(call, env, err)?;
+        let message = call
+            .to_string(&value)
+            .unwrap_or_else(|_| "uncaught Node-API exception".to_owned());
+        unsafe {
+            (*env).pending_exception = Some(JsError::new(ErrorKind::Error, message).with_value(value.into_value()));
         }
         Ok(())
     }))
@@ -1609,6 +2162,65 @@ pub unsafe extern "C" fn napi_get_new_target(env: NapiEnvPtr, cbinfo: NapiCallba
         *result = info.new_target.unwrap_or(ptr::null_mut());
     }
     NAPI_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn napi_define_class(
+    env: NapiEnvPtr,
+    utf8name: *const c_char,
+    length: usize,
+    constructor: NapiCallback,
+    data: *mut c_void,
+    property_count: usize,
+    properties: *const NapiPropertyDescriptor,
+    result: *mut NapiValue,
+) -> i32 {
+    status(with_env(env, |call, env| {
+        if result.is_null() {
+            return status_error(NAPI_INVALID_ARG, "result pointer is null");
+        }
+        if properties.is_null() && property_count > 0 {
+            return status_error(NAPI_INVALID_ARG, "properties pointer is null");
+        }
+        let Some(name) = (unsafe { read_utf8(utf8name, length) }) else {
+            return status_error(NAPI_INVALID_ARG, "class name is null");
+        };
+        let Some(constructor) = constructor else {
+            return status_error(NAPI_INVALID_ARG, "constructor callback is null");
+        };
+        let host_fn = unsafe { callback_function(env, Some(constructor), data) }?;
+        let host_value = call
+            .create_function("__korvid_napi_ctor", 0, host_fn)
+            .map_err(BridgeError::Exception)?;
+        let host_handle = store_handle(call, env, host_value)?;
+        let host_slot = handle_slot(host_handle)?;
+        let name_literal = serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".to_owned());
+        let source = format!(
+            "(function() {{ const __host = __h[{host_slot}]; function __Ctor(...args) {{ if (new.target === undefined) {{ return __host.apply(this, args); }} const result = __host.apply(this, args); if (result !== null && (typeof result === \"object\" || typeof result === \"function\")) {{ return result; }} return this; }} Object.defineProperty(__Ctor, \"name\", {{ value: {name_literal}, configurable: true }}); return __Ctor; }})()"
+        );
+        let constructor_value = eval_js(call, env, &source)?;
+        let Some(constructor_object) = constructor_value.as_object() else {
+            return status_error(NAPI_GENERIC_FAILURE, "cannot create class constructor");
+        };
+        let prototype_value = call
+            .get_property(constructor_value.clone(), JsValue::string("prototype"))
+            .map_err(BridgeError::Exception)?;
+        let Some(prototype_object) = prototype_value.as_object() else {
+            return status_error(NAPI_GENERIC_FAILURE, "class constructor has no prototype");
+        };
+        if property_count > 0 {
+            let descriptors = unsafe { std::slice::from_raw_parts(properties, property_count) };
+            for descriptor in descriptors {
+                let target = if descriptor.attributes & NAPI_STATIC != 0 {
+                    &constructor_object
+                } else {
+                    &prototype_object
+                };
+                unsafe { define_descriptor(call, env, target, descriptor) }?;
+            }
+        }
+        store_out(call, env, result, constructor_value)
+    }))
 }
 
 // ---------------------------------------------------------------------------

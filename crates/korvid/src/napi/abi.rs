@@ -19,15 +19,24 @@ pub(crate) const NAPI_OK: NapiStatus = 0;
 pub(crate) const NAPI_INVALID_ARG: NapiStatus = 1;
 pub(crate) const NAPI_OBJECT_EXPECTED: NapiStatus = 2;
 pub(crate) const NAPI_STRING_EXPECTED: NapiStatus = 3;
+pub(crate) const NAPI_NAME_EXPECTED: NapiStatus = 4;
 pub(crate) const NAPI_FUNCTION_EXPECTED: NapiStatus = 5;
 pub(crate) const NAPI_NUMBER_EXPECTED: NapiStatus = 6;
 pub(crate) const NAPI_BOOLEAN_EXPECTED: NapiStatus = 7;
+pub(crate) const NAPI_ARRAY_EXPECTED: NapiStatus = 8;
 pub(crate) const NAPI_GENERIC_FAILURE: NapiStatus = 9;
 pub(crate) const NAPI_PENDING_EXCEPTION: NapiStatus = 10;
+pub(crate) const NAPI_CANCELLED: NapiStatus = 11;
 pub(crate) const NAPI_ESCAPE_CALLED_TWICE: NapiStatus = 12;
 pub(crate) const NAPI_HANDLE_SCOPE_MISMATCH: NapiStatus = 13;
+pub(crate) const NAPI_CALLBACK_SCOPE_MISMATCH: NapiStatus = 14;
+pub(crate) const NAPI_QUEUE_FULL: NapiStatus = 15;
+pub(crate) const NAPI_CLOSING: NapiStatus = 16;
 pub(crate) const NAPI_BIGINT_EXPECTED: NapiStatus = 17;
+pub(crate) const NAPI_DATE_EXPECTED: NapiStatus = 18;
 pub(crate) const NAPI_ARRAYBUFFER_EXPECTED: NapiStatus = 19;
+pub(crate) const NAPI_DETACHABLE_ARRAYBUFFER_EXPECTED: NapiStatus = 20;
+pub(crate) const NAPI_NO_EXTERNAL_BUFFERS_ALLOWED: NapiStatus = 22;
 
 pub(crate) const NAPI_UNDEFINED: i32 = 0;
 pub(crate) const NAPI_NULL: i32 = 1;
@@ -55,6 +64,7 @@ pub(crate) const NAPI_BIGUINT64_ARRAY: i32 = 10;
 pub(crate) const NAPI_WRITABLE: u32 = 1 << 0;
 pub(crate) const NAPI_ENUMERABLE: u32 = 1 << 1;
 pub(crate) const NAPI_CONFIGURABLE: u32 = 1 << 2;
+pub(crate) const NAPI_STATIC: u32 = 1 << 10;
 
 pub(crate) const NAPI_AUTO_LENGTH: usize = usize::MAX;
 
@@ -106,6 +116,7 @@ pub(crate) struct NapiModule {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NapiTypeTag {
     pub lower: u64,
     pub upper: u64,
