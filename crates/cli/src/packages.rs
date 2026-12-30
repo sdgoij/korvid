@@ -1177,6 +1177,9 @@ mod tests {
             dependencies: string_map(dependencies),
             dev: false,
             optional: false,
+            os: None,
+            cpu: None,
+            libc: None,
         }
     }
 

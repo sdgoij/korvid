@@ -30,6 +30,7 @@ pub struct PackageJson {
     pub peer_dependencies_meta: Option<Value>,
     pub os: Option<Vec<String>>,
     pub cpu: Option<Vec<String>>,
+    pub libc: Option<Vec<String>>,
 }
 
 impl PackageJson {
@@ -108,6 +109,7 @@ mod tests {
             "peerDependenciesMeta": { "react": { "optional": true } },
             "os": ["win32", "linux"],
             "cpu": ["x64"],
+            "libc": ["glibc"],
             "scripts": { "build": "true" },
             "workspaces": ["packages/*"]
         }"#;
@@ -140,6 +142,7 @@ mod tests {
             Some(["win32".to_owned(), "linux".to_owned()].as_slice())
         );
         assert_eq!(parsed.cpu.as_deref(), Some(["x64".to_owned()].as_slice()));
+        assert_eq!(parsed.libc.as_deref(), Some(["glibc".to_owned()].as_slice()));
     }
 
     #[test]

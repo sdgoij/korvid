@@ -243,12 +243,19 @@ Rules:
   ranges are rejected. It writes only `korvid.toml` and never installs or
   touches `korvid.lock`; `--dry-run` prints the merged manifest without
   writing.
-- `korvid install [--offline]` is implemented: it resolves the dependency
+- `korvid install [--offline] [--target <triple>] [--all-targets]` is
+  implemented: it resolves the dependency
   sections in `korvid.toml` into `korvid.lock` (reusing the lockfile unchanged
   when the manifest inputs still match), downloads and verifies missing locked
   tarballs into the global store, extracts them under immutable package paths,
   and writes `korvid.lock` only when its content changes. `--offline` uses only
-  cached registry metadata and the local store. No lifecycle scripts run. For
+  cached registry metadata and the local store. No lifecycle scripts run. `korvid.lock`
+  records each package's `os`/`cpu`/`libc` metadata and is platform-complete: a
+  target selects packages from the lock without rewriting it. `--target
+  <triple>` selects packages for a build target (host target by default) and
+  `--all-targets` selects every platform branch. A required package that
+  rejects the selected target is an error; skipped optional packages are
+  counted and warned. For
   packages missing from the Korvid store it can also import read-only from a
   pnpm store in the supported `v10` layout. Discovery order is an explicit
   `[npm].pnpm_store` path, `KORVID_PNPM_STORE`, `node_modules/.modules.yaml`
@@ -795,7 +802,7 @@ that, not the only way to embed the bindings.
 | `korvid dev` | Run from disk and reload the JS realm in process on JS/asset changes; stock manifest changes reload the live CLI session, and plugin manifest/Rust changes restart `host-dev` (or reload a dynamic plugin library with `--dynamic-plugin`). Flags: `--no-watch`, `--quiet`, `--dynamic-plugin`. |
 | `korvid test` | Run `*.test.js`, `*.test.mjs`, `*.test.ts`, `*.test.tsx` or `*.test.mts` modules headlessly on the real host and prelude (see Testing). Executes in process for stock projects and in `host-dev` for plugin projects. Flags: `--quiet`, `--filter <text>` (case-insensitive substring of the test name or module path). |
 | `korvid import package.json` | Merge the root `package.json` dependency maps into `korvid.toml` with `toml_edit`, preserving comments and untouched sections. Existing equivalent entries are unchanged; different ranges conflict unless `--overwrite` is passed. Rejects non-registry specifiers and invalid ranges, writes only `korvid.toml` (never `korvid.lock`), and does not install. Flags: `--dry-run`, `--overwrite`. |
-| `korvid install [--offline]` | Resolve the `korvid.toml` dependency sections using `korvid.lock` when unchanged, fetch/verify/extract missing locked tarballs into the global store, and write `korvid.lock` deterministically (no rewrite when unchanged). `--offline` uses only cached registry metadata and the store. No lifecycle scripts run. Package imports are then resolved by `check`/`build`/`dev`/`run`/`test`. |
+| `korvid install [--offline] [--target <triple>] [--all-targets]` | Resolve the `korvid.toml` dependency sections using `korvid.lock` when unchanged, fetch/verify/extract missing locked tarballs into the global store, and write `korvid.lock` deterministically (no rewrite when unchanged). `--offline` uses only cached registry metadata and the store. Target selection uses the lockfile's `os`/`cpu`/`libc` metadata: `--target` selects packages for a build target (host by default), `--all-targets` selects every platform branch; a required package rejecting the target is an error and skipped optional packages are warned. No lifecycle scripts run. Package imports are then resolved by `check`/`build`/`dev`/`run`/`test`. |
 | `korvid doctor` | Show CLI version, compiled runner targets, available toolchain (for host plugins), and platform prerequisites. |
 | `korvid clean` | Remove `target/korvid` caches (no extracted dev runners). |
 

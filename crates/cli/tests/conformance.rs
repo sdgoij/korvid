@@ -833,6 +833,9 @@ fn locked_package(name: &str, version: &str, dependencies: &[(&str, &str)], dev:
         dependencies: string_map(dependencies),
         dev,
         optional: false,
+        os: None,
+        cpu: None,
+        libc: None,
     }
 }
 
@@ -1750,6 +1753,9 @@ fn react_packages_from_npm_compile_and_pass_the_example_suite() -> Result<(), St
                 dependencies: string_map(dependencies),
                 dev: false,
                 optional: false,
+                os: None,
+                cpu: None,
+                libc: None,
             },
         );
     }

@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use deps::{
     DepError, HashAlgorithm, LockedPackage, Lockfile, Platform, PnpmError, PnpmStore, Registry, RegistryRequest,
-    RegistryTransport, RootRequirements, Store, UreqTransport, default_pnpm_store_candidates, parse_integrity,
-    resolve_dependencies, store_dir_from_modules_yaml,
+    RegistryTransport, RootRequirements, Store, Target, UreqTransport, default_pnpm_store_candidates,
+    optional_skip_warning, parse_integrity, resolve_dependencies_for_target, store_dir_from_modules_yaml,
 };
 use thiserror::Error;
 
@@ -28,10 +28,14 @@ pub const LOCKFILE_FILE: &str = "korvid.lock";
 static LOCK_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Options for `korvid install`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InstallOptions {
     /// Use only cached registry metadata and the local store; never fetch.
     pub offline: bool,
+    /// Select packages for this target; defaults to the host target.
+    pub target: Option<Target>,
+    /// Select every platform branch in the lock instead of one target.
+    pub all_targets: bool,
 }
 
 /// Summary of one install run.
@@ -282,8 +286,12 @@ where
     .map_err(|error| InstallError::Registry {
         message: error.to_string(),
     })?;
-    let resolution =
-        resolve_dependencies(&requirements, &registry, existing_lock.as_ref()).map_err(InstallError::Deps)?;
+    let target = match &options.target {
+        Some(target) => target.clone(),
+        None => Target::current().map_err(InstallError::Deps)?,
+    };
+    let resolution = resolve_dependencies_for_target(&requirements, &registry, existing_lock.as_ref(), &target)
+        .map_err(InstallError::Deps)?;
 
     let mut install_warnings: BTreeMap<String, String> = BTreeMap::new();
     let mut downloaded = 0usize;
@@ -292,6 +300,20 @@ where
     let mut optional_skipped = 0usize;
 
     for (key, locked) in &resolution.lockfile.packages {
+        if !options.all_targets
+            && let Some(reason) = locked.platform_mismatch(&target)
+        {
+            if locked.optional {
+                install_warnings.insert(format!("platform:{key}"), optional_skip_warning(key, &target, &reason));
+                optional_skipped += 1;
+                continue;
+            }
+            return Err(InstallError::Deps(DepError::UnsupportedPlatform {
+                package: key.clone(),
+                target: target.triple.clone(),
+                reason,
+            }));
+        }
         if let Ok(integrity) = parse_integrity(&locked.integrity)
             && integrity.algorithm == HashAlgorithm::Sha1
         {
@@ -335,6 +357,20 @@ where
     };
 
     let mut warnings = resolution.warnings;
+    if options.all_targets {
+        // Every platform branch is selected, so per-target skip warnings from
+        // resolution no longer describe what this install did.
+        let skipped: Vec<String> = resolution
+            .lockfile
+            .packages
+            .iter()
+            .filter_map(|(key, locked)| {
+                let reason = locked.platform_mismatch(&target)?;
+                locked.optional.then(|| optional_skip_warning(key, &target, &reason))
+            })
+            .collect();
+        warnings.retain(|warning| !skipped.contains(warning));
+    }
     for warning in install_warnings.into_values() {
         if !warnings.iter().any(|existing| existing == &warning) {
             warnings.push(warning);
@@ -883,7 +919,15 @@ mod tests {
 
         let offline = Arc::new(FakeTransport::new());
         let outcome = must(
-            install(&root, InstallOptions { offline: true }, &cache, &offline),
+            install(
+                &root,
+                InstallOptions {
+                    offline: true,
+                    ..Default::default()
+                },
+                &cache,
+                &offline,
+            ),
             "offline install with warm cache",
         );
         assert_eq!(outcome.downloaded, 0);
@@ -911,7 +955,15 @@ mod tests {
         must(fs::remove_dir_all(&package_dir), "remove package dir");
 
         let offline = Arc::new(FakeTransport::new());
-        let error = match install(&root, InstallOptions { offline: true }, &cache, &offline) {
+        let error = match install(
+            &root,
+            InstallOptions {
+                offline: true,
+                ..Default::default()
+            },
+            &cache,
+            &offline,
+        ) {
             Ok(_) => panic!("offline install should fail when the package is missing"),
             Err(error) => error,
         };
@@ -936,7 +988,15 @@ mod tests {
         must(fs::create_dir_all(&root), "create project");
         write_manifest(&root, &simple_manifest("alpha = \"^1.0.0\""));
         let offline = Arc::new(FakeTransport::new());
-        let error = match install(&root, InstallOptions { offline: true }, &cache, &offline) {
+        let error = match install(
+            &root,
+            InstallOptions {
+                offline: true,
+                ..Default::default()
+            },
+            &cache,
+            &offline,
+        ) {
             Ok(_) => panic!("offline install without metadata should fail"),
             Err(error) => error,
         };
@@ -1155,7 +1215,15 @@ mod tests {
 
         let offline = Arc::new(FakeTransport::new());
         let outcome = must(
-            install(&root, InstallOptions { offline: true }, &cache, &offline),
+            install(
+                &root,
+                InstallOptions {
+                    offline: true,
+                    ..Default::default()
+                },
+                &cache,
+                &offline,
+            ),
             "optional offline missing package should not fail install",
         );
         assert_eq!(outcome.downloaded, 0);
@@ -1170,6 +1238,266 @@ mod tests {
         );
         assert!(!outcome.lock_written);
         assert_eq!(offline.request_count(), 0);
+    }
+
+    fn platform_packument(
+        name: &str,
+        version: &str,
+        tarball: &str,
+        integrity: &str,
+        fields: serde_json::Value,
+    ) -> String {
+        let mut entry = json!({
+            "name": name,
+            "version": version,
+            "dist": { "tarball": tarball, "integrity": integrity },
+        });
+        if let (Some(entry), Some(extra)) = (entry.as_object_mut(), fields.as_object()) {
+            for (key, value) in extra {
+                entry.insert(key.clone(), value.clone());
+            }
+        }
+        json!({
+            "name": name,
+            "dist-tags": { "latest": version },
+            "versions": { version: entry },
+        })
+        .to_string()
+    }
+
+    fn target(triple: &str) -> Target {
+        match Target::parse(triple) {
+            Ok(target) => target,
+            Err(error) => panic!("target `{triple}` should parse: {error}"),
+        }
+    }
+
+    #[test]
+    fn install_target_skips_incompatible_optional_package_and_locks_it() {
+        let dir = temp_dir();
+        let root = dir.path().join("project");
+        let cache = dir.path().join("home");
+        must(fs::create_dir_all(&root), "create project");
+        write_manifest(
+            &root,
+            &simple_manifest("native = { version = \"1.0.0\", optional = true }"),
+        );
+        let tarball = package_tgz("native", "1.0.0");
+        let integrity = sri_sha512(&tarball);
+        let tarball_url = tarball_url("native", "1.0.0");
+        let transport = Arc::new(
+            FakeTransport::new()
+                .serve_text(
+                    &packument_url("native"),
+                    &platform_packument(
+                        "native",
+                        "1.0.0",
+                        &tarball_url,
+                        &integrity,
+                        json!({"os": ["linux"], "cpu": ["x64"]}),
+                    ),
+                )
+                .serve_bytes(&tarball_url, tarball.clone()),
+        );
+
+        let windows = InstallOptions {
+            target: Some(target("x86_64-pc-windows-msvc")),
+            ..Default::default()
+        };
+        let outcome = must(
+            install(&root, windows, &cache, &transport),
+            "windows install should skip the linux optional package",
+        );
+        assert_eq!(outcome.downloaded, 0);
+        assert_eq!(outcome.optional_skipped, 1);
+        assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+        let warning = &outcome.warnings[0];
+        assert!(warning.contains("native@1.0.0"), "{warning}");
+        assert!(warning.contains("x86_64-pc-windows-msvc"), "{warning}");
+        assert!(warning.contains("skipped"), "{warning}");
+        let lockfile = match &outcome.lockfile {
+            Some(lockfile) => lockfile,
+            None => panic!("expected lockfile"),
+        };
+        let locked = match lockfile.packages.get("native@1.0.0") {
+            Some(package) => package,
+            None => panic!("optional platform package should stay locked"),
+        };
+        assert!(locked.optional);
+        assert_eq!(locked.os.as_deref(), Some(&["linux".to_owned()][..]));
+        assert_eq!(locked.cpu.as_deref(), Some(&["x64".to_owned()][..]));
+        let store = Store::open(&cache);
+        assert!(
+            !must(store.package_exists("native@1.0.0", &integrity), "check package"),
+            "skipped optional package must not be installed"
+        );
+        assert!(
+            transport.requests().iter().all(|request| request.url != tarball_url),
+            "skipped optional package must not be downloaded"
+        );
+
+        // The same lock selects the package for a compatible target without
+        // re-resolving or rewriting the lockfile.
+        let requests_before = transport.request_count();
+        let lock_text = must(fs::read_to_string(root.join(LOCKFILE_FILE)), "read lockfile");
+        let linux = InstallOptions {
+            target: Some(target("x86_64-unknown-linux-gnu")),
+            ..Default::default()
+        };
+        let outcome = must(
+            install(&root, linux, &cache, &transport),
+            "linux install should select the linux package from the existing lock",
+        );
+        assert_eq!(outcome.downloaded, 1);
+        assert_eq!(outcome.optional_skipped, 0);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert!(!outcome.lock_written, "target change must not rewrite the lock");
+        assert_eq!(
+            transport.request_count(),
+            requests_before + 1,
+            "only the tarball should be requested"
+        );
+        assert_eq!(
+            must(fs::read_to_string(root.join(LOCKFILE_FILE)), "read lockfile"),
+            lock_text
+        );
+        assert!(must(store.package_exists("native@1.0.0", &integrity), "check package"));
+    }
+
+    #[test]
+    fn install_required_package_platform_mismatch_errors_naming_target() {
+        let dir = temp_dir();
+        let root = dir.path().join("project");
+        let cache = dir.path().join("home");
+        must(fs::create_dir_all(&root), "create project");
+        write_manifest(&root, &simple_manifest("native = \"1.0.0\""));
+        let tarball = package_tgz("native", "1.0.0");
+        let integrity = sri_sha512(&tarball);
+        let tarball_url = tarball_url("native", "1.0.0");
+        let transport = Arc::new(
+            FakeTransport::new()
+                .serve_text(
+                    &packument_url("native"),
+                    &platform_packument("native", "1.0.0", &tarball_url, &integrity, json!({"os": ["linux"]})),
+                )
+                .serve_bytes(&tarball_url, tarball.clone()),
+        );
+
+        let windows = InstallOptions {
+            target: Some(target("x86_64-pc-windows-msvc")),
+            ..Default::default()
+        };
+        let error = match install(&root, windows.clone(), &cache, &transport) {
+            Ok(outcome) => panic!("required platform mismatch should fail: {outcome:?}"),
+            Err(error) => error,
+        };
+        match &error {
+            InstallError::Deps(DepError::UnsupportedPlatform {
+                package,
+                target: failed_target,
+                reason,
+            }) => {
+                assert_eq!(package, "native@1.0.0");
+                assert_eq!(failed_target, "x86_64-pc-windows-msvc");
+                assert!(reason.contains("linux"), "{reason}");
+            }
+            other => panic!("unexpected error variant: {other}"),
+        }
+        assert!(
+            !root.join(LOCKFILE_FILE).exists(),
+            "failed install must not write korvid.lock"
+        );
+
+        // The same error applies when a lock resolved for another target is
+        // reused without re-resolving.
+        let linux = InstallOptions {
+            target: Some(target("x86_64-unknown-linux-gnu")),
+            ..Default::default()
+        };
+        let outcome = must(
+            install(&root, linux, &cache, &transport),
+            "linux install should succeed",
+        );
+        assert_eq!(outcome.downloaded, 1);
+        let requests_before = transport.request_count();
+        let error = match install(&root, windows.clone(), &cache, &transport) {
+            Ok(outcome) => panic!("required platform mismatch in a reused lock should fail: {outcome:?}"),
+            Err(error) => error,
+        };
+        assert_eq!(transport.request_count(), requests_before);
+        match &error {
+            InstallError::Deps(DepError::UnsupportedPlatform { package, target, .. }) => {
+                assert_eq!(package, "native@1.0.0");
+                assert_eq!(target, "x86_64-pc-windows-msvc");
+            }
+            other => panic!("unexpected error variant: {other}"),
+        }
+    }
+
+    #[test]
+    fn install_all_targets_downloads_every_platform_package() {
+        let dir = temp_dir();
+        let root = dir.path().join("project");
+        let cache = dir.path().join("home");
+        must(fs::create_dir_all(&root), "create project");
+        write_manifest(
+            &root,
+            &simple_manifest(
+                "native-linux = { version = \"1.0.0\", optional = true }\nnative-win = { version = \"1.0.0\", optional = true }",
+            ),
+        );
+        let linux_tgz = package_tgz("native-linux", "1.0.0");
+        let linux_integrity = sri_sha512(&linux_tgz);
+        let linux_url = tarball_url("native-linux", "1.0.0");
+        let win_tgz = package_tgz("native-win", "1.0.0");
+        let win_integrity = sri_sha512(&win_tgz);
+        let win_url = tarball_url("native-win", "1.0.0");
+        let transport = Arc::new(
+            FakeTransport::new()
+                .serve_text(
+                    &packument_url("native-linux"),
+                    &platform_packument(
+                        "native-linux",
+                        "1.0.0",
+                        &linux_url,
+                        &linux_integrity,
+                        json!({"os": ["linux"]}),
+                    ),
+                )
+                .serve_bytes(&linux_url, linux_tgz)
+                .serve_text(
+                    &packument_url("native-win"),
+                    &platform_packument(
+                        "native-win",
+                        "1.0.0",
+                        &win_url,
+                        &win_integrity,
+                        json!({"os": ["win32"]}),
+                    ),
+                )
+                .serve_bytes(&win_url, win_tgz),
+        );
+        let options = InstallOptions {
+            target: Some(target("x86_64-pc-windows-msvc")),
+            all_targets: true,
+            ..Default::default()
+        };
+        let outcome = must(
+            install(&root, options, &cache, &transport),
+            "all-targets install should succeed",
+        );
+        assert_eq!(outcome.downloaded, 2);
+        assert_eq!(outcome.optional_skipped, 0);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        let store = Store::open(&cache);
+        assert!(must(
+            store.package_exists("native-linux@1.0.0", &linux_integrity),
+            "check linux package"
+        ));
+        assert!(must(
+            store.package_exists("native-win@1.0.0", &win_integrity),
+            "check win package"
+        ));
     }
 
     #[test]
@@ -1197,7 +1525,15 @@ mod tests {
         let lock_path = root.join(LOCKFILE_FILE);
         must(fs::write(&lock_path, "sentinel"), "write stale lock");
         let again = must(
-            install(&root, InstallOptions { offline: true }, &cache, &transport),
+            install(
+                &root,
+                InstallOptions {
+                    offline: true,
+                    ..Default::default()
+                },
+                &cache,
+                &transport,
+            ),
             "no-deps offline install",
         );
         assert!(again.lockfile.is_none());
@@ -1445,6 +1781,9 @@ mod tests {
                     dependencies: BTreeMap::new(),
                     dev: false,
                     optional: false,
+                    os: None,
+                    cpu: None,
+                    libc: None,
                 },
             )]),
         };
@@ -1598,7 +1937,15 @@ mod tests {
 
         let transport = Arc::new(FakeTransport::new());
         let outcome = must(
-            install(&root, InstallOptions { offline: true }, &cache, &transport),
+            install(
+                &root,
+                InstallOptions {
+                    offline: true,
+                    ..Default::default()
+                },
+                &cache,
+                &transport,
+            ),
             "auto pnpm store offline install",
         );
         assert_eq!(outcome.imported_from_pnpm, 1);
@@ -1629,7 +1976,15 @@ mod tests {
         let bad_integrity = sri_sha512(b"registry tarball for demo@1.0.0");
         write_matching_lock(&bad_root, "demo", "^1.0.0", "1.0.0", &bad_integrity);
         let bad_transport = Arc::new(FakeTransport::new());
-        let error = match install(&bad_root, InstallOptions { offline: true }, &bad_cache, &bad_transport) {
+        let error = match install(
+            &bad_root,
+            InstallOptions {
+                offline: true,
+                ..Default::default()
+            },
+            &bad_cache,
+            &bad_transport,
+        ) {
             Ok(outcome) => panic!("offline install without a valid pnpm store should fail: {outcome:?}"),
             Err(error) => error,
         };
@@ -1654,7 +2009,15 @@ mod tests {
         let integrity = sri_sha512(b"registry tarball for demo@1.0.0");
         write_matching_lock(&root, "demo", "^1.0.0", "1.0.0", &integrity);
         let transport = Arc::new(FakeTransport::new());
-        let error = match install(&root, InstallOptions { offline: true }, &cache, &transport) {
+        let error = match install(
+            &root,
+            InstallOptions {
+                offline: true,
+                ..Default::default()
+            },
+            &cache,
+            &transport,
+        ) {
             Ok(outcome) => panic!("invalid explicit pnpm store should fail: {outcome:?}"),
             Err(error) => error,
         };
@@ -1670,7 +2033,15 @@ mod tests {
             &root,
             &pnpm_manifest("demo = \"^1.0.0\"", &missing_store.display().to_string()),
         );
-        let error = match install(&root, InstallOptions { offline: true }, &cache, &transport) {
+        let error = match install(
+            &root,
+            InstallOptions {
+                offline: true,
+                ..Default::default()
+            },
+            &cache,
+            &transport,
+        ) {
             Ok(outcome) => panic!("missing explicit pnpm store should fail: {outcome:?}"),
             Err(error) => error,
         };

@@ -8,7 +8,8 @@
   [ADR 017](adr/0017-compiled-slag-snapshots.md),
   [ADR 025](adr/0025-in-process-typescript-erasure.md),
   [ADR 026](adr/0026-npm-dependencies.md);
-  `docs/cli.md`, `docs/react.md`, `docs/bindings.md`
+  [ADR 027](adr/0027-native-npm-packages.md), `docs/cli.md`,
+  `docs/react.md`, `docs/bindings.md`
 
 ## Implementation status
 
@@ -48,6 +49,14 @@ remain only for the offline conformance tests. Named CJS export synthesis,
 `require` of an ESM module without a default export, arbitrary environment
 maps/overrides (and `NODE_ENV=test`; `process.env.NODE_ENV` stays fixed by the
 mode) and broader Node builtin/CJS breadth remain open.
+
+Target-aware platform selection (`docs/native-packages.md`, ADR 027) is also
+implemented for the package plane: `korvid.lock` records each package's
+`os`/`cpu`/`libc` metadata and stays platform-complete, resolution errors on a
+required package that rejects the target while locking and warning on optional
+ones, and `korvid install --target <triple>`/`--all-targets` select packages
+from the lock. Lifecycle scripts still never run and `.node` addons are not
+loaded; native assets, adapters and the N-API bridge are later phases.
 
 ## Summary
 

@@ -1,0 +1,101 @@
+# ADR 027 — Native npm packages: target-aware selection, adapters and an optional N-API bridge
+
+- Status: Accepted
+- Date: 2026-12-30
+- Related: [ADR 006](0006-js-module-resolution.md) (module resolution),
+  [ADR 015](0015-host-plugins-replace-build-modes.md) (host plugins),
+  [ADR 016](0016-disk-execution-and-live-reload.md) (disk execution),
+  [ADR 017](0017-compiled-slag-snapshots.md) (compiled snapshots),
+  [ADR 021](0021-network-capability-and-fetch.md) (network capability),
+  [ADR 023](0023-two-runners-and-in-process-dev.md) (runners),
+  [ADR 024](0024-dynamic-plugin-loading-for-dev.md) (dynamic plugins),
+  [ADR 026](0026-npm-dependencies.md) (npm dependencies),
+  [`docs/native-packages.md`](../native-packages.md), [`docs/cli.md`](../cli.md)
+
+## Context
+
+ADR 026's in-process installer handles ordinary ESM/WASM packages and a static
+CommonJS layer, but deliberately does not run lifecycle scripts or load
+`.node` addons. Packages that ship prebuilt platform binaries (for example
+`@esbuild/win32-x64`, `@img/sharp-*` and `fsevents`) are ordinary optional
+dependencies with `os`/`cpu`/`libc` metadata, and packages with native addons
+or install-time compilation need an explicit policy: what is selected for a
+target, what may execute, and how Node APIs are reached without a Node process
+or package scripts.
+
+## Decision
+
+Accept the design in [`docs/native-packages.md`](../native-packages.md) as the
+native-package model. The key decisions are:
+
+### Target model and lockfile
+
+- Dependency resolution takes a target (`triple`, `os`, `cpu`, optional
+  `libc`) rather than assuming the host. npm's conservative list rule applies
+  to `os`/`cpu`/`libc`: absent or empty permits the target, `!value` excludes
+  it, and otherwise a positive entry (or `any`) must match.
+- `korvid.lock` stays at `lockfileVersion: 1` until `v0.1.0` is tagged and is
+  **target-independent and platform-complete**: every resolved package records
+  its `os`/`cpu`/`libc` metadata, including optional packages that do not match
+  the requested target. Platform selection is a pure function of the lockfile
+  and the requested target, so a target change never rewrites the lock.
+- A required package whose platform lists reject the target is a named error.
+  An optional package whose lists reject the target is skipped with a
+  deterministic warning naming the package, target and reason.
+- `korvid install --target <triple>` selects packages for a build target and
+  `korvid install --all-targets` selects every platform branch; `install`
+  without a flag uses the host target. `korvid build --target` requires the
+  target-selected packages to be in the store.
+
+### Native code and lifecycle
+
+- Lifecycle scripts (`install`, `postinstall`, `node-gyp`, prebuild download
+  scripts) never run. A package that only works by executing one is
+  unsupported with a named diagnostic, even when a prebuilt addon exists.
+- Native APIs are reached through explicit per-package opt-in in
+  `[native.packages]`: a built-in `adapter`, a `module:` adapter from a host
+  plugin, or the optional N-API bridge (`node_api = true`, optional pinned
+  `addons` paths).
+- The N-API bridge is a runner Cargo feature ladder starting at `napi8`
+  (`napi9`/`napi10` reserved), not an unversioned feature. It exports the
+  Node-API C symbols from the runner executable and loads only admitted
+  target-checked `.node` files through an audited loader.
+- Korvid is not a sandbox for native code: addons and third-party plugins are
+  trusted native dependencies chosen by the project. Integrity, target and
+  path checks are supply-chain and correctness guards, not isolation.
+
+## Consequences
+
+- Platform-split packages select deterministically per target from one
+  committed lockfile; CI on different hosts can share it, and `check`/`build`
+  can explain a skipped optional package instead of a generic missing import.
+- The lockfile grows with platform packages that were previously omitted;
+  `install` output and warnings summarize per-target selections.
+- Native code requires either a built-in/plugin adapter or a runner built with
+  the matching `napiN` feature. Stock runners keep the default adapter set
+  small; a host plugin can add adapters or enable the bridge.
+- Addons and adapter-loaded shared libraries are embedded and extracted at
+  runtime, so macOS signing/library validation, Windows DLL search rules and
+  Linux permissions become part of native packaging (see the proposal's
+  cross-platform build section).
+
+## Implementation status
+
+Phase 1 of the proposal is implemented: the shared `Target` model and
+`os`/`cpu`/`libc` matching in `crates/deps`, lockfile platform metadata,
+target-aware resolution (required mismatch error, optional skip warning with
+platform-complete lock), and `korvid install --target`/`--all-targets` with
+network-free tests. Manifest `[native.packages]`, adapters, the N-API bridge
+and cross-target hardening remain later phases.
+
+## Alternatives considered
+
+| Alternative | Why not |
+|---|---|
+| Keep platform packages unselected and install everything | Downloads and extracts foreign binaries; a required package for another platform would look like a runtime failure instead of a target error |
+| Bump `lockfileVersion` for platform fields | Pre-release (`v0.1.0` not tagged): fields land additively in v1; old locks parse as universal |
+| Omit skipped optional packages from the lock | Makes the lock host-dependent and forces re-resolution on every target/CI host |
+| Support `node-gyp`/lifecycle scripts for compatibility | Requires a compiler toolchain and arbitrary package execution at install time, contradicting ADR 026's in-process/offline installer |
+| Generic FFI/dlopen from JavaScript | Unbounded native surface; explicit adapters and an audited N-API loader keep the boundary reviewable |
+| Full Node/V8 embedding (NAN/V8 internals) | V8 ABI is not a stable contract; N-API (v8 baseline) is the supported addon ABI |
+| Treat the native bridge as a security sandbox | Korvid apps are normal desktop apps; presenting native plugins as sandboxed would be misleading |

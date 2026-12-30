@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::DepError;
+use crate::target::{Target, platform_mismatch};
 
 pub const LOCKFILE_VERSION: u64 = 1;
 
@@ -44,6 +45,24 @@ pub struct LockedPackage {
     pub dev: bool,
     #[serde(default)]
     pub optional: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub libc: Option<Vec<String>>,
+}
+
+impl LockedPackage {
+    /// Whether this package's recorded platform constraints accept `target`.
+    pub fn supports_target(&self, target: &Target) -> bool {
+        self.platform_mismatch(target).is_none()
+    }
+
+    /// Why the recorded platform constraints reject `target`.
+    pub fn platform_mismatch(&self, target: &Target) -> Option<String> {
+        platform_mismatch(self.os.as_deref(), self.cpu.as_deref(), self.libc.as_deref(), target)
+    }
 }
 
 impl Lockfile {
@@ -161,6 +180,60 @@ mod tests {
         let zustand = first.find("\"zustand@5.0.0\"").unwrap_or(usize::MAX);
         let use_sync = first.find("\"use-sync-external-store@1.2.0\"").unwrap_or(usize::MAX);
         assert!(use_sync < zustand, "packages should be sorted by key");
+    }
+
+    #[test]
+    fn platform_fields_roundtrip_and_legacy_locks_stay_universal() {
+        let legacy = match Lockfile::parse(SAMPLE) {
+            Ok(lockfile) => lockfile,
+            Err(error) => panic!("legacy lockfile should parse: {error}"),
+        };
+        let zustand = match legacy.packages.get("zustand@5.0.0") {
+            Some(package) => package,
+            None => panic!("zustand should be present"),
+        };
+        assert!(zustand.os.is_none() && zustand.cpu.is_none() && zustand.libc.is_none());
+        let target = |triple: &str| match Target::parse(triple) {
+            Ok(target) => target,
+            Err(error) => panic!("target should parse: {error}"),
+        };
+        assert!(zustand.supports_target(&target("x86_64-pc-windows-msvc")));
+        assert!(
+            zustand
+                .platform_mismatch(&target("aarch64-unknown-linux-gnu"))
+                .is_none()
+        );
+
+        let mut lockfile = legacy.clone();
+        if let Some(native) = lockfile.packages.get_mut("zustand@5.0.0") {
+            native.os = Some(vec!["win32".to_owned()]);
+            native.cpu = Some(vec!["x64".to_owned()]);
+            native.libc = Some(vec!["glibc".to_owned()]);
+        }
+        let json = lockfile.to_json_pretty();
+        assert!(json.contains("\"os\": [\n        \"win32\"\n      ]"), "{json}");
+        let reparsed = match Lockfile::parse(&json) {
+            Ok(lockfile) => lockfile,
+            Err(error) => panic!("platform lockfile should parse: {error}"),
+        };
+        assert_eq!(reparsed, lockfile);
+        let native = match reparsed.packages.get("zustand@5.0.0") {
+            Some(package) => package,
+            None => panic!("zustand should be present"),
+        };
+        assert!(native.supports_target(&target("x86_64-pc-windows-msvc")));
+        assert!(!native.supports_target(&target("aarch64-apple-darwin")));
+        // A universal package serializes without platform fields.
+        let use_sync = match reparsed.packages.get("use-sync-external-store@1.2.0") {
+            Some(package) => package,
+            None => panic!("use-sync-external-store should be present"),
+        };
+        assert!(use_sync.os.is_none());
+        let plain = match Lockfile::parse(SAMPLE) {
+            Ok(lockfile) => lockfile.to_json_pretty(),
+            Err(error) => panic!("sample lockfile should parse: {error}"),
+        };
+        assert!(!plain.contains("\"os\""), "{plain}");
     }
 
     #[test]

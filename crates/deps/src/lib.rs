@@ -16,6 +16,7 @@ pub mod registry;
 pub mod resolve;
 pub mod semver;
 pub mod store;
+pub mod target;
 
 use thiserror::Error;
 
@@ -38,9 +39,10 @@ pub use crate::registry::{
     DistMetadata, PackageVersion, Packument, Registry, RegistryRequest, RegistryResponse, RegistryTransport,
     UreqTransport,
 };
-pub use crate::resolve::{ResolutionOutcome, RootRequirements, resolve_dependencies};
+pub use crate::resolve::{ResolutionOutcome, RootRequirements, resolve_dependencies, resolve_dependencies_for_target};
 pub use crate::semver::{max_satisfying, validate_range};
 pub use crate::store::{Platform, Store, StoredBlob, default_cache_root, escape_package_key, resolve_cache_root};
+pub use crate::target::{Target, optional_skip_warning, platform_compatible, platform_mismatch};
 
 /// Errors from parsing dependency metadata and npm semver ranges, and from
 /// integrity verification and the dependency store.
@@ -78,6 +80,14 @@ pub enum DepError {
     Registry(String),
     #[error("no version of package `{package}` satisfies `{range}`")]
     NoMatchingVersion { package: String, range: String },
+    #[error("invalid target `{target}`: {message}")]
+    InvalidTarget { target: String, message: String },
+    #[error("package `{package}` does not support target `{target}`: {reason}")]
+    UnsupportedPlatform {
+        package: String,
+        target: String,
+        reason: String,
+    },
     #[error("invalid registry metadata for `{package}`: {message}")]
     InvalidPackument { package: String, message: String },
     #[error("peer dependency `{peer}` ({range}) of package `{package}` is not satisfied: {reason}")]

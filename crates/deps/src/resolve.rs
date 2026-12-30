@@ -10,8 +10,11 @@
 //! Peer dependencies are validated conservatively but never auto-installed:
 //! a required peer must be provided by a resolved package version satisfying
 //! the range, while `peerDependenciesMeta[peer].optional = true` may be absent
-//! with a warning. `os`/`cpu` filtering applies only to optional paths; a
-//! required package is kept regardless (phase 1 builds for the host target).
+//! with a warning. `os`/`cpu`/`libc` selection is recorded in the lockfile for
+//! every package and evaluated against the requested target: a required package
+//! that rejects the target is a named error, while an optional package that
+//! rejects it stays locked (the lockfile is platform-complete) and is reported
+//! with a warning (docs/native-packages.md).
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -23,6 +26,7 @@ use crate::integrity::{HashAlgorithm, parse_integrity};
 use crate::lockfile::{LOCKFILE_VERSION, LockRoot, LockedPackage, Lockfile};
 use crate::registry::{PackageVersion, Packument, Registry};
 use crate::semver::max_satisfying;
+use crate::target::{Target, optional_skip_warning, platform_mismatch};
 
 /// The root dependency requirements the resolver starts from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -40,15 +44,29 @@ pub struct ResolutionOutcome {
     pub warnings: Vec<String>,
 }
 
-/// Resolve the root requirement graph into a lockfile.
-///
-/// When `existing_lock` is present and its root dependency maps and package
-/// flags still match `root`, it is returned unchanged without touching the
-/// registry. Otherwise the graph is resolved from packument metadata.
+/// Resolve the root requirement graph into a lockfile for the host target.
 pub fn resolve_dependencies(
     root: &RootRequirements,
     registry: &Registry,
     existing_lock: Option<&Lockfile>,
+) -> Result<ResolutionOutcome, DepError> {
+    let target = Target::current()?;
+    resolve_dependencies_for_target(root, registry, existing_lock, &target)
+}
+
+/// Resolve the root requirement graph into a lockfile for `target`.
+///
+/// When `existing_lock` is present and its root dependency maps and package
+/// flags still match `root`, it is returned unchanged without touching the
+/// registry; target selection happens later in install/package lookup, so a
+/// target change never rewrites a matching lock. Otherwise the graph is
+/// resolved from packument metadata and every optional package is recorded with
+/// its `os`/`cpu`/`libc` metadata.
+pub fn resolve_dependencies_for_target(
+    root: &RootRequirements,
+    registry: &Registry,
+    existing_lock: Option<&Lockfile>,
+    target: &Target,
 ) -> Result<ResolutionOutcome, DepError> {
     if let Some(lock) = existing_lock {
         if lock.lockfile_version != LOCKFILE_VERSION {
@@ -65,7 +83,7 @@ pub fn resolve_dependencies(
         }
     }
 
-    let mut resolver = Resolver::new(root, registry);
+    let mut resolver = Resolver::new(root, registry, target);
     resolver.run()?;
     resolver.finish()
 }
@@ -142,6 +160,9 @@ struct Node {
     peer_dependencies: BTreeMap<String, String>,
     peer_dependencies_meta: Option<Value>,
     edges: BTreeMap<String, Edge>,
+    os: Option<Vec<String>>,
+    cpu: Option<Vec<String>>,
+    libc: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +189,7 @@ struct Request {
 struct Resolver<'a> {
     root: &'a RootRequirements,
     registry: &'a Registry,
+    target: &'a Target,
     packuments: BTreeMap<String, Result<Packument, DepError>>,
     choices: BTreeMap<(String, String), Result<ChosenVersion, DepError>>,
     nodes: BTreeMap<String, Node>,
@@ -175,10 +197,11 @@ struct Resolver<'a> {
 }
 
 impl<'a> Resolver<'a> {
-    fn new(root: &'a RootRequirements, registry: &'a Registry) -> Self {
+    fn new(root: &'a RootRequirements, registry: &'a Registry, target: &'a Target) -> Self {
         Self {
             root,
             registry,
+            target,
             packuments: BTreeMap::new(),
             choices: BTreeMap::new(),
             nodes: BTreeMap::new(),
@@ -250,9 +273,32 @@ impl<'a> Resolver<'a> {
                 return Ok(());
             }
             let edges = existing.edges.clone();
+            // A later required path to a package previously reached only
+            // optionally makes it required, so its platform constraints must
+            // now accept the target.
+            let required_mismatch = if existing.optional && !new_optional {
+                platform_mismatch(
+                    existing.os.as_deref(),
+                    existing.cpu.as_deref(),
+                    existing.libc.as_deref(),
+                    self.target,
+                )
+            } else {
+                None
+            };
+            if let Some(reason) = required_mismatch {
+                return Err(DepError::UnsupportedPlatform {
+                    package: key,
+                    target: self.target.triple.clone(),
+                    reason,
+                });
+            }
             if let Some(node) = self.nodes.get_mut(&key) {
                 node.dev = new_dev;
                 node.optional = new_optional;
+            }
+            if !new_optional {
+                self.warnings.remove(&format!("platform:{key}"));
             }
             for (name, edge) in edges {
                 queue.push_back(Request {
@@ -266,24 +312,29 @@ impl<'a> Resolver<'a> {
             return Ok(());
         }
 
-        if request.optional
-            && !platform_compatible(
-                choice.meta.os.as_deref(),
-                choice.meta.cpu.as_deref(),
-                host_os(),
-                host_cpu(),
-            )
-        {
-            self.warnings.insert(
-                format!("platform:{key}"),
-                format!("optional package `{key}` was skipped because it does not support this platform"),
-            );
-            return Ok(());
+        let mismatch = platform_mismatch(
+            choice.meta.os.as_deref(),
+            choice.meta.cpu.as_deref(),
+            choice.meta.libc.as_deref(),
+            self.target,
+        );
+        if let Some(reason) = mismatch {
+            if request.optional {
+                // The lockfile is platform-complete: the package stays locked
+                // with its platform fields so another target can select it.
+                self.warnings.insert(
+                    format!("platform:{key}"),
+                    optional_skip_warning(&key, self.target, &reason),
+                );
+            } else {
+                return Err(DepError::UnsupportedPlatform {
+                    package: key,
+                    target: self.target.triple.clone(),
+                    reason,
+                });
+            }
         }
 
-        // A package skipped on an optional path earlier can still be included
-        // when a later required path activates it.
-        self.warnings.remove(&format!("platform:{key}"));
         if choice.legacy_sha1 {
             self.warnings.insert(
                 format!("legacy-sha1:{key}"),
@@ -292,6 +343,9 @@ impl<'a> Resolver<'a> {
         }
 
         let edges = package_edges(&choice.meta);
+        let os = choice.meta.os.clone();
+        let cpu = choice.meta.cpu.clone();
+        let libc = choice.meta.libc.clone();
         self.nodes.insert(
             key.clone(),
             Node {
@@ -304,6 +358,9 @@ impl<'a> Resolver<'a> {
                 peer_dependencies: choice.meta.peer_dependencies,
                 peer_dependencies_meta: choice.meta.peer_dependencies_meta,
                 edges: edges.clone(),
+                os,
+                cpu,
+                libc,
             },
         );
         for (name, edge) in edges {
@@ -424,6 +481,9 @@ impl<'a> Resolver<'a> {
                     dependencies,
                     dev: node.dev,
                     optional: node.optional,
+                    os: node.os.clone(),
+                    cpu: node.cpu.clone(),
+                    libc: node.libc.clone(),
                 },
             );
         }
@@ -559,55 +619,6 @@ fn optional_peer(meta: Option<&Value>, peer: &str) -> bool {
         .and_then(|entry| entry.get("optional"))
         .and_then(Value::as_bool)
         .unwrap_or(false)
-}
-
-fn host_os() -> &'static str {
-    match std::env::consts::OS {
-        "windows" => "win32",
-        "macos" => "darwin",
-        other => other,
-    }
-}
-
-fn host_cpu() -> &'static str {
-    match std::env::consts::ARCH {
-        "x86_64" => "x64",
-        "x86" => "ia32",
-        "aarch64" => "arm64",
-        other => other,
-    }
-}
-
-fn platform_compatible(os: Option<&[String]>, cpu: Option<&[String]>, host_os: &str, host_cpu: &str) -> bool {
-    matches_platform_list(os, host_os) && matches_platform_list(cpu, host_cpu)
-}
-
-/// npm's conservative `os`/`cpu` list rule: absent or empty allows every host;
-/// an explicit `!value` excludes it; otherwise a matching positive (or `any`)
-/// entry is required. A list of only negations allows any non-excluded host.
-fn matches_platform_list(list: Option<&[String]>, host: &str) -> bool {
-    let Some(list) = list else {
-        return true;
-    };
-    let mut has_positive = false;
-    let mut positive_match = false;
-    for entry in list {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        if let Some(excluded) = entry.strip_prefix('!') {
-            if excluded.eq_ignore_ascii_case(host) {
-                return false;
-            }
-        } else {
-            has_positive = true;
-            if entry.eq_ignore_ascii_case("any") || entry.eq_ignore_ascii_case(host) {
-                positive_match = true;
-            }
-        }
-    }
-    if has_positive { positive_match } else { true }
 }
 
 #[cfg(test)]
@@ -794,6 +805,24 @@ mod tests {
     ) -> Result<ResolutionOutcome, DepError> {
         let registry = registry(dir, transport);
         resolve_dependencies(root, &registry, existing)
+    }
+
+    fn target(triple: &str) -> Target {
+        match Target::parse(triple) {
+            Ok(target) => target,
+            Err(error) => panic!("target `{triple}` should parse: {error}"),
+        }
+    }
+
+    fn resolve_for_target(
+        dir: &TempDir,
+        transport: &Arc<FakeTransport>,
+        root: &RootRequirements,
+        existing: Option<&Lockfile>,
+        target: &Target,
+    ) -> Result<ResolutionOutcome, DepError> {
+        let registry = registry(dir, transport);
+        resolve_dependencies_for_target(root, &registry, existing, target)
     }
 
     #[test]
@@ -1413,77 +1442,141 @@ mod tests {
     }
 
     #[test]
-    fn optional_platform_mismatch_is_skipped_with_warning() {
+    fn optional_platform_mismatch_is_locked_with_warning() {
         let dir = temp_dir();
         let transport = fake_transport(vec![(
             "native",
             packument(
                 "native",
-                vec![version_with("native", "1.0.0", json!({"os": ["nonexistent-os"]}))],
+                vec![version_with("native", "1.0.0", json!({"os": ["linux"]}))],
                 &[],
             ),
         )]);
         let root = root_specs(&[("native", "1.0.0", true)], &[]);
+        let windows = target("x86_64-pc-windows-msvc");
         let outcome = must(
-            resolve(&dir, &transport, &root, None),
-            "optional platform skip should succeed",
+            resolve_for_target(&dir, &transport, &root, None, &windows),
+            "optional platform mismatch should still resolve",
         );
-        assert!(!outcome.lockfile.packages.contains_key("native@1.0.0"));
+        let locked = match outcome.lockfile.packages.get("native@1.0.0") {
+            Some(package) => package,
+            None => panic!("optional platform package should stay locked for other targets"),
+        };
+        assert!(locked.optional);
+        assert_eq!(locked.os.as_deref(), Some(&["linux".to_owned()][..]));
+        assert!(!locked.supports_target(&windows));
+        assert!(locked.supports_target(&target("x86_64-unknown-linux-gnu")));
         assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
         assert!(outcome.warnings[0].contains("native"), "{}", outcome.warnings[0]);
-        assert!(outcome.warnings[0].contains("platform"), "{}", outcome.warnings[0]);
+        assert!(
+            outcome.warnings[0].contains("x86_64-pc-windows-msvc"),
+            "{}",
+            outcome.warnings[0]
+        );
+        assert!(outcome.warnings[0].contains("skipped"), "{}", outcome.warnings[0]);
     }
 
     #[test]
-    fn required_package_is_not_platform_filtered() {
+    fn required_platform_mismatch_is_an_error() {
         let dir = temp_dir();
         let transport = fake_transport(vec![(
             "native",
             packument(
                 "native",
-                vec![version_with("native", "1.0.0", json!({"os": ["nonexistent-os"]}))],
+                vec![version_with("native", "1.0.0", json!({"os": ["linux"]}))],
                 &[],
             ),
         )]);
         let root = root_with(&[("native", "1.0.0")], &[]);
-        let outcome = must(
-            resolve(&dir, &transport, &root, None),
-            "required package should be kept",
-        );
-        assert!(outcome.lockfile.packages.contains_key("native@1.0.0"));
-        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        let windows = target("x86_64-pc-windows-msvc");
+        let error = match resolve_for_target(&dir, &transport, &root, None, &windows) {
+            Err(error) => error,
+            Ok(_) => panic!("required platform mismatch should fail"),
+        };
+        match error {
+            DepError::UnsupportedPlatform {
+                package,
+                target: failed_target,
+                reason,
+            } => {
+                assert_eq!(package, "native@1.0.0");
+                assert_eq!(failed_target, "x86_64-pc-windows-msvc");
+                assert!(reason.contains("linux"), "{reason}");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
     }
 
     #[test]
-    fn platform_lists_follow_npm_negation_and_any_rules() {
-        let linux = ["linux".to_owned()];
-        assert!(matches_platform_list(None, "linux"));
-        assert!(matches_platform_list(Some(&[]), "linux"));
-        assert!(matches_platform_list(Some(&linux), "linux"));
-        assert!(!matches_platform_list(Some(&linux), "win32"));
-        assert!(matches_platform_list(Some(&["any".to_owned()]), "win32"));
-        assert!(!matches_platform_list(Some(&["!linux".to_owned()]), "linux"));
-        assert!(matches_platform_list(Some(&["!win32".to_owned()]), "linux"));
-        assert!(!matches_platform_list(
-            Some(&["any".to_owned(), "!win32".to_owned()]),
-            "win32"
-        ));
-        assert!(matches_platform_list(
-            Some(&["any".to_owned(), "!win32".to_owned()]),
-            "linux"
-        ));
-        assert!(platform_compatible(
-            Some(&["linux".to_owned()]),
-            Some(&["x64".to_owned()]),
-            "linux",
-            "x64"
-        ));
-        assert!(!platform_compatible(
-            Some(&["linux".to_owned()]),
-            Some(&["x64".to_owned()]),
-            "linux",
-            "arm64"
-        ));
+    fn platform_selection_uses_libc_on_linux() {
+        let dir = temp_dir();
+        let transport = fake_transport(vec![(
+            "native",
+            packument(
+                "native",
+                vec![version_with(
+                    "native",
+                    "1.0.0",
+                    json!({"os": ["linux"], "cpu": ["x64"], "libc": ["musl"]}),
+                )],
+                &[],
+            ),
+        )]);
+        let root = root_specs(&[("native", "1.0.0", true)], &[]);
+        let glibc = target("x86_64-unknown-linux-gnu");
+        let outcome = must(
+            resolve_for_target(&dir, &transport, &root, None, &glibc),
+            "optional libc mismatch should still resolve",
+        );
+        let locked = match outcome.lockfile.packages.get("native@1.0.0") {
+            Some(package) => package,
+            None => panic!("optional libc package should stay locked"),
+        };
+        assert_eq!(locked.libc.as_deref(), Some(&["musl".to_owned()][..]));
+        assert!(!locked.supports_target(&glibc));
+        assert!(locked.supports_target(&target("x86_64-unknown-linux-musl")));
+        assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+        assert!(outcome.warnings[0].contains("libc"), "{}", outcome.warnings[0]);
+
+        let required = root_with(&[("native", "1.0.0")], &[]);
+        let error = match resolve_for_target(&dir, &transport, &required, None, &glibc) {
+            Err(error) => error,
+            Ok(_) => panic!("required libc mismatch should fail"),
+        };
+        assert!(matches!(error, DepError::UnsupportedPlatform { .. }), "{error}");
+    }
+
+    #[test]
+    fn target_change_reuses_a_matching_lock_without_registry_calls() {
+        let dir = temp_dir();
+        let transport = fake_transport(vec![(
+            "native",
+            packument(
+                "native",
+                vec![version_with("native", "1.0.0", json!({"os": ["linux"]}))],
+                &[],
+            ),
+        )]);
+        let root = root_specs(&[("native", "1.0.0", true)], &[]);
+        let windows = target("x86_64-pc-windows-msvc");
+        let first = must(
+            resolve_for_target(&dir, &transport, &root, None, &windows),
+            "first resolution should succeed",
+        );
+        let calls = transport.request_count();
+        let linux = target("x86_64-unknown-linux-gnu");
+        let second = must(
+            resolve_for_target(&dir, &transport, &root, Some(&first.lockfile), &linux),
+            "lock reuse should succeed for another target",
+        );
+        assert_eq!(transport.request_count(), calls, "lock reuse must not hit the registry");
+        assert_eq!(second.lockfile, first.lockfile);
+        assert!(second.warnings.is_empty(), "{:?}", second.warnings);
+        let locked = match second.lockfile.packages.get("native@1.0.0") {
+            Some(package) => package,
+            None => panic!("native should stay locked"),
+        };
+        assert!(locked.supports_target(&linux));
     }
 
     #[test]

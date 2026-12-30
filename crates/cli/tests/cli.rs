@@ -232,6 +232,7 @@ fn init_check_doctor_and_stock_build() {
     let help_text = stdout(&help);
     assert!(help_text.contains("Usage:"), "{help_text}");
     assert!(help_text.contains("install [--offline]"), "{help_text}");
+    assert!(help_text.contains("--all-targets"), "{help_text}");
 
     let doctor = korvid(&project, &["doctor"]);
     assert_eq!(code(&doctor), 0, "doctor failed: {}", stderr(&doctor));
@@ -516,6 +517,9 @@ fn usage_errors_exit_two() {
         vec!["import", "package.json", "extra"],
         vec!["install", "--bogus"],
         vec!["install", "extra"],
+        vec!["install", "--target"],
+        vec!["install", "--target", "not-a-target"],
+        vec!["install", "--target", "x86_64-pc-windows-msvc", "--all-targets"],
     ] {
         let output = korvid(dir.path(), &invocation);
         assert_eq!(code(&output), 2, "{invocation:?}: {}", stderr(&output));
@@ -659,5 +663,11 @@ fn install_without_dependencies_succeeds_and_creates_no_lockfile() {
         "{}",
         stdout(&offline)
     );
+    assert!(!root.join("korvid.lock").exists());
+
+    let targeted = korvid(root, &["install", "--target", "x86_64-unknown-linux-gnu"]);
+    assert_eq!(code(&targeted), 0, "{}", stderr(&targeted));
+    let all_targets = korvid(root, &["install", "--all-targets"]);
+    assert_eq!(code(&all_targets), 0, "{}", stderr(&all_targets));
     assert!(!root.join("korvid.lock").exists());
 }

@@ -79,7 +79,8 @@ Commands:
                         Run headless *.test.js/*.test.ts tests on the host runner
   import package.json [--dry-run] [--overwrite]
                         Merge the root package.json dependency maps into korvid.toml
-  install [--offline]   Resolve dependencies, populate the store and write korvid.lock
+  install [--offline] [--target <triple>] [--all-targets]
+                        Resolve dependencies, populate the store and write korvid.lock
   doctor                Show versions, host target, embedded runners and Cargo
   clean [--yes]         Remove the target/korvid cache
   help, version
@@ -92,6 +93,11 @@ Build options:
   --out <path>            Output path (default: dist/<name>[.exe], project-relative)
   --profile dev|release   Host plugin projects only
   --quiet                 Suppress the build summary
+
+Install options:
+  --offline               Use only cached registry metadata and the local store
+  --target <triple>       Select packages for a build target (default: host target)
+  --all-targets           Select every platform branch in korvid.lock
 ";
 
 pub fn help_text() -> &'static str {
@@ -382,15 +388,31 @@ fn command_import(args: &[String]) -> Result<u8, Error> {
 
 fn command_install(args: &[String]) -> Result<u8, Error> {
     let mut options = install::InstallOptions::default();
-    for arg in args {
-        match arg.as_str() {
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
             "--offline" => options.offline = true,
+            "--all-targets" => options.all_targets = true,
+            "--target" => {
+                let triple = take_value(args, &mut index, "--target")?;
+                let target = deps::Target::parse(&triple).map_err(|error| Error::Usage(error.to_string()))?;
+                if options.target.is_some() {
+                    return Err(Error::Usage("`--target` may be given only once".to_owned()));
+                }
+                options.target = Some(target);
+            }
             other => {
                 return Err(Error::Usage(format!(
                     "unknown option or argument `{other}` for `install`"
                 )));
             }
         }
+        index += 1;
+    }
+    if options.target.is_some() && options.all_targets {
+        return Err(Error::Usage(
+            "`--target` and `--all-targets` cannot be combined".to_owned(),
+        ));
     }
     let dir = current_dir()?;
     let outcome = install::install_project(&dir, options).map_err(Error::failure)?;
@@ -484,6 +506,9 @@ mod tests {
             vec!["import", "package.json", "extra"],
             vec!["install", "--bogus"],
             vec!["install", "extra"],
+            vec!["install", "--target"],
+            vec!["install", "--target", "not-a-target"],
+            vec!["install", "--target", "x86_64-pc-windows-msvc", "--all-targets"],
             vec!["doctor", "extra"],
             vec!["clean", "--bogus"],
             vec!["run", "stray"],

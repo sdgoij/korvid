@@ -71,6 +71,7 @@ pub struct PackageVersion {
     pub peer_dependencies_meta: Option<Value>,
     pub os: Option<Vec<String>>,
     pub cpu: Option<Vec<String>>,
+    pub libc: Option<Vec<String>>,
     pub deprecated: Option<Value>,
     pub dist: DistMetadata,
 }
