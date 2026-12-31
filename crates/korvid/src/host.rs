@@ -5637,11 +5637,11 @@ fn native_process_kill_pid(call: &FunctionCall<'_>, shared: &Shared) -> Result<J
     let number = call
         .arg(0)
         .and_then(|value| value.as_number())
-        .ok_or_else(|| type_error("process.kill: pid must be a positive integer"))?;
-    if !number.is_finite() || number < 1.0 || number.fract() != 0.0 || number > f64::from(u32::MAX) {
-        return Err(type_error("process.kill: pid must be a positive integer"));
+        .ok_or_else(|| type_error("process.kill: pid must be a non-zero integer"))?;
+    if !number.is_finite() || number == 0.0 || number.fract() != 0.0 || number.abs() > f64::from(i32::MAX) {
+        return Err(type_error("process.kill: pid must be a non-zero integer"));
     }
-    let pid = number as u32;
+    let pid = number as i32;
     let signal = call
         .arg(1)
         .and_then(|value| value.as_string())

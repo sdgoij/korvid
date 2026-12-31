@@ -475,10 +475,11 @@ stdout/stderr (pipe/inherit/ignore follow the child's stdio), `process.execArgv`
 is an empty array, and worker ids are process-global so nested workers relay
 messages through their parent without colliding in the port hub. `child.kill`
 and `process.kill` forward named/numeric signals on Unix (`SIGTERM`, `SIGKILL`,
-`SIGINT`, ...), while Windows terminates directly and unknown signals error.
-OS signal listeners/handlers (`process.on('SIGINT')`), process-tree termination,
-Windows job objects, compiled snapshot fork, `process.stdin` and `process.ppid`
-remain open.
+`SIGINT`, ...), `process.kill(-pid, ...)` signals the process group of a
+`detached` child, while Windows terminates directly and unknown signals error.
+OS signal listeners/handlers (`process.on('SIGINT')`), automatic process-tree
+termination, Windows job objects, compiled snapshot fork, `process.stdin` and
+`process.ppid` remain open.
 
 ## Files likely touched
 

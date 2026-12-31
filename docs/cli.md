@@ -1087,8 +1087,9 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   window/event loop; use them from tests, fork children or with care).
   `process.kill(pid, signal)` is gated by the same capability and signals
   children tracked by the current realm (it does not signal arbitrary PIDs);
-  on Unix named/numeric signals are forwarded to the child, while Windows
-  terminates directly;
+  on Unix named/numeric signals are forwarded to the child (a negative pid
+  targets the process group of a `detached` child), while Windows terminates
+  directly;
   `process.exit`/`process.exitCode` record the exit status used by fork
   children and worker realms (the main realm quits after the current turn).
   `process.on('exit')` listeners run once with the exit code when a realm

@@ -614,6 +614,39 @@ fn child_kill_forwards_the_requested_unix_signal() -> Result<(), String> {
     wait_for(&app, "killed=true|code=null|signal=SIGTERM")
 }
 
+#[cfg(unix)]
+const GROUP_KILL_MAIN: &str = r#"
+import { div } from "korvid";
+import { spawn } from "node:child_process";
+
+export default async function main(app) {
+  let out = "pending";
+  const child = spawn("sh", ["-c", "sleep 10 & wait"], { detached: true });
+  let alive = false;
+  let killed = false;
+  child.on("spawn", () => {
+    alive = process.kill(-child.pid, 0);
+    killed = process.kill(-child.pid, "SIGTERM");
+  });
+  child.on("exit", (code, signal) => {
+    out = "alive=" + alive + "|killed=" + killed + "|signal=" + signal;
+  });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[cfg(unix)]
+#[test]
+fn negative_pid_signals_a_detached_process_group() -> Result<(), String> {
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", GROUP_KILL_MAIN)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "alive=true|killed=true|signal=SIGTERM")
+}
+
 const PROCESS_KILL_DISABLED_MAIN: &str = r#"
 import { div } from "korvid";
 

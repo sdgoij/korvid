@@ -5977,8 +5977,8 @@ function installProcessBasics() {
   defineIfAbsent("kill", {
     value: function kill(pid, signal = undefined) {
       const target = typeof pid === "string" ? Number(pid) : pid;
-      if (typeof target !== "number" || !Number.isInteger(target) || target <= 0) {
-        throw new TypeError("process.kill: pid must be a positive integer");
+      if (typeof target !== "number" || !Number.isInteger(target) || target === 0) {
+        throw new TypeError("process.kill: pid must be a non-zero integer");
       }
       const sig = signal === undefined || signal === null ? "SIGTERM" : String(signal);
       const result = JSON.parse(bridge().processKillPid(target, sig));
