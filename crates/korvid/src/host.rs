@@ -4025,6 +4025,13 @@ struct NetConnectOptions {
     reject_unauthorized: Option<bool>,
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct NetListenOptions {
+    cert_pem: Option<String>,
+    key_pem: Option<String>,
+}
+
 fn authorize_net_host(shared: &Shared, host: &str) -> Result<(), JsError> {
     let capability = shared.state().borrow().net.clone();
     if matches!(capability, NetCapability::Disabled) {
@@ -4080,10 +4087,29 @@ fn native_net_listen(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue
         return Err(type_error("netListen: port must be between 0 and 65535"));
     }
     let _backlog = call.arg(2).and_then(|value| value.as_number());
+    let options_json = call.arg(3).and_then(|value| value.as_string()).unwrap_or_default();
+    let options: NetListenOptions = if options_json.trim().is_empty() {
+        NetListenOptions::default()
+    } else {
+        serde_json::from_str(&options_json)
+            .map_err(|error| type_error(format!("netListen: invalid options: {error}")))?
+    };
     authorize_net_host(shared, &host)?;
+    let tls = match (options.cert_pem, options.key_pem) {
+        (None, None) => None,
+        (Some(cert_pem), Some(key_pem)) => Some(
+            crate::sockets::server_tls_config(&cert_pem, &key_pem)
+                .map_err(|message| type_error(format!("netListen: {message}")))?,
+        ),
+        _ => {
+            return Err(type_error(
+                "netListen: TLS servers require both a certificate and a private key",
+            ));
+        }
+    };
     let state_rc = shared.state();
     let mut state = state_rc.borrow_mut();
-    let id = state.sockets.listen(&host, port as u16);
+    let id = state.sockets.listen(&host, port as u16, tls);
     Ok(JsValue::number(id as f64))
 }
 

@@ -7,6 +7,7 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use korvid::{
@@ -1058,6 +1059,126 @@ fn node_http_server_answers_requests_and_upgrades() -> Result<(), String> {
         }
         if Instant::now() > deadline {
             return Err(format!("http server did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+fn pem_block(label: &str, der: &[u8]) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for chunk in encoded.as_bytes().chunks(64) {
+        out.push_str(&String::from_utf8_lossy(chunk));
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
+const NODE_HTTPS_SERVER_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import https from "node:https";
+
+export default async function main(app) {
+  let status = 0;
+  let body = "";
+  let upgraded = false;
+  let echoed = "";
+  let closed = false;
+  let failure = "";
+  const server = https.createServer({ cert: __CERT__, key: __KEY__ }, (req, res) => {
+    const text = "secure " + req.method + " " + req.url;
+    res.writeHead(200, { "Content-Type": "text/plain", "Content-Length": text.length });
+    res.end(text);
+  });
+  server.on("upgrade", (req, socket, head) => {
+    void req;
+    void head;
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+    );
+    socket.on("data", (chunk) => {
+      socket.write(chunk);
+    });
+  });
+  server.on("error", (error) => {
+    failure += "listen:" + error.message;
+  });
+  server.on("close", () => {
+    closed = true;
+  });
+  server.on("listening", () => {
+    const port = server.address().port;
+    const req = https.get(
+      { host: "127.0.0.1", port, path: "/tls", rejectUnauthorized: false },
+      (res) => {
+        status = res.statusCode;
+        res.on("data", (chunk) => {
+          body += Buffer.from(chunk).toString();
+        });
+        res.on("end", () => {
+          const up = https.request({
+            host: "127.0.0.1",
+            port,
+            path: "/wss",
+            rejectUnauthorized: false,
+            headers: { Connection: "Upgrade", Upgrade: "websocket" },
+          });
+          up.on("upgrade", (response, socket, head) => {
+            upgraded = response.statusCode === 101 && Buffer.from(head).toString() === "";
+            socket.on("data", (chunk) => {
+              echoed += Buffer.from(chunk).toString();
+              if (echoed === "ping") {
+                socket.end();
+                server.close();
+              }
+            });
+            socket.write("ping");
+          });
+          up.on("error", (error) => {
+            failure += "up:" + error.message;
+          });
+          up.end();
+        });
+      },
+    );
+    req.on("error", (error) => {
+      failure += "get:" + error.message;
+    });
+  });
+  server.listen(0, "127.0.0.1");
+
+  await app.openWindow({}, () =>
+    div().child(
+      "status=" + status + "|body=" + body + "|upgraded=" + upgraded +
+        "|echoed=" + echoed + "|closed=" + closed + "|error=" + failure,
+    ),
+  );
+}
+"#;
+
+#[test]
+fn node_https_server_answers_requests_and_upgrades() -> Result<(), String> {
+    let cert = serde_json::to_string(&pem_block("CERTIFICATE", TLS_CERT)).map_err(|error| error.to_string())?;
+    let key = serde_json::to_string(&pem_block("PRIVATE KEY", TLS_KEY)).map_err(|error| error.to_string())?;
+    let source = NODE_HTTPS_SERVER_APP
+        .replace("__CERT__", &cert)
+        .replace("__KEY__", &key);
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", &source)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "status=200|body=secure GET /tls|upgraded=true|echoed=ping|closed=true|error=" {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("https server did not settle: {current}"));
         }
         std::thread::sleep(Duration::from_millis(5));
     }

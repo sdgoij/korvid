@@ -14,10 +14,12 @@ use std::thread;
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer, ServerName, UnixTime,
+};
 use rustls::{
-    ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
-    StreamOwned,
+    ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, RootCertStore, ServerConfig,
+    ServerConnection, SignatureScheme, StreamOwned,
 };
 
 use crate::base64;
@@ -35,6 +37,61 @@ pub(crate) struct SocketManager {
 pub(crate) struct TlsClientOptions {
     pub servername: String,
     pub reject_unauthorized: bool,
+}
+
+/// Build a rustls server configuration from PEM-encoded certificate chain and
+/// private key text (the `cert`/`key` options of `https.createServer`).
+pub(crate) fn server_tls_config(cert_pem: &str, key_pem: &str) -> Result<Arc<ServerConfig>, String> {
+    let certs = parse_pem_blocks(cert_pem, "CERTIFICATE")?
+        .into_iter()
+        .map(CertificateDer::from)
+        .collect::<Vec<_>>();
+    if certs.is_empty() {
+        return Err("tls: no CERTIFICATE block found in server `cert`".to_owned());
+    }
+    let key = parse_private_key(key_pem)?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("tls: cannot build server configuration: {error}"))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|error| format!("tls: invalid server certificate or key: {error}"))?;
+    Ok(Arc::new(config))
+}
+
+fn parse_pem_blocks(text: &str, label: &str) -> Result<Vec<Vec<u8>>, String> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let mut blocks = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(&begin) {
+        let after = &rest[start + begin.len()..];
+        let Some(stop) = after.find(&end) else {
+            return Err(format!("tls: incomplete PEM block for {label}"));
+        };
+        let body = after[..stop]
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect::<String>();
+        let bytes = base64::decode(&body).map_err(|error| format!("tls: invalid PEM base64: {error}"))?;
+        blocks.push(bytes);
+        rest = &after[stop + end.len()..];
+    }
+    Ok(blocks)
+}
+
+fn parse_private_key(text: &str) -> Result<PrivateKeyDer<'static>, String> {
+    if let Some(bytes) = parse_pem_blocks(text, "PRIVATE KEY")?.into_iter().next() {
+        return Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(bytes)));
+    }
+    if let Some(bytes) = parse_pem_blocks(text, "RSA PRIVATE KEY")?.into_iter().next() {
+        return Ok(PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(bytes)));
+    }
+    if let Some(bytes) = parse_pem_blocks(text, "EC PRIVATE KEY")?.into_iter().next() {
+        return Ok(PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(bytes)));
+    }
+    Err("tls: no private key block found in server `key`".to_owned())
 }
 
 #[derive(Default)]
@@ -229,7 +286,7 @@ impl SocketManager {
         id
     }
 
-    pub(crate) fn listen(&mut self, host: &str, port: u16) -> u64 {
+    pub(crate) fn listen(&mut self, host: &str, port: u16, tls: Option<Arc<ServerConfig>>) -> u64 {
         let (id, receiver) = {
             let mut inner = match self.inner.lock() {
                 Ok(inner) => inner,
@@ -247,7 +304,7 @@ impl SocketManager {
         let host = host.to_owned();
         let spawned = thread::Builder::new()
             .name(format!("korvid-server-{id}"))
-            .spawn(move || run_server(id, &host, port, receiver, registry, events));
+            .spawn(move || run_server(id, &host, port, receiver, registry, events, tls));
         if let Err(error) = spawned {
             push_error_message(
                 &self.events,
@@ -415,6 +472,7 @@ fn run_server(
     commands: Receiver<ServerCommand>,
     registry: Weak<Mutex<SocketRegistry>>,
     events: Arc<Mutex<VecDeque<SocketEvent>>>,
+    tls: Option<Arc<ServerConfig>>,
 ) {
     let listener = match TcpListener::bind((host, port)) {
         Ok(listener) => listener,
@@ -478,9 +536,13 @@ fn run_server(
                     },
                 );
                 let events_clone = events.clone();
+                let tls_config = tls.clone();
                 let spawned = thread::Builder::new()
                     .name(format!("korvid-socket-{socket_id}"))
-                    .spawn(move || run_io(socket_id, stream, receiver, events_clone));
+                    .spawn(move || match tls_config {
+                        None => run_io(socket_id, stream, receiver, events_clone),
+                        Some(config) => run_server_tls_io(socket_id, stream, config, receiver, events_clone),
+                    });
                 if let Err(error) = spawned {
                     push_error_message(
                         &events,
@@ -507,6 +569,60 @@ fn run_server(
             }
         }
     }
+}
+
+fn run_server_tls_io(
+    id: u64,
+    stream: TcpStream,
+    config: Arc<ServerConfig>,
+    commands: Receiver<SocketCommand>,
+    events: Arc<Mutex<VecDeque<SocketEvent>>>,
+) {
+    let connection = match ServerConnection::new(config) {
+        Ok(connection) => connection,
+        Err(error) => {
+            push_error_message(&events, id, format!("tls: {error}"), "ERR_TLS");
+            push_event(&events, SocketEvent::Closed { id, had_error: true });
+            return;
+        }
+    };
+    let mut stream = StreamOwned::new(connection, stream);
+    while stream.conn.is_handshaking() {
+        match stream.conn.complete_io(&mut stream.sock) {
+            Ok((read, written)) => {
+                if read == 0 && written == 0 {
+                    push_error_message(
+                        &events,
+                        id,
+                        "tls: connection closed during handshake".to_owned(),
+                        "ECONNRESET",
+                    );
+                    push_event(&events, SocketEvent::Closed { id, had_error: true });
+                    return;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                thread::sleep(READ_POLL_INTERVAL);
+            }
+            Err(error) => {
+                let message = format!("tls: {error}");
+                let code = if error.kind() == ErrorKind::InvalidData {
+                    "ERR_SSL_WRONG_VERSION_NUMBER"
+                } else {
+                    error_code(error.kind())
+                };
+                push_error_message(&events, id, message, code);
+                push_event(&events, SocketEvent::Closed { id, had_error: true });
+                return;
+            }
+        }
+    }
+    run_io(id, stream, commands, events);
 }
 
 fn establish_tls(
@@ -669,6 +785,14 @@ impl SocketIo for StreamOwned<ClientConnection, TcpStream> {
     }
 }
 
+impl SocketIo for StreamOwned<ServerConnection, TcpStream> {
+    fn shutdown_write(&mut self) {
+        self.conn.send_close_notify();
+        let _ = self.conn.complete_io(&mut self.sock);
+        let _ = self.sock.shutdown(Shutdown::Write);
+    }
+}
+
 fn run_io<S: SocketIo>(
     id: u64,
     mut stream: S,
@@ -708,6 +832,9 @@ fn run_io<S: SocketIo>(
         }
         match stream.read(&mut buffer) {
             Ok(0) => {
+                // Echo a clean close back so a TLS peer sees a close_notify
+                // rather than an unexpected EOF when the worker drops.
+                stream.shutdown_write();
                 push_event(&events, SocketEvent::End { id });
                 push_event(&events, SocketEvent::Closed { id, had_error: false });
                 return;

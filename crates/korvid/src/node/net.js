@@ -527,7 +527,9 @@ export class Server extends EventEmitter {
     }
     let id;
     try {
-      id = bridge().netListen(host, port, backlog);
+      const tlsPayload =
+        this._listenTls === undefined || this._listenTls === null ? "" : JSON.stringify(this._listenTls);
+      id = bridge().netListen(host, port, backlog, tlsPayload);
     } catch (error) {
       const failure = asError(error);
       defer(() => this._emitServerError(failure));
@@ -593,6 +595,10 @@ export class Server extends EventEmitter {
     this.emit("error", error);
   }
 
+  _newAcceptedSocket() {
+    return new Socket();
+  }
+
   _onServerEvent(event) {
     switch (event.type) {
       case "listening": {
@@ -607,7 +613,7 @@ export class Server extends EventEmitter {
         break;
       }
       case "accepted": {
-        const socket = new Socket();
+        const socket = this._newAcceptedSocket();
         socket._attachAccepted(event.socketId, event.remoteAddress, event.remotePort);
         this._connections.add(socket);
         socket.once("close", () => {

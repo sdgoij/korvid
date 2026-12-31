@@ -42,8 +42,13 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
   server, an HTTP GET + WebSocket-style `upgrade`, and capability denial on
   listen. A scratch probe using npm `ws@8.23.1` completes a real server+client
   WebSocket message round-trip under `korvid run`.
-- Next: hardening (timeouts, backpressure, TLS servers / `https.createServer`,
-  reload stress) and the separate listen capability decision below.
+- `https.createServer({ cert, key })` now works: PEM certificate/key options
+  are parsed in the host, accepted sockets perform the rustls server handshake
+  in the worker, and the decrypted stream feeds the `node:http` server parser.
+  A headless test covers HTTPS GET plus a TLS `upgrade` round-trip, and socket
+  workers send a `close_notify` on peer EOF so TLS peers close cleanly.
+- Next: hardening (timeouts, backpressure, reload stress, TLS options such as
+  client certificates) and the separate listen capability decision below.
 
 ## Goals
 
@@ -182,6 +187,11 @@ destroys every socket from the previous realm (same pattern as
   surfaces a warning path. Verification failures are `Error` events with a
   `code` (`DEPTH_ZERO_SELF_SIGNED_CERT`, `ERR_TLS_CERT_ALTNAME_INVALID`,
   `CERT_HAS_EXPIRED`, ...) so packages can branch.
+- TLS servers (`https.createServer`) parse PEM `cert` and `key` options
+  (PKCS#8, PKCS#1 or SEC1 private keys) and run the rustls server handshake on
+  each accepted worker thread; the decrypted stream reuses the ordinary socket
+  I/O loop. Client certificate verification, `pfx`/`passphrase` and TLS
+  session resumption are out of scope for now.
 
 ### 4. JS modules
 
@@ -239,7 +249,9 @@ header parsing:
   socket, head)` when an `Upgrade` header is present, leaving the socket live
   for `ws` handshakes. Responses use explicit `Content-Length` or HTTP/1.1 chunked
   encoding, and keep-alive connections are reused when the client allows it.
-  `https.createServer` is not implemented yet and throws a clear error.
+  `https.createServer({ cert, key }, ...)` returns an `https.Server` whose
+  accepted sockets are TLS (`socket.encrypted === true`); the rest of the HTTP
+  server path is shared.
 
 ### 5. Event-loop integration
 
@@ -297,7 +309,7 @@ sequenceDiagram
 | `crates/korvid/src/host.rs` | `net*` bridge functions, pump drain, reload teardown |
 | `crates/korvid/src/node/net.js` | `Socket`, `Server`, `createConnection`, IP helpers |
 | `crates/korvid/src/node/tls.js` | `TLSSocket`, `connect` |
-| `crates/korvid/src/node/http.js` / `https.js` | request/response/upgrade client and `createServer` |
+| `crates/korvid/src/node/http.js` / `https.js` | request/response/upgrade client and http/https `createServer` |
 | `crates/korvid/src/node/querystring.js` | done (pure JS; used by `ws` for auth URL decoding) |
 | `crates/cli/src/{compile,lsp,packages,paths}.rs` | module registration and allow-lists |
 | `docs/vscode-probe.md`, `docs/react.md`, `docs/cli.md`, `docs/bindings.md` | status and inventory updates |
@@ -318,7 +330,8 @@ sequenceDiagram
    installed in a fixture.
 5. **Server phase:** `http.createServer` + `upgrade` echo test, capability
    gating for listen (done in headless tests; real `ws` server+client round-trip
-   verified in the scratch probe).
+   verified in the scratch probe; TLS `https.createServer` covered by an HTTPS
+   GET + upgrade test).
 
 ## Suggested implementation order
 
@@ -329,6 +342,7 @@ sequenceDiagram
    and completes a handshake against a local echo server.
 5. `net.Server` + `http.createServer` with listen capability; verify `ws`
    server upgrade (done, sharing `[capabilities] net` until `net_listen` exists).
+   `https.createServer` with PEM cert/key and TLS accept workers (done).
 6. Hardening: timeouts/backpressure/cancellation, error codes, IPv6, reload
    stress, optional shared TLS config with `fetch`.
 

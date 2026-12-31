@@ -1,16 +1,63 @@
-// node:https — the node:http client with TLS connections by default.
-// TLS sockets come through node:tls (rustls) via the shared http client.
+// node:https — the node:http client with TLS connections by default, plus a
+// TLS `createServer` that decodes accepted sockets in the native worker and
+// hands the decrypted stream to the node:http server parser.
 
+import { Buffer } from "node:buffer";
 import {
   ClientRequest,
   IncomingMessage,
   METHODS,
   STATUS_CODES,
+  Server as HttpServer,
   _requestWithSecure,
 } from "node:http";
+import tls from "node:tls";
 
-export function createServer() {
-  throw new Error("node:https: TLS servers are not supported yet");
+function pemText(value, name) {
+  if (typeof value === "string") {
+    return value;
+  }
+  if (value instanceof Uint8Array) {
+    return Buffer.from(value).toString("latin1");
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => pemText(item, name)).join("\n");
+  }
+  throw new TypeError("node:https: server option `" + name + "` must be a PEM string, Buffer or array");
+}
+
+export class Server extends HttpServer {
+  constructor(options = undefined, requestListener = undefined) {
+    if (typeof options === "function") {
+      requestListener = options;
+      options = undefined;
+    }
+    super();
+    const tlsOptions = options !== null && typeof options === "object" ? options : {};
+    if (tlsOptions.key === undefined || tlsOptions.key === null) {
+      throw new TypeError("node:https: server options must include `key`");
+    }
+    if (tlsOptions.cert === undefined || tlsOptions.cert === null) {
+      throw new TypeError("node:https: server options must include `cert`");
+    }
+    this._listenTls = {
+      certPem: pemText(tlsOptions.cert, "cert"),
+      keyPem: pemText(tlsOptions.key, "key"),
+    };
+    if (typeof requestListener === "function") {
+      this.on("request", requestListener);
+    }
+  }
+
+  _newAcceptedSocket() {
+    const socket = new tls.TLSSocket();
+    socket.encrypted = true;
+    return socket;
+  }
+}
+
+export function createServer(options = undefined, requestListener = undefined) {
+  return new Server(options, requestListener);
 }
 
 export function request(...args) {
@@ -30,7 +77,8 @@ export default {
   STATUS_CODES,
   ClientRequest,
   IncomingMessage,
+  Server,
+  createServer,
   request,
   get,
-  createServer,
 };
