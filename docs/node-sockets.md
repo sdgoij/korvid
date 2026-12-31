@@ -50,12 +50,13 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
   in the worker, and the decrypted stream feeds the `node:http` server parser.
   A headless test covers HTTPS GET plus a TLS `upgrade` round-trip, and socket
   workers send a `close_notify` on peer EOF so TLS peers close cleanly.
-- Next: hardening (timeouts, backpressure, reload stress, TLS options such as
-  client certificates). The separate `net_listen` capability is implemented
+- Next: hardening (timeouts, backpressure, TLS options such as client
+  certificates). The separate `net_listen` capability is implemented
   (optional, inherits `net` when unset) and covered by headless tests for
   disablement, allowlist bind checks, and bind-without-outbound separation.
   `net.Server.close()` now waits for active connections before emitting
-  `close`.
+  `close`. A GPUI view test verifies dev reload drops the old realm's
+  `SocketManager`: accepted sockets close and the old listener stops accepting.
 
 ## Goals
 

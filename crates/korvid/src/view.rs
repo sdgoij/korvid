@@ -117,7 +117,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use crate::disk::{DiskConfig, DiskFs, DiskNodeEnv, DiskPackageRoot, DiskStorage};
+    use crate::disk::{DiskConfig, DiskFs, DiskNet, DiskNodeEnv, DiskPackageRoot, DiskStorage};
     use crate::host::{ChangeOutcome, Shared};
     use crate::host_builder::{HostBuilder, HostFactory};
     use crate::net::{NetError, NetRequest, NetResponse, NetTransport};
@@ -2939,6 +2939,172 @@ export default function main() {}
         }
         cx.run_until_parked();
         assert!(cx.update(|cx| cx.windows()).is_empty(), "unclaimed windows are closed");
+    }
+
+    const RELOAD_SOCKET_V1: &str = r#"
+import { div } from "korvid";
+import net from "node:net";
+
+export default function main(app) {
+  let port = 0;
+  const server = net.createServer((socket) => {
+    socket.on("data", (chunk) => socket.write(chunk));
+  });
+  server.on("listening", () => {
+    port = server.address().port;
+  });
+  server.listen(0, "127.0.0.1");
+  app.openWindow({ title: "Reload sockets", width: 300, height: 200 }, () =>
+    div().size(300, 200).child("version=one").child("port=" + port),
+  );
+}
+"#;
+
+    const RELOAD_SOCKET_V2: &str = r#"
+import { div } from "korvid";
+
+export default function main(app) {
+  app.openWindow({ title: "Reload sockets", width: 300, height: 200 }, () =>
+    div().size(300, 200).child("version=two"),
+  );
+}
+"#;
+
+    fn rendered_port(json: &str) -> Option<u16> {
+        let rest = json.split("port=").nth(1)?;
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u16>().ok().filter(|port| *port > 0)
+    }
+
+    #[gpui::test]
+    fn reload_closes_sockets_and_listeners(cx: &mut gpui::TestAppContext) {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        };
+        let root = dir.path();
+        let main_path = root.join("src").join("main.js");
+        if let Err(error) = std::fs::create_dir_all(main_path.parent().unwrap_or(root)) {
+            panic!("create src: {error}");
+        }
+        let write = |source: &str| {
+            if let Err(error) = std::fs::write(&main_path, source) {
+                panic!("write main.js: {error}");
+            }
+        };
+        write(RELOAD_SOCKET_V1);
+        let config = DiskConfig {
+            root: root.to_path_buf(),
+            name: "reload-sockets".to_owned(),
+            entry: "src/main.js".to_owned(),
+            includes: vec!["src/**".to_owned()],
+            fs: None,
+            storage: None,
+            net: Some(DiskNet::Toggle(true)),
+            net_listen: None,
+            modules: Default::default(),
+            resolved_imports: Default::default(),
+            package_roots: Vec::new(),
+            node_env: crate::disk::DiskNodeEnv::Development,
+            watch: false,
+            native_assets: Vec::new(),
+        };
+        let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
+        let bundle = match config.load_bundle(Vec::new()) {
+            Ok(bundle) => bundle,
+            Err(error) => panic!("load bundle: {error}"),
+        };
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("prepare: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let mut port = None;
+        for _ in 0..100 {
+            cx.background_executor.advance_clock(Duration::from_millis(50));
+            cx.run_until_parked();
+            if let Ok(json) = shared.render_json(1)
+                && let Some(found) = rendered_port(&json)
+            {
+                port = Some(found);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let port = match port {
+            Some(port) => port,
+            None => panic!("the app server should report a bound port"),
+        };
+        let mut client = match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(stream) => stream,
+            Err(error) => panic!("connect to the app server on port {port}: {error}"),
+        };
+        if let Err(error) = client.set_read_timeout(Some(Duration::from_millis(500))) {
+            panic!("set read timeout: {error}");
+        }
+        if let Err(error) = std::io::Write::write_all(&mut client, b"ping") {
+            panic!("write to the app server: {error}");
+        }
+        // Pump the host so the server accepts the connection and attaches its
+        // handlers before the realm is swapped.
+        for _ in 0..10 {
+            cx.background_executor.advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            let _ = shared.render_json(1);
+        }
+
+        write(RELOAD_SOCKET_V2);
+        if let Err(error) = cx.update(|cx| shared.reload(cx, &config, &factory)) {
+            panic!("reload failed: {error}");
+        }
+        cx.run_until_parked();
+        let after = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render after reload: {error}"),
+        };
+        assert!(after.contains("version=two"), "{after}");
+
+        let mut closed = false;
+        let mut buffer = [0u8; 16];
+        for _ in 0..100 {
+            match std::io::Read::read(&mut client, &mut buffer) {
+                Ok(0) => {
+                    closed = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => {
+                    closed = true;
+                    break;
+                }
+            }
+            cx.background_executor.advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(closed, "reload must close accepted sockets from the old realm");
+
+        let mut listener_closed = false;
+        for _ in 0..100 {
+            match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                Err(_) => {
+                    listener_closed = true;
+                    break;
+                }
+                Ok(_) => {
+                    cx.background_executor.advance_clock(Duration::from_millis(20));
+                    cx.run_until_parked();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        assert!(listener_closed, "reload must close the old realm's listener");
     }
 
     const RELOAD_STATE_V1: &str = r#"
