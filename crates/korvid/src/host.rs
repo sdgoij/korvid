@@ -4278,6 +4278,86 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("pollSocketEvents", poll_sockets)?;
 
+    let fs_write_file_shared = shared.clone();
+    let fs_write_file = context.create_function(
+        "fsWriteFile",
+        3,
+        Box::new(move |call| native_fs_write_file(call, &fs_write_file_shared)),
+    )?;
+    bridge.set("fsWriteFile", fs_write_file)?;
+
+    let fs_mkdir_shared = shared.clone();
+    let fs_mkdir = context.create_function(
+        "fsMkdir",
+        2,
+        Box::new(move |call| native_fs_mkdir(call, &fs_mkdir_shared)),
+    )?;
+    bridge.set("fsMkdir", fs_mkdir)?;
+
+    let fs_remove_shared = shared.clone();
+    let fs_remove = context.create_function(
+        "fsRemove",
+        3,
+        Box::new(move |call| native_fs_remove(call, &fs_remove_shared)),
+    )?;
+    bridge.set("fsRemove", fs_remove)?;
+
+    let fs_rename_shared = shared.clone();
+    let fs_rename = context.create_function(
+        "fsRename",
+        2,
+        Box::new(move |call| native_fs_rename(call, &fs_rename_shared)),
+    )?;
+    bridge.set("fsRename", fs_rename)?;
+
+    let fs_copy_file_shared = shared.clone();
+    let fs_copy_file = context.create_function(
+        "fsCopyFile",
+        2,
+        Box::new(move |call| native_fs_copy_file(call, &fs_copy_file_shared)),
+    )?;
+    bridge.set("fsCopyFile", fs_copy_file)?;
+
+    let fs_realpath_shared = shared.clone();
+    let fs_realpath = context.create_function(
+        "fsRealpath",
+        1,
+        Box::new(move |call| native_fs_realpath(call, &fs_realpath_shared)),
+    )?;
+    bridge.set("fsRealpath", fs_realpath)?;
+
+    let fs_stat_shared = shared.clone();
+    let fs_stat = context.create_function("fsStat", 2, Box::new(move |call| native_fs_stat(call, &fs_stat_shared)))?;
+    bridge.set("fsStat", fs_stat)?;
+
+    let fs_chmod_shared = shared.clone();
+    let fs_chmod = context.create_function(
+        "fsChmod",
+        2,
+        Box::new(move |call| native_fs_chmod(call, &fs_chmod_shared)),
+    )?;
+    bridge.set("fsChmod", fs_chmod)?;
+
+    let fs_symlink_shared = shared.clone();
+    let fs_symlink = context.create_function(
+        "fsSymlink",
+        2,
+        Box::new(move |call| native_fs_symlink(call, &fs_symlink_shared)),
+    )?;
+    bridge.set("fsSymlink", fs_symlink)?;
+
+    let fs_readlink_shared = shared.clone();
+    let fs_readlink = context.create_function(
+        "fsReadlink",
+        1,
+        Box::new(move |call| native_fs_readlink(call, &fs_readlink_shared)),
+    )?;
+    bridge.set("fsReadlink", fs_readlink)?;
+
+    let fs_link_shared = shared.clone();
+    let fs_link = context.create_function("fsLink", 2, Box::new(move |call| native_fs_link(call, &fs_link_shared)))?;
+    bridge.set("fsLink", fs_link)?;
+
     let dgram_create_shared = shared.clone();
     let dgram_create = context.create_function(
         "dgramCreate",
@@ -5125,6 +5205,497 @@ fn dns_servers() -> Vec<String> {
 
 fn dns_servers_json() -> String {
     serde_json::to_string(&dns_servers()).unwrap_or_else(|_| "[]".to_owned())
+}
+
+struct FsFailure {
+    code: &'static str,
+    message: String,
+}
+
+fn fs_error_code(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "ENOENT",
+        std::io::ErrorKind::PermissionDenied => "EACCES",
+        std::io::ErrorKind::AlreadyExists => "EEXIST",
+        std::io::ErrorKind::InvalidInput => "EINVAL",
+        std::io::ErrorKind::NotADirectory => "ENOTDIR",
+        std::io::ErrorKind::IsADirectory => "EISDIR",
+        std::io::ErrorKind::DirectoryNotEmpty => "ENOTEMPTY",
+        std::io::ErrorKind::CrossesDevices => "EXDEV",
+        std::io::ErrorKind::Unsupported => "ENOTSUP",
+        _ => "EIO",
+    }
+}
+
+fn fs_failure(error: &std::io::Error) -> FsFailure {
+    FsFailure {
+        code: fs_error_code(error),
+        message: error.to_string(),
+    }
+}
+
+fn fs_failure_value(failure: FsFailure) -> JsValue {
+    JsValue::string(
+        serde_json::json!({
+            "ok": false,
+            "code": failure.code,
+            "message": failure.message,
+        })
+        .to_string(),
+    )
+}
+
+fn fs_ok_value() -> JsValue {
+    JsValue::string(r#"{"ok":true}"#.to_owned())
+}
+
+fn fs_path_value(path: &std::path::Path) -> JsValue {
+    JsValue::string(serde_json::json!({ "ok": true, "path": path.to_string_lossy() }).to_string())
+}
+
+/// The canonical root of a rooted fs capability, `None` for full access, or a
+/// thrown error when the capability is disabled.
+fn fs_root(shared: &Shared) -> Result<Option<std::path::PathBuf>, JsError> {
+    let capability = shared.state().borrow().fs.clone();
+    match capability {
+        FsCapability::Disabled => Err(type_error("korvid: fs is not available (capabilities.fs is disabled)")),
+        FsCapability::Full => Ok(None),
+        FsCapability::Rooted(root) => std::fs::canonicalize(&root)
+            .map(Some)
+            .map_err(|error| type_error(format!("fs root: {error}"))),
+    }
+}
+
+fn fs_outside_root() -> FsFailure {
+    FsFailure {
+        code: "EACCES",
+        message: "outside the allowed root".to_owned(),
+    }
+}
+
+fn fs_resolve_read(root: Option<&std::path::Path>, raw: &str) -> Result<std::path::PathBuf, FsFailure> {
+    let Some(root) = root else {
+        return Ok(std::path::PathBuf::from(raw));
+    };
+    let candidate = if std::path::Path::new(raw).is_absolute() {
+        std::path::PathBuf::from(raw)
+    } else {
+        root.join(raw)
+    };
+    let canonical = candidate.canonicalize().map_err(|error| fs_failure(&error))?;
+    if !canonical.starts_with(root) {
+        return Err(fs_outside_root());
+    }
+    Ok(canonical)
+}
+
+fn fs_resolve_write(root: Option<&std::path::Path>, raw: &str) -> Result<std::path::PathBuf, FsFailure> {
+    let Some(root) = root else {
+        return Ok(std::path::PathBuf::from(raw));
+    };
+    let candidate = if std::path::Path::new(raw).is_absolute() {
+        std::path::PathBuf::from(raw)
+    } else {
+        root.join(raw)
+    };
+    if let Ok(existing) = candidate.canonicalize() {
+        if !existing.starts_with(root) {
+            return Err(fs_outside_root());
+        }
+        return Ok(existing);
+    }
+    let Some(name) = candidate.file_name() else {
+        return Err(FsFailure {
+            code: "EINVAL",
+            message: "not a file path".to_owned(),
+        });
+    };
+    let parent_raw = candidate.parent().unwrap_or(root);
+    let parent = parent_raw.canonicalize().map_err(|error| fs_failure(&error))?;
+    if !parent.starts_with(root) {
+        return Err(fs_outside_root());
+    }
+    Ok(parent.join(name))
+}
+
+/// Resolve a path whose missing tail will be created (recursive `mkdir`).
+/// The deepest existing ancestor must canonicalize inside the root; the
+/// unresolved components are appended to it.
+fn fs_resolve_create(root: Option<&std::path::Path>, raw: &str) -> Result<std::path::PathBuf, FsFailure> {
+    let Some(root) = root else {
+        return Ok(std::path::PathBuf::from(raw));
+    };
+    let candidate = if std::path::Path::new(raw).is_absolute() {
+        std::path::PathBuf::from(raw)
+    } else {
+        root.join(raw)
+    };
+    let mut existing = candidate.clone();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canonical) = existing.canonicalize() {
+            if !canonical.starts_with(root) {
+                return Err(fs_outside_root());
+            }
+            let mut resolved = canonical;
+            for part in suffix.iter().rev() {
+                resolved.push(part);
+            }
+            return Ok(resolved);
+        }
+        let Some(name) = existing.file_name() else {
+            return Err(fs_outside_root());
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return Err(fs_outside_root());
+        };
+        existing = parent.to_path_buf();
+    }
+}
+
+fn fs_resolve_lstat(root: Option<&std::path::Path>, raw: &str) -> Result<std::path::PathBuf, FsFailure> {
+    let Some(root) = root else {
+        return Ok(std::path::PathBuf::from(raw));
+    };
+    let candidate = if std::path::Path::new(raw).is_absolute() {
+        std::path::PathBuf::from(raw)
+    } else {
+        root.join(raw)
+    };
+    let Some(name) = candidate.file_name() else {
+        let canonical = candidate.canonicalize().map_err(|error| fs_failure(&error))?;
+        if !canonical.starts_with(root) {
+            return Err(fs_outside_root());
+        }
+        return Ok(canonical);
+    };
+    let parent_raw = candidate.parent().unwrap_or(root);
+    let parent = parent_raw.canonicalize().map_err(|error| fs_failure(&error))?;
+    if !parent.starts_with(root) {
+        return Err(fs_outside_root());
+    }
+    Ok(parent.join(name))
+}
+
+fn fs_string_arg(call: &FunctionCall<'_>, index: usize, label: &str) -> Result<String, JsError> {
+    call.arg(index)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error(format!("fs: expected a path string for {label}")))
+}
+
+fn fs_io_result(result: std::io::Result<()>) -> JsValue {
+    match result {
+        Ok(()) => fs_ok_value(),
+        Err(error) => fs_failure_value(fs_failure(&error)),
+    }
+}
+
+fn native_fs_write_file(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    use std::io::Write;
+    let raw = fs_string_arg(call, 0, "writeFile")?;
+    let data = arg_base64(call, 1, "fsWriteFile data")?;
+    let append = call.arg(2).and_then(|value| value.as_boolean()).unwrap_or(false);
+    let root = fs_root(shared)?;
+    let path = match fs_resolve_write(root.as_deref(), &raw) {
+        Ok(path) => path,
+        Err(failure) => return Ok(fs_failure_value(failure)),
+    };
+    let result = if append {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(&data))
+    } else {
+        std::fs::write(&path, &data)
+    };
+    Ok(fs_io_result(result))
+}
+
+fn native_fs_mkdir(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let raw = fs_string_arg(call, 0, "mkdir")?;
+    let recursive = call.arg(1).and_then(|value| value.as_boolean()).unwrap_or(false);
+    let root = fs_root(shared)?;
+    let resolved = if recursive {
+        fs_resolve_create(root.as_deref(), &raw)
+    } else {
+        fs_resolve_write(root.as_deref(), &raw)
+    };
+    let path = match resolved {
+        Ok(path) => path,
+        Err(failure) => return Ok(fs_failure_value(failure)),
+    };
+    let result = if recursive {
+        std::fs::create_dir_all(&path)
+    } else {
+        std::fs::create_dir(&path)
+    };
+    Ok(fs_io_result(result))
+}
+
+fn native_fs_remove(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let raw = fs_string_arg(call, 0, "remove")?;
+    let recursive = call.arg(1).and_then(|value| value.as_boolean()).unwrap_or(false);
+    let force = call.arg(2).and_then(|value| value.as_boolean()).unwrap_or(false);
+    let root = fs_root(shared)?;
+    let path = match fs_resolve_lstat(root.as_deref(), &raw) {
+        Ok(path) => path,
+        Err(failure) => {
+            if force && failure.code == "ENOENT" {
+                return Ok(fs_ok_value());
+            }
+            return Ok(fs_failure_value(failure));
+        }
+    };
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && force => {
+            return Ok(fs_ok_value());
+        }
+        Err(error) => return Ok(fs_failure_value(fs_failure(&error))),
+    };
+    let result = if metadata.is_dir() {
+        if recursive {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_dir(&path)
+        }
+    } else {
+        std::fs::remove_file(&path)
+    };
+    if force
+        && result
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(fs_ok_value());
+    }
+    Ok(fs_io_result(result))
+}
+
+fn native_fs_rename(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let from = fs_string_arg(call, 0, "rename")?;
+    let to = fs_string_arg(call, 1, "rename")?;
+    let root = fs_root(shared)?;
+    let from_path = match fs_resolve_read(root.as_deref(), &from) {
+        Ok(path) => path,
+        Err(failure) => return Ok(fs_failure_value(failure)),
+    };
+    let to_path = match fs_resolve_write(root.as_deref(), &to) {
+        Ok(path) => path,
+        Err(failure) => return Ok(fs_failure_value(failure)),
+    };
+    Ok(fs_io_result(std::fs::rename(from_path, to_path)))
+}
+
+fn native_fs_copy_file(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let from = fs_string_arg(call, 0, "copyFile")?;
+    let to = fs_string_arg(call, 1, "copyFile")?;
+    let root = fs_root(shared)?;
+    let from_path = match fs_resolve_read(root.as_deref(), &from) {
+        Ok(path) => path,
+        Err(failure) => return Ok(fs_failure_value(failure)),
+    };
+    let to_path = match fs_resolve_write(root.as_deref(), &to) {
+        Ok(path) => path,
+        Err(failure) => return Ok(fs_failure_value(failure)),
+    };
+    Ok(fs_io_result(std::fs::copy(from_path, to_path).map(|_| ())))
+}
+
+fn native_fs_realpath(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let raw = fs_string_arg(call, 0, "realpath")?;
+    let root = fs_root(shared)?;
+    let path = match fs_resolve_read(root.as_deref(), &raw) {
+        Ok(path) => path,
+        Err(failure) => return Ok(fs_failure_value(failure)),
+    };
+    let canonical = if root.is_some() {
+        path
+    } else {
+        match std::fs::canonicalize(&path) {
+            Ok(canonical) => canonical,
+            Err(error) => return Ok(fs_failure_value(fs_failure(&error))),
+        }
+    };
+    Ok(fs_path_value(&canonical))
+}
+
+#[cfg(not(unix))]
+fn fs_time_ms(time: std::io::Result<std::time::SystemTime>) -> f64 {
+    time.ok()
+        .and_then(|time| {
+            time.duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|duration| duration.as_secs_f64() * 1000.0)
+        })
+        .unwrap_or(0.0)
+}
+
+fn fs_metadata_value(metadata: &std::fs::Metadata) -> JsValue {
+    let file_type = metadata.file_type();
+    #[cfg(unix)]
+    let (mode, ino, dev, nlink, uid, gid, atime_ms, mtime_ms, ctime_ms) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            metadata.mode(),
+            metadata.ino(),
+            metadata.dev(),
+            metadata.nlink(),
+            metadata.uid(),
+            metadata.gid(),
+            metadata.atime() as f64 * 1000.0 + metadata.atime_nsec() as f64 / 1_000_000.0,
+            metadata.mtime() as f64 * 1000.0 + metadata.mtime_nsec() as f64 / 1_000_000.0,
+            metadata.ctime() as f64 * 1000.0 + metadata.ctime_nsec() as f64 / 1_000_000.0,
+        )
+    };
+    #[cfg(not(unix))]
+    let (mode, ino, dev, nlink, uid, gid, atime_ms, mtime_ms, ctime_ms) = (
+        0u32,
+        0u64,
+        0u64,
+        0u64,
+        0u32,
+        0u32,
+        fs_time_ms(metadata.accessed()),
+        fs_time_ms(metadata.modified()),
+        fs_time_ms(metadata.modified()),
+    );
+    let birthtime_ms = metadata.created().map_or(mtime_ms, |time| {
+        time.duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs_f64() * 1000.0)
+            .unwrap_or(mtime_ms)
+    });
+    JsValue::string(
+        serde_json::json!({
+            "ok": true,
+            "size": metadata.len(),
+            "mode": mode,
+            "ino": ino,
+            "dev": dev,
+            "nlink": nlink,
+            "uid": uid,
+            "gid": gid,
+            "isFile": file_type.is_file(),
+            "isDirectory": file_type.is_dir(),
+            "isSymbolicLink": file_type.is_symlink(),
+            "atimeMs": atime_ms,
+            "mtimeMs": mtime_ms,
+            "ctimeMs": ctime_ms,
+            "birthtimeMs": birthtime_ms,
+        })
+        .to_string(),
+    )
+}
+
+fn native_fs_stat(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let raw = fs_string_arg(call, 0, "stat")?;
+    let follow = call.arg(1).and_then(|value| value.as_boolean()).unwrap_or(true);
+    let root = fs_root(shared)?;
+    let path = if follow {
+        fs_resolve_read(root.as_deref(), &raw)
+    } else {
+        fs_resolve_lstat(root.as_deref(), &raw)
+    };
+    let path = match path {
+        Ok(path) => path,
+        Err(failure) => return Ok(fs_failure_value(failure)),
+    };
+    let metadata = if follow {
+        std::fs::metadata(&path)
+    } else {
+        std::fs::symlink_metadata(&path)
+    };
+    match metadata {
+        Ok(metadata) => Ok(fs_metadata_value(&metadata)),
+        Err(error) => Ok(fs_failure_value(fs_failure(&error))),
+    }
+}
+
+#[cfg(unix)]
+fn fs_set_mode(path: &std::path::Path, mode: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode as u32))
+}
+
+#[cfg(not(unix))]
+fn fs_set_mode(path: &std::path::Path, mode: u64) -> std::io::Result<()> {
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    permissions.set_readonly(mode & 0o200 == 0);
+    std::fs::set_permissions(path, permissions)
+}
+
+fn native_fs_chmod(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let raw = fs_string_arg(call, 0, "chmod")?;
+    let mode = arg_u64(call, 1, "fsChmod mode")?;
+    let root = fs_root(shared)?;
+    let path = match fs_resolve_read(root.as_deref(), &raw) {
+        Ok(path) => path,
+        Err(failure) => return Ok(fs_failure_value(failure)),
+    };
+    Ok(fs_io_result(fs_set_mode(&path, mode)))
+}
+
+#[cfg(unix)]
+fn fs_make_symlink(target: &str, link: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn fs_make_symlink(target: &str, link: &std::path::Path) -> std::io::Result<()> {
+    if std::fs::metadata(target).is_ok_and(|metadata| metadata.is_dir()) {
+        std::os::windows::fs::symlink_dir(target, link)
+    } else {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn fs_make_symlink(_target: &str, _link: &std::path::Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "symlinks are not supported on this platform",
+    ))
+}
+
+fn native_fs_symlink(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let target = fs_string_arg(call, 0, "symlink")?;
+    let link = fs_string_arg(call, 1, "symlink")?;
+    let root = fs_root(shared)?;
+    let link_path = match fs_resolve_write(root.as_deref(), &link) {
+        Ok(path) => path,
+        Err(failure) => return Ok(fs_failure_value(failure)),
+    };
+    Ok(fs_io_result(fs_make_symlink(&target, &link_path)))
+}
+
+fn native_fs_readlink(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let raw = fs_string_arg(call, 0, "readlink")?;
+    let root = fs_root(shared)?;
+    let path = match fs_resolve_lstat(root.as_deref(), &raw) {
+        Ok(path) => path,
+        Err(failure) => return Ok(fs_failure_value(failure)),
+    };
+    match std::fs::read_link(&path) {
+        Ok(target) => Ok(fs_path_value(&target)),
+        Err(error) => Ok(fs_failure_value(fs_failure(&error))),
+    }
+}
+
+fn native_fs_link(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let existing = fs_string_arg(call, 0, "link")?;
+    let link = fs_string_arg(call, 1, "link")?;
+    let root = fs_root(shared)?;
+    let existing_path = match fs_resolve_read(root.as_deref(), &existing) {
+        Ok(path) => path,
+        Err(failure) => return Ok(fs_failure_value(failure)),
+    };
+    let link_path = match fs_resolve_write(root.as_deref(), &link) {
+        Ok(path) => path,
+        Err(failure) => return Ok(fs_failure_value(failure)),
+    };
+    Ok(fs_io_result(std::fs::hard_link(existing_path, link_path)))
 }
 
 fn native_net_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {

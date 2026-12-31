@@ -82,7 +82,14 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   provides UDP `createSocket`/`Socket` over the `dgramCreate`/`dgramBind`/
   `dgramConnect`/`dgramSend`/`dgramClose` bridge functions with one worker
   thread per socket, bind and send gated by `net_listen`/`net` (multicast and
-  socket options report `ERR_KORVID_UNSUPPORTED_DGRAM`);
+  socket options report `ERR_KORVID_UNSUPPORTED_DGRAM`); `node:fs`/
+  `node:fs/promises` use a host bridge (`fsWriteFile`/`fsMkdir`/`fsRemove`/
+  `fsRename`/`fsCopyFile`/`fsRealpath`/`fsStat`/`fsChmod`/`fsSymlink`/
+  `fsReadlink`/`fsLink`) for binary writes, append, recursive mkdir, rm,
+  rename, copy, realpath, symlink/link, chmod and stat/lstat metadata with
+  Node-style `code` errors, confined by the `fs` capability (including
+  `Rooted` escapes reporting `EACCES`); `readFileSync`/`readdirSync` still use
+  the Slag `fs` global, and file watchers/open handles are not implemented;
 - implements `HostHooks` for the snapshot's module resolution (relative paths,
   dynamic imports, `"korvid"` built-in), sets `import.meta.url` (the specifier
   for built-ins, a `file://` URL for app modules) and routes console output

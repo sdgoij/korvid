@@ -1083,8 +1083,9 @@ run the app test suites headlessly; the example conformance tests load
    subset (`format`/`inspect` basics, `promisify`/`callbackify`, `inherits`,
    `isDeepStrictEqual`), `node:buffer`, `node:process` subset (`argv`, `env`,
    `cwd`, `platform`, `arch`, `version`, `versions`, `pid`, `nextTick`),
-   `node:fs` and `node:fs/promises` wrapping the existing Slag `fs` operations
-   (capability-gated; binary writes are unsupported), `node:assert`, and a
+   `node:fs` and `node:fs/promises` (capability-gated; Slag `fs` reads plus a
+   host bridge for binary writes, append, mkdir/rm/rename/copy, realpath,
+   symlink/link, chmod and stat metadata; no watchers), `node:assert`, and a
    core `node:stream` subset (`Readable`/`Writable`/`Duplex`/`Transform`/
    `PassThrough`, `pipeline`, `finished`), `node:zlib` (deflate/inflate/gzip
    sync helpers plus streaming raw deflate/inflate with sync flush), and a

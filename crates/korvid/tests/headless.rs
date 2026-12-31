@@ -2909,6 +2909,81 @@ export default async function main(app) {
     Ok(())
 }
 
+const NODE_FS_MUTATIONS_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import fs, { promises } from "node:fs";
+
+export default async function main(app) {
+  const ok = [];
+  const binary = Buffer.from([0, 255, 1, 2, 128]);
+  fs.writeFileSync("data.bin", binary);
+  const readBack = fs.readFileSync("data.bin");
+  ok.push(readBack.length === 5 && readBack[1] === 255 && readBack[4] === 128);
+  fs.appendFileSync("data.bin", Buffer.from([7]));
+  ok.push(fs.statSync("data.bin").size === 6);
+  fs.writeFileSync("note.txt", "hello");
+  fs.copyFileSync("note.txt", "copy.txt");
+  fs.renameSync("copy.txt", "renamed.txt");
+  ok.push(fs.readFileSync("renamed.txt", "utf8") === "hello");
+  fs.mkdirSync("nested/a/b", { recursive: true });
+  fs.writeFileSync("nested/a/b/deep.txt", "deep");
+  const deepStats = fs.statSync("nested/a/b/deep.txt");
+  ok.push(deepStats.isFile() && deepStats.mtimeMs > 0 && deepStats.size === 4);
+  ok.push(fs.realpathSync("renamed.txt").endsWith("renamed.txt"));
+  if (process.platform !== "win32") {
+    fs.symlinkSync("note.txt", "link.txt");
+    ok.push(fs.readlinkSync("link.txt") === "note.txt");
+    ok.push(fs.lstatSync("link.txt").isSymbolicLink() === true);
+    ok.push(fs.statSync("link.txt").isFile() === true);
+  } else {
+    ok.push(true, true, true);
+  }
+  fs.linkSync("note.txt", "hard.txt");
+  ok.push(fs.readFileSync("hard.txt", "utf8") === "hello");
+  fs.chmodSync("note.txt", 0o600);
+  ok.push(process.platform === "win32" || (fs.statSync("note.txt").mode & 0o777) === 0o600);
+  fs.rmSync("renamed.txt");
+  ok.push(fs.existsSync("renamed.txt") === false);
+  let missingCode = "";
+  try {
+    fs.unlinkSync("renamed.txt");
+  } catch (error) {
+    missingCode = error.code;
+  }
+  ok.push(missingCode === "ENOENT");
+  fs.rmSync("nested", { recursive: true });
+  ok.push(fs.existsSync("nested") === false);
+  let escapeCode = "";
+  try {
+    fs.writeFileSync("../escape.txt", "nope");
+  } catch (error) {
+    escapeCode = error.code;
+  }
+  ok.push(escapeCode === "EACCES");
+  await promises.appendFile("note.txt", "!");
+  ok.push((await promises.readFile("note.txt", "utf8")) === "hello!");
+  const mkdirError = await new Promise((resolvePromise) => {
+    fs.mkdir("callback-dir", (error) => resolvePromise(error));
+  });
+  ok.push(mkdirError === null && fs.existsSync("callback-dir"));
+  const failed = ok.map((value, index) => (value ? "" : String(index))).filter((value) => value !== "");
+  await app.openWindow({}, () => div().child(failed.length === 0 ? "ok" : "failed:" + failed.join(",")));
+}
+"#;
+
+#[test]
+fn node_fs_supports_binary_writes_and_mutations() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", NODE_FS_MUTATIONS_APP)
+        .with_fs(FsCapability::Rooted(dir.path().to_path_buf()));
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(texts(&tree), vec!["ok"]);
+    Ok(())
+}
+
 const ASSETS_APP: &str = include_str!("../../../examples/assets/src/main.js");
 
 fn assets_bundle() -> Bundle {
