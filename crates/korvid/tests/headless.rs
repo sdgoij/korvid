@@ -430,6 +430,117 @@ fn node_os_reports_host_facts() -> Result<(), String> {
     Ok(())
 }
 
+const NODE_TIMERS_APP: &str = r#"
+import { div } from "korvid";
+import {
+  clearImmediate,
+  clearInterval,
+  clearTimeout,
+  queueMicrotask,
+  setImmediate,
+  setInterval,
+  setTimeout,
+} from "node:timers";
+
+export default async function main(app) {
+  let out = "pending";
+  const seen = new Set();
+  let intervalCount = 0;
+  const timeout = setTimeout((a, b) => seen.add("timeout:" + a + b), 0, "x", "y");
+  const refOk =
+    typeof timeout.ref === "function" &&
+    timeout.unref() === timeout &&
+    timeout.hasRef() === false &&
+    timeout.ref().hasRef() === true &&
+    timeout[Symbol.toPrimitive]() === timeout._id;
+  const cancelled = setTimeout(() => seen.add("cancelled"), 0);
+  clearTimeout(cancelled);
+  const immediate = setImmediate((value) => seen.add("immediate:" + value), 7);
+  const immediateCancelled = setImmediate(() => seen.add("immediate-cancelled"));
+  clearImmediate(immediateCancelled);
+  queueMicrotask(() => seen.add("microtask"));
+  const interval = setInterval(() => {
+    intervalCount++;
+    clearInterval(interval);
+  }, 0);
+  const refreshTimer = setTimeout(() => seen.add("refresh"), 0);
+  refreshTimer.refresh();
+  await app.openWindow({}, () => div().child(out));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const ok = [
+    seen.has("timeout:xy"),
+    seen.has("immediate:7"),
+    seen.has("microtask"),
+    seen.has("refresh"),
+    intervalCount === 1,
+    !seen.has("cancelled"),
+    !seen.has("immediate-cancelled"),
+    refOk,
+    timeout.destroy() === timeout,
+    immediate.destroy() === immediate,
+  ];
+  const failed = ok.map((value, index) => (value ? "" : String(index))).filter((value) => value !== "");
+  out = failed.length === 0 ? "ok" : "failed:" + failed.join(",") + ":" + Array.from(seen).sort().join(",");
+}
+"#;
+
+#[test]
+fn node_timers_wrap_slag_timers_with_node_objects() -> Result<(), String> {
+    let app = launch(NODE_TIMERS_APP).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "ok" {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("timers test did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+const NODE_PERF_HOOKS_APP: &str = r#"
+import { div } from "korvid";
+import perf, { PerformanceObserver, performance } from "node:perf_hooks";
+
+export default async function main(app) {
+  performance.clearMarks();
+  performance.clearMeasures();
+  const mark = performance.mark("start", { detail: { a: 1 } });
+  performance.mark("end");
+  const measure = performance.measure("span", "start", "end");
+  const observer = new PerformanceObserver(() => {});
+  observer.observe({ entryTypes: ["mark"] });
+  const records = observer.takeRecords();
+  observer.disconnect();
+  const ok = [
+    typeof performance.now() === "number" && performance.now() > 0,
+    typeof performance.timeOrigin === "number" && performance.timeOrigin > 0,
+    mark.entryType === "mark" && mark.detail.a === 1,
+    measure.entryType === "measure" && measure.duration >= 0,
+    performance.getEntriesByType("mark").length === 2,
+    performance.getEntriesByName("start").length === 1,
+    performance.getEntriesByName("span", "measure").length === 1,
+    Array.isArray(records) && records.length === 0,
+    perf.performance === performance && typeof PerformanceObserver === "function",
+  ];
+  const failed = ok.map((value, index) => (value ? "" : String(index))).filter((value) => value !== "");
+  performance.clearMarks();
+  performance.clearMeasures();
+  await app.openWindow({}, () => div().child(failed.length === 0 ? "ok" : "failed:" + failed.join(",")));
+}
+"#;
+
+#[test]
+fn node_perf_hooks_exposes_marks_and_measures() -> Result<(), String> {
+    let app = launch(NODE_PERF_HOOKS_APP).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(texts(&tree), vec!["ok"]);
+    Ok(())
+}
+
 const NODE_CRYPTO_APP: &str = r#"
 import { div } from "korvid";
 import { Buffer } from "node:buffer";

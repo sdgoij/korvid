@@ -51,12 +51,17 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   `node:` modules (`node:assert`, `node:buffer`, `node:child_process`,
   `node:crypto`, `node:events`,
   `node:fs`, `node:fs/promises`, `node:http`, `node:https`, `node:net`,
-  `node:os`, `node:path`, `node:process`, `node:querystring`, `node:stream`, `node:tls`,
+  `node:os`, `node:path`, `node:perf_hooks`, `node:process`, `node:querystring`,
+  `node:stream`, `node:timers`, `node:tls`,
   `node:url`, `node:util`, `node:worker_threads`, `node:zlib`) as
   ordinary JS modules resolvable only by the explicit built-in specifier;
   `node:os` exposes host facts from `sysinfo` plus `osHomedir`/`osTmpdir`/
   `osUserInfo`/`osConstants` (`networkInterfaces()` currently returns `{}` and
-  `constants` carries `signals` only);
+  `constants` carries `signals` only); `node:timers` wraps Slag timers as
+  Node-style `Timeout`/`Immediate` objects with `ref`/`unref`/`refresh`/
+  `destroy`, argument pass-through and `setImmediate`; `node:perf_hooks`
+  exposes `performance` with `mark`/`measure`/entry accessors and a minimal
+  `PerformanceObserver`;
 - implements `HostHooks` for the snapshot's module resolution (relative paths,
   dynamic imports, `"korvid"` built-in) and routes console output through
   `HostCallbacks`;
