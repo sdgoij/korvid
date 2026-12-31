@@ -220,7 +220,26 @@ fn compiled_snapshot_worker_runs_from_the_restored_program() -> Result<(), Strin
     write(
         dir.path(),
         "src/main.js",
-        b"import { div } from \"korvid\";\nimport { Worker } from \"node:worker_threads\";\n\nexport default async function main(app) {\n  let out = \"pending\";\n  const worker = new Worker(\"src/worker.js\", { workerData: { hello: \"compiled\" } });\n  worker.on(\"message\", (message) => { out = String(message); });\n  worker.on(\"error\", (error) => { out = \"error:\" + error.message; });\n  await app.openWindow({}, () => div().child(out));\n  worker.postMessage(\"ping\");\n}\n",
+        br#"import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  let evalOut = "pending";
+  const worker = new Worker("src/worker.js", { workerData: { hello: "compiled" } });
+  worker.on("message", (message) => { out = String(message); });
+  worker.on("error", (error) => { out = "error:" + error.message; });
+  const evalWorker = new Worker(
+    'import { parentPort, workerData } from "node:worker_threads";\nparentPort.on("message", (message) => parentPort.postMessage("eval:" + message + "|data=" + workerData.value));',
+    { eval: true, workerData: { value: 9 } },
+  );
+  evalWorker.on("message", (message) => { evalOut = String(message); });
+  evalWorker.on("error", (error) => { evalOut = "error:" + error.message; });
+  await app.openWindow({}, () => div().child(out + "|" + evalOut));
+  worker.postMessage("ping");
+  evalWorker.postMessage("ping");
+}
+"#,
     );
     write(
         dir.path(),
@@ -237,7 +256,7 @@ fn compiled_snapshot_worker_runs_from_the_restored_program() -> Result<(), Strin
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         let tree = app.render(1).map_err(|error| error.to_string())?;
-        if tree.contains("worker:ping|data=compiled|main=false") {
+        if tree.contains("worker:ping|data=compiled|main=false") && tree.contains("eval:ping|data=9") {
             return Ok(());
         }
         if std::time::Instant::now() > deadline {

@@ -35,6 +35,29 @@ function isPort(value) {
   return value !== null && typeof value === "object" && value.__korvidPort === true;
 }
 
+function decodeDataUrl(href) {
+  const comma = href.indexOf(",");
+  if (comma === -1) {
+    throw new TypeError("Worker: invalid data URL");
+  }
+  const header = href.slice(5, comma);
+  const payload = href.slice(comma + 1);
+  const parts = header.split(";");
+  const mediaType = (parts[0] || "").toLowerCase();
+  if (mediaType !== "" && mediaType !== "text/javascript" && mediaType !== "application/javascript") {
+    throw new TypeError("Worker: data URL must use a JavaScript media type");
+  }
+  if (parts.slice(1).some((part) => part.toLowerCase() === "base64")) {
+    return Buffer.from(payload, "base64").toString("utf8");
+  }
+  try {
+    return decodeURIComponent(payload);
+  } catch (error) {
+    void error;
+    throw new TypeError("Worker: invalid percent-encoding in data URL");
+  }
+}
+
 function encodeBytes(bytes) {
   return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
 }
@@ -515,16 +538,35 @@ export class Worker extends EventEmitter {
       throw new TypeError("Worker: options must be an object");
     }
     const normalized = options === undefined || options === null ? {} : options;
-    if (normalized.eval === true) {
-      throw new Error("Worker: eval workers are not supported");
+    const evalSource = normalized.eval === true;
+    let code = null;
+    if (evalSource) {
+      code = source;
+    } else if (source.slice(0, 5).toLowerCase() === "data:") {
+      code = decodeDataUrl(source);
     }
-    if (normalized.resourceLimits !== undefined) {
-      throw new Error("Worker: resourceLimits are not supported");
+    let stackSizeMb;
+    if (normalized.resourceLimits !== undefined && normalized.resourceLimits !== null) {
+      if (typeof normalized.resourceLimits !== "object" || Array.isArray(normalized.resourceLimits)) {
+        throw new TypeError("Worker: resourceLimits must be an object");
+      }
+      if (normalized.resourceLimits.stackSizeMb !== undefined) {
+        const value = normalized.resourceLimits.stackSizeMb;
+        if (typeof value !== "number" || !Number.isFinite(value)) {
+          throw new TypeError("Worker: resourceLimits.stackSizeMb must be a finite number");
+        }
+        if (value <= 0) {
+          throw new RangeError("Worker: resourceLimits.stackSizeMb must be positive");
+        }
+        stackSizeMb = value;
+      }
     }
     const encodedData = encodeClone(normalized.workerData, [], new Set());
     const payload = JSON.stringify({
       workerData: JSON.stringify(encodedData),
       name: typeof normalized.name === "string" ? normalized.name : undefined,
+      code: code === null ? undefined : code,
+      stackSizeMb: stackSizeMb,
     });
     const info = JSON.parse(bridge().workerSpawn(source, payload));
     this._id = info.id;

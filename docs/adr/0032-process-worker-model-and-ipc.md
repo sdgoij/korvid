@@ -196,7 +196,9 @@ stateDiagram-v2
 - `workerData` and `parentPort` are injected before the worker module is
   evaluated. The entry can be an absolute module path in the bundle/disk
   graph or a data URL/`eval` string (evaluated in the worker realm, same
-  privilege rules); unsupported forms throw clearly.
+  privilege rules); unsupported forms throw clearly. `eval`/data-URL sources
+  can import built-in and host modules; relative project imports resolve
+  against the bundle in source builds.
 - Errors thrown by the entry emit `error` on the parent `Worker` and cause
   `exit` with code 1; uncaught errors in worker timers/jobs follow the same
   path. `stdout`/`stderr` options either forward to the parent streams or are
@@ -432,16 +434,19 @@ builds a fresh Slag realm with the stock bridge and an 8 MiB stack, and
 `node:worker_threads` provides `Worker`, `MessageChannel`/`MessagePort`,
 `parentPort`, `workerData`, `isMainThread`, `terminate`, `ref`/`unref`,
 `receiveMessageOnPort` and the `message`/`error`/`exit`/`online` events.
-Messages use a JSON clone subset (primitives, arrays, plain objects,
-Date/RegExp/Error, Map/Set and binary views as base64); ports and
-`ArrayBuffer`s can be transferred (ports move their endpoint id; transferring a
-buffer copies its bytes into the frame and detaches the sender's buffer through
-`ArrayBuffer.prototype.transfer`, and detached buffers are rejected with
-`DataCloneError`). Dev reload drops the old realm's workers and closes their
-ports. Worker ids are process-global so nested workers relay messages through
-their parent, and workers also run from compiled snapshots (the restored
-`node:worker_threads` live bindings refresh for the worker realm).
-`eval`/data-URL entries and `resourceLimits` remain for later phases.
+Worker entries may be bundle modules, `data:` URLs or `eval: true` inline
+sources (compiled builds compile the inline source into the restored realm),
+and `resourceLimits.stackSizeMb` sizes the worker thread stack (heap limits are
+accepted but Slag does not enforce them). Messages use a JSON clone subset
+(primitives, arrays, plain objects, Date/RegExp/Error, Map/Set and binary
+views as base64); ports and `ArrayBuffer`s can be transferred (ports move
+their endpoint id; transferring a buffer copies its bytes into the frame and
+detaches the sender's buffer through `ArrayBuffer.prototype.transfer`, and
+detached buffers are rejected with `DataCloneError`). Dev reload drops the old
+realm's workers and closes their ports. Worker ids are process-global so nested
+workers relay messages through their parent, and workers also run from compiled
+snapshots (the restored `node:worker_threads` live bindings refresh for the
+worker realm).
 
 Phase 2 (child processes and stdio) has landed: `crates/korvid/src/process.rs`
 owns the `ProcessManager`, per-child stdin writer/stdout/stderr reader/watcher

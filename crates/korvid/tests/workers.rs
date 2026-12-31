@@ -474,3 +474,106 @@ fn worker_receives_a_transferred_array_buffer() -> Result<(), String> {
     let app = launch(TRANSFER_WORKER_MAIN, TRANSFER_WORKER).map_err(|error| error.to_string())?;
     wait_for(&app, "note=x|bytes=9,8,7,6|len=4|detached=true")
 }
+
+const EVAL_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const worker = new Worker(
+    "import { parentPort, workerData } from \"node:worker_threads\";\nparentPort.on(\"message\", (message) => parentPort.postMessage(\"eval:\" + message + \"|data=\" + workerData.value));",
+    { eval: true, workerData: { value: 7 } },
+  );
+  worker.on("message", (message) => {
+    out = String(message);
+  });
+  worker.on("error", (error) => {
+    out = "error:" + error.message;
+  });
+  await app.openWindow({}, () => div().child(out));
+  worker.postMessage("ping");
+}
+"#;
+
+#[test]
+fn eval_worker_runs_the_inline_module() -> Result<(), String> {
+    let app = Headless::launch(&Bundle::new("src/main.js").add_source("src/main.js", EVAL_MAIN))
+        .map_err(|error| error.to_string())?;
+    wait_for(&app, "eval:ping|data=7")
+}
+
+const DATA_URL_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const source = "import { parentPort } from \"node:worker_threads\";\nparentPort.on(\"message\", (message) => parentPort.postMessage(\"data:\" + message));";
+  let invalid = "none";
+  try {
+    new Worker("data:text/plain,hello");
+  } catch (error) {
+    invalid = error.name;
+  }
+  const worker = new Worker(new URL("data:text/javascript," + encodeURIComponent(source)));
+  worker.on("message", (message) => {
+    out = String(message);
+  });
+  worker.on("error", (error) => {
+    out = "error:" + error.message;
+  });
+  await app.openWindow({}, () => div().child(invalid + "|" + out));
+  worker.postMessage("pong");
+}
+"#;
+
+#[test]
+fn data_url_worker_runs_the_decoded_module() -> Result<(), String> {
+    let app = Headless::launch(&Bundle::new("src/main.js").add_source("src/main.js", DATA_URL_MAIN))
+        .map_err(|error| error.to_string())?;
+    wait_for(&app, "TypeError|data:pong")
+}
+
+const LIMITS_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const errors = [];
+  for (const resourceLimits of [{ stackSizeMb: 0 }, { stackSizeMb: "big" }, 5]) {
+    try {
+      new Worker("src/worker.js", { resourceLimits: resourceLimits });
+      errors.push("none");
+    } catch (error) {
+      errors.push(error.name);
+    }
+  }
+  const worker = new Worker("src/worker.js", {
+    resourceLimits: { stackSizeMb: 16, maxOldGenerationSizeMb: 64 },
+  });
+  worker.on("message", (message) => {
+    out = String(message);
+  });
+  worker.on("error", (error) => {
+    out = "error:" + error.message;
+  });
+  await app.openWindow({}, () => div().child(errors.join(",") + "|" + out));
+  worker.postMessage("limits");
+}
+"#;
+
+const LIMITS_WORKER: &str = r#"
+import { parentPort } from "node:worker_threads";
+
+parentPort.on("message", (message) => {
+  parentPort.postMessage("limits:" + message);
+});
+"#;
+
+#[test]
+fn worker_resource_limits_validate_and_apply_the_stack_size() -> Result<(), String> {
+    let app = launch(LIMITS_MAIN, LIMITS_WORKER).map_err(|error| error.to_string())?;
+    wait_for(&app, "RangeError,TypeError,TypeError|limits:limits")
+}

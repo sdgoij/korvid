@@ -17,7 +17,7 @@ use crate::host::Shared;
 use crate::host_builder::HostBuilder;
 use crate::runner::Bundle;
 
-const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+pub(crate) const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 const WORKER_IO_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Worker ids name `RealmId::Worker(id)` in the shared port hub, so they must
@@ -482,7 +482,12 @@ impl WorkerManager {
         }
     }
 
-    pub(crate) fn spawn(&self, bundle: Bundle, worker_data_json: String) -> Result<WorkerSpawned, String> {
+    pub(crate) fn spawn(
+        &self,
+        bundle: Bundle,
+        worker_data_json: String,
+        stack_size: usize,
+    ) -> Result<WorkerSpawned, String> {
         let worker_queue = EventQueue::new();
         let terminated = Arc::new(AtomicBool::new(false));
         let worker_id = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
@@ -501,7 +506,7 @@ impl WorkerManager {
         let thread_terminated = terminated.clone();
         let spawned = thread::Builder::new()
             .name(format!("korvid-worker-{worker_id}"))
-            .stack_size(WORKER_STACK_SIZE)
+            .stack_size(stack_size)
             .spawn(move || {
                 run_worker_thread(WorkerThread {
                     id: worker_id,

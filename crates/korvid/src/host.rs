@@ -649,24 +649,62 @@ impl Shared {
                     describe_js_error(&mut context, &error)
                 )));
             }
-            let entry = restored
+            shared.state().borrow_mut().compiled_modules = compiled_modules;
+            if let Some(entry) = restored
                 .into_iter()
                 .find(|module| module.name().as_deref() == Some(bundle.entry()))
-                .ok_or_else(|| {
-                    RunnerError::Entry(format!(
-                        "compiled program does not contain entry module `{}`",
-                        bundle.entry()
-                    ))
-                })?;
-            if !fork && entry.status() != ModuleStatus::Evaluated {
-                return Err(RunnerError::Entry(format!(
-                    "compiled entry module `{}` is not evaluated ({:?})",
-                    bundle.entry(),
-                    entry.status()
-                )));
+            {
+                if !fork && entry.status() != ModuleStatus::Evaluated {
+                    return Err(RunnerError::Entry(format!(
+                        "compiled entry module `{}` is not evaluated ({:?})",
+                        bundle.entry(),
+                        entry.status()
+                    )));
+                }
+                return Ok((shared, PreparedEntry::Compiled(entry)));
             }
-            shared.state().borrow_mut().compiled_modules = compiled_modules;
-            return Ok((shared, PreparedEntry::Compiled(entry)));
+            // An eval/data-URL worker entry is compiled at runtime and is not
+            // part of the compiled program snapshot; compile it into the
+            // restored realm instead.
+            if let Some(file) = bundle
+                .files()
+                .iter()
+                .find(|file| file.path == bundle.entry() && file.kind == FileKind::Js)
+            {
+                let source = std::str::from_utf8(&file.bytes).map_err(|error| {
+                    RunnerError::Entry(format!("worker entry `{}` is not UTF-8: {error}", bundle.entry()))
+                })?;
+                let compiled = context.compile_module(bundle.entry(), Some(bundle.entry()), source);
+                let module = match compiled {
+                    Ok(module) => module,
+                    Err(error) => {
+                        return Err(RunnerError::Entry(format!(
+                            "entry module `{}`: {}",
+                            bundle.entry(),
+                            describe_module_error(&mut context, &error, Some(source), None)
+                        )));
+                    }
+                };
+                if let Err(error) = context.register_module(bundle.entry(), &module) {
+                    return Err(RunnerError::Entry(format!(
+                        "entry module `{}`: {}",
+                        bundle.entry(),
+                        describe_module_error(&mut context, &error, Some(source), None)
+                    )));
+                }
+                if let Err(error) = context.instantiate_module(&module) {
+                    return Err(RunnerError::Entry(format!(
+                        "entry module `{}` failed to link: {}",
+                        bundle.entry(),
+                        describe_module_error(&mut context, &error, Some(source), None)
+                    )));
+                }
+                return Ok((shared, PreparedEntry::Source(module)));
+            }
+            return Err(RunnerError::Entry(format!(
+                "compiled program does not contain entry module `{}`",
+                bundle.entry()
+            )));
         }
         let compiled = context.compile_module("korvid", Some("korvid"), PRELUDE_SOURCE);
         let prelude = match compiled {
@@ -4963,6 +5001,35 @@ struct WorkerSpawnOptions {
     worker_data: Option<String>,
     #[serde(default)]
     _name: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    stack_size_mb: Option<f64>,
+}
+
+fn worker_stack_size(stack_size_mb: Option<f64>) -> Result<usize, String> {
+    let Some(mb) = stack_size_mb else {
+        return Ok(crate::workers::WORKER_STACK_SIZE);
+    };
+    if !mb.is_finite() || mb <= 0.0 || mb > 1024.0 {
+        return Err("Worker: resourceLimits.stackSizeMb must be between 0 and 1024".to_owned());
+    }
+    Ok(((mb * 1024.0 * 1024.0) as usize).max(64 * 1024))
+}
+
+fn synthetic_worker_entry(bundle: &Bundle) -> String {
+    let mut index = 0u64;
+    loop {
+        let candidate = if index == 0 {
+            "__korvid_worker_eval__.js".to_owned()
+        } else {
+            format!("__korvid_worker_eval_{index}__.js")
+        };
+        if !bundle.files().iter().any(|file| file.path == candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
 }
 
 fn normalize_bundle_path(path: &str) -> Option<String> {
@@ -5049,18 +5116,31 @@ fn native_worker_spawn(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVal
     } else {
         serde_json::from_str(&options_json).map_err(|error| type_error(format!("Worker: invalid options: {error}")))?
     };
+    let WorkerSpawnOptions {
+        worker_data,
+        code,
+        stack_size_mb,
+        ..
+    } = options;
+    let stack_size = worker_stack_size(stack_size_mb).map_err(type_error)?;
     let (manager, bundle) = {
         let state_rc = shared.state();
         let state = state_rc.borrow();
         let Some(bundle) = state.worker_bundle.clone() else {
             return Err(type_error("Worker: this realm has no worker template"));
         };
-        let entry = resolve_worker_entry(&bundle, &requested, &state.compiled_modules).map_err(type_error)?;
-        (state.workers.clone(), bundle.with_entry(entry))
+        let bundle = if let Some(code) = code {
+            let entry = synthetic_worker_entry(&bundle);
+            bundle.with_entry(entry.clone()).add_source(entry, code)
+        } else {
+            let entry = resolve_worker_entry(&bundle, &requested, &state.compiled_modules).map_err(type_error)?;
+            bundle.with_entry(entry)
+        };
+        (state.workers.clone(), bundle)
     };
-    let worker_data_json = options.worker_data.unwrap_or_else(|| "[\"u\"]".to_owned());
+    let worker_data_json = worker_data.unwrap_or_else(|| "[\"u\"]".to_owned());
     let spawned = manager
-        .spawn(bundle, worker_data_json)
+        .spawn(bundle, worker_data_json, stack_size)
         .map_err(|message| type_error(format!("Worker: {message}")))?;
     Ok(JsValue::string(
         serde_json::json!({
