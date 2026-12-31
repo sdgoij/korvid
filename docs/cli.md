@@ -1045,10 +1045,13 @@ Network access is its own capability ([ADR 021](adr/0021-network-capability-and-
 
 - `net = false` (default) keeps `fetch` feature-detectable but every call
   rejects with a capability error; no transport or socket is created;
-- `net = true` allows any `http://` or `https://` destination;
+- `net = true` allows any `http://` or `https://` destination and any
+  `node:net`/`node:tls` connect or listen host;
 - `net = "host"` or `net = ["host", "*.example.com"]` allows only matching
   hostnames, with wildcard subdomain matching and ports ignored. Redirects are
-  followed up to 10 hops and each hop is checked against the allowlist.
+  followed up to 10 hops and each hop is checked against the allowlist. The same
+  allowlist checks `node:net` outbound connects and server bind hosts
+  (`net.createServer(...).listen(...)`, `http.createServer(...)`).
 
 `fetch` is buffered (no streaming; request and response bodies are capped at
 64 MiB), has no cookie jar, origin/CORS or proxy model, requires absolute

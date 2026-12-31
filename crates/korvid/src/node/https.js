@@ -9,6 +9,10 @@ import {
   _requestWithSecure,
 } from "node:http";
 
+export function createServer() {
+  throw new Error("node:https: TLS servers are not supported yet");
+}
+
 export function request(...args) {
   return _requestWithSecure(true, ...args);
 }
@@ -28,4 +32,5 @@ export default {
   IncomingMessage,
   request,
   get,
+  createServer,
 };

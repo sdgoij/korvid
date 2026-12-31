@@ -90,6 +90,8 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     cryptoRandomBytes: "crypto randomness",
     cryptoHash: "crypto hashing",
     netConnect: "node:net sockets",
+    netListen: "node:net server",
+    netServerClose: "node:net server",
     netWrite: "node:net sockets",
     netEnd: "node:net sockets",
     netDestroy: "node:net sockets",

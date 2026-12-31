@@ -1,12 +1,18 @@
-// node:net — outbound TCP sockets over the native socket bridge. This first
-// slice implements the Duplex-shaped `Socket` that `node:http`/`node:https`
-// and `ws` build on: connect/write/end/destroy and connect/data/end/error/close
-// events, plus the IP helpers. Listening servers are a later phase.
+// node:net — TCP sockets over the native socket bridge: the Duplex-shaped
+// `Socket` that `node:http`/`node:https` and `ws` build on, plus the listening
+// `Server` used for inbound connections. Accepted sockets become ordinary
+// `Socket` instances driven by the same event pump.
 
 import { Buffer } from "node:buffer";
+import { EventEmitter } from "node:events";
 import { Duplex } from "node:stream";
 
 const socketListeners = new Map();
+const serverListeners = new Map();
+
+function isServerEvent(type) {
+  return type === "listening" || type === "accepted" || type === "serverError" || type === "serverClose";
+}
 
 globalThis.__korvid_socket_event = function (eventsJson) {
   let events;
@@ -20,6 +26,13 @@ globalThis.__korvid_socket_event = function (eventsJson) {
     return;
   }
   for (const event of events) {
+    if (isServerEvent(event.type)) {
+      const serverListener = serverListeners.get(event.id);
+      if (serverListener !== undefined) {
+        serverListener(event);
+      }
+      continue;
+    }
     const listener = socketListeners.get(event.id);
     if (listener !== undefined) {
       listener(event);
@@ -29,7 +42,11 @@ globalThis.__korvid_socket_event = function (eventsJson) {
 
 function bridge() {
   const native = globalThis.__korvid;
-  if (native === undefined || native === null || typeof native.netConnect !== "function") {
+  if (
+    native === undefined ||
+    native === null ||
+    (typeof native.netConnect !== "function" && typeof native.netListen !== "function")
+  ) {
     throw new Error("korvid: node:net sockets are not available in this host");
   }
   return native;
@@ -231,6 +248,19 @@ export class Socket extends Duplex {
     return this;
   }
 
+  _attachAccepted(id, remoteAddress, remotePort) {
+    this._socketId = id;
+    this._connecting = false;
+    this._connected = true;
+    if (typeof remoteAddress === "string" && remoteAddress.length > 0) {
+      this._host = remoteAddress;
+    }
+    if (typeof remotePort === "number") {
+      this._port = remotePort;
+    }
+    socketListeners.set(id, (event) => this._onEvent(event));
+  }
+
   _onEvent(event) {
     if (this._closed) {
       return;
@@ -413,10 +443,217 @@ export function createConnection(...args) {
   return connect(...args);
 }
 
+function parseListenArgs(args) {
+  let port = null;
+  let host = null;
+  let backlog = 511;
+  let callback = null;
+  let sawHost = false;
+  for (const arg of args) {
+    if (typeof arg === "function") {
+      callback = arg;
+      continue;
+    }
+    if (arg === undefined || arg === null) {
+      continue;
+    }
+    if (typeof arg === "object") {
+      if (arg.path !== undefined && arg.path !== null) {
+        throw new Error("net: Unix domain sockets are not supported");
+      }
+      if (arg.port !== undefined) {
+        port = Number(arg.port);
+      }
+      if (typeof arg.host === "string" && arg.host.length > 0) {
+        host = arg.host;
+        sawHost = true;
+      }
+      if (typeof arg.backlog === "number") {
+        backlog = arg.backlog;
+      }
+      continue;
+    }
+    if (port === null) {
+      port = Number(arg);
+      continue;
+    }
+    if (!sawHost && typeof arg === "string") {
+      host = arg;
+      sawHost = true;
+      continue;
+    }
+    if (typeof arg === "number") {
+      backlog = arg;
+    }
+  }
+  return { port, host: host === null || host === "" ? "0.0.0.0" : host, backlog, callback };
+}
+
+export class Server extends EventEmitter {
+  constructor(options = undefined, connectionListener = undefined) {
+    super();
+    if (typeof options === "function") {
+      connectionListener = options;
+      options = undefined;
+    }
+    this._options = options !== null && typeof options === "object" ? options : {};
+    this._serverId = null;
+    this._listening = false;
+    this._closing = false;
+    this._address = null;
+    this._connections = new Set();
+    this._connectionListener = typeof connectionListener === "function" ? connectionListener : null;
+    if (this._connectionListener !== null) {
+      this.on("connection", this._connectionListener);
+    }
+  }
+
+  get listening() {
+    return this._listening;
+  }
+
+  listen(...args) {
+    if (this._serverId !== null || this._closing) {
+      const error = new Error("net.Server is already listening");
+      error.code = "ERR_SERVER_ALREADY_LISTEN";
+      throw error;
+    }
+    const { port, host, backlog, callback } = parseListenArgs(args);
+    if (!Number.isInteger(port) || port < 0 || port > 65535) {
+      throw new RangeError("net: port must be an integer between 0 and 65535");
+    }
+    if (typeof callback === "function") {
+      this.once("listening", callback);
+    }
+    let id;
+    try {
+      id = bridge().netListen(host, port, backlog);
+    } catch (error) {
+      const failure = asError(error);
+      defer(() => this._emitServerError(failure));
+      return this;
+    }
+    this._serverId = id;
+    serverListeners.set(id, (event) => this._onServerEvent(event));
+    return this;
+  }
+
+  address() {
+    return this._address === null ? null : { ...this._address };
+  }
+
+  close(callback = undefined) {
+    if (typeof callback === "function") {
+      if (this._serverId === null) {
+        const error = new Error("Server is not running");
+        error.code = "ERR_SERVER_NOT_RUNNING";
+        defer(() => callback(error));
+        return this;
+      }
+      this.once("close", callback);
+    }
+    if (this._serverId === null || this._closing) {
+      return this;
+    }
+    this._closing = true;
+    const id = this._serverId;
+    try {
+      bridge().netServerClose(id);
+    } catch (error) {
+      serverListeners.delete(id);
+      this._serverId = null;
+      this._closing = false;
+      this._listening = false;
+      this._emitServerError(asError(error));
+      this.emit("close", false);
+    }
+    return this;
+  }
+
+  getConnections(callback = undefined) {
+    const count = this._connections.size;
+    if (typeof callback === "function") {
+      defer(() => callback(null, count));
+    }
+    return this;
+  }
+
+  ref() {
+    return this;
+  }
+
+  unref() {
+    return this;
+  }
+
+  _emitServerError(error) {
+    if (this.listenerCount("error") === 0) {
+      return;
+    }
+    this.emit("error", error);
+  }
+
+  _onServerEvent(event) {
+    switch (event.type) {
+      case "listening": {
+        this._listening = true;
+        this._closing = false;
+        this._address = {
+          address: typeof event.address === "string" ? event.address : "0.0.0.0",
+          family: isIP(event.address) === 6 ? "IPv6" : "IPv4",
+          port: Number(event.port),
+        };
+        this.emit("listening");
+        break;
+      }
+      case "accepted": {
+        const socket = new Socket();
+        socket._attachAccepted(event.socketId, event.remoteAddress, event.remotePort);
+        this._connections.add(socket);
+        socket.once("close", () => {
+          this._connections.delete(socket);
+        });
+        this.emit("connection", socket);
+        break;
+      }
+      case "serverError": {
+        const error = new Error(
+          typeof event.message === "string" ? event.message : "server error",
+        );
+        if (typeof event.code === "string") {
+          error.code = event.code;
+        }
+        this._emitServerError(error);
+        break;
+      }
+      case "serverClose": {
+        const id = this._serverId;
+        if (id !== null) {
+          serverListeners.delete(id);
+        }
+        this._serverId = null;
+        this._listening = false;
+        this._closing = false;
+        this._address = null;
+        this.emit("close");
+        break;
+      }
+      default:
+        break;
+    }
+  }
+}
+
+export function createServer(options = undefined, connectionListener = undefined) {
+  return new Server(options, connectionListener);
+}
+
 export default {
   Socket,
+  Server,
   connect,
   createConnection,
+  createServer,
   isIP,
   isIPv4,
   isIPv6,

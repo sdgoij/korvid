@@ -340,7 +340,7 @@ class Readable extends Stream {
       return this;
     }
     state.paused = false;
-    if (state.flowing) {
+    if (state.flowing && state.buffer.length === 0) {
       return this;
     }
     state.flowing = true;

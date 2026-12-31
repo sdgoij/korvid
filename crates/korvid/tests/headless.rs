@@ -534,6 +534,39 @@ fn node_net_respects_the_disabled_network_capability() -> Result<(), String> {
     Ok(())
 }
 
+const NODE_NET_SERVER_DENIED_APP: &str = r#"
+import { div } from "korvid";
+import net from "node:net";
+
+export default async function main(app) {
+  let failure = "";
+  const server = net.createServer(() => {});
+  server.on("error", (error) => {
+    failure = error.message;
+  });
+  server.listen(0, "127.0.0.1");
+  await app.openWindow({}, () => div().child("error=" + failure));
+}
+"#;
+
+#[test]
+fn node_net_server_respects_the_disabled_network_capability() -> Result<(), String> {
+    let app = launch(NODE_NET_SERVER_DENIED_APP).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current.contains("network access is disabled") {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("listen capability error did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
 const TLS_CERT: &[u8] = include_bytes!("fixtures/tls-cert.der");
 const TLS_KEY: &[u8] = include_bytes!("fixtures/tls-key.der");
 
@@ -841,6 +874,193 @@ fn node_http_upgrade_hands_over_the_socket_and_head_bytes() -> Result<(), String
     server
         .join()
         .map_err(|error| format!("upgrade server panicked: {error:?}"))??;
+    Ok(())
+}
+
+const NODE_NET_SERVER_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import net from "node:net";
+
+export default async function main(app) {
+  let listening = false;
+  let hasPort = false;
+  let received = "";
+  let serverClosed = false;
+  let clientClosed = false;
+  let failure = "";
+
+  const server = net.createServer((socket) => {
+    socket.on("data", (chunk) => {
+      socket.write(chunk);
+    });
+    socket.on("error", (error) => {
+      failure += "server:" + error.message;
+    });
+  });
+  server.on("error", (error) => {
+    failure += "listen:" + error.message;
+  });
+  server.on("listening", () => {
+    listening = true;
+    const port = server.address().port;
+    hasPort = Number.isInteger(port) && port > 0;
+    const client = net.connect({ host: "127.0.0.1", port }, () => {
+      client.write("ping");
+    });
+    client.on("data", (chunk) => {
+      received += Buffer.from(chunk).toString();
+      client.end();
+    });
+    client.on("close", () => {
+      clientClosed = true;
+      server.close();
+    });
+    client.on("error", (error) => {
+      failure += "client:" + error.message;
+    });
+  });
+  server.on("close", () => {
+    serverClosed = true;
+  });
+  server.listen(0, "127.0.0.1");
+
+  await app.openWindow({}, () =>
+    div().child(
+      "listening=" + listening + "|port=" + hasPort + "|received=" + received +
+        "|serverClosed=" + serverClosed + "|clientClosed=" + clientClosed + "|error=" + failure,
+    ),
+  );
+}
+"#;
+
+#[test]
+fn node_net_server_accepts_and_echoes_connections() -> Result<(), String> {
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", NODE_NET_SERVER_APP)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "listening=true|port=true|received=ping|serverClosed=true|clientClosed=true|error=" {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("net server did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+const NODE_HTTP_SERVER_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import http from "node:http";
+
+export default async function main(app) {
+  let status = 0;
+  let body = "";
+  let upgraded = false;
+  let echoed = "";
+  let closed = false;
+  let failure = "";
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/hello") {
+      const payload = "hi " + req.method;
+      res.writeHead(200, {
+        "Content-Type": "text/plain",
+        "Content-Length": payload.length,
+      });
+      res.end(payload);
+      return;
+    }
+    const text = http.STATUS_CODES[426];
+    res.writeHead(426, { "Content-Length": text.length, "Content-Type": "text/plain" });
+    res.end(text);
+  });
+  server.on("upgrade", (req, socket, head) => {
+    void head;
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+    );
+    socket.on("data", (chunk) => {
+      socket.write(chunk);
+    });
+  });
+  server.on("error", (error) => {
+    failure += "listen:" + error.message;
+  });
+  server.on("close", () => {
+    closed = true;
+  });
+  server.on("listening", () => {
+    const port = server.address().port;
+    const req = http.get({ host: "127.0.0.1", port, path: "/hello" }, (res) => {
+      status = res.statusCode;
+      res.on("data", (chunk) => {
+        body += Buffer.from(chunk).toString();
+      });
+      res.on("end", () => {
+        const up = http.request({
+          host: "127.0.0.1",
+          port,
+          path: "/ws",
+          headers: { Connection: "Upgrade", Upgrade: "websocket" },
+        });
+        up.on("upgrade", (response, socket, head) => {
+          upgraded = response.statusCode === 101 && Buffer.from(head).toString() === "";
+          socket.on("data", (chunk) => {
+            echoed += Buffer.from(chunk).toString();
+            if (echoed === "ping") {
+              socket.end();
+              server.close();
+            }
+          });
+          socket.write("ping");
+        });
+        up.on("error", (error) => {
+          failure += "up:" + error.message;
+        });
+        up.end();
+      });
+    });
+    req.on("error", (error) => {
+      failure += "get:" + error.message;
+    });
+  });
+  server.listen(0, "127.0.0.1");
+
+  await app.openWindow({}, () =>
+    div().child(
+      "status=" + status + "|body=" + body + "|upgraded=" + upgraded +
+        "|echoed=" + echoed + "|closed=" + closed + "|error=" + failure,
+    ),
+  );
+}
+"#;
+
+#[test]
+fn node_http_server_answers_requests_and_upgrades() -> Result<(), String> {
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", NODE_HTTP_SERVER_APP)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "status=200|body=hi GET|upgraded=true|echoed=ping|closed=true|error=" {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("http server did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     Ok(())
 }
 

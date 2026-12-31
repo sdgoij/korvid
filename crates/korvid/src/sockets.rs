@@ -1,16 +1,15 @@
-//! Native outbound TCP/TLS sockets for `node:net` and `node:tls` (see
-//! `docs/node-sockets.md`). One worker thread owns a blocking `TcpStream` (and
-//! a rustls client connection when TLS is requested), drains write/end/close
-//! commands between short read timeouts, and pushes events into a shared queue
-//! that the host pump drains into JS. Workers never call into Slag; all JS
-//! execution stays on the host's thread.
+//! Native TCP/TLS sockets for `node:net`, `node:tls` and `node:http` (see
+//! `docs/node-sockets.md`). Outbound sockets and listening servers each get a
+//! worker thread; accepted connections become ordinary socket workers. Workers
+//! never call into Slag — they push events into a shared queue that the host
+//! pump drains into JS on the host's thread.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -24,12 +23,12 @@ use rustls::{
 use crate::base64;
 
 const READ_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const READ_BUFFER_SIZE: usize = 16 * 1024;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct SocketManager {
-    next_id: u64,
-    sockets: HashMap<u64, SocketHandle>,
+    inner: Arc<Mutex<SocketRegistry>>,
     events: Arc<Mutex<VecDeque<SocketEvent>>>,
 }
 
@@ -38,13 +37,36 @@ pub(crate) struct TlsClientOptions {
     pub reject_unauthorized: bool,
 }
 
+#[derive(Default)]
+struct SocketRegistry {
+    next_id: u64,
+    sockets: HashMap<u64, SocketHandle>,
+    servers: HashMap<u64, ServerHandle>,
+}
+
+impl SocketRegistry {
+    fn allocate_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+}
+
 struct SocketHandle {
     commands: Sender<SocketCommand>,
+}
+
+struct ServerHandle {
+    commands: Sender<ServerCommand>,
 }
 
 enum SocketCommand {
     Write(Vec<u8>),
     End,
+    Close,
+}
+
+enum ServerCommand {
     Close,
 }
 
@@ -71,17 +93,39 @@ pub(crate) enum SocketEvent {
         id: u64,
         had_error: bool,
     },
+    Listening {
+        id: u64,
+        address: String,
+        port: u16,
+    },
+    Accepted {
+        id: u64,
+        socket_id: u64,
+        remote_address: String,
+        remote_port: u16,
+    },
+    ServerError {
+        id: u64,
+        message: String,
+        code: &'static str,
+    },
+    ServerClosed {
+        id: u64,
+    },
 }
 
 impl SocketEvent {
-    fn id(&self) -> u64 {
+    fn socket_id(&self) -> Option<u64> {
         match self {
-            Self::Connected { id }
-            | Self::SecureConnected { id }
-            | Self::Data { id, .. }
-            | Self::End { id }
-            | Self::Error { id, .. }
-            | Self::Closed { id, .. } => *id,
+            Self::Closed { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn server_id(&self) -> Option<u64> {
+        match self {
+            Self::ServerClosed { id } => Some(*id),
+            _ => None,
         }
     }
 
@@ -91,25 +135,66 @@ impl SocketEvent {
             Self::SecureConnected { id } => format!(r#"{{"id":{id},"type":"secureConnect"}}"#),
             Self::Data { id, bytes } => format!(r#"{{"id":{id},"type":"data","data":"{}"}}"#, base64::encode(bytes)),
             Self::End { id } => format!(r#"{{"id":{id},"type":"end"}}"#),
-            Self::Error { id, message, code } => {
-                let value = serde_json::json!({
-                    "id": id,
-                    "type": "error",
-                    "code": code,
-                    "message": message,
-                });
-                value.to_string()
-            }
+            Self::Error { id, message, code } => serde_json::json!({
+                "id": id,
+                "type": "error",
+                "code": code,
+                "message": message,
+            })
+            .to_string(),
             Self::Closed { id, had_error } => {
                 format!(r#"{{"id":{id},"type":"close","hadError":{had_error}}}"#)
             }
+            Self::Listening { id, address, port } => serde_json::json!({
+                "id": id,
+                "type": "listening",
+                "address": address,
+                "port": port,
+            })
+            .to_string(),
+            Self::Accepted {
+                id,
+                socket_id,
+                remote_address,
+                remote_port,
+            } => serde_json::json!({
+                "id": id,
+                "type": "accepted",
+                "socketId": socket_id,
+                "remoteAddress": remote_address,
+                "remotePort": remote_port,
+            })
+            .to_string(),
+            Self::ServerError { id, message, code } => serde_json::json!({
+                "id": id,
+                "type": "serverError",
+                "code": code,
+                "message": message,
+            })
+            .to_string(),
+            Self::ServerClosed { id } => format!(r#"{{"id":{id},"type":"serverClose"}}"#),
+        }
+    }
+}
+
+impl Drop for SocketRegistry {
+    fn drop(&mut self) {
+        for (_, handle) in self.servers.drain() {
+            let _ = handle.commands.send(ServerCommand::Close);
+        }
+        for (_, handle) in self.sockets.drain() {
+            let _ = handle.commands.send(SocketCommand::Close);
         }
     }
 }
 
 impl SocketManager {
     pub(crate) fn has_active(&self) -> bool {
-        !self.sockets.is_empty() || self.pending_events()
+        let active = self
+            .inner
+            .lock()
+            .is_ok_and(|inner| !inner.sockets.is_empty() || !inner.servers.is_empty());
+        active || self.pending_events()
     }
 
     fn pending_events(&self) -> bool {
@@ -117,46 +202,97 @@ impl SocketManager {
     }
 
     pub(crate) fn connect(&mut self, host: &str, port: u16, tls: Option<TlsClientOptions>) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        let (commands, receiver) = mpsc::channel();
+        let (id, receiver) = {
+            let mut inner = match self.inner.lock() {
+                Ok(inner) => inner,
+                Err(_) => return 0,
+            };
+            let id = inner.allocate_id();
+            let (commands, receiver) = mpsc::channel();
+            inner.sockets.insert(id, SocketHandle { commands });
+            (id, receiver)
+        };
         let events = self.events.clone();
         let host = host.to_owned();
         let spawned = thread::Builder::new()
             .name(format!("korvid-socket-{id}"))
             .spawn(move || run_socket(id, &host, port, tls, receiver, events));
         if let Err(error) = spawned {
-            push_event(
+            push_error_message(
                 &self.events,
-                SocketEvent::Error {
-                    id,
-                    message: format!("net.connect: cannot start socket worker: {error}"),
-                    code: "EIO",
-                },
+                id,
+                format!("net.connect: cannot start socket worker: {error}"),
+                "EIO",
             );
             push_event(&self.events, SocketEvent::Closed { id, had_error: true });
         }
-        self.sockets.insert(id, SocketHandle { commands });
+        id
+    }
+
+    pub(crate) fn listen(&mut self, host: &str, port: u16) -> u64 {
+        let (id, receiver) = {
+            let mut inner = match self.inner.lock() {
+                Ok(inner) => inner,
+                Err(_) => return 0,
+            };
+            let id = inner.allocate_id();
+            let (commands, receiver) = mpsc::channel();
+            inner.servers.insert(id, ServerHandle { commands });
+            (id, receiver)
+        };
+        let events = self.events.clone();
+        // A weak handle keeps the server worker from keeping the registry (and
+        // its own command sender) alive, so dropping the last manager can stop it.
+        let registry = Arc::downgrade(&self.inner);
+        let host = host.to_owned();
+        let spawned = thread::Builder::new()
+            .name(format!("korvid-server-{id}"))
+            .spawn(move || run_server(id, &host, port, receiver, registry, events));
+        if let Err(error) = spawned {
+            push_error_message(
+                &self.events,
+                id,
+                format!("net.Server.listen: cannot start listener: {error}"),
+                "EIO",
+            );
+            push_event(&self.events, SocketEvent::ServerClosed { id });
+        }
         id
     }
 
     pub(crate) fn write(&mut self, id: u64, bytes: Vec<u8>) -> bool {
-        match self.sockets.get(&id) {
+        let Ok(inner) = self.inner.lock() else {
+            return false;
+        };
+        match inner.sockets.get(&id) {
             Some(handle) => handle.commands.send(SocketCommand::Write(bytes)).is_ok(),
             None => false,
         }
     }
 
     pub(crate) fn end(&mut self, id: u64) -> bool {
-        match self.sockets.get(&id) {
+        let Ok(inner) = self.inner.lock() else {
+            return false;
+        };
+        match inner.sockets.get(&id) {
             Some(handle) => handle.commands.send(SocketCommand::End).is_ok(),
             None => false,
         }
     }
 
     pub(crate) fn destroy(&mut self, id: u64) {
-        if let Some(handle) = self.sockets.remove(&id) {
+        if let Ok(mut inner) = self.inner.lock()
+            && let Some(handle) = inner.sockets.remove(&id)
+        {
             let _ = handle.commands.send(SocketCommand::Close);
+        }
+    }
+
+    pub(crate) fn close_server(&mut self, id: u64) {
+        if let Ok(mut inner) = self.inner.lock()
+            && let Some(handle) = inner.servers.remove(&id)
+        {
+            let _ = handle.commands.send(ServerCommand::Close);
         }
     }
 
@@ -164,17 +300,28 @@ impl SocketManager {
     /// `__korvid_socket_event`; an empty queue yields an empty string.
     pub(crate) fn take_events_json(&mut self) -> String {
         let mut events = Vec::new();
-        let mut closed = Vec::new();
+        let mut closed_sockets = Vec::new();
+        let mut closed_servers = Vec::new();
         if let Ok(mut queue) = self.events.lock() {
             while let Some(event) = queue.pop_front() {
-                if matches!(event, SocketEvent::Closed { .. }) {
-                    closed.push(event.id());
+                if let Some(id) = event.socket_id() {
+                    closed_sockets.push(id);
+                }
+                if let Some(id) = event.server_id() {
+                    closed_servers.push(id);
                 }
                 events.push(event);
             }
         }
-        for id in closed {
-            self.sockets.remove(&id);
+        if (!closed_sockets.is_empty() || !closed_servers.is_empty())
+            && let Ok(mut inner) = self.inner.lock()
+        {
+            for id in closed_sockets {
+                inner.sockets.remove(&id);
+            }
+            for id in closed_servers {
+                inner.servers.remove(&id);
+            }
         }
         if events.is_empty() {
             return String::new();
@@ -205,6 +352,17 @@ fn push_error_message(events: &Arc<Mutex<VecDeque<SocketEvent>>>, id: u64, messa
     push_event(events, SocketEvent::Error { id, message, code });
 }
 
+fn push_server_error(events: &Arc<Mutex<VecDeque<SocketEvent>>>, id: u64, error: &std::io::Error) {
+    push_event(
+        events,
+        SocketEvent::ServerError {
+            id,
+            message: error.to_string(),
+            code: error_code(error.kind()),
+        },
+    );
+}
+
 fn error_code(kind: ErrorKind) -> &'static str {
     match kind {
         ErrorKind::ConnectionRefused => "ECONNREFUSED",
@@ -214,6 +372,7 @@ fn error_code(kind: ErrorKind) -> &'static str {
         ErrorKind::NotFound => "ENOTFOUND",
         ErrorKind::PermissionDenied => "EACCES",
         ErrorKind::AddrNotAvailable => "EADDRNOTAVAIL",
+        ErrorKind::AddrInUse => "EADDRINUSE",
         _ => "ECONNREFUSED",
     }
 }
@@ -244,6 +403,107 @@ fn run_socket(
             if let Some(stream) = establish_tls(id, stream, &options, &events) {
                 push_event(&events, SocketEvent::SecureConnected { id });
                 run_io(id, stream, commands, events);
+            }
+        }
+    }
+}
+
+fn run_server(
+    server_id: u64,
+    host: &str,
+    port: u16,
+    commands: Receiver<ServerCommand>,
+    registry: Weak<Mutex<SocketRegistry>>,
+    events: Arc<Mutex<VecDeque<SocketEvent>>>,
+) {
+    let listener = match TcpListener::bind((host, port)) {
+        Ok(listener) => listener,
+        Err(error) => {
+            push_server_error(&events, server_id, &error);
+            push_event(&events, SocketEvent::ServerClosed { id: server_id });
+            return;
+        }
+    };
+    let _ = listener.set_nonblocking(true);
+    let (address, bound_port) = match listener.local_addr() {
+        Ok(addr) => (addr.ip().to_string(), addr.port()),
+        Err(_) => (host.to_owned(), port),
+    };
+    push_event(
+        &events,
+        SocketEvent::Listening {
+            id: server_id,
+            address,
+            port: bound_port,
+        },
+    );
+    loop {
+        match commands.try_recv() {
+            Ok(ServerCommand::Close) | Err(TryRecvError::Disconnected) => {
+                push_event(&events, SocketEvent::ServerClosed { id: server_id });
+                return;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(READ_POLL_INTERVAL));
+                let _ = stream.set_nodelay(true);
+                let accepted = {
+                    let Some(registry) = registry.upgrade() else {
+                        push_event(&events, SocketEvent::ServerClosed { id: server_id });
+                        return;
+                    };
+                    let Ok(mut inner) = registry.lock() else {
+                        continue;
+                    };
+                    let socket_id = inner.allocate_id();
+                    let (commands, receiver) = mpsc::channel();
+                    inner.sockets.insert(socket_id, SocketHandle { commands });
+                    (socket_id, receiver)
+                };
+                let (socket_id, receiver) = accepted;
+                let (remote_address, remote_port) = stream
+                    .peer_addr()
+                    .map(|addr| (addr.ip().to_string(), addr.port()))
+                    .unwrap_or_default();
+                push_event(
+                    &events,
+                    SocketEvent::Accepted {
+                        id: server_id,
+                        socket_id,
+                        remote_address,
+                        remote_port,
+                    },
+                );
+                let events_clone = events.clone();
+                let spawned = thread::Builder::new()
+                    .name(format!("korvid-socket-{socket_id}"))
+                    .spawn(move || run_io(socket_id, stream, receiver, events_clone));
+                if let Err(error) = spawned {
+                    push_error_message(
+                        &events,
+                        socket_id,
+                        format!("net.Server: cannot start socket worker: {error}"),
+                        "EIO",
+                    );
+                    push_event(
+                        &events,
+                        SocketEvent::Closed {
+                            id: socket_id,
+                            had_error: true,
+                        },
+                    );
+                }
+            }
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                thread::sleep(ACCEPT_POLL_INTERVAL);
+            }
+            Err(error) => {
+                push_server_error(&events, server_id, &error);
+                push_event(&events, SocketEvent::ServerClosed { id: server_id });
+                return;
             }
         }
     }

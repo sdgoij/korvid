@@ -541,7 +541,7 @@ full VS Code `out/` build.
 |---|---|---|---|
 | **TextMate/oniguruma WASM** | `vscode-textmate@9.4.1` + `vscode-oniguruma@1.7.0` (VS Code's pinned versions) from npm; `onig.wasm` imported as a project asset | `korvid install`: 2 packages; `korvid check`: ok, 1,367,144-byte payload. After runtime shims, Oniguruma WASM scans and TextMate tokenizes a small grammar in `korvid test`. | UMD/CJS packages resolve as default-only (`import * as` gives no named exports); host `console.log`/`console.warn`/`console.error` lack `Function.prototype.bind` (emscripten calls `.bind`); `vscode-oniguruma@2.0.1` also needs `TextDecoder("utf-16le")`, which Korvid's pure-JS decoder rejects. |
 | **Pure JS package** | `katex@0.16.47` | `korvid check`: ok, 3,360,080-byte payload. | Pure ESM/CJS packages can compile, but snapshot size grows quickly; payload/startup budgeting is required. |
-| **Node networking package** | `ws@8.23.1` | `korvid install` warns about optional `bufferutil`/`utf-8-validate`; `korvid check` now succeeds (`15 files`, `2,369,486`-byte payload) after the full socket stack (`stream`, `zlib`, `crypto`, `querystring`, `net`, `tls`, `http`, `https`) and optional-peer adapter fallback landed. | The server/listen slice (`net.Server`, `http.createServer`, `http.STATUS_CODES` is present) is still missing for `ws` server use, and a live client handshake has not been exercised end-to-end yet. |
+| **Node networking package** | `ws@8.23.1` | `korvid install` warns about optional `bufferutil`/`utf-8-validate`; `korvid check` now succeeds (`15 files`, `2,484,629`-byte payload) after the full socket stack (`stream`, `zlib`, `crypto`, `querystring`, `net`, `tls`, `http`, `https`), optional-peer adapter fallback and the server/listen slice (`net.Server`, `http.createServer`) landed. In the scratch probe, a `ws` `WebSocketServer` + client complete a real message round-trip (`echo:ping`) under `korvid run`. | `https.createServer` (TLS server) is still missing; listen currently shares `[capabilities] net` instead of a separate listen capability; hardening (timeouts, backpressure, reload stress) remains. |
 | **Headless terminal package** | `@xterm/headless@6.1.0-beta.335` | Initial `korvid check` evaluation failed because the package probes `navigator.userAgent`; the prelude now supplies `navigator.userAgent`/`platform`, so the package evaluates without shims. Its official ESM build (`lib-headless/xterm-headless.mjs`) evaluates without shims and constructs a terminal. The UMD `main` build also constructs a terminal and writes a line after the Slag fix below. | Root cause isolated to a Slag lexical-scoping bug: UMD's `_setupOptions` closes over the module `t`, but a minifier-created `for (const t in ...)` loop variable shadows it; a minimal closure test reproduces the failure, while the ESM build uses different names and works. Fixed upstream in Slag `d9104e9` (scope-aware closure capture resolution); Korvid now pins that revision and the UMD probe passes without shims or a wrapper. |
 | **DOM/CSS translation prototype** | JS-only spike: `document.createElement`/text nodes, `id`/`class`/`classList`, inline style, append/remove/insert, simple selector/cascade parser, ~20 CSS properties mapped to GPUI descriptors; workbench-like DOM tree | `korvid check`: ok, 959,556-byte payload; 3 headless tests pass (workbench rendering, cascade/inline override, DOM mutation re-render). | Confirms the descriptor pipeline can express the basic DOM/CSS subset. It does **not** validate ADR 030's host-owned tree, incremental GPUI updates, synchronous layout readback, events/observers, IME/contenteditable, 2D canvas or performance; the prototype rebuilds descriptors per render and is not the accepted architecture. |
 | **Host-owned DOM/layout prototype** | Standalone Rust spike over Taffy: retained `DomId` tree, append/remove/style mutations, dirty layout flush on first `bounds()` read, repeated clean reads, viewport 720×520 | Assertions pass for title/workspace/sidebar/content/status bounds; one layout pass for a batch of reads, one more after a width mutation, one more after removal; 3 total layout passes. | Validates host-owned IDs, batched mutation semantics, dirty layout, and synchronous bounds readback in isolation. It does not yet use the Slag bridge, GPUI text/measure/paint, CSS cascade, or incremental Taffy updates; next step is wiring the retained tree into `crates/korvid` behind an opt-in boundary. |
@@ -565,18 +565,21 @@ full VS Code `out/` build.
 - `node:querystring` adds `parse`/`stringify`/`escape`/`unescape` (pure JS).
 - `node:net` adds a native outbound TCP socket path: a worker thread per socket,
   capability-gated `netConnect`, pump-delivered data/end/error/close events and
-  a JS `Socket` over `node:stream`'s `Duplex`.
+  a JS `Socket` over `node:stream`'s `Duplex`. Listening servers use the same
+  workers: `net.Server` (`listen`/`address`/`close`/`connection`), accepted
+  sockets, and capability-gated `netListen`/`netServerClose`.
 - `node:tls` layers rustls onto the same workers: SNI, bundled webpki roots,
   default certificate verification, `secureConnect`, and an explicit
   `rejectUnauthorized: false` path.
-- `node:http`/`node:https` add the HTTP/1.1 client: request serialization,
-  response parsing (Content-Length/chunked/close), streaming `IncomingMessage`,
-  and the `upgrade` event with trailing head bytes. Headless tests exercise a
-  GET and a 101 upgrade round-trip.
+- `node:http`/`node:https` add the HTTP/1.1 client and server: request
+  serialization, response parsing (Content-Length/chunked/close), streaming
+  `IncomingMessage`, the `upgrade` event with trailing head bytes, and
+  `http.createServer` with request/response handling and `upgrade` sockets.
+  Headless tests exercise a GET, a 101 upgrade round-trip, a TCP echo server,
+  an HTTP server GET + upgrade, and capability denial on listen.
 - Missing optional peer requires now fall back to matching built-in adapters
-  (`utf-8-validate` and `bufferutil`), so `ws@8.23.1` passes `korvid check`.
-  Server/listen support (`net.Server`/`http.createServer`) is the remaining
-  slice in [node-sockets.md](node-sockets.md).
+  (`utf-8-validate` and `bufferutil`), so `ws@8.23.1` passes `korvid check` and
+  completes a real server+client WebSocket round-trip in the scratch probe.
 - The first host-owned DOM/layout spike is recorded above; the JS-only
   descriptor prototype remains scratch evidence only.
 - `TextDecoder` now supports UTF-16LE (`utf-16`, `utf-16le`, `ucs-2` labels,

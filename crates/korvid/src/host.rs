@@ -3499,6 +3499,22 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("netConnect", net_connect)?;
 
+    let net_listen_shared = shared.clone();
+    let net_listen = context.create_function(
+        "netListen",
+        3,
+        Box::new(move |call| native_net_listen(call, &net_listen_shared)),
+    )?;
+    bridge.set("netListen", net_listen)?;
+
+    let net_server_close_shared = shared.clone();
+    let net_server_close = context.create_function(
+        "netServerClose",
+        1,
+        Box::new(move |call| native_net_server_close(call, &net_server_close_shared)),
+    )?;
+    bridge.set("netServerClose", net_server_close)?;
+
     let net_write_shared = shared.clone();
     let net_write = context.create_function(
         "netWrite",
@@ -4009,6 +4025,21 @@ struct NetConnectOptions {
     reject_unauthorized: Option<bool>,
 }
 
+fn authorize_net_host(shared: &Shared, host: &str) -> Result<(), JsError> {
+    let capability = shared.state().borrow().net.clone();
+    if matches!(capability, NetCapability::Disabled) {
+        return Err(type_error(
+            "korvid: network access is disabled: set `[capabilities] net` in korvid.toml",
+        ));
+    }
+    if !net::host_allowed(&capability, host) {
+        return Err(type_error(format!(
+            "korvid: network access to `{host}` is not allowed by [capabilities] net"
+        )));
+    }
+    Ok(())
+}
+
 fn native_net_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let host = call
         .arg(0)
@@ -4025,17 +4056,7 @@ fn native_net_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValu
         serde_json::from_str(&options_json)
             .map_err(|error| type_error(format!("netConnect: invalid options: {error}")))?
     };
-    let capability = shared.state().borrow().net.clone();
-    if matches!(capability, NetCapability::Disabled) {
-        return Err(type_error(
-            "korvid: network access is disabled: set `[capabilities] net` in korvid.toml",
-        ));
-    }
-    if !net::host_allowed(&capability, &host) {
-        return Err(type_error(format!(
-            "korvid: network access to `{host}` is not allowed by [capabilities] net"
-        )));
-    }
+    authorize_net_host(shared, &host)?;
     let tls = options.tls.then(|| TlsClientOptions {
         servername: options
             .servername
@@ -4047,6 +4068,30 @@ fn native_net_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValu
     let mut state = state_rc.borrow_mut();
     let id = state.sockets.connect(&host, port as u16, tls);
     Ok(JsValue::number(id as f64))
+}
+
+fn native_net_listen(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let host = call
+        .arg(0)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error("netListen: expected a host string"))?;
+    let port = arg_u64(call, 1, "netListen port")?;
+    if port > 65535 {
+        return Err(type_error("netListen: port must be between 0 and 65535"));
+    }
+    let _backlog = call.arg(2).and_then(|value| value.as_number());
+    authorize_net_host(shared, &host)?;
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    let id = state.sockets.listen(&host, port as u16);
+    Ok(JsValue::number(id as f64))
+}
+
+fn native_net_server_close(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "netServerClose handle")?;
+    let state_rc = shared.state();
+    state_rc.borrow_mut().sockets.close_server(id);
+    Ok(JsValue::undefined())
 }
 
 fn native_net_write(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {

@@ -34,7 +34,16 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
   upgrade with a live socket round-trip.
 - Missing optional peers now resolve to matching built-in adapters (`utf-8-validate`,
   `bufferutil`) in the package graph, so `ws@8.23.1` passes `korvid check`.
-- Next: the server/listen slice (`net.Server`, `http.createServer`).
+- The server/listen slice is implemented: `net.Server` (`listen`, `address`,
+  `close`, `connection`, `listening`, `error`, `close`, accepted sockets over
+  the same `Socket`), `http.createServer` (request parsing, `IncomingMessage`
+  body streaming, `ServerResponse`, `request` and `upgrade` events) and
+  `netListen`/`netServerClose` bridge calls. Headless tests cover a TCP echo
+  server, an HTTP GET + WebSocket-style `upgrade`, and capability denial on
+  listen. A scratch probe using npm `ws@8.23.1` completes a real server+client
+  WebSocket message round-trip under `korvid run`.
+- Next: hardening (timeouts, backpressure, TLS servers / `https.createServer`,
+  reload stress) and the separate listen capability decision below.
 
 ## Goals
 
@@ -136,7 +145,8 @@ New bridge methods on `globalThis.__korvid`:
 | Bridge call | Purpose |
 |---|---|
 | `netConnect(host, port, optionsJson) -> id` | authorize against `[capabilities] net`, start a TCP worker (or TLS worker when `tls: true`) |
-| `netListen(host, port, optionsJson) -> id` | start a listening worker; returns the bound port on `listening` |
+| `netListen(host, port, backlog) -> id` | authorize against `[capabilities] net`, start a listening worker; emits `listening { address, port }` with the bound address |
+| `netServerClose(id)` | stop accepting and close a listening worker |
 | `netWrite(id, base64) -> accepted` | enqueue bytes; `false` signals backpressure |
 | `netEnd(id)` | half-close write side |
 | `netDestroy(id, errorJson)` | cancel worker and release handles |
@@ -157,12 +167,14 @@ destroys every socket from the previous realm (same pattern as
 
 ### 3. Capability and TLS
 
-- `netConnect` calls the existing `host_allowed(&capability, host)` and refuses
-  `NetCapability::Disabled`, reusing the exact fetch error shape.
-- Listening is a separate privilege: proposals in this document use a new
-  optional `[capabilities] net_listen` (same host pattern grammar) so an app can
-  make outbound WS connections without opening a port. A server bind defaults
-  to loopback-only unless the manifest allows broader bind hosts.
+- `netConnect` and `netListen` call the existing `host_allowed(&capability,
+  host)` and refuse `NetCapability::Disabled`, reusing the exact fetch error
+  shape.
+- Listening currently shares `[capabilities] net`: `net = false` refuses both
+  outbound connections and binds, and a host allowlist checks the bind address
+  the same way it checks a connect host. A separate `[capabilities] net_listen`
+  (host pattern grammar, loopback-only default) remains the proposed next step
+  so an app can make outbound connections without opening a port.
 - TLS is rustls with a platform-independent root store (the same crate family
   `ureq` already brings in; pick the root source once and share it with the
   fetch transport if possible). SNI is the requested hostname unless
@@ -180,15 +192,17 @@ idiomatic Node shapes:
 
 - `net.connect(options[, callback])`, `net.createConnection`, `net.isIP`,
   `net.isIPv4`, `net.isIPv6`.
+- `net.createServer([options][, connectionListener])` / `net.Server`:
+  `listen(port[, host][, backlog][, callback])` (and options-object form),
+  `address()`, `close([callback])`, `listening`, `connection` with an accepted
+  `Socket` (echo/read/write/destroy work through the same bridge), and
+  `error`/`close` events. Unix domain socket paths are refused clearly.
 - Socket events: `connect`, `data`, `end`, `close`, `error`, `timeout`,
   `drain`, `lookup` (synthetic).
 - `setNoDelay`, `setKeepAlive`, `setTimeout`, `ref`/`unref`, `destroy`,
   `pause`/`resume`, `remoteAddress`/`remotePort`/`localPort`.
 - `encoding` handling: `setEncoding`, string writes with utf8/base64/hex, and
   `Buffer` chunks by default.
-
-Phase 1 only supports outbound sockets. `net.Server` (`listen`, `connection`,
-`listening`, `close`) follows in phase 4 after the client path is proven.
 
 #### `node:tls`
 
@@ -217,8 +231,15 @@ header parsing:
 - `https.request` is `http.request` with `https.Agent` defaults (port 443, TLS
   connect). Phase 1 Agents are simple (`agent: false` always opens a fresh
   socket; a default agent may keep one socket per origin only after tests).
-- Phase 4 adds `http.createServer`/`https.createServer` wrapping `net.Server`,
-  `server.listen`, `request` and `upgrade` events.
+- `http.createServer([options][, requestListener])` returns an `http.Server`
+  wrapping `net.Server`: it parses request heads, lower-cases headers, streams
+  `Content-Length`/chunked bodies into an `IncomingMessage`, emits `request`
+  with a `ServerResponse` (`writeHead`, `setHeader`/`getHeader`/`hasHeader`/
+  `removeHeader`, `write`, `end`, `headersSent`), and emits `upgrade(req,
+  socket, head)` when an `Upgrade` header is present, leaving the socket live
+  for `ws` handshakes. Responses use explicit `Content-Length` or HTTP/1.1 chunked
+  encoding, and keep-alive connections are reused when the client allows it.
+  `https.createServer` is not implemented yet and throws a clear error.
 
 ### 5. Event-loop integration
 
@@ -274,9 +295,9 @@ sequenceDiagram
 |---|---|
 | `crates/korvid/src/sockets.rs` | worker manager, TCP/TLS workers, event queue |
 | `crates/korvid/src/host.rs` | `net*` bridge functions, pump drain, reload teardown |
-| `crates/korvid/src/node/net.js` | `Socket`, `createConnection`, IP helpers |
+| `crates/korvid/src/node/net.js` | `Socket`, `Server`, `createConnection`, IP helpers |
 | `crates/korvid/src/node/tls.js` | `TLSSocket`, `connect` |
-| `crates/korvid/src/node/http.js` / `https.js` | request/response/upgrade, later server |
+| `crates/korvid/src/node/http.js` / `https.js` | request/response/upgrade client and `createServer` |
 | `crates/korvid/src/node/querystring.js` | done (pure JS; used by `ws` for auth URL decoding) |
 | `crates/cli/src/{compile,lsp,packages,paths}.rs` | module registration and allow-lists |
 | `docs/vscode-probe.md`, `docs/react.md`, `docs/cli.md`, `docs/bindings.md` | status and inventory updates |
@@ -296,7 +317,8 @@ sequenceDiagram
    (optional dev tool), then add the in-repo acceptance once the package is
    installed in a fixture.
 5. **Server phase:** `http.createServer` + `upgrade` echo test, capability
-   gating for listen.
+   gating for listen (done in headless tests; real `ws` server+client round-trip
+   verified in the scratch probe).
 
 ## Suggested implementation order
 
@@ -306,7 +328,7 @@ sequenceDiagram
 4. `node:http`/`node:https` client with `upgrade`; verify `ws` client compiles
    and completes a handshake against a local echo server.
 5. `net.Server` + `http.createServer` with listen capability; verify `ws`
-   server upgrade.
+   server upgrade (done, sharing `[capabilities] net` until `net_listen` exists).
 6. Hardening: timeouts/backpressure/cancellation, error codes, IPv6, reload
    stress, optional shared TLS config with `fetch`.
 
@@ -314,7 +336,9 @@ sequenceDiagram
 
 - **Listen capability name and grammar.** `[capabilities] net_listen` with host
   patterns, or a boolean plus bind-address validation? Loopback-only default
-  seems safest for desktop apps.
+  seems safest for desktop apps. The current implementation reuses
+  `[capabilities] net` (bind host checked by the same allowlist) until this is
+  decided.
 - **Worker model.** One thread per socket is simple and matches blocking TLS
   streams; if app workloads open hundreds of sockets, move to a single poller
   thread (mio/async) without changing the bridge contract.
