@@ -83,6 +83,7 @@ pub(crate) fn load_addon(
             ),
         ));
     }
+    bridge::configure_addon(env, path, requested)?;
 
     let register: Option<RegisterFn> = unsafe { library.get(b"napi_register_module_v1\0") }
         .ok()

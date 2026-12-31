@@ -13,6 +13,13 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+# Run the C Node-API 9 fixture conformance test against a bridge built with
+# the matching `korvid` feature. Off by default: the stock runner and the CLI
+# in-process host stay on `napi8` (ADR 027).
+napi9 = ["korvid/napi9"]
+napi10 = ["napi9", "korvid/napi10"]
+
 [dependencies]
 # `check` parses JS modules and validates wasm with the engine's own parser and
 # validator, so the CLI matches what the runner accepts (docs/cli.md).

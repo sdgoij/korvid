@@ -131,6 +131,14 @@ pinned tarballs in `crates/cli/fixtures/napi-npm/packages.json`, covering
 `node-gyp-build` (`bufferutil`), literal `.node`
 (`@reckona/mreact-router-native`), and literal `.node` with a sibling shared
 library (`piper-phonemize`) loaders in disk and compiled builds. Legacy
+Node-API 9 is implemented behind `napi9`: `node_api_symbol_for`,
+`node_api_create_syntax_error`, `node_api_throw_syntax_error` and
+`node_api_get_module_file_name`, with the addon's requested version and
+`file://` module path recorded on the realm environment. Node-API 10 symbols
+are implemented behind `napi10`: the external-string creators, the
+property-key creators and `node_api_create_buffer_from_arraybuffer`
+([`docs/napi-9-10.md`](../napi-9-10.md)), including the v10 reference-release
+semantics and threadsafe-function `uncaughtException` dispatch. Legacy
 `napi_module_register` modules are cached per addon path so a second realm in
 the same process can call their init function again; `bindings` stays covered
 by the compiled C fixture because those packages ship no prebuilds. Sibling

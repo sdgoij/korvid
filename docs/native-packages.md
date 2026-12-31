@@ -124,10 +124,13 @@ Phase 3's first load path is implemented:
 - `korvid` has the versioned feature ladder `napi8` → `napi9` → `napi10`
   (`napi8` is the baseline). The stock runner, the CLI's in-process dev/run
   host and the generated plugin host depend on `korvid` with `napi8`.
-- The complete Node-API 8 symbol list (`crates/korvid/napi_exports.txt`, 145
-  functions generated from the pinned Node headers) is exported from the
-  runner executable on all targets: Windows `.drectve` export directives in
-  `crates/korvid/build.rs`, and `--export-dynamic` / exported-symbol lists in
+- The Node-API symbol list (`crates/korvid/napi_exports.txt`) is generated from
+  the pinned Node headers and split into `[napi8]`/`[napi9]`/`[napi10]`
+  sections (145 / 4 / 6 functions). A build exports the sections up to its
+  highest enabled feature; the stock runner and CLI host export the
+  145-function Node-API 8 surface on all targets: Windows `.drectve` export
+  directives in `crates/korvid/build.rs`, and `--export-dynamic` /
+  exported-symbol lists in
   `crates/runner/build.rs`, the generated host crate's `build.rs`, and
   `crates/cli/build.rs` for the CLI binary and conformance-test executables
   (the in-process dev/run host also loads addons).
@@ -142,9 +145,22 @@ Phase 3's first load path is implemented:
   execute callback on a worker thread and delivers completion on the realm
   thread; threadsafe functions and callback scopes are implemented with a
   realm-thread pump driven by a 1 ms host timer, and `napi_get_version` reports
-  8. `napi_get_node_version` reports Node 20.0.0, and
-  `napi_get_uv_event_loop` returns `napi_generic_failure` with an explanatory
-  message. Realm teardown runs environment cleanup hooks, async cleanup hooks,
+  8. `napi_get_node_version` reports Node 20.0.0 for `napi8`, 20.3.0 for
+  `napi9` and 22.14.0 for `napi10`, and `napi_get_uv_event_loop` returns
+  `napi_generic_failure` with an explanatory message. Node-API 9 symbols
+  (`node_api_symbol_for`, `node_api_create_syntax_error`,
+  `node_api_throw_syntax_error` and `node_api_get_module_file_name`) are
+  implemented behind `napi9`, and the loader records each addon's requested
+  version and `file://` module path on the realm environment. Node-API 10
+  symbols (`node_api_create_external_string_latin1/utf16`, the three
+  `node_api_create_property_key_*` creators and
+  `node_api_create_buffer_from_arraybuffer`) are implemented behind `napi10`,
+  including the v10 reference-release semantics for all value types and
+  threadsafe-function uncaught exceptions dispatched to
+  `process.on('uncaughtException')` listeners. The compiled v9/v10 fixtures
+  load in disk and compiled builds under `--features napi9`/`--features napi10`
+  ([docs/napi-9-10.md](napi-9-10.md)).
+  Realm teardown runs environment cleanup hooks, async cleanup hooks,
   the instance finalizer, wrap finalizers and `napi_add_finalizer` records on
   reload, headless drop and app exit; loaded addon libraries stay mapped for
   the process lifetime.
@@ -214,8 +230,9 @@ optional Node-API bridge**:
    N-API. The bridge is optional because of its implementation cost and
    runner/platform footprint, not because native code must be contained. A
    package opts in with `node_api = true`; a runner opts in with the versioned
-   `napi8` Cargo feature. The initial bridge targets Node-API 8; future `napi9`
-   and `napi10` features can extend the same bridge additively. N-API addons
+   `napi8` Cargo feature. The bridge targets Node-API 8 as its baseline; the
+   `napi9` feature extends it additively and `napi10` extends it to Node-API
+   10. N-API addons
    can then load without a package-specific adapter, while packages whose
    addons use V8/NAN internals remain unsupported.
 5. **Package only explicitly requested native assets.** Packages can opt in
@@ -703,8 +720,9 @@ addressed separately), and adapter JS should import named host functions.
 
 The bridge is a **runner feature**, not a package adapter. The `korvid` runner
 compiles it behind versioned Cargo features: `napi8` is the baseline, and
-future `napi9`/`napi10` features are additive ladders (`napi9` implies
-`napi8`, `napi10` implies `napi9`). There is no unversioned `napi` feature;
+`napi9`/`napi10` are additive ladders (`napi9` implies `napi8`, `napi10`
+implies `napi9`); both `napi9` and `napi10` are implemented. There is no
+unversioned `napi` feature;
 the feature name states the guaranteed Node-API surface. Official stock
 runners include `napi8`; a custom host plugin build can enable or omit it
 explicitly. A runner without the required feature rejects a `node_api = true`
@@ -762,8 +780,9 @@ The bridge implements the stable Node-API C ABI for prebuilt addons:
   is that a project with active `node_api` addons uses a process restart for
   dev reload unless the addon is known to support multiple environments. A
   changed addon asset always restarts.
-- **`process` compatibility:** expose `process.versions.napi = "8"` for the
-  v8 baseline, plus the bridge version. Do not claim a full Node version by
+- **`process` compatibility:** expose `process.versions.napi` as the runner's
+  supported Node-API version (`"8"` for the v8 baseline; `"9"`/`"10"` with the
+  higher features), plus the bridge version. Do not claim a full Node version by
   default; if wrappers gate on `process.versions.node`, use the explicit
   compatibility tuple controlled by `napi_get_node_version`. `process.dlopen`,
   `require.extensions` and Node's internal loader hooks remain absent.
@@ -880,7 +899,8 @@ Implementation policy for the v8 baseline:
   `node_api_create_buffer_from_arraybuffer`, the two external-string creators,
   and three property-key creators (plus a reference-semantics change for all
   value types). Do not report 9/10 until those symbols and semantics are
-  implemented.
+  implemented. [docs/napi-9-10.md](napi-9-10.md) records the symbol list, the
+  version-gated semantics and the implementation order.
 
 ### Loader-wrapper consequence
 
@@ -1172,8 +1192,8 @@ bridge may add their own vetted Rust crates and audited loader feature.
    in both disk and compiled builds. The package graph stops treating `.node`
    as a JS import. Native assets are not loaded yet.
 3. **Optional N-API bridge: `napi8` exports and first load.**
-   Add the `napi8` runner feature (with the `napi9`/`napi10` feature ladder
-   reserved) and the audited loader boundary. Generate
+   Add the `napi8` runner feature (with the `napi9`/`napi10` feature ladder)
+   and the audited loader boundary. Generate
    and export the complete Node-API 8 symbol surface from the runner executable
    (`.def` on Windows, dynamic export list on Linux/macOS), implement the core
    handle/scope/value/env surface and finalizers, and load a minimal compiled C

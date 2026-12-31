@@ -1,4 +1,7 @@
-# Node-API 8 symbols generated from Node 24.12.0 headers (NAPI_VERSION 8).
+# Node-API symbols generated from Node 24.12.0 headers.
+# Sections name the Node-API version that introduced the symbols; a build with
+# the `napiN` feature exports every symbol up to N.
+[napi8]
 napi_acquire_threadsafe_function
 napi_add_async_cleanup_hook
 napi_add_env_cleanup_hook
@@ -144,3 +147,17 @@ napi_typeof
 napi_unref_threadsafe_function
 napi_unwrap
 napi_wrap
+
+[napi9]
+node_api_symbol_for
+node_api_create_syntax_error
+node_api_throw_syntax_error
+node_api_get_module_file_name
+
+[napi10]
+node_api_create_external_string_latin1
+node_api_create_external_string_utf16
+node_api_create_property_key_latin1
+node_api_create_property_key_utf8
+node_api_create_property_key_utf16
+node_api_create_buffer_from_arraybuffer

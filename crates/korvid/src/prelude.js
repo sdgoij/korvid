@@ -5503,6 +5503,51 @@ function installProcessBasics() {
       Object.defineProperty(processObject, name, descriptor);
     }
   }
+  // Minimal event support for Node-API 10 threadsafe-function callbacks: only
+  // `uncaughtException` listeners are kept; other event names are ignored.
+  const uncaughtExceptionListeners = [];
+  defineIfAbsent("on", {
+    value: function on(event, listener) {
+      if (typeof listener !== "function") {
+        throw new TypeError("process.on: listener is not a function");
+      }
+      if (event === "uncaughtException") {
+        uncaughtExceptionListeners.push(listener);
+      }
+      return processObject;
+    },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("off", {
+    value: function off(event, listener) {
+      if (event === "uncaughtException") {
+        const index = uncaughtExceptionListeners.indexOf(listener);
+        if (index !== -1) {
+          uncaughtExceptionListeners.splice(index, 1);
+        }
+      }
+      return processObject;
+    },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "__korvidDispatchUncaughtException", {
+    value: function (error) {
+      if (uncaughtExceptionListeners.length === 0) {
+        return false;
+      }
+      for (const listener of uncaughtExceptionListeners.slice()) {
+        listener(error);
+      }
+      return true;
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
   defineIfAbsent("argv", {
     get() {
       return processArgvFromBridge();

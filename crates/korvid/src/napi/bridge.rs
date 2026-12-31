@@ -12,6 +12,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -213,6 +214,16 @@ struct CleanupHook {
     arg: *mut c_void,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefKind {
+    /// Object, function, external or symbol: the reference keeps the value
+    /// alive; a weak reference may become inaccessible after collection.
+    Weak,
+    /// Node-API 10 reference to a non-object value: the value is released when
+    /// the reference count reaches zero and cannot be accessed afterwards.
+    ReleasedAtZero,
+}
+
 pub(crate) struct NapiEnv {
     pub(crate) id: u32,
     last_error: Option<CString>,
@@ -225,6 +236,7 @@ pub(crate) struct NapiEnv {
     pub(crate) next_handle: usize,
     pub(crate) scope_starts: Vec<usize>,
     ref_counts: Vec<u32>,
+    ref_kinds: Vec<RefKind>,
     next_ref: usize,
     /// `globalThis.__korvid_napi_handles[id]` / `__korvid_napi_refs[id]`, kept
     /// as raw handles on the traced globals. Reaching them through a cached
@@ -238,6 +250,16 @@ pub(crate) struct NapiEnv {
     externals: HashMap<u64, *mut c_void>,
     type_tags: HashMap<u64, NapiTypeTag>,
     external_memory: i64,
+    /// The highest requested Node-API version among addons loaded into this
+    /// realm (legacy/low requests clamp to 8). Per-reference and
+    /// per-threadsafe-function behaviour captures the version at creation.
+    requested_version: u32,
+    /// Every loaded addon's `file://` URL; `module_file_name` indexes the most
+    /// recent one, returned by `node_api_get_module_file_name`.
+    #[allow(dead_code)]
+    module_file_names: Vec<CString>,
+    #[allow(dead_code)]
+    module_file_name: Option<usize>,
     async_cleanup_hooks: Vec<*mut AsyncCleanupHook>,
     tearing_down: AtomicBool,
     pub(crate) libraries: Vec<libloading::Library>,
@@ -460,6 +482,7 @@ pub(crate) fn create_env(call: &FunctionCall<'_>) -> BResult<*mut NapiEnv> {
         next_handle: 0,
         scope_starts: vec![0],
         ref_counts: Vec::new(),
+        ref_kinds: Vec::new(),
         next_ref: 0,
         handles,
         refs,
@@ -468,6 +491,9 @@ pub(crate) fn create_env(call: &FunctionCall<'_>) -> BResult<*mut NapiEnv> {
         externals: HashMap::new(),
         type_tags: HashMap::new(),
         external_memory: 0,
+        requested_version: 8,
+        module_file_names: Vec::new(),
+        module_file_name: None,
         async_cleanup_hooks: Vec::new(),
         tearing_down: AtomicBool::new(false),
         libraries: Vec::new(),
@@ -555,6 +581,31 @@ pub(crate) fn keep_library(env: *mut NapiEnv, library: libloading::Library) {
     }
 }
 
+/// Record the addon's requested Node-API version and `file://` module path on
+/// the realm's environment before its register function runs (ADR 027,
+/// docs/napi-9-10.md).
+pub(crate) fn configure_addon(env: *mut NapiEnv, path: &Path, requested_version: i32) -> Result<(), (i32, String)> {
+    let url = url::Url::from_file_path(path).map_err(|()| {
+        (
+            NAPI_GENERIC_FAILURE,
+            format!("addon path `{}` is not an absolute file path", path.display()),
+        )
+    })?;
+    let file_name = CString::new(url.as_str()).map_err(|_| {
+        (
+            NAPI_GENERIC_FAILURE,
+            format!("addon path `{}` contains an interior nul byte", path.display()),
+        )
+    })?;
+    unsafe {
+        let env = &mut *env;
+        env.requested_version = env.requested_version.max(requested_version.max(8) as u32);
+        env.module_file_names.push(file_name);
+        env.module_file_name = Some(env.module_file_names.len() - 1);
+    }
+    Ok(())
+}
+
 /// Called by the generated stubs for Node-API functions this bridge does not
 /// implement yet: record a named last error and fail the call.
 #[allow(dead_code)]
@@ -587,6 +638,40 @@ unsafe fn read_bytes(ptr: *const c_char, length: usize) -> Option<Vec<u8>> {
 
 unsafe fn read_utf8(ptr: *const c_char, length: usize) -> Option<String> {
     unsafe { read_bytes(ptr, length) }.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn latin1_string(str: *const c_char, length: usize) -> BResult<JsValue> {
+    let Some(bytes) = (unsafe { read_bytes(str, length) }) else {
+        return status_error(NAPI_INVALID_ARG, "string pointer is null");
+    };
+    let text: String = bytes.iter().map(|byte| char::from(*byte)).collect();
+    Ok(JsValue::string(text))
+}
+
+unsafe fn read_utf16_units(str: *const u16, length: usize) -> Option<Vec<u16>> {
+    if str.is_null() {
+        return None;
+    }
+    if length == NAPI_AUTO_LENGTH {
+        let mut units = Vec::new();
+        let mut cursor = str;
+        unsafe {
+            while *cursor != 0 {
+                units.push(*cursor);
+                cursor = cursor.add(1);
+            }
+        }
+        Some(units)
+    } else {
+        Some(unsafe { std::slice::from_raw_parts(str, length).to_vec() })
+    }
+}
+
+fn utf16_string(str: *const u16, length: usize) -> BResult<JsValue> {
+    let Some(units) = (unsafe { read_utf16_units(str, length) }) else {
+        return status_error(NAPI_INVALID_ARG, "string pointer is null");
+    };
+    Ok(JsValue::string(String::from_utf16_lossy(&units)))
 }
 
 unsafe fn to_string_value(call: &Api<'_, '_>, env: *mut NapiEnv, handle: NapiValue) -> BResult<String> {
@@ -798,11 +883,8 @@ pub unsafe extern "C" fn napi_create_string_latin1(
     result: *mut NapiValue,
 ) -> i32 {
     status(with_env(env, |call, env| {
-        let Some(bytes) = (unsafe { read_bytes(str, length) }) else {
-            return status_error(NAPI_INVALID_ARG, "string pointer is null");
-        };
-        let text: String = bytes.iter().map(|byte| char::from(*byte)).collect();
-        store_out(call, env, result, JsValue::string(text))
+        let value = latin1_string(str, length)?;
+        store_out(call, env, result, value)
     }))
 }
 
@@ -814,24 +896,101 @@ pub unsafe extern "C" fn napi_create_string_utf16(
     result: *mut NapiValue,
 ) -> i32 {
     status(with_env(env, |call, env| {
-        if str.is_null() {
-            return status_error(NAPI_INVALID_ARG, "string pointer is null");
+        let value = utf16_string(str, length)?;
+        store_out(call, env, result, value)
+    }))
+}
+
+#[cfg(feature = "napi10")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn node_api_create_property_key_latin1(
+    env: NapiEnvPtr,
+    str: *const c_char,
+    length: usize,
+    result: *mut NapiValue,
+) -> i32 {
+    unsafe { napi_create_string_latin1(env, str, length, result) }
+}
+
+#[cfg(feature = "napi10")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn node_api_create_property_key_utf8(
+    env: NapiEnvPtr,
+    str: *const c_char,
+    length: usize,
+    result: *mut NapiValue,
+) -> i32 {
+    unsafe { napi_create_string_utf8(env, str, length, result) }
+}
+
+#[cfg(feature = "napi10")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn node_api_create_property_key_utf16(
+    env: NapiEnvPtr,
+    str: *const u16,
+    length: usize,
+    result: *mut NapiValue,
+) -> i32 {
+    unsafe { napi_create_string_utf16(env, str, length, result) }
+}
+
+#[cfg(feature = "napi10")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn node_api_create_external_string_latin1(
+    env: NapiEnvPtr,
+    str: *mut c_char,
+    length: usize,
+    finalize_callback: NapiFinalize,
+    finalize_hint: *mut c_void,
+    result: *mut NapiValue,
+    copied: *mut bool,
+) -> i32 {
+    status(with_env(env, |call, env| {
+        if result.is_null() {
+            return status_error(NAPI_INVALID_ARG, "result pointer is null");
         }
-        let units: Vec<u16> = if length == NAPI_AUTO_LENGTH {
-            let mut units = Vec::new();
-            let mut cursor = str;
+        let value = latin1_string(str as *const c_char, length)?;
+        if !copied.is_null() {
             unsafe {
-                while *cursor != 0 {
-                    units.push(*cursor);
-                    cursor = cursor.add(1);
-                }
+                *copied = true;
             }
-            units
-        } else {
-            unsafe { std::slice::from_raw_parts(str, length).to_vec() }
-        };
-        let text = String::from_utf16_lossy(&units);
-        store_out(call, env, result, JsValue::string(text))
+        }
+        if let Some(finalize) = finalize_callback {
+            unsafe {
+                finalize(env as NapiEnvPtr, str.cast::<c_void>(), finalize_hint);
+            }
+        }
+        store_out(call, env, result, value)
+    }))
+}
+
+#[cfg(feature = "napi10")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn node_api_create_external_string_utf16(
+    env: NapiEnvPtr,
+    str: *mut u16,
+    length: usize,
+    finalize_callback: NapiFinalize,
+    finalize_hint: *mut c_void,
+    result: *mut NapiValue,
+    copied: *mut bool,
+) -> i32 {
+    status(with_env(env, |call, env| {
+        if result.is_null() {
+            return status_error(NAPI_INVALID_ARG, "result pointer is null");
+        }
+        let value = utf16_string(str as *const u16, length)?;
+        if !copied.is_null() {
+            unsafe {
+                *copied = true;
+            }
+        }
+        if let Some(finalize) = finalize_callback {
+            unsafe {
+                finalize(env as NapiEnvPtr, str.cast::<c_void>(), finalize_hint);
+            }
+        }
+        store_out(call, env, result, value)
     }))
 }
 
@@ -926,6 +1085,17 @@ pub unsafe extern "C" fn napi_create_range_error(
     result: *mut NapiValue,
 ) -> i32 {
     unsafe { create_error_common(env, code, msg, result, "RangeError") }
+}
+
+#[cfg(feature = "napi9")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn node_api_create_syntax_error(
+    env: NapiEnvPtr,
+    code: NapiValue,
+    msg: NapiValue,
+    result: *mut NapiValue,
+) -> i32 {
+    unsafe { create_error_common(env, code, msg, result, "SyntaxError") }
 }
 
 #[unsafe(no_mangle)]
@@ -1142,6 +1312,27 @@ pub unsafe extern "C" fn napi_create_symbol(env: NapiEnvPtr, description: NapiVa
             }
             eval_js(call, env, &format!("Symbol(__h[{slot}])"))?
         };
+        store_out(call, env, result, symbol)
+    }))
+}
+
+#[cfg(feature = "napi9")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn node_api_symbol_for(
+    env: NapiEnvPtr,
+    utf8description: *const c_char,
+    length: usize,
+    result: *mut NapiValue,
+) -> i32 {
+    status(with_env(env, |call, env| {
+        if result.is_null() {
+            return status_error(NAPI_INVALID_ARG, "result pointer is null");
+        }
+        let Some(description) = (unsafe { read_utf8(utf8description, length) }) else {
+            return status_error(NAPI_INVALID_ARG, "symbol description is null");
+        };
+        let literal = serde_json::to_string(&description).unwrap_or_else(|_| "\"\"".to_owned());
+        let symbol = eval_js(call, env, &format!("Symbol.for({literal})"))?;
         store_out(call, env, result, symbol)
     }))
 }
@@ -2298,6 +2489,7 @@ struct AsyncCleanupHook {
 
 struct TsfnState {
     env: usize,
+    requested_version: u32,
     func_slot: Option<usize>,
     call_js_cb: Option<unsafe extern "C" fn(NapiEnvPtr, NapiValue, *mut c_void, *mut c_void)>,
     context: usize,
@@ -2364,6 +2556,33 @@ fn poll_async_work(state: &AsyncWorkState, call: &FunctionCall<'_>) -> Result<Js
     Ok(JsValue::boolean(false))
 }
 
+/// Hand a Node-API 10 threadsafe-function uncaught exception to the realm's
+/// `process.on('uncaughtException')` listeners. Returns whether a listener
+/// was dispatched; with none the caller keeps the diagnostic fallback.
+fn dispatch_uncaught_exception(api: &Api<'_, '_>, env: *mut NapiEnv, error: &JsError) -> bool {
+    let value = match error.value {
+        Some(value) => JsValue::from(value),
+        None => match unsafe { make_error(api, env, "Error", None, &error.message) } {
+            Ok(value) => value,
+            Err(_) => return false,
+        },
+    };
+    let handle = match store_handle(api, env, value) {
+        Ok(handle) => handle,
+        Err(_) => return false,
+    };
+    let Ok(slot) = handle_slot(handle) else {
+        return false;
+    };
+    let source = format!(
+        "globalThis.__korvidDispatchUncaughtException ? globalThis.__korvidDispatchUncaughtException(__h[{slot}]) : false"
+    );
+    match eval_js(api, env, &source) {
+        Ok(value) => value.as_boolean().unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
 fn poll_threadsafe_function(state: &TsfnState, call: &FunctionCall<'_>) -> Result<JsValue, JsError> {
     let env_ptr = state.env as *mut NapiEnv;
     let _frame = FrameGuard::enter(call, env_ptr);
@@ -2410,10 +2629,13 @@ fn poll_threadsafe_function(state: &TsfnState, call: &FunctionCall<'_>) -> Resul
         })();
         leave_scope(&api, env_ptr, start);
         if let Err(error) = outcome {
-            eprintln!(
-                "korvid: uncaught error in a threadsafe function callback: {}",
-                error.message
-            );
+            let handled = state.requested_version >= 10 && dispatch_uncaught_exception(&api, env_ptr, &error);
+            if !handled {
+                eprintln!(
+                    "korvid: uncaught error in a threadsafe function callback: {}",
+                    error.message
+                );
+            }
         }
     }
     let closing = state.closing.load(Ordering::SeqCst);
@@ -2663,11 +2885,13 @@ pub unsafe extern "C" fn napi_create_threadsafe_function(
             let env_ref = unsafe { &mut *env };
             let slot = next_ref_slot(env_ref);
             env_ref.ref_counts.push(1);
+            env_ref.ref_kinds.push(RefKind::Weak);
             store_ref_slot(call, env, slot, value)?;
             Some(slot)
         };
         let state = Arc::new(TsfnState {
             env: env as usize,
+            requested_version: unsafe { (*env).requested_version },
             func_slot,
             call_js_cb,
             context: context as usize,
@@ -2919,20 +3143,61 @@ pub unsafe extern "C" fn napi_get_version(env: NapiEnvPtr, result: *mut u32) -> 
     }))
 }
 
+#[cfg(feature = "napi9")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn node_api_get_module_file_name(env: NapiEnvPtr, result: *mut *const c_char) -> i32 {
+    if env.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    let env_ptr = env as *mut NapiEnv;
+    if result.is_null() {
+        unsafe {
+            set_last_error(env_ptr, NAPI_INVALID_ARG, "result pointer is null");
+        }
+        return NAPI_INVALID_ARG;
+    }
+    let env_ref = unsafe { &*env_ptr };
+    let pointer = env_ref
+        .module_file_name
+        .and_then(|index| env_ref.module_file_names.get(index))
+        .map_or(c"".as_ptr(), |name| name.as_ptr());
+    unsafe {
+        *result = pointer;
+    }
+    NAPI_OK
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_node_version(env: NapiEnvPtr, version: *mut *const NapiNodeVersion) -> i32 {
     status(with_env(env, |_call, _env| {
         if version.is_null() {
             return status_error(NAPI_INVALID_ARG, "version pointer is null");
         }
-        static NODE_VERSION: NapiNodeVersion = NapiNodeVersion {
+        static NODE_VERSION_8: NapiNodeVersion = NapiNodeVersion {
             major: 20,
             minor: 0,
             patch: 0,
             release: c"20.0.0".as_ptr(),
         };
+        static NODE_VERSION_9: NapiNodeVersion = NapiNodeVersion {
+            major: 20,
+            minor: 3,
+            patch: 0,
+            release: c"20.3.0".as_ptr(),
+        };
+        static NODE_VERSION_10: NapiNodeVersion = NapiNodeVersion {
+            major: 22,
+            minor: 14,
+            patch: 0,
+            release: c"22.14.0".as_ptr(),
+        };
+        let node_version = match supported_version().unwrap_or(8) {
+            10 => &NODE_VERSION_10,
+            9 => &NODE_VERSION_9,
+            _ => &NODE_VERSION_8,
+        };
         unsafe {
-            *version = &NODE_VERSION;
+            *version = node_version;
         }
         Ok(())
     }))
@@ -3063,6 +3328,49 @@ pub unsafe extern "C" fn napi_create_buffer_copy(
             }
         }
         store_out(call, env, result, value)
+    }))
+}
+
+#[cfg(feature = "napi10")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn node_api_create_buffer_from_arraybuffer(
+    env: NapiEnvPtr,
+    arraybuffer: NapiValue,
+    byte_offset: usize,
+    byte_length: usize,
+    result: *mut NapiValue,
+) -> i32 {
+    status(with_env(env, |call, env| {
+        if result.is_null() {
+            return status_error(NAPI_INVALID_ARG, "result pointer is null");
+        }
+        let value = load_handle(call, env, arraybuffer)?;
+        let Some(info) = slag::buffer_info(&value) else {
+            return status_error(NAPI_ARRAYBUFFER_EXPECTED, "value is not an ArrayBuffer");
+        };
+        if info.detached {
+            return status_error(NAPI_ARRAYBUFFER_EXPECTED, "ArrayBuffer is detached");
+        }
+        let in_bounds = match byte_offset.checked_add(byte_length) {
+            Some(end) => end <= info.byte_length,
+            None => false,
+        };
+        if !in_bounds {
+            let message = format!(
+                "byte range [{byte_offset}, +{byte_length}) exceeds ArrayBuffer length {}",
+                info.byte_length
+            );
+            let value = unsafe { make_error(call, env, "RangeError", None, &message) }?;
+            let error = JsError::new(ErrorKind::RangeError, message).with_value(value.into_value());
+            return Err(BridgeError::Exception(error));
+        }
+        let slot = handle_slot(arraybuffer)?;
+        let view = eval_js(
+            call,
+            env,
+            &format!("new Uint8Array(__h[{slot}], {byte_offset}, {byte_length})"),
+        )?;
+        store_out(call, env, result, view)
     }))
 }
 
@@ -3376,6 +3684,8 @@ pub unsafe extern "C" fn napi_create_promise(
         let env_ref = unsafe { &mut *env };
         let resolve_slot = next_ref_slot(env_ref);
         let reject_slot = next_ref_slot(env_ref);
+        env_ref.ref_counts.extend([0, 0]);
+        env_ref.ref_kinds.extend([RefKind::Weak, RefKind::Weak]);
         store_ref_slot(call, env, resolve_slot, handles.resolve)?;
         store_ref_slot(call, env, reject_slot, handles.reject)?;
         let deferred_ptr = Box::into_raw(Box::new(Deferred {
@@ -3555,6 +3865,13 @@ fn ref_slot(reference: NapiRef) -> BResult<usize> {
     Ok(reference as usize - 1)
 }
 
+fn weak_reference_capable(env: *mut NapiEnv, value: &JsValue) -> bool {
+    let external = value
+        .as_object()
+        .is_some_and(|object| unsafe { (*env).externals.contains_key(&object.id()) });
+    external || value.is_callable() || value.is_object() || value.type_name() == "symbol"
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_create_reference(
     env: NapiEnvPtr,
@@ -3567,10 +3884,28 @@ pub unsafe extern "C" fn napi_create_reference(
             return status_error(NAPI_INVALID_ARG, "result pointer is null");
         }
         let value = load_handle(call, env, value)?;
+        let weak_capable = weak_reference_capable(env, &value);
         let env_ref = unsafe { &mut *env };
+        if env_ref.requested_version < 10 && !weak_capable {
+            return status_error(
+                NAPI_INVALID_ARG,
+                "napi_create_reference requires an object, function, external or symbol before Node-API 10",
+            );
+        }
+        let kind = if weak_capable {
+            RefKind::Weak
+        } else {
+            RefKind::ReleasedAtZero
+        };
         let slot = next_ref_slot(env_ref);
         env_ref.ref_counts.push(initial_refcount);
-        store_ref_slot(call, env, slot, value)?;
+        env_ref.ref_kinds.push(kind);
+        let stored = if kind == RefKind::ReleasedAtZero && initial_refcount == 0 {
+            JsValue::undefined()
+        } else {
+            value
+        };
+        store_ref_slot(call, env, slot, stored)?;
         unsafe {
             *result = (slot + 1) as NapiRef;
         }
@@ -3597,10 +3932,14 @@ pub unsafe extern "C" fn napi_delete_reference(env: NapiEnvPtr, reference: NapiR
 pub unsafe extern "C" fn napi_reference_ref(env: NapiEnvPtr, reference: NapiRef, result: *mut u32) -> i32 {
     status(with_env(env, |_call, env| {
         let slot = ref_slot(reference)?;
-        let counts = unsafe { &mut (*env).ref_counts };
-        let Some(count) = counts.get_mut(slot) else {
+        let env_ref = unsafe { &mut *env };
+        let kind = env_ref.ref_kinds.get(slot).copied().unwrap_or(RefKind::Weak);
+        let Some(count) = env_ref.ref_counts.get_mut(slot) else {
             return status_error(NAPI_INVALID_ARG, "unknown napi_ref");
         };
+        if kind == RefKind::ReleasedAtZero && *count == 0 {
+            return status_error(NAPI_GENERIC_FAILURE, "reference value has been released");
+        }
         *count = count.saturating_add(1);
         if !result.is_null() {
             unsafe {
@@ -3613,16 +3952,26 @@ pub unsafe extern "C" fn napi_reference_ref(env: NapiEnvPtr, reference: NapiRef,
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_reference_unref(env: NapiEnvPtr, reference: NapiRef, result: *mut u32) -> i32 {
-    status(with_env(env, |_call, env| {
+    status(with_env(env, |call, env| {
         let slot = ref_slot(reference)?;
-        let counts = unsafe { &mut (*env).ref_counts };
-        let Some(count) = counts.get_mut(slot) else {
-            return status_error(NAPI_INVALID_ARG, "unknown napi_ref");
+        let env_ref = unsafe { &mut *env };
+        let kind = env_ref.ref_kinds.get(slot).copied().unwrap_or(RefKind::Weak);
+        let new_count = {
+            let Some(count) = env_ref.ref_counts.get_mut(slot) else {
+                return status_error(NAPI_INVALID_ARG, "unknown napi_ref");
+            };
+            if *count == 0 {
+                return status_error(NAPI_GENERIC_FAILURE, "reference count is already zero");
+            }
+            *count -= 1;
+            *count
         };
-        *count = count.saturating_sub(1);
+        if new_count == 0 && kind == RefKind::ReleasedAtZero {
+            store_ref_slot(call, env, slot, JsValue::undefined())?;
+        }
         if !result.is_null() {
             unsafe {
-                *result = *count;
+                *result = new_count;
             }
         }
         Ok(())
@@ -3632,7 +3981,19 @@ pub unsafe extern "C" fn napi_reference_unref(env: NapiEnvPtr, reference: NapiRe
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_reference_value(env: NapiEnvPtr, reference: NapiRef, result: *mut NapiValue) -> i32 {
     status(with_env(env, |call, env| {
+        if result.is_null() {
+            return status_error(NAPI_INVALID_ARG, "result pointer is null");
+        }
         let slot = ref_slot(reference)?;
+        let env_ref = unsafe { &*env };
+        let kind = env_ref.ref_kinds.get(slot).copied().unwrap_or(RefKind::Weak);
+        let count = env_ref.ref_counts.get(slot).copied().unwrap_or(0);
+        if kind == RefKind::ReleasedAtZero && count == 0 {
+            unsafe {
+                *result = ptr::null_mut();
+            }
+            return Ok(());
+        }
         let value = load_ref_slot(call, env, slot)?;
         store_out(call, env, result, value)
     }))
@@ -3689,6 +4050,12 @@ pub unsafe extern "C" fn napi_throw_type_error(env: NapiEnvPtr, code: *const c_c
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_throw_range_error(env: NapiEnvPtr, code: *const c_char, msg: *const c_char) -> i32 {
     unsafe { throw_error_common(env, code, msg, "RangeError") }
+}
+
+#[cfg(feature = "napi9")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn node_api_throw_syntax_error(env: NapiEnvPtr, code: *const c_char, msg: *const c_char) -> i32 {
+    unsafe { throw_error_common(env, code, msg, "SyntaxError") }
 }
 
 #[unsafe(no_mangle)]
@@ -3788,6 +4155,7 @@ pub unsafe extern "C" fn napi_wrap(
             let env_ref = unsafe { &mut *env };
             let slot = next_ref_slot(env_ref);
             env_ref.ref_counts.push(1);
+            env_ref.ref_kinds.push(RefKind::Weak);
             store_ref_slot(call, env, slot, value)?;
             unsafe {
                 *result = (slot + 1) as NapiRef;
@@ -3855,6 +4223,7 @@ pub unsafe extern "C" fn napi_add_finalizer(
             let env_ref = unsafe { &mut *env };
             let slot = next_ref_slot(env_ref);
             env_ref.ref_counts.push(1);
+            env_ref.ref_kinds.push(RefKind::Weak);
             store_ref_slot(call, env, slot, value)?;
             unsafe {
                 *result = (slot + 1) as NapiRef;

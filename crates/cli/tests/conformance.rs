@@ -1446,12 +1446,349 @@ KORVID_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value export
 }
 "##;
 
+#[cfg(not(feature = "napi10"))]
+const NAPI9_ADDON_SOURCE: &str = r##"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#ifdef _WIN32
+#include <windows.h>
+#define KORVID_EXPORT __declspec(dllexport)
+static void *korvid_lookup(const char *name) {
+  return (void *)GetProcAddress(GetModuleHandleA(NULL), name);
+}
+#else
+#include <dlfcn.h>
+#define KORVID_EXPORT __attribute__((visibility("default")))
+static void *korvid_lookup(const char *name) { return dlsym(RTLD_DEFAULT, name); }
+#endif
+
+typedef void *napi_env;
+typedef void *napi_value;
+typedef void *napi_callback_info;
+typedef napi_value (*napi_callback)(napi_env, napi_callback_info);
+
+struct api {
+  int (*create_string_utf8)(napi_env, const char *, size_t, napi_value *);
+  int (*create_int32)(napi_env, int32_t, napi_value *);
+  int (*set_named_property)(napi_env, napi_value, const char *, napi_value);
+  int (*create_function)(napi_env, const char *, size_t, napi_callback, void *, napi_value *);
+  int (*get_version)(napi_env, uint32_t *);
+  int (*symbol_for)(napi_env, const char *, size_t, napi_value *);
+  int (*create_syntax_error)(napi_env, napi_value, napi_value, napi_value *);
+  int (*throw_syntax_error)(napi_env, const char *, const char *);
+  int (*get_module_file_name)(napi_env, const char **);
+  int (*create_reference)(napi_env, napi_value, uint32_t, void **);
+};
+
+static struct api *g_api;
+
+static int load_api(struct api *api) {
+#define LOAD(field, name)                                                   \
+  do {                                                                      \
+    *(void **)(&api->field) = korvid_lookup(name);                          \
+    if (!api->field) return -1;                                             \
+  } while (0)
+  LOAD(create_string_utf8, "napi_create_string_utf8");
+  LOAD(create_int32, "napi_create_int32");
+  LOAD(set_named_property, "napi_set_named_property");
+  LOAD(create_function, "napi_create_function");
+  LOAD(get_version, "napi_get_version");
+  LOAD(symbol_for, "node_api_symbol_for");
+  LOAD(create_syntax_error, "node_api_create_syntax_error");
+  LOAD(throw_syntax_error, "node_api_throw_syntax_error");
+  LOAD(get_module_file_name, "node_api_get_module_file_name");
+  LOAD(create_reference, "napi_create_reference");
+#undef LOAD
+  return 0;
+}
+
+static napi_value throw_syntax_callback(napi_env env, napi_callback_info info) {
+  (void)info;
+  g_api->throw_syntax_error(env, "ERR_SYNTAX", "bad syntax");
+  return NULL;
+}
+
+KORVID_EXPORT int32_t node_api_module_get_api_version_v1(void) { return 9; }
+
+static struct api g_api_storage;
+
+KORVID_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
+  g_api = &g_api_storage;
+  if (load_api(g_api) != 0) return NULL;
+  uint32_t version = 0;
+  if (g_api->get_version(env, &version) != 0) return NULL;
+  napi_value version_value = NULL;
+  if (g_api->create_int32(env, (int32_t)version, &version_value) != 0) return NULL;
+  if (g_api->set_named_property(env, exports, "napiVersion", version_value) != 0) return NULL;
+
+  napi_value symbol = NULL;
+  if (g_api->symbol_for(env, "korvid.registry", (size_t)-1, &symbol) != 0) return NULL;
+  if (g_api->set_named_property(env, exports, "registrySymbol", symbol) != 0) return NULL;
+
+  napi_value code = NULL;
+  napi_value message = NULL;
+  napi_value syntax_error = NULL;
+  if (g_api->create_string_utf8(env, "ERR_SYNTAX", (size_t)-1, &code) != 0) return NULL;
+  if (g_api->create_string_utf8(env, "bad syntax", (size_t)-1, &message) != 0) return NULL;
+  if (g_api->create_syntax_error(env, code, message, &syntax_error) != 0) return NULL;
+  if (g_api->set_named_property(env, exports, "syntaxError", syntax_error) != 0) return NULL;
+
+  napi_value throw_syntax = NULL;
+  if (g_api->create_function(env, "throwSyntax", 0, throw_syntax_callback, NULL, &throw_syntax) != 0) return NULL;
+  if (g_api->set_named_property(env, exports, "throwSyntax", throw_syntax) != 0) return NULL;
+
+  const char *file_name = NULL;
+  if (g_api->get_module_file_name(env, &file_name) != 0 || file_name == NULL) return NULL;
+  napi_value file_value = NULL;
+  if (g_api->create_string_utf8(env, file_name, (size_t)-1, &file_value) != 0) return NULL;
+  if (g_api->set_named_property(env, exports, "moduleFileName", file_value) != 0) return NULL;
+
+  napi_value primitive_string = NULL;
+  if (g_api->create_string_utf8(env, "primitive", (size_t)-1, &primitive_string) != 0) return NULL;
+  void *primitive_ref = NULL;
+  int primitive_ref_status = g_api->create_reference(env, primitive_string, 1, &primitive_ref);
+  napi_value rejected_value = NULL;
+  if (g_api->create_int32(env, primitive_ref_status != 0 ? 1 : 0, &rejected_value) != 0) return NULL;
+  if (g_api->set_named_property(env, exports, "primitiveRefRejected", rejected_value) != 0) return NULL;
+  return exports;
+}
+"##;
+
+const NAPI10_ADDON_SOURCE: &str = r##"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#ifdef _WIN32
+#include <windows.h>
+#define KORVID_EXPORT __declspec(dllexport)
+static void *korvid_lookup(const char *name) {
+  return (void *)GetProcAddress(GetModuleHandleA(NULL), name);
+}
+#else
+#include <dlfcn.h>
+#define KORVID_EXPORT __attribute__((visibility("default")))
+static void *korvid_lookup(const char *name) { return dlsym(RTLD_DEFAULT, name); }
+#endif
+
+typedef void *napi_env;
+typedef void *napi_value;
+typedef void *napi_callback_info;
+typedef napi_value (*napi_callback)(napi_env, napi_callback_info);
+typedef void (*napi_basic_finalize)(void *, void *, void *);
+typedef void (*napi_threadsafe_function_call_js)(napi_env, napi_value, void *, void *);
+typedef struct {
+  uint32_t major;
+  uint32_t minor;
+  uint32_t patch;
+  const char *release;
+} napi_node_version;
+
+struct api {
+  int (*create_string_utf8)(napi_env, const char *, size_t, napi_value *);
+  int (*create_int32)(napi_env, int32_t, napi_value *);
+  int (*set_named_property)(napi_env, napi_value, const char *, napi_value);
+  int (*set_property)(napi_env, napi_value, napi_value, napi_value);
+  int (*create_function)(napi_env, const char *, size_t, napi_callback, void *, napi_value *);
+  int (*create_arraybuffer)(napi_env, size_t, void **, napi_value *);
+  int (*get_version)(napi_env, uint32_t *);
+  int (*get_node_version)(napi_env, const napi_node_version **);
+  int (*create_external_string_latin1)(napi_env, char *, size_t, napi_basic_finalize, void *, napi_value *, bool *);
+  int (*create_external_string_utf16)(napi_env, uint16_t *, size_t, napi_basic_finalize, void *, napi_value *, bool *);
+  int (*create_property_key_latin1)(napi_env, const char *, size_t, napi_value *);
+  int (*create_property_key_utf8)(napi_env, const char *, size_t, napi_value *);
+  int (*create_property_key_utf16)(napi_env, const uint16_t *, size_t, napi_value *);
+  int (*create_buffer_from_arraybuffer)(napi_env, napi_value, size_t, size_t, napi_value *);
+  int (*create_reference)(napi_env, napi_value, uint32_t, void **);
+  int (*reference_ref)(napi_env, void *, uint32_t *);
+  int (*reference_unref)(napi_env, void *, uint32_t *);
+  int (*get_reference_value)(napi_env, void *, napi_value *);
+  int (*create_threadsafe_function)(napi_env, napi_value, napi_value, napi_value, size_t, size_t, void *, void *, void *, napi_threadsafe_function_call_js, void **);
+  int (*call_threadsafe_function)(void *, void *, int);
+  int (*throw_error)(napi_env, const char *, const char *);
+};
+
+static struct api *g_api;
+static int g_finalized = 0;
+static void *g_tsfn = NULL;
+
+static int load_api(struct api *api) {
+#define LOAD(field, name)                                                   \
+  do {                                                                      \
+    *(void **)(&api->field) = korvid_lookup(name);                          \
+    if (!api->field) return -1;                                             \
+  } while (0)
+  LOAD(create_string_utf8, "napi_create_string_utf8");
+  LOAD(create_int32, "napi_create_int32");
+  LOAD(set_named_property, "napi_set_named_property");
+  LOAD(set_property, "napi_set_property");
+  LOAD(create_function, "napi_create_function");
+  LOAD(create_arraybuffer, "napi_create_arraybuffer");
+  LOAD(get_version, "napi_get_version");
+  LOAD(get_node_version, "napi_get_node_version");
+  LOAD(create_external_string_latin1, "node_api_create_external_string_latin1");
+  LOAD(create_external_string_utf16, "node_api_create_external_string_utf16");
+  LOAD(create_property_key_latin1, "node_api_create_property_key_latin1");
+  LOAD(create_property_key_utf8, "node_api_create_property_key_utf8");
+  LOAD(create_property_key_utf16, "node_api_create_property_key_utf16");
+  LOAD(create_buffer_from_arraybuffer, "node_api_create_buffer_from_arraybuffer");
+  LOAD(create_reference, "napi_create_reference");
+  LOAD(reference_ref, "napi_reference_ref");
+  LOAD(reference_unref, "napi_reference_unref");
+  LOAD(get_reference_value, "napi_get_reference_value");
+  LOAD(create_threadsafe_function, "napi_create_threadsafe_function");
+  LOAD(call_threadsafe_function, "napi_call_threadsafe_function");
+  LOAD(throw_error, "napi_throw_error");
+#undef LOAD
+  return 0;
+}
+
+static bool set_int(struct api *api, napi_env env, napi_value object, const char *key, int32_t value) {
+  napi_value number = NULL;
+  if (api->create_int32(env, value, &number) != 0) return false;
+  return api->set_named_property(env, object, key, number) == 0;
+}
+
+static void count_finalize(void *env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  g_finalized += 1;
+  free(data);
+}
+
+static napi_value oob_buffer_callback(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_value arraybuffer = NULL;
+  if (g_api->create_arraybuffer(env, 4, NULL, &arraybuffer) != 0) return NULL;
+  napi_value view = NULL;
+  g_api->create_buffer_from_arraybuffer(env, arraybuffer, 3, 2, &view);
+  return NULL;
+}
+
+static void tsfn_throw_js(napi_env env, napi_value js_callback, void *context, void *data) {
+  (void)js_callback;
+  (void)context;
+  (void)data;
+  g_api->throw_error(env, "ERR_TSFN", "uncaught from tsfn");
+}
+
+static napi_value trigger_uncaught_callback(napi_env env, napi_callback_info info) {
+  (void)info;
+  if (g_tsfn != NULL) {
+    g_api->call_threadsafe_function(g_tsfn, NULL, 0);
+  }
+  return NULL;
+}
+
+KORVID_EXPORT int32_t node_api_module_get_api_version_v1(void) { return 10; }
+
+static struct api g_api_storage;
+
+KORVID_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
+  g_api = &g_api_storage;
+  g_finalized = 0;
+  g_tsfn = NULL;
+  if (load_api(g_api) != 0) return NULL;
+  uint32_t version = 0;
+  if (g_api->get_version(env, &version) != 0) return NULL;
+  napi_value number = NULL;
+  if (g_api->create_int32(env, (int32_t)version, &number) != 0) return NULL;
+  if (g_api->set_named_property(env, exports, "napiVersion", number) != 0) return NULL;
+
+  const napi_node_version *node_version = NULL;
+  if (g_api->get_node_version(env, &node_version) != 0 || node_version == NULL) return NULL;
+  if (!set_int(g_api, env, exports, "nodeMajor", (int32_t)node_version->major)) return NULL;
+  if (!set_int(g_api, env, exports, "nodeMinor", (int32_t)node_version->minor)) return NULL;
+  if (!set_int(g_api, env, exports, "nodePatch", (int32_t)node_version->patch)) return NULL;
+
+  napi_value key = NULL;
+  napi_value value = NULL;
+  static const uint16_t key16[] = {'k', 'e', 'y', 'U', 't', 'f', '1', '6'};
+  if (g_api->create_property_key_utf8(env, "keyUtf8", (size_t)-1, &key) != 0) return NULL;
+  if (g_api->create_int32(env, 11, &value) != 0) return NULL;
+  if (g_api->set_property(env, exports, key, value) != 0) return NULL;
+  if (g_api->create_property_key_latin1(env, "keyLatin1", (size_t)-1, &key) != 0) return NULL;
+  if (g_api->create_int32(env, 12, &value) != 0) return NULL;
+  if (g_api->set_property(env, exports, key, value) != 0) return NULL;
+  if (g_api->create_property_key_utf16(env, key16, 8, &key) != 0) return NULL;
+  if (g_api->create_int32(env, 13, &value) != 0) return NULL;
+  if (g_api->set_property(env, exports, key, value) != 0) return NULL;
+
+  char *latin1 = (char *)malloc(4);
+  if (latin1 == NULL) return NULL;
+  latin1[0] = 'c';
+  latin1[1] = 'a';
+  latin1[2] = 'f';
+  latin1[3] = (char)0xE9;
+  bool copied_latin1 = false;
+  napi_value external_latin1 = NULL;
+  if (g_api->create_external_string_latin1(env, latin1, 4, count_finalize, NULL, &external_latin1, &copied_latin1) != 0 || !copied_latin1) {
+    free(latin1);
+    return NULL;
+  }
+  if (g_api->set_named_property(env, exports, "externalLatin1", external_latin1) != 0) return NULL;
+
+  uint16_t *wide = (uint16_t *)malloc(4 * sizeof(uint16_t));
+  if (wide == NULL) return NULL;
+  wide[0] = 'w';
+  wide[1] = 'i';
+  wide[2] = 'd';
+  wide[3] = 'e';
+  bool copied_wide = false;
+  napi_value external_utf16 = NULL;
+  if (g_api->create_external_string_utf16(env, wide, 4, count_finalize, NULL, &external_utf16, &copied_wide) != 0 || !copied_wide) {
+    free(wide);
+    return NULL;
+  }
+  if (g_api->set_named_property(env, exports, "externalUtf16", external_utf16) != 0) return NULL;
+  if (!set_int(g_api, env, exports, "externalFinalizers", g_finalized)) return NULL;
+
+  napi_value arraybuffer = NULL;
+  void *bytes = NULL;
+  if (g_api->create_arraybuffer(env, 4, &bytes, &arraybuffer) != 0 || bytes == NULL) return NULL;
+  ((uint8_t *)bytes)[0] = 10;
+  ((uint8_t *)bytes)[1] = 20;
+  ((uint8_t *)bytes)[2] = 30;
+  ((uint8_t *)bytes)[3] = 40;
+  napi_value view = NULL;
+  if (g_api->create_buffer_from_arraybuffer(env, arraybuffer, 1, 2, &view) != 0) return NULL;
+  if (g_api->set_named_property(env, exports, "bufferView", view) != 0) return NULL;
+
+  napi_value oob = NULL;
+  if (g_api->create_function(env, "outOfBoundsBuffer", 0, oob_buffer_callback, NULL, &oob) != 0) return NULL;
+  if (g_api->set_named_property(env, exports, "outOfBoundsBuffer", oob) != 0) return NULL;
+
+  napi_value primitive = NULL;
+  if (g_api->create_string_utf8(env, "primitive", (size_t)-1, &primitive) != 0) return NULL;
+  void *primitive_ref = NULL;
+  if (g_api->create_reference(env, primitive, 1, &primitive_ref) != 0) return NULL;
+  uint32_t remaining = 99;
+  int unref_status = g_api->reference_unref(env, primitive_ref, &remaining);
+  napi_value reference_value = (napi_value)0x1;
+  int get_status = g_api->get_reference_value(env, primitive_ref, &reference_value);
+  int ref_status = g_api->reference_ref(env, primitive_ref, NULL);
+  bool reference_released = unref_status == 0 && remaining == 0 && get_status == 0 && reference_value == NULL && ref_status != 0;
+  if (!set_int(g_api, env, exports, "primitiveRefReleased", reference_released ? 1 : 0)) return NULL;
+
+  if (g_api->create_threadsafe_function(env, NULL, NULL, NULL, 0, 1, NULL, NULL, NULL, tsfn_throw_js, &g_tsfn) != 0) return NULL;
+  napi_value trigger = NULL;
+  if (g_api->create_function(env, "triggerUncaught", 0, trigger_uncaught_callback, NULL, &trigger) != 0) return NULL;
+  if (g_api->set_named_property(env, exports, "triggerUncaught", trigger) != 0) return NULL;
+  return exports;
+}
+"##;
+
 fn compile_fixture_addon(target: &Path) -> Result<bool, String> {
+    compile_napi_fixture(ADDON_SOURCE, target)
+}
+
+fn compile_napi_fixture(source_text: &str, target: &Path) -> Result<bool, String> {
     let source = target.with_extension("c");
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|error| format!("create {}: {error}", parent.display()))?;
     }
-    std::fs::write(&source, ADDON_SOURCE).map_err(|error| format!("write addon source: {error}"))?;
+    std::fs::write(&source, source_text).map_err(|error| format!("write addon source: {error}"))?;
     #[cfg(windows)]
     if compile_fixture_addon_msvc(&source, target)? {
         return Ok(true);
@@ -1645,6 +1982,169 @@ node_api = true
     let final_contents =
         std::fs::read_to_string(&final_marker).map_err(|error| format!("read finalizer marker: {error}"))?;
     assert_eq!(final_contents, "finalizer");
+    Ok(())
+}
+
+#[cfg(not(feature = "napi10"))]
+const NAPI9_APP: &str = "import { div } from \"korvid\";\nimport addon from \"addon-pkg\";\n\nexport default async function main(app) {\n  let thrown = \"none\";\n  try {\n    addon.throwSyntax();\n  } catch (error) {\n    thrown = (error instanceof SyntaxError ? \"syntax\" : \"other\") + \"|\" + error.code + \"|\" + error.message;\n  }\n  const key = Symbol.keyFor(addon.registrySymbol);\n  const syntaxOk = addon.syntaxError instanceof SyntaxError && addon.syntaxError.code === \"ERR_SYNTAX\" && addon.syntaxError.message === \"bad syntax\";\n  const fileOk = addon.moduleFileName.startsWith(\"file://\") && addon.moduleFileName.endsWith(\".node\");\n  const summary = addon.napiVersion + \"|\" + process.versions.napi + \"|\" + key + \"|\" + syntaxOk + \"|\" + thrown + \"|\" + fileOk + \"|\" + (addon.primitiveRefRejected === 1);\n  await app.openWindow({}, () => div().child(summary));\n}\n";
+
+const NAPI10_APP: &str = "import { div } from \"korvid\";\nimport addon from \"addon-pkg\";\n\nexport default async function main(app) {\n  let oob = \"none\";\n  try {\n    addon.outOfBoundsBuffer();\n  } catch (error) {\n    oob = error instanceof RangeError ? \"range\" : \"other\";\n  }\n  const uncaught = await new Promise((resolve) => {\n    process.on(\"uncaughtException\", (error) => resolve(error.code + \"|\" + error.message));\n    addon.triggerUncaught();\n  });\n  const latin1Ok = addon.externalLatin1.length === 4 && addon.externalLatin1.charCodeAt(3) === 0xe9;\n  const bufferOk = addon.bufferView.length === 2 && addon.bufferView[0] === 20 && addon.bufferView[1] === 30;\n  const summary = [addon.napiVersion, process.versions.napi, addon.nodeMajor, addon.nodeMinor, addon.nodePatch, addon.keyUtf8 === 11, addon.keyLatin1 === 12, addon.keyUtf16 === 13, latin1Ok, addon.externalUtf16 === \"wide\", addon.externalFinalizers === 2, bufferOk, addon.primitiveRefReleased === 1, uncaught, oob].join(\"|\");\n  await app.openWindow({}, () => div().child(summary));\n}\n";
+
+fn napi_fixture_project(
+    root: &Path,
+    store: &deps::Store,
+    addon_bytes: &[u8],
+    app_source: &str,
+) -> Result<Project, String> {
+    write(
+        root,
+        "korvid.toml",
+        b"[package]\nname = \"napi-demo\"\nentry = \"src/main.js\"\n\n[build]\ninclude = [\"src/**\"]\n\n[capabilities]\nfs = false\n\n[dependencies]\naddon-pkg = \"1.0.0\"\n\n[native.packages.addon-pkg]\nnode_api = true\n",
+    );
+    write(root, "src/main.js", app_source.as_bytes());
+    write_package(
+        store,
+        "addon-pkg",
+        "1.0.0",
+        &[
+            (
+                "package.json",
+                br#"{"name":"addon-pkg","version":"1.0.0","main":"index.js","dependencies":{"node-gyp-build":"^4.8.0"}}"#,
+            ),
+            (
+                "index.js",
+                b"const nodeGypBuild = require('node-gyp-build');\nmodule.exports = nodeGypBuild(__dirname);\n",
+            ),
+            ("prebuilds/host/node.napi.node", addon_bytes),
+        ],
+    )?;
+    write_lockfile(
+        root,
+        &[("addon-pkg", "1.0.0")],
+        &[],
+        vec![
+            locked_package("addon-pkg", "1.0.0", &[("node-gyp-build", "4.8.0")], false),
+            locked_package("node-gyp-build", "4.8.0", &[], false),
+        ],
+    )?;
+    Project::load_with_store_env(root, store, cli::NodeEnv::Production).map_err(|error| error.to_string())
+}
+
+#[cfg(any(feature = "napi9", feature = "napi10"))]
+fn run_napi_fixture(source: &str, app_source: &str, expected: &str) -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let root = dir.path();
+    let store = deps::Store::open(cache.path());
+    let addon_path = cache.path().join("fixture.node");
+    if !compile_napi_fixture(source, &addon_path)? {
+        eprintln!("skipping native addon load test: no C compiler available");
+        return Ok(());
+    }
+    let addon_bytes = std::fs::read(&addon_path).map_err(|error| format!("read addon: {error}"))?;
+    let project = napi_fixture_project(root, &store, &addon_bytes, app_source)?;
+    check::verify_project(&project).map_err(|error| error.to_string())?;
+
+    let disk_bundle = disk_config(root, &project)
+        .load_bundle(Vec::new())
+        .map_err(|error| error.to_string())?;
+    let disk_app = Headless::launch(&disk_bundle).map_err(|error| format!("disk addon run failed: {error}"))?;
+    let disk_window = disk_app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the addon app must open a window".to_owned())?;
+    let tree = wait_for_tree(&disk_app, disk_window, expected)?;
+    assert!(tree.contains(expected), "unexpected disk tree: {tree}");
+    drop(disk_app);
+
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot_bytes = snapshot::encode_snapshot(&project, cli::runners::host_target(), Some(&program))
+        .map_err(|error| error.to_string())?;
+    let payload = &snapshot_bytes[..snapshot_bytes.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    let compiled_bundle = parsed.into_bundle(root, Vec::new());
+    let compiled_app =
+        Headless::launch(&compiled_bundle).map_err(|error| format!("compiled addon run failed: {error}"))?;
+    let compiled_window = compiled_app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the addon app must open a window".to_owned())?;
+    let tree = wait_for_tree(&compiled_app, compiled_window, expected)?;
+    assert!(tree.contains(expected), "unexpected compiled tree: {tree}");
+    Ok(())
+}
+
+#[cfg(all(feature = "napi9", not(feature = "napi10")))]
+#[test]
+fn napi9_addon_loads_in_disk_and_compiled_builds() -> Result<(), String> {
+    run_napi_fixture(
+        NAPI9_ADDON_SOURCE,
+        NAPI9_APP,
+        "9|9|korvid.registry|true|syntax|ERR_SYNTAX|bad syntax|true|true",
+    )
+}
+
+#[cfg(feature = "napi10")]
+#[test]
+fn napi10_addon_loads_in_disk_and_compiled_builds() -> Result<(), String> {
+    run_napi_fixture(
+        NAPI10_ADDON_SOURCE,
+        NAPI10_APP,
+        "10|10|22|14|0|true|true|true|true|true|true|true|true|ERR_TSFN|uncaught from tsfn|range",
+    )
+}
+
+#[cfg(not(feature = "napi9"))]
+#[test]
+fn napi9_addon_is_rejected_by_the_napi8_bridge() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let root = dir.path();
+    let store = deps::Store::open(cache.path());
+    let addon_path = cache.path().join("napi9-rejected.node");
+    if !compile_napi_fixture(NAPI9_ADDON_SOURCE, &addon_path)? {
+        eprintln!("skipping Node-API 9 rejection test: no C compiler available");
+        return Ok(());
+    }
+    let addon_bytes = std::fs::read(&addon_path).map_err(|error| format!("read addon: {error}"))?;
+    let project = napi_fixture_project(root, &store, &addon_bytes, NAPI9_APP)?;
+    let disk_bundle = disk_config(root, &project)
+        .load_bundle(Vec::new())
+        .map_err(|error| error.to_string())?;
+    let error = match Headless::launch(&disk_bundle) {
+        Ok(_) => return Err("a Node-API 9 addon must be rejected by a Node-API 8 bridge".to_owned()),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("requests Node-API 9"), "{error}");
+    assert!(error.contains("supports Node-API 8"), "{error}");
+    Ok(())
+}
+
+#[cfg(not(feature = "napi10"))]
+#[test]
+fn napi10_addon_is_rejected_by_the_lower_bridge() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let root = dir.path();
+    let store = deps::Store::open(cache.path());
+    let addon_path = cache.path().join("napi10-rejected.node");
+    if !compile_napi_fixture(NAPI10_ADDON_SOURCE, &addon_path)? {
+        eprintln!("skipping Node-API 10 rejection test: no C compiler available");
+        return Ok(());
+    }
+    let addon_bytes = std::fs::read(&addon_path).map_err(|error| format!("read addon: {error}"))?;
+    let project = napi_fixture_project(root, &store, &addon_bytes, NAPI10_APP)?;
+    let disk_bundle = disk_config(root, &project)
+        .load_bundle(Vec::new())
+        .map_err(|error| error.to_string())?;
+    let error = match Headless::launch(&disk_bundle) {
+        Ok(_) => return Err("a Node-API 10 addon must be rejected by a lower bridge".to_owned()),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("requests Node-API 10"), "{error}");
+    assert!(error.contains("supports Node-API "), "{error}");
     Ok(())
 }
 

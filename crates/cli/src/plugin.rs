@@ -44,24 +44,23 @@ impl PluginCrate {
         format!("korvid = {}", without_optional(&self.korvid_dependency))
     }
 
+    /// The highest `napiN` feature the plugin's `korvid` dependency enables
+    /// (ADR 027), or `0` when the bridge is off. The generated host mirrors
+    /// those features, so its export list must match this version.
+    pub fn napi_version(&self) -> u32 {
+        for version in [10u32, 9, 8] {
+            if dependency_has_feature(&self.korvid_dependency, &format!("napi{version}")).unwrap_or(false) {
+                return version;
+            }
+        }
+        0
+    }
+
     /// Whether the plugin's `korvid` dependency enables any `napiN` feature
     /// (ADR 027). The generated host mirrors those features, so a plugin built
     /// without one produces a runner with no Node-API bridge.
     pub fn napi_enabled(&self) -> bool {
-        let Ok(parsed) = toml::from_str::<Value>(&format!("v = {}", self.korvid_dependency)) else {
-            return false;
-        };
-        parsed
-            .get("v")
-            .and_then(Value::as_table)
-            .and_then(|table| table.get("features"))
-            .and_then(Value::as_array)
-            .is_some_and(|features| {
-                features
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|feature| matches!(feature, "napi8" | "napi9" | "napi10"))
-            })
+        self.napi_version() != 0
     }
 }
 
@@ -522,6 +521,28 @@ mod tests {
             "{}",
             plugin.dependency_line()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn napi_version_selects_the_highest_enabled_feature() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        seed_korvid(root);
+        write(
+            &root.join("Cargo.toml"),
+            "[package]\nname = \"demo-plugin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nkorvid = { path = \"korvid\", features = [\"napi8\", \"napi10\"] }\n",
+        );
+        let plugin = discover(root)?.ok_or("expected a plugin")?;
+        assert_eq!(plugin.napi_version(), 10);
+        assert!(plugin.napi_enabled());
+        write(
+            &root.join("Cargo.toml"),
+            "[package]\nname = \"demo-plugin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nkorvid = { path = \"korvid\" }\n",
+        );
+        let plugin = discover(root)?.ok_or("expected a plugin")?;
+        assert_eq!(plugin.napi_version(), 0);
+        assert!(!plugin.napi_enabled());
         Ok(())
     }
 

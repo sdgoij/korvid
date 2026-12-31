@@ -26,6 +26,7 @@ const CROSS_TARGETS: &[&str] = &[
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=../runner/Cargo.toml");
     println!("cargo:rerun-if-changed=../runner/src");
     println!("cargo:rerun-if-changed=../korvid/Cargo.toml");
@@ -134,8 +135,8 @@ fn main() {
     }
 }
 
-/// Export the Node-API 8 symbol surface from the CLI binary and its tests on
-/// Unix targets (ADR 027). The in-process dev/run host and the conformance
+/// Export the enabled Node-API symbol surface from the CLI binary and its tests
+/// on Unix targets (ADR 027). The in-process dev/run host and the conformance
 /// fixtures embed `korvid`; `dlopen` resolves addon imports from those final
 /// executables. On Windows the `korvid` crate's `.drectve` export directives
 /// apply to every linking binary, so only Unix needs per-binary flags.
@@ -145,21 +146,18 @@ fn emit_napi_exports(manifest_dir: &Path, target: &str) {
     }
     let exports_path = manifest_dir.join("..").join("korvid").join("napi_exports.txt");
     println!("cargo:rerun-if-changed={}", exports_path.display());
+    let active = env_napi_version().max(manifest_napi_version(&manifest_dir.join("Cargo.toml")));
+    let names = read_exports(&exports_path, active);
+    if names.is_empty() {
+        return;
+    }
     let flag = if target.contains("apple") {
         let out_dir = match env::var_os("OUT_DIR") {
             Some(dir) => PathBuf::from(dir),
             None => panic!("OUT_DIR is not set"),
         };
-        let text = match std::fs::read_to_string(&exports_path) {
-            Ok(text) => text,
-            Err(error) => panic!("cannot read {}: {error}", exports_path.display()),
-        };
         let mut list = String::new();
-        for name in text
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        {
+        for name in &names {
             list.push('_');
             list.push_str(name);
             list.push('\n');
@@ -223,18 +221,67 @@ fn runner_artifact(runner_target_dir: &Path, target: &str, profile_dir: &str) ->
     runner_target_dir.join(target).join(profile_dir).join(file)
 }
 
-/// The Node-API version the embedded runners export, read from the runner
-/// crate's `korvid` dependency features (`0` when the bridge is not enabled).
-fn runner_napi_version(manifest_dir: &Path) -> u32 {
-    let path = manifest_dir.join("..").join("runner").join("Cargo.toml");
-    let text = match std::fs::read_to_string(&path) {
+/// The highest `napiN` feature enabled on this crate itself (`0` when none);
+/// a CLI feature such as `napi9` enables the matching `korvid` feature.
+fn env_napi_version() -> u32 {
+    if env::var_os("CARGO_FEATURE_NAPI10").is_some() {
+        10
+    } else if env::var_os("CARGO_FEATURE_NAPI9").is_some() {
+        9
+    } else {
+        0
+    }
+}
+
+/// The highest `napiN` feature on a crate's `korvid` dependency (`0` when the
+/// bridge is not enabled).
+fn manifest_napi_version(path: &Path) -> u32 {
+    let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) => panic!("cannot read {}: {error}", path.display()),
     };
     for version in [10u32, 9, 8] {
-        if text.contains(&format!("\"napi{version}\"")) {
+        let needle = format!("\"napi{version}\"");
+        if text.lines().any(|line| {
+            let code = line.split('#').next().unwrap_or("").trim_start();
+            code.starts_with("korvid") && code.contains(&needle)
+        }) {
             return version;
         }
     }
     0
+}
+
+/// Symbols in the `[napiN]` sections up to and including `active`.
+fn read_exports(path: &Path, active: u32) -> Vec<String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => panic!("cannot read {}: {error}", path.display()),
+    };
+    let mut version = None;
+    let mut names = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(section) = line.strip_prefix('[').and_then(|line| line.strip_suffix(']')) {
+            let parsed = section
+                .strip_prefix("napi")
+                .and_then(|version| version.parse::<u32>().ok())
+                .unwrap_or_else(|| panic!("unknown Node-API export section `{line}`"));
+            version = Some(parsed);
+            continue;
+        }
+        let section = version.unwrap_or_else(|| panic!("Node-API export `{line}` has no [napiN] section"));
+        if section <= active {
+            names.push(line.to_owned());
+        }
+    }
+    names
+}
+
+/// The Node-API version the embedded runners export, read from the runner
+/// crate's `korvid` dependency features (`0` when the bridge is not enabled).
+fn runner_napi_version(manifest_dir: &Path) -> u32 {
+    manifest_napi_version(&manifest_dir.join("..").join("runner").join("Cargo.toml"))
 }

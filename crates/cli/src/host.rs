@@ -51,6 +51,33 @@ impl Profile {
 /// the host executable must export the same symbols the `korvid` crate's
 /// Windows `.drectve` directives export.
 const NAPI_EXPORTS: &str = include_str!("../../korvid/napi_exports.txt");
+
+/// The active export list for a plugin whose `korvid` dependency enables
+/// Node-API up to `version`: one symbol per line, without the version
+/// sections.
+fn napi_exports(version: u32) -> String {
+    let mut active = 0u32;
+    let mut out = String::new();
+    for line in NAPI_EXPORTS.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(section) = line.strip_prefix('[').and_then(|line| line.strip_suffix(']')) {
+            active = section
+                .strip_prefix("napi")
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or_else(|| panic!("unknown Node-API export section `{line}`"));
+            continue;
+        }
+        assert!(active != 0, "Node-API export `{line}` has no [napiN] section");
+        if active <= version {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 const HOST_BUILD_SCRIPT: &str = r#"use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -81,6 +108,9 @@ fn main() {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(str::to_owned)
         .collect();
+    if names.is_empty() {
+        return;
+    }
     if target.contains("apple") {
         let list_path = out_dir.join("napi_exports_list");
         let mut list = String::new();
@@ -181,7 +211,8 @@ pub fn generate(project: &Project, profile: Profile, target: &str) -> Result<Hos
     let changed_main = write_if_changed(&main_path, &main)?;
     let changed_dev_main = write_if_changed(&dev_main_path, &dev_main)?;
     let changed_build = write_if_changed(&dir.join("build.rs"), HOST_BUILD_SCRIPT)?;
-    let changed_exports = write_if_changed(&dir.join("napi_exports.txt"), NAPI_EXPORTS)?;
+    let exports = napi_exports(plugin.napi_version());
+    let changed_exports = write_if_changed(&dir.join("napi_exports.txt"), &exports)?;
     Ok(HostCrate {
         dir,
         manifest_path,
@@ -419,6 +450,51 @@ mod tests {
             manifest.contains("demo_plugin = { package = \"demo-plugin\", path = "),
             "{manifest}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn napi_exports_select_symbols_by_version() {
+        assert!(
+            napi_exports(0).is_empty(),
+            "a plugin without a napiN feature exports nothing"
+        );
+        let v8 = napi_exports(8);
+        assert_eq!(v8.lines().count(), 145, "the Node-API 8 surface is 145 functions");
+        assert!(v8.contains("napi_get_version"), "{v8}");
+        assert!(!v8.contains("node_api_symbol_for"), "{v8}");
+        assert_eq!(napi_exports(9).lines().count(), 149, "Node-API 9 adds four functions");
+        assert_eq!(napi_exports(10).lines().count(), 155, "Node-API 10 adds six functions");
+        assert!(napi_exports(10).contains("node_api_create_buffer_from_arraybuffer"));
+    }
+
+    #[test]
+    fn generated_host_exports_follow_the_plugin_napi_feature() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = dir.path();
+        write(
+            &root.join("korvid").join("Cargo.toml"),
+            "[package]\nname = \"korvid\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write(
+            &root.join("Cargo.toml"),
+            "[package]\nname = \"demo-plugin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nkorvid = { path = \"korvid\", features = [\"napi10\"] }\n",
+        );
+        let project = project(root);
+        let host = generate(&project, Profile::Dev, "x86_64-pc-windows-msvc").map_err(|error| error.to_string())?;
+        let exports = std::fs::read_to_string(host.dir.join("napi_exports.txt")).map_err(|error| error.to_string())?;
+        let names: Vec<&str> = exports.lines().collect();
+        assert_eq!(names.len(), 155, "node_api10 exports the full Node-API 10 surface");
+        assert!(names.contains(&"napi_get_version"), "baseline symbols are exported");
+        assert!(
+            names.contains(&"node_api_symbol_for"),
+            "Node-API 9 symbols are exported"
+        );
+        assert!(
+            names.contains(&"node_api_create_buffer_from_arraybuffer"),
+            "Node-API 10 symbols are exported"
+        );
+        assert!(!exports.contains("[napi"), "the generated list is flat");
         Ok(())
     }
 
