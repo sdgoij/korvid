@@ -612,14 +612,27 @@ globalThis.__korvid_worker_event = function (eventsJson) {
   }
 };
 
-const workerId = globalThis.__korvid_worker_id;
+let workerId = globalThis.__korvid_worker_id;
 
-export const isMainThread = workerId === undefined || workerId === null;
-export const parentPort = isMainThread ? null : ensurePort(globalThis.__korvid_worker_parent_port);
-export const workerData = isMainThread
+export let isMainThread = workerId === undefined || workerId === null;
+export let parentPort = isMainThread ? null : ensurePort(globalThis.__korvid_worker_parent_port);
+export let workerData = isMainThread
   ? null
   : decodeClone(JSON.parse(globalThis.__korvid_worker_data_json));
-export const threadId = isMainThread ? 0 : workerId;
+export let threadId = isMainThread ? 0 : workerId;
+
+// A compiled snapshot evaluates this module in the main realm at build time;
+// a worker realm restoring it refreshes the live bindings after its worker
+// globals are installed.
+globalThis.__korvid_worker_threads_refresh = function () {
+  workerId = globalThis.__korvid_worker_id;
+  isMainThread = workerId === undefined || workerId === null;
+  parentPort = isMainThread ? null : ensurePort(globalThis.__korvid_worker_parent_port);
+  workerData = isMainThread
+    ? null
+    : decodeClone(JSON.parse(globalThis.__korvid_worker_data_json));
+  threadId = isMainThread ? 0 : workerId;
+};
 
 if (globalThis.MessageChannel === undefined) {
   globalThis.MessageChannel = MessageChannel;

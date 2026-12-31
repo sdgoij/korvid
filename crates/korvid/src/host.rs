@@ -485,9 +485,10 @@ impl Shared {
         Self::prepare_inner(bundle, host, false)
     }
 
-    /// Like [`Shared::prepare`], but the entry is a fork child module that may
-    /// be un-evaluated inside a compiled program snapshot (ADR 032).
-    pub(crate) fn prepare_fork(bundle: &Bundle, host: HostBuilder) -> Result<(Self, PreparedEntry), RunnerError> {
+    /// Like [`Shared::prepare`], but the entry is an explicit worker or fork
+    /// module that may be un-evaluated inside a compiled program snapshot
+    /// (ADR 032).
+    pub(crate) fn prepare_entry(bundle: &Bundle, host: HostBuilder) -> Result<(Self, PreparedEntry), RunnerError> {
         Self::prepare_inner(bundle, host, true)
     }
 
@@ -1250,7 +1251,7 @@ impl Shared {
         let data_literal = serde_json::to_string(worker_data_json)
             .map_err(|error| format!("workerData: cannot encode value: {error}"))?;
         let script = format!(
-            "globalThis.__korvid_worker_id = {worker_id};\nglobalThis.__korvid_worker_parent_port = {parent_port_id};\nglobalThis.__korvid_worker_data_json = {data_literal};"
+            "globalThis.__korvid_worker_id = {worker_id};\nglobalThis.__korvid_worker_parent_port = {parent_port_id};\nglobalThis.__korvid_worker_data_json = {data_literal};\nif (typeof globalThis.__korvid_worker_threads_refresh === \"function\") globalThis.__korvid_worker_threads_refresh();"
         );
         let engine_rc = self.engine();
         let mut engine = engine_rc.borrow_mut();
@@ -4903,8 +4904,12 @@ fn resolve_bundle_module(
     Err(format!("{label}: Cannot find module '{requested}' in the bundle"))
 }
 
-fn resolve_worker_entry(bundle: &Bundle, requested: &str) -> Result<String, String> {
-    resolve_bundle_module(bundle, requested, "Worker", &BTreeSet::new())
+fn resolve_worker_entry(
+    bundle: &Bundle,
+    requested: &str,
+    compiled_modules: &BTreeSet<String>,
+) -> Result<String, String> {
+    resolve_bundle_module(bundle, requested, "Worker", compiled_modules)
 }
 
 fn native_worker_spawn(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
@@ -4924,12 +4929,7 @@ fn native_worker_spawn(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVal
         let Some(bundle) = state.worker_bundle.clone() else {
             return Err(type_error("Worker: this realm has no worker template"));
         };
-        if bundle.program().is_some() {
-            return Err(type_error(
-                "Worker: worker threads are not available in a compiled snapshot yet",
-            ));
-        }
-        let entry = resolve_worker_entry(&bundle, &requested).map_err(type_error)?;
+        let entry = resolve_worker_entry(&bundle, &requested, &state.compiled_modules).map_err(type_error)?;
         (state.workers.clone(), bundle.with_entry(entry))
     };
     let worker_data_json = options.worker_data.unwrap_or_else(|| "[\"u\"]".to_owned());

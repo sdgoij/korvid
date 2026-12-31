@@ -618,7 +618,7 @@ fn run_worker_thread(thread: WorkerThread) {
 }
 
 fn run_worker_realm(thread: &WorkerThread) -> WorkerOutcome {
-    let (shared, entry) = match Shared::prepare(&thread.bundle, HostBuilder::new()) {
+    let (shared, entry) = match Shared::prepare_entry(&thread.bundle, HostBuilder::new()) {
         Ok(prepared) => prepared,
         Err(error) => return WorkerOutcome::Error(error.to_string()),
     };

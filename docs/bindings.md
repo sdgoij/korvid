@@ -662,9 +662,9 @@ Input callbacks run synchronously inside a GPUI event; a long JS handler blocks
 the frame, so expensive work must be chunked (or moved to a worker thread).
 `node:worker_threads` (ADR 032) runs a worker script on its own OS thread with
 a fresh Slag realm, stock bridge and 8 MiB stack, exchanging copied messages
-through the host pump; workers are realm-scoped, may spawn nested workers
-(worker ids are process-global in the shared port hub) and are terminated on
-dev reload.
+through the host pump; workers are realm-scoped, run from source or compiled
+snapshot bundles, may spawn nested workers (worker ids are process-global in
+the shared port hub) and are terminated on dev reload.
 `node:child_process` runs children as OS processes with pipe stdio and, for
 `fork`, an IPC channel (loopback TCP with a random token handshake in v1). A
 fork child boots a fresh realm from the same bundle, evaluates the requested

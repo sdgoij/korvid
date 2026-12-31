@@ -433,8 +433,11 @@ the `message`/`error`/`exit`/`online` events. Messages use a JSON clone subset
 (primitives, arrays, plain objects, Date/RegExp/Error, Map/Set and binary
 views as base64); ports can be transferred, while ArrayBuffer transfer is
 rejected with `DataCloneError`. Dev reload drops the old realm's workers and
-closes their ports. Compiled snapshots, `eval`/data-URL entries, nested
-workers, `receiveMessageOnPort` and `resourceLimits` remain for later phases.
+closes their ports. Worker ids are process-global so nested workers relay
+messages through their parent, and workers also run from compiled snapshots
+(the restored `node:worker_threads` live bindings refresh for the worker realm).
+`eval`/data-URL entries, `receiveMessageOnPort` and `resourceLimits` remain for
+later phases.
 
 Phase 2 (child processes and stdio) has landed: `crates/korvid/src/process.rs`
 owns the `ProcessManager`, per-child stdin writer/stdout/stderr reader/watcher
@@ -460,8 +463,7 @@ instead of inheriting the parent's disk config. `process.send`/`process.connecte
 clone subset (buffers/typed arrays as base64) are available. The IPC transport
 is currently a loopback TCP listener on `127.0.0.1:0` with a random token
 handshake rather than Unix inherited fds/Windows named pipes; transfer lists
-and `sendHandle` are rejected or ignored. Worker threads inside compiled
-snapshots remain unavailable (the fork child path is separate).
+and `sendHandle` are rejected or ignored.
 
 Phase 4 (sync APIs) has started: `spawnSync`, `execFileSync` and `execSync` run
 a child to completion on the calling realm's thread with the same capability

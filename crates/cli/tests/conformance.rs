@@ -210,6 +210,44 @@ export default async function main(app) {{
 }
 
 #[test]
+fn compiled_snapshot_worker_runs_from_the_restored_program() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    write(
+        dir.path(),
+        "korvid.toml",
+        b"[package]\nname = \"workerprobe\"\nversion = \"0.1.0\"\nentry = \"src/main.js\"\n\n[build]\ninclude = [\"src/**\"]\n\n[capabilities]\nfs = false\n",
+    );
+    write(
+        dir.path(),
+        "src/main.js",
+        b"import { div } from \"korvid\";\nimport { Worker } from \"node:worker_threads\";\n\nexport default async function main(app) {\n  let out = \"pending\";\n  const worker = new Worker(\"src/worker.js\", { workerData: { hello: \"compiled\" } });\n  worker.on(\"message\", (message) => { out = String(message); });\n  worker.on(\"error\", (error) => { out = \"error:\" + error.message; });\n  await app.openWindow({}, () => div().child(out));\n  worker.postMessage(\"ping\");\n}\n",
+    );
+    write(
+        dir.path(),
+        "src/worker.js",
+        b"import { isMainThread, parentPort, workerData } from \"node:worker_threads\";\n\nparentPort.on(\"message\", (message) => {\n  parentPort.postMessage(\"worker:\" + message + \"|data=\" + workerData.hello + \"|main=\" + isMainThread);\n});\n",
+    );
+    let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot = snapshot::encode_snapshot(&project, "t", Some(&program)).map_err(|error| error.to_string())?;
+    let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    let bundle = parsed.into_bundle(dir.path(), Vec::new());
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let tree = app.render(1).map_err(|error| error.to_string())?;
+        if tree.contains("worker:ping|data=compiled|main=false") {
+            return Ok(());
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(format!("compiled worker did not answer: {tree}"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
 fn compiled_node_builtins_round_trip_and_launch() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
     write(

@@ -156,7 +156,8 @@ The relevant current capabilities, from the Korvid design documents:
   `fs/promises`, `http`, `https`, `net` (outbound), `path`, `process`,
   `querystring`, `stream`, `tls` (outbound), `url`, `util`, `worker_threads`
   (worker core: `Worker`, `MessageChannel`/`MessagePort`, `parentPort`,
-  `workerData`, `terminate`, `ref`/`unref`), `zlib`; `process`
+  `workerData`, `terminate`, `ref`/`unref`, nested and compiled-snapshot
+  workers), `zlib`; `process`
   is a subset
   (`argv`, `execPath`/`argv0`, env, cwd, platform, arch, version, pid,
   nextTick, `exit`/`exitCode`, `kill` for tracked children, exit listeners run
