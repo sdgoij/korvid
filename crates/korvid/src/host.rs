@@ -3817,6 +3817,13 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("processPid", process_pid)?;
 
+    let process_ppid = context.create_function(
+        "processPpid",
+        0,
+        Box::new(|_call| Ok(JsValue::number(f64::from(crate::process::current_ppid())))),
+    )?;
+    bridge.set("processPpid", process_ppid)?;
+
     let process_exit_shared = shared.clone();
     let process_exit = context.create_function(
         "processExit",

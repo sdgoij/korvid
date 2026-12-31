@@ -478,7 +478,8 @@ loop stops). `process.on('exit')` listeners run once with the exit code when a
 realm finishes (main app quit, fork child exit or normal worker exit),
 `process.stdout`/`stderr` are minimal writable streams over the host's
 stdout/stderr (pipe/inherit/ignore follow the child's stdio), `process.execArgv`
-is an empty array, and worker ids are process-global so nested workers relay
+is an empty array, `process.ppid` reports the OS parent (rustix on Unix,
+sysinfo on Windows), and worker ids are process-global so nested workers relay
 messages through their parent without colliding in the port hub. `child.kill`
 and `process.kill` forward named/numeric signals on Unix (`SIGTERM`, `SIGKILL`,
 `SIGINT`, ...), `process.kill(-pid, ...)` signals the process group of a
@@ -487,8 +488,8 @@ Realm teardown (`teardown_native`) explicitly releases the process, worker and
 socket registries: non-detached children receive `SIGTERM` first and `SIGKILL`
 after a short grace period on Unix (Windows terminates directly), and workers
 are terminated and joined. OS signal listeners/handlers (`process.on('SIGINT')`),
-automatic process-tree termination, Windows job objects, `process.stdin` and
-`process.ppid` remain open.
+automatic process-tree termination, Windows job objects and `process.stdin`
+remain open.
 
 ## Files likely touched
 

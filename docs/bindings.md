@@ -529,6 +529,7 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `processArch()` | Node architecture name (`x64`, `arm64`, ...). |
 | `processVersion()` | The runner's package version (`process.version`/`versions`). |
 | `processPid()` | The runner process id (`process.pid`). |
+| `processPpid()` | The runner parent process id (`process.ppid`). |
 | `processExecPath()` | The current executable path (`process.execPath`/`process.argv0`). |
 | `processStdout(dataBase64)` / `processStderr(dataBase64)` | Write bytes to the host process stdout/stderr for the `process.stdout`/`stderr` streams. |
 | `processExit(code)` | Request a realm exit with `code` (`process.exit`); `process.exitCode` itself is kept in JS and read through the `__korvid_process_exit_code` hook when a fork child or worker loop ends. |

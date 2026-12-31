@@ -3798,6 +3798,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "slag",
+ "sysinfo",
  "tempfile",
  "thiserror 2.0.24",
  "ts",

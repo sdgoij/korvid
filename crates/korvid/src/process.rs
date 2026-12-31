@@ -1202,6 +1202,33 @@ fn parse_unix_signal(signal: &str) -> Result<rustix::process::Signal, String> {
     Ok(parsed)
 }
 
+/// The current process's parent process id (`process.ppid`).
+pub(crate) fn current_ppid() -> u32 {
+    #[cfg(unix)]
+    {
+        rustix::process::getppid().map_or(0, |pid| u32::try_from(pid.as_raw_pid()).unwrap_or(0))
+    }
+    #[cfg(windows)]
+    {
+        static PPID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *PPID.get_or_init(|| {
+            let Ok(pid) = sysinfo::get_current_pid() else {
+                return 0;
+            };
+            let mut system = sysinfo::System::new();
+            system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]));
+            system
+                .process(pid)
+                .and_then(|process| process.parent())
+                .map_or(0, |parent| parent.as_u32())
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        0
+    }
+}
+
 /// Check whether the process capability allows spawning `program`.
 pub(crate) fn authorize_spawn(capability: &ProcessCapability, program: &str) -> Result<(), String> {
     match capability {

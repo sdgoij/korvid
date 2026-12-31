@@ -162,7 +162,7 @@ The relevant current capabilities, from the Korvid design documents:
   (`argv`, `execPath`/`argv0`, env, cwd, platform, arch, version, pid,
   nextTick, `exit`/`exitCode`, `kill` for tracked children, exit listeners run
   at realm finish, `stdout`/`stderr` writable streams, `execArgv = []`, and
-  fork IPC `send`/`disconnect`/`connected`/`channel`; no `ppid` or `stdin`
+  fork IPC `send`/`disconnect`/`connected`/`channel`, and `ppid`; no `stdin`
   stream yet) and `NODE_ENV` is fixed by mode.
 - **Native packages:** Node-API 8 bridge (145 functions), async work,
   threadsafe functions, promises, classes, buffers and finalizers; loader

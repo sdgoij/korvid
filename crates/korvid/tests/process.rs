@@ -717,6 +717,22 @@ fn process_kill_is_refused_when_process_capability_is_disabled() -> Result<(), S
     )
 }
 
+const PROCESS_IDENTITY_MAIN: &str = r#"
+import { div } from "korvid";
+
+export default async function main(app) {
+  const out = "pid=" + (process.pid > 0) + "|ppid=" + (process.ppid > 0);
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[test]
+fn process_pid_and_ppid_report_positive_ids() -> Result<(), String> {
+    let app = Headless::launch(&Bundle::new("src/main.js").add_source("src/main.js", PROCESS_IDENTITY_MAIN))
+        .map_err(|error| error.to_string())?;
+    wait_for(&app, "pid=true|ppid=true")
+}
+
 #[test]
 fn kill_terminates_a_running_child() -> Result<(), String> {
     #[cfg(unix)]

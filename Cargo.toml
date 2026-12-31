@@ -74,6 +74,8 @@ getrandom = "0.2"
 # Safe process/signal wrappers for child_process termination (unsafe is
 # forbidden in workspace code; rustix is already in the GPUI dependency graph).
 rustix = { version = "1", features = ["process"] }
+# Safe parent-process lookup on Windows for `process.ppid` (MIT).
+sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 # TLS client for node:tls (MIT OR Apache-2.0); same provider/root store family
 # as ureq, so the socket stack and fetch share one TLS implementation.
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging", "aws-lc-rs"] }

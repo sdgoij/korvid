@@ -5914,6 +5914,13 @@ function installProcessBasics() {
     enumerable: true,
     configurable: true,
   });
+  defineIfAbsent("ppid", {
+    get() {
+      return bridge().processPpid();
+    },
+    enumerable: true,
+    configurable: true,
+  });
   defineIfAbsent("execPath", {
     get() {
       return bridge().processExecPath();

@@ -1098,8 +1098,8 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   the host console (following the child's stdio pipe/inherit/ignore). OS
   On realm teardown non-detached children receive `SIGTERM` first, then
   `SIGKILL` after a short grace period on Unix (Windows terminates directly).
-  OS signal listeners, automatic process-tree termination, `process.ppid` and
-  `process.stdin` remain later phases. Spawned processes are ordinary OS processes under the
+  OS signal listeners, automatic process-tree termination and `process.stdin`
+  remain later phases. Spawned processes are ordinary OS processes under the
   user's account, so the allowlist is a guardrail, not a sandbox.
 
 `fetch` is buffered (no streaming; request and response bodies are capped at
