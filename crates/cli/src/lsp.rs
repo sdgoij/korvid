@@ -1071,6 +1071,7 @@ impl Server {
             "node:fs/promises",
             "node:path",
             "node:process",
+            "node:stream",
             "node:url",
             "node:util",
         ];

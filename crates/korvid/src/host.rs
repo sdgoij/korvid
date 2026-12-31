@@ -4219,6 +4219,20 @@ mod tests {
     }
 
     #[test]
+    fn prelude_wraps_host_console_methods_with_normal_functions() -> Result<(), RunnerError> {
+        let (shared, _entry) = prepared()?;
+        let has_bind = eval_value(
+            &shared,
+            "typeof console.log.bind === 'function' && typeof console.info.bind === 'function' && typeof console.debug.bind === 'function' && typeof console.warn.bind === 'function' && typeof console.error.bind === 'function'",
+        )?
+        .as_boolean();
+        assert_eq!(has_bind, Some(true));
+        let called = eval_value(&shared, "console.log.bind(console)('console bind probe'); true")?.as_boolean();
+        assert_eq!(called, Some(true));
+        Ok(())
+    }
+
+    #[test]
     fn web_basics_use_the_host_clock_and_bridge() -> Result<(), RunnerError> {
         let (shared, _entry) = prepared()?;
         let first = eval_value(&shared, "performance.now()")?

@@ -682,6 +682,13 @@ acceptance target are covered):
    `process.env.NODE_ENV` is fixed by mode (no arbitrary environment map or
    `NODE_ENV=test`).
 
+Named imports from CommonJS are wrapper/adaptor-mediated (ADR 031): the
+mapping exposes only a default export, so `import * as` carries only `.default`
+and `import { name }` is a link error. Packages that need named imports use a
+small project wrapper (for example under `[modules]`) that imports the default
+and re-exports the supported names; static named-export synthesis is rejected
+because UMD/webpack bundles and runtime mutations make it unreliable.
+
 Other Node compatibility notes:
 
 - Existing shims are extended as packages need them (for example `stream` or

@@ -271,6 +271,7 @@ const SUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
     "fs/promises",
     "path",
     "process",
+    "stream",
     "url",
     "util",
 ];

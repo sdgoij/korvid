@@ -2731,6 +2731,20 @@ const navigatorObject = {
   },
 };
 
+function installConsoleBasics() {
+  if (typeof console === "undefined" || console === null) {
+    return;
+  }
+  for (const name of ["log", "info", "debug", "warn", "error"]) {
+    const original = console[name];
+    if (typeof original !== "function" || typeof original.bind === "function") {
+      continue;
+    }
+    const wrapper = (...args) => original(...args);
+    console[name] = wrapper;
+  }
+}
+
 function installWebBasics() {
   if (typeof globalThis.TextEncoder === "undefined") {
     defineGlobal("TextEncoder", TextEncoder);
@@ -5502,6 +5516,7 @@ function installProcessBasics() {
 // Install the browser-neutral basics at module evaluation. Host-backed methods
 // look up the bridge at call time, so a compiled snapshot restores beside the
 // fresh runtime bridge.
+installConsoleBasics();
 installWebBasics();
 installProcessBasics();
 

@@ -1043,7 +1043,7 @@ run the app test suites headlessly; the example conformance tests load
   `AbortController`/`AbortSignal`/`AbortSignal.timeout`.
 - Milestone 3 adds the built-in `node:` modules `node:assert`,
   `node:buffer`, `node:events`, `node:fs`, `node:fs/promises`, `node:path`,
-  `node:process`, `node:url` and `node:util`, resolved only as explicit `node:`
+  `node:process`, `node:stream`, `node:url` and `node:util`, resolved only as explicit `node:`
   specifiers, plus a prelude-installed `process` object (`argv`, `env`, `cwd`,
   `platform`, `arch`, `version`, `versions`, `pid`, `nextTick`) backed by host
   bridge functions.
@@ -1077,9 +1077,11 @@ run the app test suites headlessly; the example conformance tests load
    `isDeepStrictEqual`), `node:buffer`, `node:process` subset (`argv`, `env`,
    `cwd`, `platform`, `arch`, `version`, `versions`, `pid`, `nextTick`),
    `node:fs` and `node:fs/promises` wrapping the existing Slag `fs` operations
-   (capability-gated; binary writes are unsupported), `node:assert`.
-   Deferred: streams, `async_hooks`, `worker_threads`, `vm`, `http`, `crypto`,
-   `child_process`. Each accepted module gets Deno/Node-derived conformance
+   (capability-gated; binary writes are unsupported), `node:assert`, and a
+   core `node:stream` subset (`Readable`/`Writable`/`Duplex`/`Transform`/
+   `PassThrough`, `pipeline`, `finished`).
+   Deferred: `async_hooks`, `worker_threads`, `vm`, `http`, `crypto`,
+   `child_process` and the socket stack. Each accepted module gets Deno/Node-derived conformance
    cases and named unsupported-surface diagnostics.
 4. **Host-backed web APIs (done, network deferred).**
    `requestAnimationFrame`/`cancelAnimationFrame` map to the host frame loop

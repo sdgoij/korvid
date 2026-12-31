@@ -19,6 +19,7 @@ pub(crate) fn is_node_builtin(specifier: &str) -> bool {
             | "node:fs/promises"
             | "node:path"
             | "node:process"
+            | "node:stream"
             | "node:url"
             | "node:util"
     )
@@ -70,6 +71,7 @@ mod tests {
         assert_eq!(resolve_relative("./a.js", "main.js").as_deref(), Some("a.js"));
         assert!(is_node_builtin("node:path"));
         assert!(is_node_builtin("node:fs/promises"));
+        assert!(is_node_builtin("node:stream"));
         assert!(!is_node_builtin("node:unknown"));
     }
 

@@ -542,24 +542,38 @@ full VS Code `out/` build.
 | **Node networking package** | `ws@8.23.1` | `korvid install` warns about optional `bufferutil`/`utf-8-validate`; `korvid check` fails: `cannot resolve stream for package ws@8.23.1: stream is not declared in the package's dependencies or peerDependencies`. | Node stream/network standard library is a hard blocker before socket/WebSocket packages. |
 | **Headless terminal package** | `@xterm/headless@6.1.0-beta.335` | Initial `korvid check` evaluation fails with `Cannot read properties of null` because the package probes `navigator.userAgent`/`process.title`; with `navigator.userAgent`, `navigator.platform` and `process.title` shims, `korvid check` passes (1,211,326-byte payload) and the module imports. `new Terminal(...)` still fails with `Cannot read properties of null` and needs diagnosis. | Browser/Node global probing is pervasive in browser-oriented packages; module evaluation must not assume a browser or full Node global. Terminal construction is a follow-up runtime/module-semantics investigation. |
 | **DOM/CSS translation prototype** | JS-only spike: `document.createElement`/text nodes, `id`/`class`/`classList`, inline style, append/remove/insert, simple selector/cascade parser, ~20 CSS properties mapped to GPUI descriptors; workbench-like DOM tree | `korvid check`: ok, 959,556-byte payload; 3 headless tests pass (workbench rendering, cascade/inline override, DOM mutation re-render). | Confirms the descriptor pipeline can express the basic DOM/CSS subset. It does **not** validate ADR 030's host-owned tree, incremental GPUI updates, synchronous layout readback, events/observers, IME/contenteditable, 2D canvas or performance; the prototype rebuilds descriptors per render and is not the accepted architecture. |
+| **Host-owned DOM/layout prototype** | Standalone Rust spike over Taffy: retained `DomId` tree, append/remove/style mutations, dirty layout flush on first `bounds()` read, repeated clean reads, viewport 720×520 | Assertions pass for title/workspace/sidebar/content/status bounds; one layout pass for a batch of reads, one more after a width mutation, one more after removal; 3 total layout passes. | Validates host-owned IDs, batched mutation semantics, dirty layout, and synchronous bounds readback in isolation. It does not yet use the Slag bridge, GPUI text/measure/paint, CSS cascade, or incremental Taffy updates; next step is wiring the retained tree into `crates/korvid` behind an opt-in boundary. |
+
+**Changes made after the initial spike:**
+
+- The prelude now wraps host `console.*` methods with normal JS functions, so
+  emscripten/UMD packages can call `.bind`; a no-shim oniguruma test passes.
+- Named CJS imports are decided in
+  [ADR 031](adr/0031-commonjs-named-imports.md): default-only CommonJS plus
+  explicit wrappers/adapters.
+- `node:stream` (Readable/Writable/Duplex/Transform/PassThrough, `pipeline`,
+  `finished`) is implemented and tested; the `ws` probe now advances past
+  `stream` to the next missing builtin (`zlib`).
+- The first host-owned DOM/layout spike is recorded above; the JS-only
+  descriptor prototype remains scratch evidence only.
 
 **Actionable follow-ups from the spikes:**
 
-1. Make host-installed functions (at least `console.*`) expose the normal
-   function surface, or wrap console methods in the prelude; UMD/emscripten
-   packages call `.bind` during module/lifecycle setup.
-2. Decide whether the CJS layer needs named-export synthesis for UMD/CommonJS
-   packages, or keep default-only imports and adapt packages through wrappers.
+1. ~~Make host-installed functions (at least `console.*`) expose the normal
+   function surface~~ — done in the prelude; keep the regression test.
+2. ~~Decide CJS named-import handling~~ — decided in
+   [ADR 031](adr/0031-commonjs-named-imports.md): default-only CommonJS plus
+   explicit wrappers/adapters.
 3. Add UTF-16LE/LE decoding to `TextDecoder` when needed (the oniguruma 2.x
    package uses it; VS Code's pinned 1.7.0 does not).
 4. Add compatibility shims for common Node/browser probes (`navigator.userAgent`,
    `navigator.platform`, `process.title`) or provide them through the
    browser/node compatibility layer with explicit semantics.
-5. Implement `node:stream` (and the socket stack) before claiming `ws` or
-   networking packages; keep these demand-driven via real package cases.
+5. Continue the Node socket stack after `node:stream`: `zlib`, `crypto`, `net`,
+   `tls`, `http`/`https`; keep these demand-driven via real package cases.
 6. Diagnose `@xterm/headless` `Terminal` construction after module load.
-7. Make the next DOM/CSS spike host-owned and synchronous-readback-focused; the
-   descriptor prototype only proves the style mapping and UI expressiveness.
+7. Wire the host-owned DOM/layout spike into `crates/korvid` behind an opt-in
+   boundary and add Slag/GPUI text measurement, events and readback tests.
 
 ## Risks and open questions
 
@@ -598,11 +612,13 @@ full VS Code `out/` build.
 1. The DOM/CSS translation layer boundary is accepted in [ADR 030](adr/0030-dom-css-compatibility-layer.md);
    keep the native shell + service-host path (option D) as the companion track
    and shared runtime foundation.
-2. The first spikes are complete (see "Spike results"): fix the surfaced
-   runtime/package gaps (console function surface, UTF-16LE, compatibility
-   globals, `node:stream`) and diagnose `@xterm/headless` Terminal construction.
-3. Replace the JS-only DOM prototype with a host-owned DOM tree + synchronous
-   layout-readback spike, then attempt the mini workbench/editor slice.
+2. The first spikes and follow-up fixes are complete (see "Spike results"):
+   console wrapping, ADR 031, `node:stream`, and the host-owned layout spike.
+   Next fix the remaining surfaced gaps: UTF-16LE, compatibility globals, the
+   Node socket stack (`zlib`/`crypto`/`net`/`tls`/`http`), and the
+   `@xterm/headless` Terminal construction failure.
+3. Wire the host-owned DOM tree into `crates/korvid` behind the ADR 030 opt-in
+   boundary, then add Slag/GPUI text measure, events and readback tests.
 4. Run the still-open native-package and process/worker spikes, and write the
    process/worker and extension-permission ADRs.
 5. Start the P0 Node stdlib work using real package acceptance cases; this work

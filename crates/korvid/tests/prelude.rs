@@ -164,6 +164,7 @@ fn add_node_modules(context: &mut Context) {
         ("node:fs/promises", include_str!("../src/node/fs_promises.js")),
         ("node:path", include_str!("../src/node/path.js")),
         ("node:process", include_str!("../src/node/process.js")),
+        ("node:stream", include_str!("../src/node/stream.js")),
         ("node:url", include_str!("../src/node/url.js")),
         ("node:util", include_str!("../src/node/util.js")),
     ] {
@@ -4403,6 +4404,100 @@ globalThis.__node_probe = {
             "https://example.com/c",
             "/tmp/a b",
             "file:///tmp/a%20b"
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn node_stream_supports_readable_writable_duplex_transform_and_pipeline() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let probe = r##"
+import "korvid";
+import stream, { Readable, Writable, Duplex, Transform, PassThrough, pipeline, finished } from "node:stream";
+
+const results = [];
+
+const source = new Readable({ read() {} });
+const sourceChunks = [];
+source.on("data", (chunk) => sourceChunks.push(String(chunk)));
+source.on("end", () => results.push("readable:" + sourceChunks.join(",")));
+source.push("a");
+source.push("b");
+source.push(null);
+
+const written = [];
+const writable = new Writable({
+  write(chunk, encoding, callback) {
+    written.push(String(chunk));
+    callback();
+  },
+});
+writable.write("x");
+writable.end("y", () => results.push("writable:" + written.join(",")));
+
+const duplexChunks = [];
+const duplex = new Duplex({
+  read() {},
+  write(chunk, encoding, callback) {
+    this.push(String(chunk).toUpperCase());
+    callback();
+  },
+});
+duplex.on("data", (chunk) => duplexChunks.push(String(chunk)));
+duplex.on("end", () => results.push("duplex:" + duplexChunks.join(",")));
+duplex.write("a");
+duplex.end("b");
+
+const transformed = [];
+const transform = new Transform({
+  transform(chunk, encoding, callback) {
+    callback(null, String(chunk).toUpperCase());
+  },
+});
+transform.on("data", (chunk) => transformed.push(String(chunk)));
+transform.on("end", () => results.push("transform:" + transformed.join("")));
+transform.write("c");
+transform.end("d");
+
+const pipelineChunks = [];
+const pipelineSource = new Readable({ read() {} });
+const pass = new PassThrough();
+const pipelineSink = new Writable({
+  write(chunk, encoding, callback) {
+    pipelineChunks.push(String(chunk));
+    callback();
+  },
+});
+pipeline(pipelineSource, pass, pipelineSink, (error) => {
+  results.push("pipeline:" + (error ? "err" : "ok") + ":" + pipelineChunks.join(","));
+});
+pipelineSource.push("p");
+pipelineSource.push(null);
+
+let finishedCalled = false;
+const finishedSource = new Readable({ read() {} });
+finished(finishedSource, (error) => {
+  finishedCalled = true;
+  results.push("finished:" + (error ? "err" : "ok"));
+});
+finishedSource.on("data", () => {});
+finishedSource.push(null);
+
+results.push("default:" + (stream.Readable === Readable) + ":" + finishedCalled);
+globalThis.__stream_probe = results;
+"##;
+    evaluate(&mut context, "probe.js", probe)?;
+    assert_eq!(
+        global_json(&mut context, "globalThis.__stream_probe")?,
+        serde_json::json!([
+            "readable:a,b",
+            "writable:x,y",
+            "duplex:A,B",
+            "transform:CD",
+            "pipeline:ok:p",
+            "finished:ok",
+            "default:true:true"
         ])
     );
     Ok(())
