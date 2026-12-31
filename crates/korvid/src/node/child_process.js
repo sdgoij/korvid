@@ -509,24 +509,88 @@ function parseExecArgs(args, options, callback) {
   };
 }
 
+function validateExecOptions(options) {
+  if (options.timeout !== undefined && options.timeout !== null) {
+    if (typeof options.timeout !== "number" || !Number.isFinite(options.timeout)) {
+      throw new TypeError("child_process: timeout must be a number");
+    }
+    if (options.timeout < 0) {
+      throw new RangeError("child_process: timeout must be non-negative");
+    }
+  }
+  if (options.killSignal !== undefined && options.killSignal !== null) {
+    if (typeof options.killSignal !== "string" && typeof options.killSignal !== "number") {
+      throw new TypeError("child_process: killSignal must be a string or number");
+    }
+  }
+  if (options.maxBuffer !== undefined && options.maxBuffer !== null) {
+    if (typeof options.maxBuffer !== "number" || !Number.isFinite(options.maxBuffer)) {
+      throw new TypeError("child_process: maxBuffer must be a number");
+    }
+    if (options.maxBuffer < 0) {
+      throw new RangeError("child_process: maxBuffer must be non-negative");
+    }
+  }
+  if (options.signal !== undefined && options.signal !== null) {
+    if (
+      typeof options.signal !== "object" ||
+      typeof options.signal.aborted !== "boolean" ||
+      typeof options.signal.addEventListener !== "function" ||
+      typeof options.signal.removeEventListener !== "function"
+    ) {
+      throw new TypeError("child_process: signal must be an AbortSignal");
+    }
+  }
+}
+
+function makeAbortError(signal) {
+  const error = new Error("The operation was aborted");
+  error.name = "AbortError";
+  error.code = "ABORT_ERR";
+  if (signal !== null && signal !== undefined && signal.reason !== undefined) {
+    error.cause = signal.reason;
+  }
+  return error;
+}
+
 function collectOutput(child, options, callback, commandLine) {
   if (callback === null || callback === undefined) {
     return;
   }
   const maxBuffer =
     typeof options.maxBuffer === "number" && options.maxBuffer > 0 ? options.maxBuffer : 1024 * 1024;
+  const killSignal = options.killSignal === undefined || options.killSignal === null ? "SIGTERM" : options.killSignal;
+  const encoding = options.encoding === undefined || options.encoding === null ? "utf8" : options.encoding;
   const stdoutChunks = [];
   const stderrChunks = [];
   let total = 0;
   let finished = false;
+  let timer = null;
+  let abortListener = null;
+  let aborted = null;
+  const cleanup = function () {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (abortListener !== null && options.signal !== undefined && options.signal !== null) {
+      options.signal.removeEventListener("abort", abortListener);
+    }
+    abortListener = null;
+  };
   const decode = function (chunks) {
-    return Buffer.concat(chunks).toString("utf8");
+    const bytes = Buffer.concat(chunks);
+    if (encoding === "buffer") {
+      return bytes;
+    }
+    return bytes.toString(encoding);
   };
   const finish = function (error) {
     if (finished) {
       return;
     }
     finished = true;
+    cleanup();
     const stdout = decode(stdoutChunks);
     const stderr = decode(stderrChunks);
     if (error !== null && error !== undefined) {
@@ -546,7 +610,7 @@ function collectOutput(child, options, callback, commandLine) {
         const error = new Error("maxBuffer length exceeded");
         error.code = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
         finish(error);
-        child.kill();
+        child.kill(killSignal);
         return;
       }
       bucket.push(bytes);
@@ -565,6 +629,12 @@ function collectOutput(child, options, callback, commandLine) {
     if (finished) {
       return;
     }
+    if (aborted !== null) {
+      aborted.killed = child.killed;
+      aborted.signal = signal === undefined ? null : signal;
+      finish(aborted);
+      return;
+    }
     if (code !== 0) {
       const error = new Error("Command failed: " + commandLine);
       error.code = code;
@@ -575,6 +645,27 @@ function collectOutput(child, options, callback, commandLine) {
     }
     finish(null);
   });
+  if (typeof options.timeout === "number" && options.timeout > 0) {
+    timer = setTimeout(function () {
+      timer = null;
+      if (!finished) {
+        child.kill(killSignal);
+      }
+    }, options.timeout);
+  }
+  if (options.signal !== undefined && options.signal !== null) {
+    abortListener = function () {
+      if (finished || aborted !== null) {
+        return;
+      }
+      aborted = makeAbortError(options.signal);
+      child.kill(killSignal);
+    };
+    options.signal.addEventListener("abort", abortListener, { once: true });
+    if (options.signal.aborted) {
+      abortListener();
+    }
+  }
 }
 
 export function execFile(file, args = undefined, options = undefined, callback = undefined) {
@@ -582,6 +673,7 @@ export function execFile(file, args = undefined, options = undefined, callback =
     throw new TypeError("child_process.execFile: file must be a non-empty string");
   }
   const parsed = parseExecArgs(args, options, callback);
+  validateExecOptions(parsed.options);
   const child = spawn(file, parsed.args, parsed.options);
   const commandLine = [file].concat(parsed.args).join(" ");
   collectOutput(child, parsed.options, parsed.callback, commandLine);
@@ -698,6 +790,7 @@ export function exec(command, options = undefined, callback = undefined) {
   if (typeof normalizedOptions !== "object" || Array.isArray(normalizedOptions)) {
     throw new TypeError("child_process.exec: options must be an object");
   }
+  validateExecOptions(normalizedOptions);
   const shellOption =
     normalizedOptions.shell === true ||
     (typeof normalizedOptions.shell === "string" && normalizedOptions.shell.length > 0)

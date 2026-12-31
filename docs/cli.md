@@ -1087,7 +1087,9 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   preserves shared references and cycles).
   `spawnSync`/`execFileSync`/`execSync` are available and block the calling
   realm's thread until the child exits (in the main UI realm that blocks the
-  window/event loop; use them from tests, fork children or with care).
+  window/event loop; use them from tests, fork children or with care). Async
+  `exec`/`execFile` honor `maxBuffer`, `timeout`, `killSignal`, `encoding` and
+  an `AbortSignal` (aborting kills the child and reports `AbortError`).
   `process.kill(pid, signal)` is gated by the same capability and signals
   children tracked by the current realm (it does not signal arbitrary PIDs);
   on Unix named/numeric signals are forwarded to the child and a negative pid

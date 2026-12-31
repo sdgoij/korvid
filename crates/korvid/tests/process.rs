@@ -901,3 +901,127 @@ export default async function main(app) {{
     .map_err(|error| error.to_string())?;
     wait_for(&app, "error=EACCES|process.chdir: directory is outside the fs root")
 }
+
+#[cfg(unix)]
+const EXEC_TIMEOUT_MAIN: &str = r#"
+import { div } from "korvid";
+import { exec } from "node:child_process";
+
+export default async function main(app) {
+  let out = "pending";
+  exec("sleep 10", { timeout: 100, killSignal: "SIGTERM" }, (error, stdout, stderr) => {
+    out =
+      error === null
+        ? "none"
+        : "killed=" +
+          error.killed +
+          "|signal=" +
+          error.signal +
+          "|nullCode=" +
+          (error.code === null || error.code === undefined) +
+          "|stdout=" +
+          String(stdout) +
+          "|stderr=" +
+          String(stderr);
+  });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[cfg(unix)]
+#[test]
+fn exec_timeout_kills_the_child_with_the_requested_signal() -> Result<(), String> {
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", EXEC_TIMEOUT_MAIN)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "killed=true|signal=SIGTERM|nullCode=true|stdout=|stderr=")
+}
+
+#[cfg(unix)]
+const EXEC_ABORT_MAIN: &str = r#"
+import { div } from "korvid";
+import { execFile } from "node:child_process";
+
+export default async function main(app) {
+  let out = "pending";
+  const controller = new AbortController();
+  execFile(
+    "sh",
+    ["-c", "sleep 10"],
+    { signal: controller.signal, killSignal: "SIGKILL" },
+    (error, stdout, stderr) => {
+      let cause = "none";
+      if (error !== null && error.cause !== undefined) {
+        cause = error.cause !== null && typeof error.cause === "object" && "name" in error.cause ? String(error.cause.name) : String(error.cause);
+      }
+      out =
+        error === null
+          ? "none"
+          : "name=" +
+            error.name +
+            "|code=" +
+            error.code +
+            "|killed=" +
+            error.killed +
+            "|signal=" +
+            error.signal +
+            "|cause=" +
+            cause +
+            "|stdout=" +
+            String(stdout) +
+            "|stderr=" +
+            String(stderr);
+    },
+  );
+  controller.abort();
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[cfg(unix)]
+#[test]
+fn exec_file_honours_an_abort_signal() -> Result<(), String> {
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", EXEC_ABORT_MAIN)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(
+        &app,
+        "name=AbortError|code=ABORT_ERR|killed=true|signal=SIGKILL|cause=AbortError|stdout=|stderr=",
+    )
+}
+
+#[cfg(unix)]
+const EXEC_ENCODING_MAIN: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import { execFile } from "node:child_process";
+
+export default async function main(app) {
+  let out = "pending";
+  execFile("sh", ["-c", "printf hi; printf err >&2"], { encoding: "hex" }, (error, stdout, stderr) => {
+    out = "hex=" + stdout + "|" + stderr;
+    execFile("sh", ["-c", "printf ok"], { encoding: "buffer" }, (error2, buffer) => {
+      out += "|buffer=" + Buffer.isBuffer(buffer) + ":" + buffer.toString("utf8");
+    });
+  });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[cfg(unix)]
+#[test]
+fn exec_file_decodes_output_with_the_encoding_option() -> Result<(), String> {
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", EXEC_ENCODING_MAIN)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "hex=6869|657272|buffer=true:ok")
+}

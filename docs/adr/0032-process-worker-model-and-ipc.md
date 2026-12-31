@@ -461,7 +461,10 @@ children receive `Kill`). `node:child_process` provides `spawn`, `execFile`,
 `exec`, `ChildProcess` stdio streams with `written` acknowledgements,
 `exit`/`close`/`error` events, `kill`, `ref`/`unref`, and `[capabilities]
 process` (default `false`, true/false/executable-basename patterns) flows from
-manifest to disk config, snapshot manifest and `Bundle`/`HostState`.
+manifest to disk config, snapshot manifest and `Bundle`/`HostState`. Async
+`exec`/`execFile` honor `maxBuffer`, `timeout`, `killSignal`, `encoding` and an
+`AbortSignal` (aborting kills the child and reports `AbortError`/
+`ABORT_ERR`).
 
 Phase 3 (`fork` and IPC) has landed: `node:child_process.fork` re-resolves the
 module inside the current bundle, spawns the current Korvid executable (or
