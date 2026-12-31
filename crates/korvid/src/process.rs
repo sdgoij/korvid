@@ -145,6 +145,25 @@ pub(crate) struct Spawned {
     pub(crate) pid: u32,
 }
 
+pub(crate) struct SyncSpawnResult {
+    pub(crate) pid: u32,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) signal: Option<String>,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) error: Option<String>,
+    pub(crate) timed_out: bool,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncExtraOptions {
+    #[serde(default)]
+    input: Option<String>,
+    #[serde(default)]
+    timeout: Option<u64>,
+}
+
 pub(crate) enum ProcessEvent {
     Data {
         id: u64,
@@ -890,6 +909,136 @@ fn watch_process(
         }
     }
     push_event(&events, ProcessEvent::Close { id, code, signal });
+}
+
+/// Run a child to completion on the calling thread (`spawnSync` and friends).
+/// The caller's thread blocks until the child exits or `timeout` elapses.
+pub(crate) fn spawn_sync(
+    program: String,
+    args_json: &str,
+    options_json: &str,
+    capability: &ProcessCapability,
+) -> Result<SyncSpawnResult, String> {
+    let request = SpawnRequest::parse(program, args_json, options_json)?;
+    authorize_spawn(capability, &request.program)?;
+    let modes = request.stdio_modes()?;
+    let extra: SyncExtraOptions = if options_json.trim().is_empty() {
+        SyncExtraOptions::default()
+    } else {
+        serde_json::from_str(options_json).map_err(|error| format!("child_process: invalid options: {error}"))?
+    };
+    let input = match &extra.input {
+        Some(text) if !text.is_empty() => {
+            Some(crate::base64::decode(text).map_err(|error| format!("child_process: invalid input: {error}"))?)
+        }
+        _ => None,
+    };
+    let mut command = Command::new(&request.program);
+    command.args(&request.args);
+    if let Some(cwd) = &request.cwd {
+        command.current_dir(cwd);
+    }
+    if let Some(env) = &request.env {
+        command.env_clear();
+        command.envs(env);
+    }
+    command.envs(&request.extra_env);
+    for key in &request.remove_env {
+        command.env_remove(key);
+    }
+    for key in [FORK_ENTRY_ENV, FORK_ARGS_ENV, FORK_IPC_CHANNEL_ENV, FORK_IPC_TOKEN_ENV] {
+        command.env_remove(key);
+    }
+    command
+        .stdin(stdio_for(modes[0]))
+        .stdout(stdio_for(modes[1]))
+        .stderr(stdio_for(modes[2]));
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return Ok(SyncSpawnResult {
+                pid: 0,
+                exit_code: None,
+                signal: None,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                error: Some(format!("child_process: cannot spawn `{}`: {error}", request.program)),
+                timed_out: false,
+            });
+        }
+    };
+    let pid = child.id();
+    let stdin = child.stdin.take();
+    let stdout_reader = child
+        .stdout
+        .take()
+        .map(|pipe| thread::spawn(move || read_all_bytes(pipe)));
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(|pipe| thread::spawn(move || read_all_bytes(pipe)));
+    let input_writer = match (stdin, input) {
+        (Some(mut pipe), Some(bytes)) => Some(thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+            let _ = pipe.flush();
+        })),
+        (Some(pipe), None) => {
+            drop(pipe);
+            None
+        }
+        (None, _) => None,
+    };
+    let started = Instant::now();
+    let timeout = extra.timeout.filter(|millis| *millis > 0).map(Duration::from_millis);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if let Some(limit) = timeout
+                    && started.elapsed() >= limit
+                {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                thread::sleep(WATCH_POLL_INTERVAL);
+            }
+            Err(_) => break None,
+        }
+    };
+    if let Some(join) = input_writer {
+        let _ = join.join();
+    }
+    let stdout = stdout_reader.and_then(|join| join.join().ok()).unwrap_or_default();
+    let stderr = stderr_reader.and_then(|join| join.join().ok()).unwrap_or_default();
+    let (exit_code, signal) = match status {
+        Some(status) => exit_parts(status),
+        None => (None, None),
+    };
+    Ok(SyncSpawnResult {
+        pid,
+        exit_code,
+        signal,
+        stdout,
+        stderr,
+        error: None,
+        timed_out,
+    })
+}
+
+fn read_all_bytes<R: Read>(mut reader: R) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buffer = [0u8; READ_BUFFER_SIZE];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => out.extend_from_slice(&buffer[..count]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
 }
 
 fn push_event(events: &Arc<Mutex<VecDeque<ProcessEvent>>>, event: ProcessEvent) {

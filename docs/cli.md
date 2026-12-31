@@ -1081,10 +1081,13 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   name. The fork child loads the project from `KORVID_DISK_CONFIG` in dev,
   stock and test runs; compiled snapshot builds cannot run fork children yet.
   IPC uses a loopback TCP listener with a random token handshake in v1 (no
-  Unix inherited fds/Windows named pipes, transfer lists or `sendHandle`), and
-  sync variants, signal hooks, process-tree termination and `process.ppid`
-  remain later phases. Spawned processes are ordinary OS processes under the
-  user's account, so the allowlist is a guardrail, not a sandbox.
+  Unix inherited fds/Windows named pipes, transfer lists or `sendHandle`).
+  `spawnSync`/`execFileSync`/`execSync` are available and block the calling
+  realm's thread until the child exits (in the main UI realm that blocks the
+  window/event loop; use them from tests, fork children or with care). Signal
+  hooks, process-tree termination and `process.ppid` remain later phases.
+  Spawned processes are ordinary OS processes under the user's account, so the
+  allowlist is a guardrail, not a sandbox.
 
 `fetch` is buffered (no streaming; request and response bodies are capped at
 64 MiB), has no cookie jar, origin/CORS or proxy model, requires absolute

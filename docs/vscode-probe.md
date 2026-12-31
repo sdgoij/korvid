@@ -151,8 +151,8 @@ The relevant current capabilities, from the Korvid design documents:
 - **CommonJS:** static literal `require` analysis and an OXC transform to ESM;
   no general runtime `require`, no dynamic `require(expr)`, no `require.resolve`.
 - **Node modules:** `node:assert`, `buffer`, `child_process` (spawn,
-  fork with IPC, execFile, exec, pipe stdio streams, exit/close/error events,
-  kill), `crypto`, `events`, `fs`,
+  fork with IPC, execFile, exec, sync spawn/execFile/exec variants, pipe stdio
+  streams, exit/close/error events, kill), `crypto`, `events`, `fs`,
   `fs/promises`, `http`, `https`, `net` (outbound), `path`, `process`,
   `querystring`, `stream`, `tls` (outbound), `url`, `util`, `worker_threads`
   (worker core: `Worker`, `MessageChannel`/`MessagePort`, `parentPort`,
@@ -187,8 +187,8 @@ The relevant current capabilities, from the Korvid design documents:
   gated by `[capabilities] process`. Timers/promises run on their realm's
   thread; `fetch` runs its Rust exchange off-thread and settles back on the UI
   thread. Fork children cannot yet be built from compiled snapshots, and
-  child-process sync variants and signal/process-tree hooks are not implemented
-  yet.
+  signal/process-tree hooks are not implemented yet; the sync child-process
+  variants block the calling realm's thread.
 - **Development:** in-process disk loading and reload driven by Korvid's own
   watcher; the watcher is an internal dev mechanism, not an API for apps.
 
@@ -202,7 +202,7 @@ cannot start or run without it).
 |---|---|---|---|
 | **Module/runtime** | ESM and CJS packages; VS Code's own AMD/dynamic module loader; `vm`, `module`, `createRequire`; large module graph | ESM; static literal CJS; TypeScript erasure; no runtime `require`; no `vm`/`module` | **Blocker for unmodified VS Code / extensions.** VS Code's renderer and extension host load modules dynamically and through `amdX`; Korvid's module graph is deliberately static and snapshot-oriented. |
 | **Node stdlib** | `stream`, `crypto`, `zlib`, `http`/`https`/`net`/`tls`, `os`, `child_process`, `worker_threads`, `timers`, `dns`, `tty`, `module`, `vm`, `perf_hooks`, ... | Node modules listed above, including `worker_threads` and `child_process`; no `os`, `dns`, `tty`, `module`, `vm`, `timers`, `perf_hooks` | **Blocker.** Extensions and VS Code services import these directly. Deno's `ext/node` is the natural semantics reference for incremental additions. |
-| **Process model** | Electron main process; separate extension-host process; utility processes; child processes for LSP/DAP/tasks; IPC | One Slag realm on the UI thread; `child_process` spawn/exec/execFile with pipe stdio and kill, plus `fork` IPC for source bundles (no sync variants or compiled-snapshot fork) | **Blocker.** A separate host process is required for an extension host and for keeping long-running work off the UI thread. |
+| **Process model** | Electron main process; separate extension-host process; utility processes; child processes for LSP/DAP/tasks; IPC | One Slag realm on the UI thread; `child_process` spawn/exec/execFile and sync variants with pipe stdio and kill, plus `fork` IPC for source bundles (no compiled-snapshot fork) | **Blocker.** A separate host process is required for an extension host and for keeping long-running work off the UI thread. |
 | **Workers/threads** | Web Workers in browser code; `worker_threads` in Node; background language services | `node:worker_threads` worker realms on OS threads with copied MessagePorts; no DOM/Web Workers | **Partial.** Long JS work can move off the UI thread, but extension-host integration and worker limits remain. |
 | **Native addons** | Many N-API/native packages, some built or selected per platform; libuv event loop for some addons | N-API 8 bridge; prebuilt assets; adapters; no uv loop; no install scripts | **Partial / blocker depending on package.** Some packages can load today (see compatibility matrix); `node-pty`, storage, watcher and OS integration need either prebuilt assets/adapters or runtime work. |
 | **Filesystem** | Full Node `fs`, binary reads/writes, permissions, recursive operations, watching, atomic patterns, rename/link | Text-oriented `fs` subset; binary writes rejected; no watch API exposed | **Major gap.** VS Code file editing, extension installs, backups, SCM and watchers all need a fuller filesystem contract. |
@@ -683,8 +683,8 @@ full VS Code `out/` build.
 4. Continue the process/worker work from
    [ADR 032](adr/0032-process-worker-model-and-ipc.md) (`worker_threads`,
    `child_process`/`fork`/IPC, `[capabilities] process`): worker threads,
-   child processes and source-bundle fork IPC have landed; sync variants,
-   signals, process-tree teardown, compiled-snapshot fork and richer clone
-   values remain.
+   child processes, source-bundle fork IPC and sync spawn/exec variants have
+   landed; signals, process-tree teardown, compiled-snapshot fork and richer
+   clone values remain.
 5. Start the P0 Node stdlib work using real package acceptance cases; this work
    is shared by options C and D.

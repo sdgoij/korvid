@@ -399,6 +399,138 @@ fn fork_reports_a_missing_bundle_module_before_spawning() -> Result<(), String> 
     wait_for(&app, "error=fork: Cannot find module 'src/missing.js' in the bundle")
 }
 
+const SPAWN_SYNC_MAIN: &str = r#"
+import { div } from "korvid";
+import { spawnSync } from "node:child_process";
+
+export default async function main(app) {
+  const result = spawnSync(__PROGRAM__, __ARGS__);
+  let out =
+    "status=" +
+    result.status +
+    "|signal=" +
+    result.signal +
+    "|out=" +
+    result.stdout.toString().trim() +
+    "|err=" +
+    result.stderr.toString().trim();
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[test]
+fn spawn_sync_returns_status_and_output() -> Result<(), String> {
+    #[cfg(unix)]
+    let script = "printf sync-out; printf sync-err >&2; exit 4";
+    #[cfg(windows)]
+    let script = "echo sync-out& echo sync-err 1>&2& exit /b 4";
+    let (program, args) = shell(script);
+    let source = SPAWN_SYNC_MAIN
+        .replace("__PROGRAM__", &serde_json::to_string(&program).unwrap_or_default())
+        .replace("__ARGS__", &js_strings(&args));
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", source)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "status=4|signal=null|out=sync-out|err=sync-err")
+}
+
+const SPAWN_SYNC_INPUT_MAIN: &str = r#"
+import { div } from "korvid";
+import { spawnSync } from "node:child_process";
+
+export default async function main(app) {
+  const result = spawnSync(__PROGRAM__, __ARGS__, { input: "ping\n" });
+  const out = "status=" + result.status + "|out=" + result.stdout.toString().trim();
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[test]
+fn spawn_sync_feeds_input_through_stdin() -> Result<(), String> {
+    #[cfg(unix)]
+    let script = "cat";
+    #[cfg(windows)]
+    let script = "more";
+    let (program, args) = shell(script);
+    let source = SPAWN_SYNC_INPUT_MAIN
+        .replace("__PROGRAM__", &serde_json::to_string(&program).unwrap_or_default())
+        .replace("__ARGS__", &js_strings(&args));
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", source)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "status=0|out=ping")
+}
+
+const EXEC_SYNC_MAIN: &str = r#"
+import { div } from "korvid";
+import { execFileSync, execSync } from "node:child_process";
+
+export default async function main(app) {
+  let out = "pending";
+  const ok = execSync(__COMMAND__).trim();
+  let failed = "none";
+  try {
+    execFileSync(__PROGRAM__, __ARGS__);
+  } catch (error) {
+    failed = "status=" + error.status;
+  }
+  out = "ok=" + ok + "|failed=" + failed;
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[test]
+fn exec_sync_and_exec_file_sync_return_output_and_throw_on_failure() -> Result<(), String> {
+    #[cfg(unix)]
+    let (command, program, script) = ("printf exec-sync", "sh", "exit 7");
+    #[cfg(windows)]
+    let (command, program, script) = ("echo exec-sync", "cmd.exe", "exit /b 7");
+    let (_, args) = shell(script);
+    let source = EXEC_SYNC_MAIN
+        .replace("__COMMAND__", &serde_json::to_string(command).unwrap_or_default())
+        .replace("__PROGRAM__", &serde_json::to_string(program).unwrap_or_default())
+        .replace("__ARGS__", &js_strings(&args));
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", source)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "ok=exec-sync|failed=status=7")
+}
+
+const SPAWN_SYNC_DISABLED_MAIN: &str = r#"
+import { div } from "korvid";
+import { spawnSync } from "node:child_process";
+
+export default async function main(app) {
+  let out = "pending";
+  try {
+    spawnSync("definitely-not-a-real-command-xyz", []);
+    out = "ran";
+  } catch (error) {
+    out = "error=" + error.message;
+  }
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[test]
+fn spawn_sync_is_refused_when_process_capability_is_disabled() -> Result<(), String> {
+    let app = Headless::launch(&Bundle::new("src/main.js").add_source("src/main.js", SPAWN_SYNC_DISABLED_MAIN))
+        .map_err(|error| error.to_string())?;
+    wait_for(
+        &app,
+        "error=korvid: process spawning is disabled: set `[capabilities] process` in korvid.toml",
+    )
+}
+
 #[test]
 fn kill_terminates_a_running_child() -> Result<(), String> {
     #[cfg(unix)]

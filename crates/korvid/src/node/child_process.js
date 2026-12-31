@@ -716,6 +716,170 @@ export function exec(command, options = undefined, callback = undefined) {
   return child;
 }
 
+function syncBridge() {
+  const native = bridge();
+  if (typeof native.processSpawnSync !== "function") {
+    throw new Error("korvid: child_process sync APIs are not available in this host");
+  }
+  return native;
+}
+
+function syncDecodeOutput(bytes, encoding) {
+  if (encoding === undefined || encoding === null || encoding === "buffer") {
+    return bytes;
+  }
+  return bytes.toString(encoding);
+}
+
+function syncPayload(options) {
+  const payload = nativeOptions(options);
+  if (options.input !== undefined && options.input !== null) {
+    payload.input = toBuffer(options.input, "utf8").toString("base64");
+  }
+  if (typeof options.timeout === "number" && options.timeout > 0) {
+    payload.timeout = Math.trunc(options.timeout);
+  }
+  return payload;
+}
+
+function buildSyncResult(info, options) {
+  const modes = normalizeStdio(options.stdio);
+  const maxBuffer =
+    typeof options.maxBuffer === "number" && options.maxBuffer > 0 ? options.maxBuffer : undefined;
+  let stdoutBytes = Buffer.from(info.stdout, "base64");
+  let stderrBytes = Buffer.from(info.stderr, "base64");
+  let maxBufferError = null;
+  if (maxBuffer !== undefined && (stdoutBytes.length > maxBuffer || stderrBytes.length > maxBuffer)) {
+    maxBufferError = new Error("maxBuffer length exceeded");
+    maxBufferError.code = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+    if (stdoutBytes.length > maxBuffer) {
+      stdoutBytes = stdoutBytes.subarray(0, maxBuffer);
+    }
+    if (stderrBytes.length > maxBuffer) {
+      stderrBytes = stderrBytes.subarray(0, maxBuffer);
+    }
+  }
+  const encoding = options.encoding;
+  const stdout = modes[1] === "pipe" ? syncDecodeOutput(stdoutBytes, encoding) : null;
+  const stderr = modes[2] === "pipe" ? syncDecodeOutput(stderrBytes, encoding) : null;
+  const result = {
+    pid: info.pid,
+    output: [null, stdout, stderr],
+    stdout: stdout,
+    stderr: stderr,
+    status: info.status === undefined ? null : info.status,
+    signal: info.signal === undefined ? null : info.signal,
+    error: undefined,
+  };
+  if (info.error !== undefined && info.error !== null) {
+    result.error = new Error(String(info.error));
+  } else if (info.timedOut === true) {
+    const error = new Error("child_process: spawnSync timed out");
+    error.code = "ETIMEDOUT";
+    result.error = error;
+  } else if (maxBufferError !== null) {
+    result.error = maxBufferError;
+  }
+  return result;
+}
+
+function syncFailure(result, commandLine) {
+  if (result.error !== undefined) {
+    const error = result.error;
+    error.status = result.status;
+    error.signal = result.signal;
+    error.output = result.output;
+    error.pid = result.pid;
+    error.stdout = result.stdout;
+    error.stderr = result.stderr;
+    return error;
+  }
+  if (result.status !== 0 || result.signal !== null) {
+    let stderrText = "";
+    if (Buffer.isBuffer(result.stderr)) {
+      stderrText = result.stderr.toString("utf8");
+    } else if (typeof result.stderr === "string") {
+      stderrText = result.stderr;
+    }
+    const error = new Error("Command failed: " + commandLine + (stderrText.length > 0 ? "\n" + stderrText : ""));
+    error.status = result.status;
+    error.signal = result.signal;
+    error.output = result.output;
+    error.pid = result.pid;
+    error.stdout = result.stdout;
+    error.stderr = result.stderr;
+    return error;
+  }
+  return null;
+}
+
+export function spawnSync(command, args = undefined, options = undefined) {
+  const normalized = parseCommandArgs(command, args, options);
+  const callOptions = normalized.options;
+  let program = command;
+  let commandArgs = normalized.args;
+  if (callOptions.shell !== undefined && callOptions.shell !== false) {
+    const shell = shellSpec(callOptions.shell);
+    const line = shellLine(command, normalized.args);
+    program = shell.program;
+    commandArgs = shell.args(line);
+  }
+  const payload = syncPayload(callOptions);
+  const info = JSON.parse(
+    syncBridge().processSpawnSync(program, JSON.stringify(commandArgs), JSON.stringify(payload)),
+  );
+  return buildSyncResult(info, callOptions);
+}
+
+export function execFileSync(file, args = undefined, options = undefined) {
+  if (typeof file !== "string" || file.length === 0) {
+    throw new TypeError("child_process.execFileSync: file must be a non-empty string");
+  }
+  const normalized = parseCommandArgs(file, args, options);
+  const result = spawnSync(file, normalized.args, normalized.options);
+  const commandLine = [file].concat(normalized.args).join(" ");
+  const error = syncFailure(result, commandLine);
+  if (error !== null) {
+    throw error;
+  }
+  return result.stdout;
+}
+
+export function execSync(command, options = undefined) {
+  if (typeof command !== "string" || command.length === 0) {
+    throw new TypeError("child_process.execSync: command must be a non-empty string");
+  }
+  let callOptions = options;
+  if (callOptions === undefined || callOptions === null) {
+    callOptions = {};
+  }
+  if (typeof callOptions !== "object" || Array.isArray(callOptions)) {
+    throw new TypeError("child_process.execSync: options must be an object");
+  }
+  const shellOption =
+    callOptions.shell === true ||
+    (typeof callOptions.shell === "string" && callOptions.shell.length > 0)
+      ? callOptions.shell
+      : true;
+  const shell = shellSpec(shellOption);
+  const shellArgs = shell.args(command);
+  const syncOptions = {};
+  for (const key of Object.keys(callOptions)) {
+    if (key !== "shell") {
+      syncOptions[key] = callOptions[key];
+    }
+  }
+  if (syncOptions.encoding === undefined || syncOptions.encoding === null) {
+    syncOptions.encoding = "utf8";
+  }
+  const result = spawnSync(shell.program, shellArgs, syncOptions);
+  const error = syncFailure(result, command);
+  if (error !== null) {
+    throw error;
+  }
+  return result.stdout;
+}
+
 globalThis.__korvid_process_event = function (eventsJson) {
   let events;
   try {
@@ -741,7 +905,10 @@ globalThis.__korvid_process_event = function (eventsJson) {
 export default {
   ChildProcess,
   spawn,
+  spawnSync,
   fork,
   execFile,
+  execFileSync,
   exec,
+  execSync,
 };

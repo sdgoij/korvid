@@ -457,8 +457,15 @@ clone subset (buffers/typed arrays as base64) are available. The IPC transport
 is currently a loopback TCP listener on `127.0.0.1:0` with a random token
 handshake rather than Unix inherited fds/Windows named pipes; transfer lists
 and `sendHandle` are rejected or ignored. Compiled snapshots cannot run fork
-children yet (mirroring the worker restriction), and sync variants, signals,
-process-tree termination and `process.ppid`/`exit` hooks remain for phase 4.
+children yet (mirroring the worker restriction).
+
+Phase 4 (sync APIs) has started: `spawnSync`, `execFileSync` and `execSync` run
+a child to completion on the calling realm's thread with the same capability
+gate, `cwd`/`env`/`stdio`/`input`/`timeout`/`maxBuffer` handling, and Node-shaped
+result/error objects. In the main GPUI realm these calls block the UI until the
+child exits (documented; an opt-in/worker-only policy is a follow-up). Signals
+and exit hooks, process-tree termination, Windows job objects, compiled
+snapshot fork and `process.ppid`/`exit` globals remain open.
 
 ## Files likely touched
 

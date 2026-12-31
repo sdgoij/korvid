@@ -530,6 +530,7 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `processVersion()` | The runner's package version (`process.version`/`versions`). |
 | `processPid()` | The runner process id (`process.pid`). |
 | `processExecPath()` | The current executable path (`process.execPath`/`process.argv0`). |
+| `processSpawnSync(command, argsJson, optionsJson)` | Run a child to completion on the calling thread (`spawnSync`), returning JSON status/signal/stdout/stderr/error. |
 | `processFork(modulePath, argsJson, optionsJson)` | Resolve and spawn a `fork` child from the current executable, returning `{ id, pid }` JSON or `{ error }`. |
 | `processSend(id, dataJson)` / `processDisconnect(id)` | Queue an IPC frame or close the IPC channel of a child process. |
 | `ipcSend(dataJson)` / `ipcDisconnect()` / `ipcConnected()` / `ipcRef(refed)` | Fork-child side of the IPC channel (`process.send`, `process.disconnect`, `process.connected`, `process.channel`). |
@@ -665,7 +666,10 @@ fork child boots a fresh realm from the same bundle, evaluates the requested
 module, and pumps its IPC queue in a headless loop until the channel closes or
 no referenced work remains; its structured clone subset covers primitives,
 arrays, plain objects, Date/RegExp/Error, Map/Set and binary views as base64
-(no transferables). Spawning and fork are gated by `[capabilities] process`.
+(no transferables). `spawnSync`/`execFileSync`/`execSync` run inline on the
+calling realm's thread and block it until the child exits; use them from tests,
+worker threads or fork children rather than the main UI realm. Spawning, fork
+and the sync variants are gated by `[capabilities] process`.
 The `fetch` transport is the one other off-thread operation: only its Rust HTTP
 exchange and JSON/base64 preparation run on a background worker, and the Slag
 promise is settled after returning to the UI thread through

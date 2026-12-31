@@ -3975,6 +3975,14 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("processSpawn", process_spawn)?;
 
+    let process_spawn_sync_shared = shared.clone();
+    let process_spawn_sync = context.create_function(
+        "processSpawnSync",
+        3,
+        Box::new(move |call| native_process_spawn_sync(call, &process_spawn_sync_shared)),
+    )?;
+    bridge.set("processSpawnSync", process_spawn_sync)?;
+
     let process_write_shared = shared.clone();
     let process_write = context.create_function(
         "processWrite",
@@ -4903,6 +4911,29 @@ fn native_process_spawn(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVa
     };
     Ok(JsValue::string(
         serde_json::json!({ "id": spawned.id, "pid": spawned.pid }).to_string(),
+    ))
+}
+
+fn native_process_spawn_sync(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let program = call
+        .arg(0)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error("processSpawnSync: command must be a string"))?;
+    let args_json = call.arg(1).and_then(|value| value.as_string()).unwrap_or_default();
+    let options_json = call.arg(2).and_then(|value| value.as_string()).unwrap_or_default();
+    let capability = shared.state().borrow().process.clone();
+    let result = crate::process::spawn_sync(program, &args_json, &options_json, &capability).map_err(type_error)?;
+    Ok(JsValue::string(
+        serde_json::json!({
+            "pid": result.pid,
+            "status": result.exit_code,
+            "signal": result.signal,
+            "stdout": crate::base64::encode(&result.stdout),
+            "stderr": crate::base64::encode(&result.stderr),
+            "error": result.error,
+            "timedOut": result.timed_out,
+        })
+        .to_string(),
     ))
 }
 

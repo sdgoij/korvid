@@ -112,6 +112,7 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     portClose: "MessagePort",
     portRef: "MessagePort",
     processSpawn: "node:child_process",
+    processSpawnSync: "node:child_process",
     processWrite: "node:child_process",
     processEnd: "node:child_process",
     processKill: "node:child_process",

@@ -267,5 +267,7 @@ executable basenames). `fork` and IPC have landed for source bundles: the
 child reuses the current Korvid executable, loads the same bundle, and exchanges
 cloned values through `child.send`/`process.send` and `message`/`disconnect`
 events (loopback TCP with a token handshake in v1; compiled snapshots cannot
-run fork children yet). Sync variants, signal hooks, process-tree termination,
-`process.ppid`/`exit` hooks and richer clone/transferables remain open.
+run fork children yet). Synchronous `spawnSync`/`execFileSync`/`execSync` are
+implemented and block the calling realm's thread (documented for the main UI
+realm). Signal hooks, process-tree termination, `process.ppid`/`exit` hooks and
+richer clone/transferables remain open.
