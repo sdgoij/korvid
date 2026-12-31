@@ -31,6 +31,7 @@ pub mod resolved;
 mod sockets;
 mod storage;
 mod view;
+mod workers;
 
 pub mod headless;
 pub mod host_builder;

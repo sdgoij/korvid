@@ -253,3 +253,11 @@ display variants cached through the `@napi-rs/image` native npm package (opt-in
 `node_api` platform packages with a project adapter), inline `img().data`
 rendering, and endless-scroll `uniformList` search results with a scrollbar
 overlay and article reading.
+
+Worker-thread support has started per
+[ADR 032](adr/0032-process-worker-model-and-ipc.md): `node:worker_threads`
+runs a worker script on its own OS thread with a fresh Slag realm and stock
+bridge, `MessageChannel`/`MessagePort` copy messages between realms (with port
+transfer), `parentPort`/`workerData`/`terminate`/`ref`/`unref` are available,
+and dev reload terminates the old realm's workers. Child processes, `fork`
+IPC and the `[capabilities] process` manifest setting remain open.

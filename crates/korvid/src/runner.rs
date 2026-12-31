@@ -286,6 +286,13 @@ impl Bundle {
         &self.entry
     }
 
+    /// Use another bundled file as the entry point (worker realms evaluate a
+    /// worker script instead of the app entry).
+    pub(crate) fn with_entry(mut self, entry: impl Into<String>) -> Self {
+        self.entry = entry.into();
+        self
+    }
+
     pub fn files(&self) -> &[SourceFile] {
         &self.files
     }

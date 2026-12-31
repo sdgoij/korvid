@@ -1,0 +1,297 @@
+//! Worker-thread headless tests: the main realm spawns worker threads running
+//! the real host, prelude and node bridge, and the pumps exchange messages.
+
+use std::time::{Duration, Instant};
+
+use korvid::{Bundle, Headless, RunnerError};
+use serde_json::Value;
+
+fn parse(json: &str) -> Value {
+    match serde_json::from_str(json) {
+        Ok(value) => value,
+        Err(error) => panic!("tree is not valid JSON: {error}: {json}"),
+    }
+}
+
+fn texts(tree: &Value) -> Vec<String> {
+    match tree["children"].as_array() {
+        Some(children) => children.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+        None => Vec::new(),
+    }
+}
+
+fn launch(main: &str, worker: &str) -> Result<Headless, RunnerError> {
+    Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", main)
+            .add_source("src/worker.js", worker),
+    )
+}
+
+fn wait_for(app: &Headless, expected: &str) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == expected {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "worker test did not settle: got `{current}`, expected `{expected}`"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+const ECHO_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  let exitCode = -1;
+  const worker = new Worker("src/worker.js", { workerData: { hello: "world" } });
+  worker.on("message", (message) => {
+    out = message;
+  });
+  worker.on("error", (error) => {
+    out = "error:" + error.message;
+  });
+  worker.on("exit", (code) => {
+    exitCode = code;
+  });
+  worker.postMessage("ping");
+  await app.openWindow({}, () => div().child("out=" + out + "|exit=" + exitCode));
+}
+"#;
+
+const ECHO_WORKER: &str = r#"
+import { isMainThread, parentPort, workerData } from "node:worker_threads";
+
+parentPort.on("message", (message) => {
+  parentPort.postMessage(
+    "echo:" + message + "|data=" + workerData.hello + "|main=" + isMainThread,
+  );
+});
+"#;
+
+#[test]
+fn worker_echoes_messages_with_worker_data() -> Result<(), String> {
+    let app = launch(ECHO_MAIN, ECHO_WORKER).map_err(|error| error.to_string())?;
+    wait_for(&app, "out=echo:ping|data=world|main=false|exit=-1")
+}
+
+const ERROR_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const worker = new Worker("src/worker.js");
+  worker.on("error", (error) => {
+    out = (error.message.indexOf("worker boom") !== -1 ? "boom" : error.message);
+  });
+  worker.on("exit", (code) => {
+    out = out + "|exit=" + code;
+  });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+const ERROR_WORKER: &str = r#"
+throw new Error("worker boom");
+"#;
+
+#[test]
+fn worker_entry_errors_emit_error_and_exit_code_one() -> Result<(), String> {
+    let app = launch(ERROR_MAIN, ERROR_WORKER).map_err(|error| error.to_string())?;
+    wait_for(&app, "boom|exit=1")
+}
+
+const NATURAL_EXIT_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const worker = new Worker("src/worker.js");
+  worker.on("message", (message) => {
+    out = String(message);
+  });
+  worker.on("exit", (code) => {
+    out = out + "|exit=" + code;
+  });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+const NATURAL_EXIT_WORKER: &str = r#"
+import { parentPort } from "node:worker_threads";
+
+parentPort.postMessage("done");
+"#;
+
+#[test]
+fn worker_exits_with_code_zero_after_its_script_finishes() -> Result<(), String> {
+    let app = launch(NATURAL_EXIT_MAIN, NATURAL_EXIT_WORKER).map_err(|error| error.to_string())?;
+    wait_for(&app, "done|exit=0")
+}
+
+const TERMINATE_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let ready = false;
+  let exitCode = -1;
+  let terminatedCode = -1;
+  const worker = new Worker("./worker.js");
+  worker.on("message", (message) => {
+    if (message === "ready" && !ready) {
+      ready = true;
+      worker.terminate().then((code) => {
+        terminatedCode = code;
+      });
+    }
+  });
+  worker.on("exit", (code) => {
+    exitCode = code;
+  });
+  await app.openWindow({}, () =>
+    div().child("ready=" + ready + "|exit=" + exitCode + "|terminated=" + terminatedCode),
+  );
+}
+"#;
+
+const TERMINATE_WORKER: &str = r#"
+import { parentPort } from "node:worker_threads";
+
+parentPort.postMessage("ready");
+parentPort.on("message", () => {});
+"#;
+
+#[test]
+fn worker_terminate_resolves_with_exit_code() -> Result<(), String> {
+    let app = launch(TERMINATE_MAIN, TERMINATE_WORKER).map_err(|error| error.to_string())?;
+    wait_for(&app, "ready=true|exit=1|terminated=1")
+}
+
+const CHANNEL_MAIN: &str = r#"
+import { div } from "korvid";
+import { MessageChannel, Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const worker = new Worker("src/worker.js");
+  const channel = new MessageChannel();
+  channel.port1.on("message", (message) => {
+    out = String(message);
+  });
+  worker.on("error", (error) => {
+    out = "error:" + error.message;
+  });
+  await app.openWindow({}, () => div().child("out=" + out));
+  worker.postMessage({ port: channel.port2 }, [channel.port2]);
+  channel.port1.postMessage("ping");
+}
+"#;
+
+const CHANNEL_WORKER: &str = r#"
+import { parentPort } from "node:worker_threads";
+
+parentPort.on("message", (message) => {
+  const port = message.port;
+  port.on("message", (value) => {
+    port.postMessage("channel:" + value);
+  });
+});
+"#;
+
+#[test]
+fn message_channel_ports_transfer_to_workers() -> Result<(), String> {
+    let app = launch(CHANNEL_MAIN, CHANNEL_WORKER).map_err(|error| error.to_string())?;
+    wait_for(&app, "out=channel:ping")
+}
+
+const IN_MAIN_CHANNEL_MAIN: &str = r#"
+import { div } from "korvid";
+import { MessageChannel } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const { port1, port2 } = new MessageChannel();
+  const extra = { list: [1, 2, 3], text: "ok", bytes: new Uint8Array([1, 2, 3]) };
+  port2.on("message", (message) => {
+    out =
+      message.list.join(",") +
+      "|" +
+      message.text +
+      "|" +
+      Array.from(message.bytes).join(",");
+  });
+  port1.postMessage(extra);
+  await app.openWindow({}, () => div().child("out=" + out));
+}
+"#;
+
+#[test]
+fn message_channel_delivers_cloned_values_in_one_realm() -> Result<(), String> {
+    let app = Headless::launch(&Bundle::new("src/main.js").add_source("src/main.js", IN_MAIN_CHANNEL_MAIN))
+        .map_err(|error| error.to_string())?;
+    wait_for(&app, "out=1,2,3|ok|1,2,3")
+}
+
+const UNREF_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const worker = new Worker("src/worker.js");
+  worker.on("message", (message) => {
+    out = String(message);
+  });
+  worker.on("exit", (code) => {
+    out = out + "|exit=" + code;
+  });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+const UNREF_WORKER: &str = r#"
+import { parentPort } from "node:worker_threads";
+
+parentPort.on("message", () => {});
+parentPort.unref();
+parentPort.postMessage("ready");
+"#;
+
+#[test]
+fn unreferenced_parent_port_lets_the_worker_exit() -> Result<(), String> {
+    let app = launch(UNREF_MAIN, UNREF_WORKER).map_err(|error| error.to_string())?;
+    wait_for(&app, "ready|exit=0")
+}
+
+const ONMESSAGE_MAIN: &str = r#"
+import { div } from "korvid";
+import { MessageChannel } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const { port1, port2 } = new MessageChannel();
+  port2.onmessage = (event) => {
+    out = String(event.data);
+  };
+  port1.postMessage("onmessage");
+  await app.openWindow({}, () => div().child("out=" + out));
+}
+"#;
+
+#[test]
+fn message_channel_supports_the_onmessage_property() -> Result<(), String> {
+    let app = Headless::launch(&Bundle::new("src/main.js").add_source("src/main.js", ONMESSAGE_MAIN))
+        .map_err(|error| error.to_string())?;
+    wait_for(&app, "out=onmessage")
+}

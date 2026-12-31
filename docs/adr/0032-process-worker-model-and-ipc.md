@@ -422,6 +422,21 @@ payloads).
    extension-host-style worker/service proof against a real VS Code package
    import set.
 
+## Implementation status
+
+Phase 1 (worker threads core) has landed: `crates/korvid/src/workers.rs` owns a
+process-wide port hub and per-realm worker registries, each worker thread
+builds a fresh Slag realm with the stock bridge and an 8 MiB stack, and
+`node:worker_threads` provides `Worker`, `MessageChannel`/`MessagePort`,
+`parentPort`, `workerData`, `isMainThread`, `terminate`, `ref`/`unref` and
+the `message`/`error`/`exit`/`online` events. Messages use a JSON clone subset
+(primitives, arrays, plain objects, Date/RegExp/Error, Map/Set and binary
+views as base64); ports can be transferred, while ArrayBuffer transfer is
+rejected with `DataCloneError`. Dev reload drops the old realm's workers and
+closes their ports. Compiled snapshots, `eval`/data-URL entries, nested
+workers, `receiveMessageOnPort`, `resourceLimits` and child processes remain
+for the later phases.
+
 ## Files likely touched
 
 | File | Role |

@@ -280,6 +280,7 @@ const SUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
     "tls",
     "url",
     "util",
+    "worker_threads",
     "zlib",
 ];
 
@@ -310,7 +311,6 @@ const UNSUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
     "v8",
     "vm",
     "wasi",
-    "worker_threads",
 ];
 
 fn bare_node_builtin_target(specifier: &str) -> Option<String> {

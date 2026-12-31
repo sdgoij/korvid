@@ -38,6 +38,7 @@ use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, RunnerError};
 use crate::sockets::{SocketManager, TlsClientOptions};
 use crate::storage::{StorageArea, StorageState};
 use crate::view::JsView;
+use crate::workers::WorkerManager;
 
 pub(crate) const PRELUDE_SOURCE: &str = include_str!("prelude.js");
 
@@ -114,6 +115,13 @@ static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
 
 fn monotonic_millis() -> f64 {
     MONOTONIC_ORIGIN.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
+}
+
+fn merge_pump_delay(into: &mut Option<Duration>, candidate: Duration) {
+    *into = Some(match *into {
+        Some(current) => current.min(candidate),
+        None => candidate,
+    });
 }
 
 #[derive(Clone)]
@@ -236,6 +244,11 @@ struct HostState {
     /// Outbound TCP sockets for `node:net`; realm-scoped like the zlib
     /// streams, so dropping a reload closes every worker.
     sockets: SocketManager,
+    /// Worker threads for `node:worker_threads`; realm-scoped like sockets, so
+    /// dropping a reload terminates every worker of the old realm.
+    workers: WorkerManager,
+    /// The files and capabilities worker realms are built from.
+    worker_bundle: Option<Bundle>,
 }
 
 struct WindowSlot {
@@ -488,6 +501,7 @@ impl Shared {
             net_listen: net_listen_capability,
             net_transport,
             host_modules: host_modules.clone(),
+            worker_bundle: Some(bundle.clone()),
             ..HostState::default()
         }));
         let source_maps = bundle.source_maps().clone();
@@ -986,6 +1000,107 @@ impl Shared {
         }
         #[cfg(not(feature = "napi8"))]
         let _ = pointer;
+    }
+
+    /// Give a worker realm its own manager over the process-wide port hub.
+    pub(crate) fn set_worker_manager(&self, manager: WorkerManager) {
+        self.state().borrow_mut().workers = manager;
+    }
+
+    /// Expose the worker identity and `workerData` clone to the worker's
+    /// prelude and `node:worker_threads` module before the entry evaluates.
+    pub(crate) fn install_worker_globals(
+        &self,
+        worker_id: u64,
+        parent_port_id: u64,
+        worker_data_json: &str,
+    ) -> Result<(), String> {
+        let data_literal = serde_json::to_string(worker_data_json)
+            .map_err(|error| format!("workerData: cannot encode value: {error}"))?;
+        let script = format!(
+            "globalThis.__korvid_worker_id = {worker_id};\nglobalThis.__korvid_worker_parent_port = {parent_port_id};\nglobalThis.__korvid_worker_data_json = {data_literal};"
+        );
+        let engine_rc = self.engine();
+        let mut engine = engine_rc.borrow_mut();
+        engine
+            .eval(&script)
+            .map(|_| ())
+            .map_err(|error| format!("worker globals: {}", describe_js_error(&mut engine, &error)))
+    }
+
+    /// Evaluate a prepared worker entry module (the main app calls its default
+    /// export instead).
+    pub(crate) fn evaluate_prepared(&self, entry: PreparedEntry) -> Result<(), String> {
+        let engine_rc = self.engine();
+        let mut engine = engine_rc.borrow_mut();
+        match entry {
+            PreparedEntry::Source(module) => {
+                if let Err(error) = engine.evaluate_module(&module) {
+                    return Err(format!(
+                        "worker entry module failed to evaluate: {}",
+                        describe_js_error(&mut engine, &error)
+                    ));
+                }
+                match module.status() {
+                    ModuleStatus::Evaluated => Ok(()),
+                    ModuleStatus::Errored => {
+                        let message = match module.exception() {
+                            Some(value) => engine.describe_thrown(&JsValue::from(value)),
+                            None => "module evaluation failed".to_owned(),
+                        };
+                        Err(format!("worker entry module failed to evaluate: {message}"))
+                    }
+                    status => Err(format!("worker entry module did not finish evaluating ({status:?})")),
+                }
+            }
+            PreparedEntry::Compiled(module) => match module.status() {
+                ModuleStatus::Evaluated => Ok(()),
+                status => Err(format!("compiled worker entry is not evaluated ({status:?})")),
+            },
+        }
+    }
+
+    /// One worker-realm pump turn: animation callbacks, queued worker and
+    /// socket events, fetches and promise/timer jobs.
+    pub(crate) fn pump_worker_realm(&self) -> Result<(), String> {
+        self.run_animation_frame_headless()?;
+        self.process_effects_headless()
+    }
+
+    /// Whether the worker realm still has work, and the delay until the next
+    /// timer or socket poll drain.
+    pub(crate) fn worker_realm_status(&self) -> (bool, Option<Duration>) {
+        let mut active = false;
+        let mut delay: Option<Duration> = None;
+        {
+            let engine_rc = self.engine();
+            let engine = engine_rc.borrow();
+            if let Some(milliseconds) = engine.next_timeout_ms() {
+                active = true;
+                let milliseconds = if milliseconds.is_finite() {
+                    milliseconds.clamp(0.0, 86_400_000.0)
+                } else {
+                    0.0
+                };
+                merge_pump_delay(&mut delay, Duration::from_secs_f64(milliseconds / 1000.0));
+            }
+        }
+        {
+            let state_rc = self.state();
+            let state = state_rc.borrow();
+            if state.sockets.has_active() {
+                active = true;
+                merge_pump_delay(&mut delay, Duration::from_millis(10));
+            }
+            if state.workers.has_active() {
+                active = true;
+            }
+            if !state.pending_opens.is_empty() || !state.actions.is_empty() || !state.fetch_jobs.is_empty() {
+                active = true;
+                merge_pump_delay(&mut delay, Duration::from_millis(10));
+            }
+        }
+        (active, delay)
     }
 
     fn commit_reload(&self, cx: &mut App, new_shared: &Shared) {
@@ -1502,7 +1617,30 @@ impl Shared {
             || !state.dirty.is_empty()
             || !state.fetch_jobs.is_empty()
             || state.sockets.has_active()
+            || state.workers.has_active()
             || (state.frame_requested && !state.frame_scheduled)
+    }
+
+    /// Deliver queued worker-thread events to JS. Returns `Ok(false)` when
+    /// there was nothing to deliver.
+    fn deliver_worker_events(&self) -> Result<bool, String> {
+        let payload = {
+            let state_rc = self.state();
+            let state = state_rc.borrow();
+            state.workers.take_events_json()
+        };
+        if payload.is_empty() {
+            return Ok(false);
+        }
+        self.call_global("__korvid_worker_event", &[JsValue::string(payload)])
+            .map_err(|error| format!("worker event: {error}"))?;
+        Ok(true)
+    }
+
+    fn deliver_worker_events_logged(&self) {
+        if let Err(error) = self.deliver_worker_events() {
+            eprintln!("korvid: {error}");
+        }
     }
 
     /// Deliver queued socket worker events to JS. Returns `Ok(false)` when
@@ -1543,6 +1681,7 @@ impl Shared {
 
     fn process_effects_app(&self, cx: &mut App) {
         self.sync_app_state(cx);
+        self.deliver_worker_events_logged();
         self.deliver_socket_events_logged();
         let (actions, opens, dirty) = {
             let state_rc = self.state();
@@ -2765,6 +2904,11 @@ impl Shared {
     }
 
     fn next_pump_delay(&self) -> Option<Duration> {
+        let worker_delay = if self.state().borrow().workers.has_active() {
+            Some(Duration::from_millis(16))
+        } else {
+            None
+        };
         let socket_delay = if self.state().borrow().sockets.has_active() {
             Some(Duration::from_millis(16))
         } else {
@@ -2780,11 +2924,11 @@ impl Shared {
             };
             Duration::from_secs_f64(milliseconds / 1000.0)
         });
-        match (engine_delay, socket_delay) {
-            (Some(engine), Some(socket)) => Some(engine.min(socket)),
-            (Some(delay), None) | (None, Some(delay)) => Some(delay),
-            (None, None) => None,
+        let mut delay: Option<Duration> = None;
+        for candidate in [engine_delay, socket_delay, worker_delay].into_iter().flatten() {
+            merge_pump_delay(&mut delay, candidate);
         }
+        delay
     }
 
     fn next_ticket(&self) -> u64 {
@@ -2912,6 +3056,7 @@ impl Shared {
     /// Render a window's element description, then run the effects that render
     /// queued and pump jobs, matching the order of a GPUI frame.
     pub(crate) fn render_headless(&self, window_id: u64) -> Result<String, String> {
+        self.deliver_worker_events()?;
         self.deliver_socket_events()?;
         self.run_animation_frame_headless()?;
         let tree = self.render_json(window_id)?;
@@ -2937,6 +3082,7 @@ impl Shared {
 
     fn process_effects_headless(&self) -> Result<(), String> {
         for _ in 0..MAX_HEADLESS_SETTLE_ROUNDS {
+            self.deliver_worker_events()?;
             self.deliver_socket_events()?;
             let (actions, opens) = {
                 let state_rc = self.state();
@@ -3546,6 +3692,62 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
         Box::new(move |call| native_poll_socket_events(call, &poll_sockets_shared)),
     )?;
     bridge.set("pollSocketEvents", poll_sockets)?;
+
+    let worker_spawn_shared = shared.clone();
+    let worker_spawn = context.create_function(
+        "workerSpawn",
+        2,
+        Box::new(move |call| native_worker_spawn(call, &worker_spawn_shared)),
+    )?;
+    bridge.set("workerSpawn", worker_spawn)?;
+
+    let worker_terminate_shared = shared.clone();
+    let worker_terminate = context.create_function(
+        "workerTerminate",
+        1,
+        Box::new(move |call| native_worker_terminate(call, &worker_terminate_shared)),
+    )?;
+    bridge.set("workerTerminate", worker_terminate)?;
+
+    let worker_ref_shared = shared.clone();
+    let worker_ref = context.create_function(
+        "workerRef",
+        2,
+        Box::new(move |call| native_worker_ref(call, &worker_ref_shared)),
+    )?;
+    bridge.set("workerRef", worker_ref)?;
+
+    let port_create_shared = shared.clone();
+    let port_create = context.create_function(
+        "portCreate",
+        0,
+        Box::new(move |call| native_port_create(call, &port_create_shared)),
+    )?;
+    bridge.set("portCreate", port_create)?;
+
+    let port_post_shared = shared.clone();
+    let port_post = context.create_function(
+        "portPost",
+        3,
+        Box::new(move |call| native_port_post(call, &port_post_shared)),
+    )?;
+    bridge.set("portPost", port_post)?;
+
+    let port_close_shared = shared.clone();
+    let port_close = context.create_function(
+        "portClose",
+        1,
+        Box::new(move |call| native_port_close(call, &port_close_shared)),
+    )?;
+    bridge.set("portClose", port_close)?;
+
+    let port_ref_shared = shared.clone();
+    let port_ref = context.create_function(
+        "portRef",
+        2,
+        Box::new(move |call| native_port_ref(call, &port_ref_shared)),
+    )?;
+    bridge.set("portRef", port_ref)?;
 
     #[cfg(feature = "kit")]
     {
@@ -4171,6 +4373,178 @@ fn native_poll_socket_events(_call: &FunctionCall<'_>, shared: &Shared) -> Resul
     let state_rc = shared.state();
     let payload = state_rc.borrow_mut().sockets.take_events_json();
     Ok(JsValue::string(payload))
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkerSpawnOptions {
+    #[serde(default)]
+    worker_data: Option<String>,
+    #[serde(default)]
+    _name: Option<String>,
+}
+
+fn normalize_bundle_path(path: &str) -> Option<String> {
+    let path = path.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() { None } else { Some(parts.join("/")) }
+}
+
+fn resolve_worker_entry(bundle: &Bundle, requested: &str) -> Result<String, String> {
+    if requested.trim().is_empty() {
+        return Err("Worker: script path must be a non-empty string".to_owned());
+    }
+    let requested = if let Some(rest) = requested.strip_prefix("file://") {
+        rest.strip_prefix("localhost").unwrap_or(rest).trim_start_matches('/')
+    } else {
+        requested
+    };
+    let mut candidates = Vec::new();
+    if let Some(candidate) = normalize_bundle_path(requested) {
+        candidates.push(candidate);
+    }
+    let parent = bundle.entry().rsplit_once('/').map_or("", |(directory, _)| directory);
+    let joined = if parent.is_empty() {
+        requested.to_owned()
+    } else {
+        format!("{parent}/{requested}")
+    };
+    if let Some(candidate) = normalize_bundle_path(&joined)
+        && !candidates.contains(&candidate)
+    {
+        candidates.push(candidate);
+    }
+    for candidate in &candidates {
+        if bundle
+            .files()
+            .iter()
+            .any(|file| file.path == *candidate && file.kind == FileKind::Js)
+        {
+            return Ok(candidate.clone());
+        }
+    }
+    if let Some(file) = bundle.files().iter().find(|file| candidates.contains(&file.path)) {
+        return Err(format!(
+            "Worker: script `{requested}` (`{}`) is not a JavaScript module",
+            file.path
+        ));
+    }
+    Err(format!("Worker: Cannot find module '{requested}' in the bundle"))
+}
+
+fn native_worker_spawn(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let requested = call
+        .arg(0)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error("Worker: script path must be a string"))?;
+    let options_json = call.arg(1).and_then(|value| value.as_string()).unwrap_or_default();
+    let options: WorkerSpawnOptions = if options_json.trim().is_empty() {
+        WorkerSpawnOptions::default()
+    } else {
+        serde_json::from_str(&options_json).map_err(|error| type_error(format!("Worker: invalid options: {error}")))?
+    };
+    let (manager, bundle) = {
+        let state_rc = shared.state();
+        let state = state_rc.borrow();
+        let Some(bundle) = state.worker_bundle.clone() else {
+            return Err(type_error("Worker: this realm has no worker template"));
+        };
+        if bundle.program().is_some() {
+            return Err(type_error(
+                "Worker: worker threads are not available in a compiled snapshot yet",
+            ));
+        }
+        let entry = resolve_worker_entry(&bundle, &requested).map_err(type_error)?;
+        (state.workers.clone(), bundle.with_entry(entry))
+    };
+    let worker_data_json = options.worker_data.unwrap_or_else(|| "[\"u\"]".to_owned());
+    let spawned = manager
+        .spawn(bundle, worker_data_json)
+        .map_err(|message| type_error(format!("Worker: {message}")))?;
+    Ok(JsValue::string(
+        serde_json::json!({
+            "id": spawned.worker_id,
+            "threadId": spawned.worker_id,
+            "portId": spawned.port_id,
+        })
+        .to_string(),
+    ))
+}
+
+fn native_worker_terminate(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "workerTerminate worker")?;
+    let state_rc = shared.state();
+    let found = state_rc.borrow().workers.terminate(id);
+    Ok(JsValue::boolean(found))
+}
+
+fn native_worker_ref(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "workerRef worker")?;
+    let refed = call
+        .arg(1)
+        .and_then(|value| value.as_boolean())
+        .ok_or_else(|| type_error("workerRef: expected a boolean"))?;
+    let state_rc = shared.state();
+    let found = state_rc.borrow().workers.set_ref(id, refed);
+    Ok(JsValue::boolean(found))
+}
+
+fn native_port_create(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let state_rc = shared.state();
+    let (first, second) = state_rc.borrow().workers.create_channel();
+    if first == 0 || second == 0 {
+        return Err(type_error("MessageChannel: cannot allocate a message port"));
+    }
+    Ok(JsValue::string(serde_json::json!([first, second]).to_string()))
+}
+
+fn native_port_post(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "portPost port")?;
+    let data = call
+        .arg(1)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error("portPost: expected a JSON payload"))?;
+    let transfers_json = call.arg(2).and_then(|value| value.as_string()).unwrap_or_default();
+    let transfers: Vec<u64> = if transfers_json.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&transfers_json)
+            .map_err(|error| type_error(format!("portPost: invalid transfer list: {error}")))?
+    };
+    let state_rc = shared.state();
+    state_rc
+        .borrow()
+        .workers
+        .post(id, data, &transfers)
+        .map_err(type_error)?;
+    Ok(JsValue::boolean(true))
+}
+
+fn native_port_close(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "portClose port")?;
+    let state_rc = shared.state();
+    state_rc.borrow().workers.close_port(id);
+    Ok(JsValue::undefined())
+}
+
+fn native_port_ref(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "portRef port")?;
+    let refed = call
+        .arg(1)
+        .and_then(|value| value.as_boolean())
+        .ok_or_else(|| type_error("portRef: expected a boolean"))?;
+    let state_rc = shared.state();
+    let found = state_rc.borrow().workers.set_port_ref(id, refed);
+    Ok(JsValue::boolean(found))
 }
 
 fn arg_u64(call: &FunctionCall<'_>, index: usize, what: &str) -> Result<u64, JsError> {

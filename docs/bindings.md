@@ -19,7 +19,7 @@ intentionally decoupled from Slag ([ADR 0001](adr/0001-name-korvid.md)).
   (full mode, custom Rust host) run the *same* runtime code. The only
   difference is where the runner binary came from.
 
-Non-goals for v1: Node/npm module compatibility, JS worker threads, full CSS
+Non-goals for v1: full Node/npm module compatibility, child processes, full CSS
 (grid, transitions, media queries), a stock widget library, and a sandbox.
 A first-class text input needs GPUI's `EntityInputHandler` and IME wiring; it
 is planned as a separate widget layer rather than smuggled into the primitive
@@ -51,7 +51,7 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   `node:` modules (`node:assert`, `node:buffer`, `node:crypto`, `node:events`,
   `node:fs`, `node:fs/promises`, `node:http`, `node:https`, `node:net`,
   `node:path`, `node:process`, `node:querystring`, `node:stream`, `node:tls`,
-  `node:url`, `node:util`, `node:zlib`) as
+  `node:url`, `node:util`, `node:worker_threads`, `node:zlib`) as
   ordinary JS modules resolvable only by the explicit built-in specifier;
 - implements `HostHooks` for the snapshot's module resolution (relative paths,
   dynamic imports, `"korvid"` built-in) and routes console output through
@@ -650,11 +650,14 @@ of `set` calls produces one render.
 
 Everything that touches Slag, GPUI or DOM-like state runs on GPUI's UI thread.
 Input callbacks run synchronously inside a GPUI event; a long JS handler blocks
-the frame, so expensive work must be chunked (or moved to a future worker/WASM
-path). There is no JS worker in v1. The `fetch` transport is the one off-thread
-operation: only its Rust HTTP exchange and JSON/base64 preparation run on a
-background worker, and the Slag promise is settled after returning to the UI
-thread through `__korvid_fetch_settle`.
+the frame, so expensive work must be chunked (or moved to a worker thread).
+`node:worker_threads` (ADR 032) runs a worker script on its own OS thread with
+a fresh Slag realm, stock bridge and 8 MiB stack, exchanging copied messages
+through the host pump; workers are realm-scoped and terminated on dev reload.
+The `fetch` transport is the one other off-thread operation: only its Rust HTTP
+exchange and JSON/base64 preparation run on a background worker, and the Slag
+promise is settled after returning to the UI thread through
+`__korvid_fetch_settle`.
 
 Slag's `Context` has its own promise and timer queues (`setTimeout`,
 `setInterval`, `queueMicrotask`, promises). The host keeps them alive:

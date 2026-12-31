@@ -36,6 +36,10 @@ const NODE_MODULE_SOURCES: &[(&str, &str)] = &[
     ("node:tls", include_str!("../../korvid/src/node/tls.js")),
     ("node:url", include_str!("../../korvid/src/node/url.js")),
     ("node:util", include_str!("../../korvid/src/node/util.js")),
+    (
+        "node:worker_threads",
+        include_str!("../../korvid/src/node/worker_threads.js"),
+    ),
     ("node:zlib", include_str!("../../korvid/src/node/zlib.js")),
 ];
 /// First line of every host-module placeholder module; the runtime reads it to
@@ -96,6 +100,13 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     netEnd: "node:net sockets",
     netDestroy: "node:net sockets",
     pollSocketEvents: "node:net sockets",
+    workerSpawn: "node:worker_threads",
+    workerTerminate: "node:worker_threads",
+    workerRef: "node:worker_threads",
+    portCreate: "MessageChannel",
+    portPost: "MessagePort",
+    portClose: "MessagePort",
+    portRef: "MessagePort",
   };
   const stub = {};
   for (const name of Object.keys(labels)) {

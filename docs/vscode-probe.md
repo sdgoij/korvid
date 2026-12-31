@@ -152,7 +152,9 @@ The relevant current capabilities, from the Korvid design documents:
   no general runtime `require`, no dynamic `require(expr)`, no `require.resolve`.
 - **Node modules:** `node:assert`, `buffer`, `crypto`, `events`, `fs`,
   `fs/promises`, `http`, `https`, `net` (outbound), `path`, `process`,
-  `querystring`, `stream`, `tls` (outbound), `url`, `util`, `zlib`; `process`
+  `querystring`, `stream`, `tls` (outbound), `url`, `util`, `worker_threads`
+  (worker core: `Worker`, `MessageChannel`/`MessagePort`, `parentPort`,
+  `workerData`, `terminate`, `ref`/`unref`), `zlib`; `process`
   is a subset
   (`argv`, env, cwd, platform, arch, version, pid, nextTick) and
   `NODE_ENV` is fixed by mode.
@@ -173,9 +175,11 @@ The relevant current capabilities, from the Korvid design documents:
   assets and the GPUI renderer. There is no native menu, file dialog, tray,
   single-instance lock, deep-link handler, auto-update, global shortcut or
   process supervisor in the public JS surface.
-- **Concurrency:** one Slag realm on the GPUI UI thread. Timers/promises run on
-  that thread; `fetch` runs its Rust exchange off-thread and settles back on
-  the UI thread. There are no JS workers or child processes.
+- **Concurrency:** one Slag realm on the GPUI UI thread for the app, plus
+  realm-scoped JS worker threads (`node:worker_threads`, ADR 032) with copied
+  message ports and no shared heap. Timers/promises run on their realm's
+  thread; `fetch` runs its Rust exchange off-thread and settles back on the UI
+  thread. There are no JS child processes yet.
 - **Development:** in-process disk loading and reload driven by Korvid's own
   watcher; the watcher is an internal dev mechanism, not an API for apps.
 

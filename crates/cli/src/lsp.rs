@@ -1080,6 +1080,7 @@ impl Server {
             "node:tls",
             "node:url",
             "node:util",
+            "node:worker_threads",
             "node:zlib",
         ];
         let mut candidates: BTreeMap<String, (lsp_types::CompletionItemKind, String)> = BTreeMap::new();

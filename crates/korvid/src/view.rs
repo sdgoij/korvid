@@ -3107,6 +3107,146 @@ export default function main(app) {
         assert!(listener_closed, "reload must close the old realm's listener");
     }
 
+    const RELOAD_WORKER_MAIN_V1: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default function main(app) {
+  let port = 0;
+  const worker = new Worker("src/worker.js");
+  worker.on("message", (message) => {
+    port = message;
+  });
+  worker.on("error", (error) => {
+    console.error("worker error: " + error.message);
+  });
+  app.openWindow({ title: "Reload worker", width: 300, height: 200 }, () =>
+    div().size(300, 200).child("version=one").child("port=" + port),
+  );
+}
+"#;
+
+    const RELOAD_WORKER_SCRIPT: &str = r#"
+import net from "node:net";
+import { parentPort } from "node:worker_threads";
+
+const server = net.createServer((socket) => {
+  socket.on("data", (chunk) => socket.write(chunk));
+});
+server.on("listening", () => {
+  parentPort.postMessage(server.address().port);
+});
+server.listen(0, "127.0.0.1");
+parentPort.on("message", () => {});
+"#;
+
+    const RELOAD_WORKER_MAIN_V2: &str = r#"
+import { div } from "korvid";
+
+export default function main(app) {
+  app.openWindow({ title: "Reload worker", width: 300, height: 200 }, () =>
+    div().size(300, 200).child("version=two"),
+  );
+}
+"#;
+
+    #[gpui::test]
+    fn reload_terminates_workers(cx: &mut gpui::TestAppContext) {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("temp dir: {error}"),
+        };
+        let root = dir.path();
+        let main_path = root.join("src").join("main.js");
+        let worker_path = root.join("src").join("worker.js");
+        if let Err(error) = std::fs::create_dir_all(main_path.parent().unwrap_or(root)) {
+            panic!("create src: {error}");
+        }
+        if let Err(error) = std::fs::write(&worker_path, RELOAD_WORKER_SCRIPT) {
+            panic!("write worker.js: {error}");
+        }
+        if let Err(error) = std::fs::write(&main_path, RELOAD_WORKER_MAIN_V1) {
+            panic!("write main.js: {error}");
+        }
+        let config = DiskConfig {
+            root: root.to_path_buf(),
+            name: "reload-workers".to_owned(),
+            entry: "src/main.js".to_owned(),
+            includes: vec!["src/**".to_owned()],
+            fs: None,
+            storage: None,
+            net: Some(DiskNet::Toggle(true)),
+            net_listen: None,
+            modules: Default::default(),
+            resolved_imports: Default::default(),
+            package_roots: Vec::new(),
+            node_env: crate::disk::DiskNodeEnv::Development,
+            watch: false,
+            native_assets: Vec::new(),
+        };
+        let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
+        let bundle = match config.load_bundle(Vec::new()) {
+            Ok(bundle) => bundle,
+            Err(error) => panic!("load bundle: {error}"),
+        };
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("prepare: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let mut port = None;
+        for _ in 0..100 {
+            cx.background_executor.advance_clock(Duration::from_millis(50));
+            cx.run_until_parked();
+            if let Ok(json) = shared.render_json(1)
+                && let Some(found) = rendered_port(&json)
+            {
+                port = Some(found);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let port = match port {
+            Some(port) => port,
+            None => panic!("the worker server should report a bound port"),
+        };
+        let client = match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(stream) => stream,
+            Err(error) => panic!("connect to the worker server on port {port}: {error}"),
+        };
+        drop(client);
+
+        if let Err(error) = std::fs::write(&main_path, RELOAD_WORKER_MAIN_V2) {
+            panic!("write main.js: {error}");
+        }
+        if let Err(error) = cx.update(|cx| shared.reload(cx, &config, &factory)) {
+            panic!("reload failed: {error}");
+        }
+        cx.run_until_parked();
+        let after = match shared.render_json(1) {
+            Ok(json) => json,
+            Err(error) => panic!("render after reload: {error}"),
+        };
+        assert!(after.contains("version=two"), "{after}");
+
+        let mut listener_closed = false;
+        for _ in 0..100 {
+            match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                Err(_) => {
+                    listener_closed = true;
+                    break;
+                }
+                Ok(_) => {
+                    cx.background_executor.advance_clock(Duration::from_millis(20));
+                    cx.run_until_parked();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        assert!(listener_closed, "reload must terminate the old realm's workers");
+    }
+
     const RELOAD_STATE_V1: &str = r#"
 import { div, createEntity, useState } from "korvid";
 

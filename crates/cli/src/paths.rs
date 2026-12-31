@@ -28,6 +28,7 @@ pub(crate) fn is_node_builtin(specifier: &str) -> bool {
             | "node:tls"
             | "node:url"
             | "node:util"
+            | "node:worker_threads"
             | "node:zlib"
     )
 }
@@ -86,6 +87,7 @@ mod tests {
         assert!(is_node_builtin("node:tls"));
         assert!(is_node_builtin("node:http"));
         assert!(is_node_builtin("node:https"));
+        assert!(is_node_builtin("node:worker_threads"));
         assert!(!is_node_builtin("node:unknown"));
     }
 
