@@ -1667,9 +1667,10 @@ function structuredClone(value, options = undefined) {
 }
 
 // Structured-clone subset for process/worker IPC frames (tagged JSON).
-// Buffers/typed arrays cross as base64; functions, symbols and cycles fail
-// with DataCloneError. Kept in the prelude so `process.send` works in fork
-// children without importing a Node module.
+// Buffers/typed arrays cross as base64; functions and symbols fail with
+// DataCloneError. Repeated objects (including cycles) cross as reference
+// tags, so shared identity survives the round trip. Kept in the prelude so
+// `process.send` works in fork children without importing a Node module.
 function encodeIpcClone(value, seen) {
   if (value === undefined) {
     return ["u"];
@@ -1696,13 +1697,25 @@ function encodeIpcClone(value, seen) {
   if (type === "function" || type === "symbol") {
     throw webApiError("DataCloneError", type + " values cannot be cloned");
   }
+  const existing = seen.get(value);
+  if (existing !== undefined) {
+    return ["x", existing];
+  }
+  const id = seen.size;
+  seen.set(value, id);
   if (value instanceof Uint8Array) {
     return ["b", encodeBase64(value)];
   }
   if (value instanceof ArrayBuffer) {
+    if (value.detached === true) {
+      throw webApiError("DataCloneError", "ArrayBuffer is detached and could not be cloned");
+    }
     return ["y", encodeBase64(new Uint8Array(value))];
   }
   if (ArrayBuffer.isView(value)) {
+    if (value.buffer !== null && value.buffer !== undefined && value.buffer.detached === true) {
+      throw webApiError("DataCloneError", "ArrayBuffer is detached and could not be cloned");
+    }
     const name =
       value.constructor !== undefined && typeof value.constructor.name === "string"
         ? value.constructor.name
@@ -1718,40 +1731,32 @@ function encodeIpcClone(value, seen) {
   if (value instanceof Error) {
     return ["e", value.name, value.message, typeof value.stack === "string" ? value.stack : ""];
   }
-  if (seen.has(value)) {
-    throw webApiError("DataCloneError", "cyclic object cannot be cloned");
+  if (Array.isArray(value)) {
+    const items = [];
+    for (const item of value) {
+      items.push(encodeIpcClone(item, seen));
+    }
+    return ["a", items];
   }
-  seen.add(value);
-  try {
-    if (Array.isArray(value)) {
-      const items = [];
-      for (const item of value) {
-        items.push(encodeIpcClone(item, seen));
-      }
-      return ["a", items];
-    }
-    if (value instanceof Map) {
-      const entries = [];
-      for (const [key, item] of value) {
-        entries.push([encodeIpcClone(key, seen), encodeIpcClone(item, seen)]);
-      }
-      return ["m", entries];
-    }
-    if (value instanceof Set) {
-      const items = [];
-      for (const item of value) {
-        items.push(encodeIpcClone(item, seen));
-      }
-      return ["s", items];
-    }
+  if (value instanceof Map) {
     const entries = [];
-    for (const key of Object.keys(value)) {
-      entries.push([key, encodeIpcClone(value[key], seen)]);
+    for (const [key, item] of value) {
+      entries.push([encodeIpcClone(key, seen), encodeIpcClone(item, seen)]);
     }
-    return ["o", entries];
-  } finally {
-    seen.delete(value);
+    return ["m", entries];
   }
+  if (value instanceof Set) {
+    const items = [];
+    for (const item of value) {
+      items.push(encodeIpcClone(item, seen));
+    }
+    return ["s", items];
+  }
+  const entries = [];
+  for (const key of Object.keys(value)) {
+    entries.push([key, encodeIpcClone(value[key], seen)]);
+  }
+  return ["o", entries];
 }
 
 const IPC_TYPED_ARRAYS = {
@@ -1768,7 +1773,7 @@ const IPC_TYPED_ARRAYS = {
   BigUint64Array: typeof BigUint64Array === "function" ? BigUint64Array : undefined,
 };
 
-function decodeIpcClone(encoded) {
+function decodeIpcClone(encoded, nodes = []) {
   if (encoded === null) {
     return null;
   }
@@ -1785,30 +1790,42 @@ function decodeIpcClone(encoded) {
   if (tag === "i") {
     return BigInt(encoded[1]);
   }
+  if (tag === "x") {
+    return nodes[encoded[1]];
+  }
   if (tag === "b") {
-    return decodeBase64(encoded[1]);
+    const bytes = decodeBase64(encoded[1]);
+    nodes.push(bytes);
+    return bytes;
   }
   if (tag === "y") {
     const bytes = decodeBase64(encoded[1]);
     const buffer = new ArrayBuffer(bytes.length);
     new Uint8Array(buffer).set(bytes);
+    nodes.push(buffer);
     return buffer;
   }
   if (tag === "v") {
     const bytes = decodeBase64(encoded[2]);
     const Constructor = IPC_TYPED_ARRAYS[encoded[1]];
-    if (typeof Constructor !== "function") {
-      return bytes;
+    let view = bytes;
+    if (typeof Constructor === "function") {
+      const buffer = new ArrayBuffer(bytes.length);
+      new Uint8Array(buffer).set(bytes);
+      view = new Constructor(buffer);
     }
-    const buffer = new ArrayBuffer(bytes.length);
-    new Uint8Array(buffer).set(bytes);
-    return new Constructor(buffer);
+    nodes.push(view);
+    return view;
   }
   if (tag === "d") {
-    return new Date(encoded[1]);
+    const date = new Date(encoded[1]);
+    nodes.push(date);
+    return date;
   }
   if (tag === "r") {
-    return new RegExp(encoded[1], encoded[2]);
+    const regexp = new RegExp(encoded[1], encoded[2]);
+    nodes.push(regexp);
+    return regexp;
   }
   if (tag === "e") {
     const error = new Error(encoded[2]);
@@ -1820,33 +1837,38 @@ function decodeIpcClone(encoded) {
         void ignored;
       }
     }
+    nodes.push(error);
     return error;
   }
   if (tag === "a") {
     const items = [];
+    nodes.push(items);
     for (const item of encoded[1]) {
-      items.push(decodeIpcClone(item));
+      items.push(decodeIpcClone(item, nodes));
     }
     return items;
   }
   if (tag === "m") {
     const map = new Map();
+    nodes.push(map);
     for (const entry of encoded[1]) {
-      map.set(decodeIpcClone(entry[0]), decodeIpcClone(entry[1]));
+      map.set(decodeIpcClone(entry[0], nodes), decodeIpcClone(entry[1], nodes));
     }
     return map;
   }
   if (tag === "s") {
     const set = new Set();
+    nodes.push(set);
     for (const item of encoded[1]) {
-      set.add(decodeIpcClone(item));
+      set.add(decodeIpcClone(item, nodes));
     }
     return set;
   }
   if (tag === "o") {
     const object = {};
+    nodes.push(object);
     for (const entry of encoded[1]) {
-      object[entry[0]] = decodeIpcClone(entry[1]);
+      object[entry[0]] = decodeIpcClone(entry[1], nodes);
     }
     return object;
   }
@@ -1857,9 +1879,11 @@ globalThis.__korvid_clone_encode = function (value, transfers = undefined) {
   if (transfers !== undefined && transfers !== null && transfers.length > 0) {
     throw webApiError("DataCloneError", "IPC transfer lists are not supported");
   }
-  return encodeIpcClone(value, new Set());
+  return encodeIpcClone(value, new Map());
 };
-globalThis.__korvid_clone_decode = decodeIpcClone;
+globalThis.__korvid_clone_decode = function (encoded) {
+  return decodeIpcClone(encoded, []);
+};
 
 // ---------------------------------------------------------------------------
 // DOM events and AbortController (EventTarget/Event/CustomEvent)

@@ -383,8 +383,9 @@ payloads).
   values plus buffers as base64. `Map`/`Set`/typed arrays/`Error` and
   transferable `ArrayBuffer`s are covered; `ArrayBuffer` transfer detaches the
   sender through `ArrayBuffer.prototype.transfer` while the bytes cross as
-  base64, and `structuredClone` supports the same transfer list. Cyclic values,
-  `SharedArrayBuffer` and `sendHandle` remain for later phases.
+  base64, and `structuredClone` supports the same transfer list. Cycles and
+  shared references are preserved. `SharedArrayBuffer`, `sendHandle` and the
+  Unix fd/named-pipe IPC transport remain for later phases.
 - **Windows process and IPC primitives.** Named pipes, handle inheritance and
   process-tree termination need a platform module; job objects and console
   signal behavior (Ctrl-C) need explicit tests. POSIX `signals` map to
@@ -439,7 +440,8 @@ sources (compiled builds compile the inline source into the restored realm),
 and `resourceLimits.stackSizeMb` sizes the worker thread stack (heap limits are
 accepted but Slag does not enforce them). Messages use a JSON clone subset
 (primitives, arrays, plain objects, Date/RegExp/Error, Map/Set and binary
-views as base64); ports and `ArrayBuffer`s can be transferred (ports move
+views as base64, with shared references and cycles preserved through reference
+tags); ports and `ArrayBuffer`s can be transferred (ports move
 their endpoint id; transferring a buffer copies its bytes into the frame and
 detaches the sender's buffer through `ArrayBuffer.prototype.transfer`, and
 detached buffers are rejected with `DataCloneError`). Dev reload drops the old
@@ -469,7 +471,8 @@ can point at another packaged Korvid executable, which loads its own snapshot
 instead of inheriting the parent's disk config. `process.send`/`process.connected`/
 `process.channel`/`process.disconnect`, `child.send`/`child.disconnect`, the
 `message`/`disconnect` events, `process.execPath`/`argv0`, and the structured
-clone subset (buffers/typed arrays as base64) are available. The IPC transport
+clone subset (buffers/typed arrays as base64, shared references and cycles
+preserved) are available. The IPC transport
 is currently a loopback TCP listener on `127.0.0.1:0` with a random token
 handshake rather than Unix inherited fds/Windows named pipes; transfer lists
 and `sendHandle` are rejected or ignored.

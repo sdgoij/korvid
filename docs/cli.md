@@ -1082,7 +1082,8 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   stock and test runs, or from the snapshot appended to the executable in a
   packaged build; `options.execPath` runs that executable's own snapshot.
   IPC uses a loopback TCP listener with a random token handshake in v1 (no
-  Unix inherited fds/Windows named pipes, transfer lists or `sendHandle`).
+  Unix inherited fds/Windows named pipes, transfer lists or `sendHandle`; the
+  structured-clone subset preserves shared references and cycles).
   `spawnSync`/`execFileSync`/`execSync` are available and block the calling
   realm's thread until the child exits (in the main UI realm that blocks the
   window/event loop; use them from tests, fork children or with care).

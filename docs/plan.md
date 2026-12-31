@@ -278,5 +278,5 @@ writable streams, a minimal `process.stdin` readable stream, `process.ppid`
 and Unix `process.on('SIGINT')`-style signal listeners are available.
 Process-tree teardown on Unix is implemented; worker `eval`/data-URL entries
 (including compiled builds) and `resourceLimits.stackSizeMb` are supported.
-Windows job objects, non-stack worker resource limits and richer clone values
-remain open.
+Windows job objects, non-stack worker resource limits, `SharedArrayBuffer`/
+`sendHandle` and the Unix fd/named-pipe IPC transport remain open.

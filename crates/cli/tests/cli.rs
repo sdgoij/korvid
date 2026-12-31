@@ -925,12 +925,19 @@ test("fork exchanges messages over IPC", async () => {
     child.once("error", reject);
     child.once("message", resolve);
     child.once("spawn", () => {
-      child.send({ hello: "parent", list: [1, 2], bytes: new Uint8Array([1, 2, 3]) });
+      const shared = { n: 1 };
+      const message = { hello: "parent", list: [1, 2], bytes: new Uint8Array([1, 2, 3]) };
+      message.self = message;
+      message.first = shared;
+      message.second = shared;
+      child.send(message);
     });
   });
   expect(reply.echo.hello).toBe("parent");
   expect(reply.echo.list).toEqual([1, 2]);
   expect(Array.from(reply.echo.bytes).join(",")).toBe("1,2,3");
+  expect(reply.echo.self === reply.echo).toBe(true);
+  expect(reply.echo.first === reply.echo.second).toBe(true);
   expect(reply.args).toBe("alpha,beta");
   expect(reply.connected).toBe(true);
   expect(reply.hasChannel).toBe(true);

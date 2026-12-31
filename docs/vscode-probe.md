@@ -689,6 +689,6 @@ full VS Code `out/` build.
    `child_process`/`fork`/IPC, `[capabilities] process`): worker threads,
    child processes, source-bundle fork IPC, sync spawn/exec variants, Unix
    signal listeners and process-tree teardown have landed; Windows job objects,
-   non-stack worker limits and richer clone values remain.
+   non-stack worker limits and handle passing remain.
 5. Start the P0 Node stdlib work using real package acceptance cases; this work
    is shared by options C and D.

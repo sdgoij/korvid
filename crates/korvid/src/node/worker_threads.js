@@ -118,6 +118,12 @@ function encodeClone(value, transfers, seen) {
     }
     return ["p", value._portId];
   }
+  const existing = seen.get(value);
+  if (existing !== undefined) {
+    return ["x", existing];
+  }
+  const id = seen.size;
+  seen.set(value, id);
   if (value instanceof ArrayBuffer) {
     if (value.detached === true) {
       throw dataCloneError("ArrayBuffer is detached and could not be cloned");
@@ -145,43 +151,35 @@ function encodeClone(value, transfers, seen) {
   if (value instanceof Error) {
     return ["e", value.name, value.message, typeof value.stack === "string" ? value.stack : ""];
   }
-  if (seen.has(value)) {
-    throw dataCloneError("cyclic object cannot be cloned");
+  if (Array.isArray(value)) {
+    const items = [];
+    for (const item of value) {
+      items.push(encodeClone(item, transfers, seen));
+    }
+    return ["a", items];
   }
-  seen.add(value);
-  try {
-    if (Array.isArray(value)) {
-      const items = [];
-      for (const item of value) {
-        items.push(encodeClone(item, transfers, seen));
-      }
-      return ["a", items];
-    }
-    if (value instanceof Map) {
-      const entries = [];
-      for (const [key, item] of value) {
-        entries.push([encodeClone(key, transfers, seen), encodeClone(item, transfers, seen)]);
-      }
-      return ["m", entries];
-    }
-    if (value instanceof Set) {
-      const items = [];
-      for (const item of value) {
-        items.push(encodeClone(item, transfers, seen));
-      }
-      return ["s", items];
-    }
+  if (value instanceof Map) {
     const entries = [];
-    for (const key of Object.keys(value)) {
-      entries.push([key, encodeClone(value[key], transfers, seen)]);
+    for (const [key, item] of value) {
+      entries.push([encodeClone(key, transfers, seen), encodeClone(item, transfers, seen)]);
     }
-    return ["o", entries];
-  } finally {
-    seen.delete(value);
+    return ["m", entries];
   }
+  if (value instanceof Set) {
+    const items = [];
+    for (const item of value) {
+      items.push(encodeClone(item, transfers, seen));
+    }
+    return ["s", items];
+  }
+  const entries = [];
+  for (const key of Object.keys(value)) {
+    entries.push([key, encodeClone(value[key], transfers, seen)]);
+  }
+  return ["o", entries];
 }
 
-function decodeClone(encoded) {
+function decodeClone(encoded, nodes = []) {
   if (encoded === null) {
     return null;
   }
@@ -196,30 +194,44 @@ function decodeClone(encoded) {
       return encoded[1] === "NaN" ? NaN : encoded[1] === "Infinity" ? Infinity : -Infinity;
     case "i":
       return BigInt(encoded[1]);
+    case "x":
+      return nodes[encoded[1]];
     case "p":
       return ensurePort(encoded[1]);
-    case "b":
-      return decodeBytes(encoded[1]);
+    case "b": {
+      const bytes = decodeBytes(encoded[1]);
+      nodes.push(bytes);
+      return bytes;
+    }
     case "y": {
       const bytes = decodeBytes(encoded[1]);
       const buffer = new ArrayBuffer(bytes.length);
       new Uint8Array(buffer).set(bytes);
+      nodes.push(buffer);
       return buffer;
     }
     case "v": {
       const bytes = decodeBytes(encoded[2]);
       const Constructor = TYPED_ARRAYS[encoded[1]];
-      if (typeof Constructor !== "function") {
-        return bytes;
+      let view = bytes;
+      if (typeof Constructor === "function") {
+        const buffer = new ArrayBuffer(bytes.length);
+        new Uint8Array(buffer).set(bytes);
+        view = new Constructor(buffer);
       }
-      const buffer = new ArrayBuffer(bytes.length);
-      new Uint8Array(buffer).set(bytes);
-      return new Constructor(buffer);
+      nodes.push(view);
+      return view;
     }
-    case "d":
-      return new Date(encoded[1]);
-    case "r":
-      return new RegExp(encoded[1], encoded[2]);
+    case "d": {
+      const date = new Date(encoded[1]);
+      nodes.push(date);
+      return date;
+    }
+    case "r": {
+      const regexp = new RegExp(encoded[1], encoded[2]);
+      nodes.push(regexp);
+      return regexp;
+    }
     case "e": {
       const error = new Error(encoded[2]);
       error.name = encoded[1] || "Error";
@@ -230,33 +242,38 @@ function decodeClone(encoded) {
           void ignored;
         }
       }
+      nodes.push(error);
       return error;
     }
     case "a": {
       const items = [];
+      nodes.push(items);
       for (const item of encoded[1]) {
-        items.push(decodeClone(item));
+        items.push(decodeClone(item, nodes));
       }
       return items;
     }
     case "m": {
       const map = new Map();
+      nodes.push(map);
       for (const [key, item] of encoded[1]) {
-        map.set(decodeClone(key), decodeClone(item));
+        map.set(decodeClone(key, nodes), decodeClone(item, nodes));
       }
       return map;
     }
     case "s": {
       const set = new Set();
+      nodes.push(set);
       for (const item of encoded[1]) {
-        set.add(decodeClone(item));
+        set.add(decodeClone(item, nodes));
       }
       return set;
     }
     case "o": {
       const object = {};
+      nodes.push(object);
       for (const [key, item] of encoded[1]) {
-        object[key] = decodeClone(item);
+        object[key] = decodeClone(item, nodes);
       }
       return object;
     }
@@ -425,7 +442,7 @@ export class MessagePort extends EventEmitter {
         }
       }
     }
-    const data = JSON.stringify(encodeClone(value, transfers, new Set()));
+    const data = JSON.stringify(encodeClone(value, transfers, new Map()));
     const transferIds = transfers.map((port) => port._portId);
     bridge().portPost(this._portId, data, JSON.stringify(transferIds));
     for (const buffer of buffers) {
@@ -561,7 +578,7 @@ export class Worker extends EventEmitter {
         stackSizeMb = value;
       }
     }
-    const encodedData = encodeClone(normalized.workerData, [], new Set());
+    const encodedData = encodeClone(normalized.workerData, [], new Map());
     const payload = JSON.stringify({
       workerData: JSON.stringify(encodedData),
       name: typeof normalized.name === "string" ? normalized.name : undefined,

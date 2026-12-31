@@ -682,8 +682,8 @@ fans `process.stdin` chunks out to realms that started consuming stdin.
 fork child boots a fresh realm from the same bundle, evaluates the requested
 module, and pumps its IPC queue in a headless loop until the channel closes or
 no referenced work remains; its structured clone subset covers primitives,
-arrays, plain objects, Date/RegExp/Error, Map/Set and binary views as base64
-(no transferables). `spawnSync`/`execFileSync`/`execSync` run inline on the
+arrays, plain objects, Date/RegExp/Error, Map/Set and binary views as base64,
+preserving shared references and cycles (no transferables). `spawnSync`/`execFileSync`/`execSync` run inline on the
 calling realm's thread and block it until the child exits; use them from tests,
 worker threads or fork children rather than the main UI realm. Spawning, fork
 and the sync variants are gated by `[capabilities] process`.

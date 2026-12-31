@@ -577,3 +577,47 @@ fn worker_resource_limits_validate_and_apply_the_stack_size() -> Result<(), Stri
     let app = launch(LIMITS_MAIN, LIMITS_WORKER).map_err(|error| error.to_string())?;
     wait_for(&app, "RangeError,TypeError,TypeError|limits:limits")
 }
+
+const CYCLIC_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const worker = new Worker("src/worker.js");
+  worker.on("message", (message) => {
+    out =
+      "self=" +
+      (message.self === message) +
+      "|a=" +
+      (message.a === message.b) +
+      "|a.self=" +
+      (message.a.self === message) +
+      "|value=" +
+      message.a.value;
+  });
+  worker.on("error", (error) => {
+    out = "error:" + error.message;
+  });
+  const shared = { value: 3 };
+  const message = { self: null, a: shared, b: shared };
+  message.self = message;
+  shared.self = message;
+  worker.postMessage(message);
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+const CYCLIC_WORKER: &str = r#"
+import { parentPort } from "node:worker_threads";
+
+parentPort.on("message", (message) => {
+  parentPort.postMessage(message);
+});
+"#;
+
+#[test]
+fn worker_messages_preserve_cycles_and_shared_references() -> Result<(), String> {
+    let app = launch(CYCLIC_MAIN, CYCLIC_WORKER).map_err(|error| error.to_string())?;
+    wait_for(&app, "self=true|a=true|a.self=true|value=3")
+}
