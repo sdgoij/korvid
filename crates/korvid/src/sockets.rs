@@ -17,6 +17,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer, ServerName, UnixTime,
 };
+use rustls::server::WebPkiClientVerifier;
 use rustls::{
     ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, RootCertStore, ServerConfig,
     ServerConnection, SignatureScheme, StreamOwned,
@@ -37,11 +38,19 @@ pub(crate) struct SocketManager {
 pub(crate) struct TlsClientOptions {
     pub servername: String,
     pub reject_unauthorized: bool,
+    pub cert_pem: Option<String>,
+    pub key_pem: Option<String>,
 }
 
 /// Build a rustls server configuration from PEM-encoded certificate chain and
 /// private key text (the `cert`/`key` options of `https.createServer`).
-pub(crate) fn server_tls_config(cert_pem: &str, key_pem: &str) -> Result<Arc<ServerConfig>, String> {
+/// `request_cert` enables mTLS client verification against `ca_pem`.
+pub(crate) fn server_tls_config(
+    cert_pem: &str,
+    key_pem: &str,
+    ca_pem: Option<&str>,
+    request_cert: bool,
+) -> Result<Arc<ServerConfig>, String> {
     let certs = parse_pem_blocks(cert_pem, "CERTIFICATE")?
         .into_iter()
         .map(CertificateDer::from)
@@ -51,12 +60,36 @@ pub(crate) fn server_tls_config(cert_pem: &str, key_pem: &str) -> Result<Arc<Ser
     }
     let key = parse_private_key(key_pem)?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = ServerConfig::builder_with_provider(provider)
+    let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .map_err(|error| format!("tls: cannot build server configuration: {error}"))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|error| format!("tls: invalid server certificate or key: {error}"))?;
+        .map_err(|error| format!("tls: cannot build server configuration: {error}"))?;
+    let config = if request_cert {
+        let Some(ca_pem) = ca_pem else {
+            return Err("tls: requestCert requires a `ca` certificate for client verification".to_owned());
+        };
+        let mut roots = RootCertStore::empty();
+        let ca_certs = parse_pem_blocks(ca_pem, "CERTIFICATE")?;
+        if ca_certs.is_empty() {
+            return Err("tls: no CERTIFICATE block found in server `ca`".to_owned());
+        }
+        for der in ca_certs {
+            roots
+                .add(CertificateDer::from(der))
+                .map_err(|error| format!("tls: invalid client CA certificate: {error}"))?;
+        }
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .map_err(|error| format!("tls: cannot build client verifier: {error}"))?;
+        builder
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+            .map_err(|error| format!("tls: invalid server certificate or key: {error}"))?
+    } else {
+        builder
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|error| format!("tls: invalid server certificate or key: {error}"))?
+    };
     Ok(Arc::new(config))
 }
 
@@ -138,6 +171,9 @@ pub(crate) enum SocketEvent {
         id: u64,
         bytes: Vec<u8>,
     },
+    Writable {
+        id: u64,
+    },
     End {
         id: u64,
     },
@@ -149,6 +185,10 @@ pub(crate) enum SocketEvent {
     Closed {
         id: u64,
         had_error: bool,
+    },
+    Secure {
+        id: u64,
+        authorized: bool,
     },
     Listening {
         id: u64,
@@ -191,6 +231,7 @@ impl SocketEvent {
             Self::Connected { id } => format!(r#"{{"id":{id},"type":"connect"}}"#),
             Self::SecureConnected { id } => format!(r#"{{"id":{id},"type":"secureConnect"}}"#),
             Self::Data { id, bytes } => format!(r#"{{"id":{id},"type":"data","data":"{}"}}"#, base64::encode(bytes)),
+            Self::Writable { id } => format!(r#"{{"id":{id},"type":"written"}}"#),
             Self::End { id } => format!(r#"{{"id":{id},"type":"end"}}"#),
             Self::Error { id, message, code } => serde_json::json!({
                 "id": id,
@@ -201,6 +242,9 @@ impl SocketEvent {
             .to_string(),
             Self::Closed { id, had_error } => {
                 format!(r#"{{"id":{id},"type":"close","hadError":{had_error}}}"#)
+            }
+            Self::Secure { id, authorized } => {
+                format!(r#"{{"id":{id},"type":"secure","authorized":{authorized}}}"#)
             }
             Self::Listening { id, address, port } => serde_json::json!({
                 "id": id,
@@ -622,6 +666,13 @@ fn run_server_tls_io(
             }
         }
     }
+    push_event(
+        &events,
+        SocketEvent::Secure {
+            id,
+            authorized: stream.conn.peer_certificates().is_some_and(|certs| !certs.is_empty()),
+        },
+    );
     run_io(id, stream, commands, events);
 }
 
@@ -631,7 +682,11 @@ fn establish_tls(
     options: &TlsClientOptions,
     events: &Arc<Mutex<VecDeque<SocketEvent>>>,
 ) -> Option<StreamOwned<ClientConnection, TcpStream>> {
-    let config = match client_config(options.reject_unauthorized) {
+    let config = match client_config(
+        options.reject_unauthorized,
+        options.cert_pem.as_deref(),
+        options.key_pem.as_deref(),
+    ) {
         Ok(config) => config,
         Err(message) => {
             push_error_message(events, id, message, "ERR_TLS_CONFIG");
@@ -704,21 +759,39 @@ fn tls_error_code(error: &TlsError) -> &'static str {
     }
 }
 
-fn client_config(reject_unauthorized: bool) -> Result<Arc<ClientConfig>, String> {
+fn client_config(
+    reject_unauthorized: bool,
+    cert_pem: Option<&str>,
+    key_pem: Option<&str>,
+) -> Result<Arc<ClientConfig>, String> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|error| format!("tls: cannot build client configuration: {error}"))?;
-    let mut config = if reject_unauthorized {
+    let builder = if reject_unauthorized {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        builder.with_root_certificates(roots).with_no_client_auth()
+        builder.with_root_certificates(roots)
     } else {
         let verifier = Arc::new(NoCertificateVerification(provider));
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth()
+        builder.dangerous().with_custom_certificate_verifier(verifier)
+    };
+    let mut config = match (cert_pem, key_pem) {
+        (None, None) => builder.with_no_client_auth(),
+        (Some(cert_pem), Some(key_pem)) => {
+            let certs = parse_pem_blocks(cert_pem, "CERTIFICATE")?
+                .into_iter()
+                .map(CertificateDer::from)
+                .collect::<Vec<_>>();
+            if certs.is_empty() {
+                return Err("tls: no CERTIFICATE block found in client `cert`".to_owned());
+            }
+            let key = parse_private_key(key_pem)?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|error| format!("tls: invalid client certificate or key: {error}"))?
+        }
+        _ => return Err("tls: client `cert` and `key` must be provided together".to_owned()),
     };
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(config))
@@ -812,6 +885,7 @@ fn run_io<S: SocketIo>(
                         push_event(&events, SocketEvent::Closed { id, had_error: true });
                         return;
                     }
+                    push_event(&events, SocketEvent::Writable { id });
                 }
                 Ok(SocketCommand::End) => {
                     if !write_closed {

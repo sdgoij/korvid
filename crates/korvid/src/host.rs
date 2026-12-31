@@ -4027,6 +4027,8 @@ struct NetConnectOptions {
     tls: bool,
     servername: Option<String>,
     reject_unauthorized: Option<bool>,
+    cert_pem: Option<String>,
+    key_pem: Option<String>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -4034,6 +4036,8 @@ struct NetConnectOptions {
 struct NetListenOptions {
     cert_pem: Option<String>,
     key_pem: Option<String>,
+    ca_pem: Option<String>,
+    request_cert: bool,
 }
 
 fn authorize_net_host(shared: &Shared, host: &str) -> Result<(), JsError> {
@@ -4089,6 +4093,8 @@ fn native_net_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValu
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| host.clone()),
         reject_unauthorized: options.reject_unauthorized.unwrap_or(true),
+        cert_pem: options.cert_pem,
+        key_pem: options.key_pem,
     });
     let state_rc = shared.state();
     let mut state = state_rc.borrow_mut();
@@ -4117,7 +4123,7 @@ fn native_net_listen(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue
     let tls = match (options.cert_pem, options.key_pem) {
         (None, None) => None,
         (Some(cert_pem), Some(key_pem)) => Some(
-            crate::sockets::server_tls_config(&cert_pem, &key_pem)
+            crate::sockets::server_tls_config(&cert_pem, &key_pem, options.ca_pem.as_deref(), options.request_cert)
                 .map_err(|message| type_error(format!("netListen: {message}")))?,
         ),
         _ => {

@@ -142,13 +142,38 @@ export function isIP(host) {
   return 0;
 }
 
+function pemText(value, name) {
+  if (typeof value === "string") {
+    return value;
+  }
+  if (value instanceof Uint8Array) {
+    return Buffer.from(value).toString("latin1");
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => pemText(item, name)).join("\n");
+  }
+  throw new TypeError("net: option `" + name + "` must be a PEM string, Buffer or array");
+}
+
 function bridgeConnectOptions(options) {
+  if (options.pfx !== undefined && options.pfx !== null) {
+    throw new Error("net: pfx client certificates are not supported; provide PEM cert/key");
+  }
   const payload = {
     tls: options.tls === true,
     rejectUnauthorized: options.rejectUnauthorized !== false,
   };
   if (typeof options.servername === "string") {
     payload.servername = options.servername;
+  }
+  const hasCert = options.cert !== undefined && options.cert !== null;
+  const hasKey = options.key !== undefined && options.key !== null;
+  if (hasCert !== hasKey) {
+    throw new TypeError("net: client `cert` and `key` must be provided together");
+  }
+  if (hasCert) {
+    payload.certPem = pemText(options.cert, "cert");
+    payload.keyPem = pemText(options.key, "key");
   }
   return JSON.stringify(payload);
 }
@@ -191,6 +216,7 @@ export class Socket extends Duplex {
     this._port = null;
     this._timeoutMs = 0;
     this._timer = null;
+    this._pendingWrite = null;
   }
 
   get connecting() {
@@ -276,9 +302,17 @@ export class Socket extends Duplex {
       case "secureConnect":
         this.emit("secureConnect");
         break;
+      case "secure":
+        this.authorized = Boolean(event.authorized);
+        this.emit("secure");
+        break;
       case "data":
         this._refreshTimeout();
         this.push(Buffer.from(event.data === undefined ? "" : event.data, "base64"));
+        break;
+      case "written":
+        this._refreshTimeout();
+        this._settlePendingWrite(null);
         break;
       case "end":
         if (!this._readEnded) {
@@ -300,6 +334,14 @@ export class Socket extends Duplex {
         break;
       default:
         break;
+    }
+  }
+
+  _settlePendingWrite(error) {
+    const callback = this._pendingWrite;
+    this._pendingWrite = null;
+    if (typeof callback === "function") {
+      callback(error);
     }
   }
 
@@ -329,6 +371,7 @@ export class Socket extends Duplex {
       this._writableState.destroyed = true;
     }
     this._destroyed = true;
+    this._settlePendingWrite(null);
     this.emit("close", Boolean(hadError));
   }
 
@@ -351,7 +394,9 @@ export class Socket extends Duplex {
         void ignored;
       }
     }
-    return super.destroy(error);
+    const result = super.destroy(error);
+    this._settlePendingWrite(null);
+    return result;
   }
 
   _write(chunk, encoding, callback) {
@@ -366,14 +411,21 @@ export class Socket extends Duplex {
       callback(error);
       return;
     }
+    this._pendingWrite = callback;
+    let accepted;
     try {
-      bridge().netWrite(this._socketId, bytes.toString("base64"));
+      accepted = bridge().netWrite(this._socketId, bytes.toString("base64"));
     } catch (error) {
+      this._pendingWrite = null;
       callback(error);
       return;
     }
+    if (accepted === false) {
+      this._pendingWrite = null;
+      callback(new Error("net: socket is not connected"));
+      return;
+    }
     this._refreshTimeout();
-    callback();
   }
 
   _final(callback) {

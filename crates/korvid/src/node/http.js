@@ -996,13 +996,35 @@ function setupConnection(server, socket) {
   let state = "head";
   let current = null;
   let processing = false;
+  let headerTimer = null;
+  let requestTimer = null;
+  let keepAliveTimer = null;
   const maxHeadBytes = 1024 * 1024;
 
+  const clearTimer = (handle) => {
+    if (handle !== null) {
+      globalThis.clearTimeout(handle);
+    }
+    return null;
+  };
+  const clearTimers = () => {
+    headerTimer = clearTimer(headerTimer);
+    requestTimer = clearTimer(requestTimer);
+    keepAliveTimer = clearTimer(keepAliveTimer);
+  };
+  const armTimer = (milliseconds, task) => {
+    if (typeof milliseconds !== "number" || milliseconds <= 0) {
+      return null;
+    }
+    return globalThis.setTimeout(task, milliseconds);
+  };
+
   const detach = () => {
+    clearTimers();
     socket.removeListener("data", onData);
     socket.removeListener("end", onEnd);
     socket.removeListener("close", onClose);
-    socket.removeListener("error", onError);
+    socket.removeListener("timeout", onTimeout);
   };
 
   const closeSocket = () => {
@@ -1016,6 +1038,37 @@ function setupConnection(server, socket) {
     } catch (ignored) {
       void ignored;
     }
+  };
+
+  const armHeaderTimer = () => {
+    headerTimer = clearTimer(headerTimer);
+    if (state !== "head") {
+      return;
+    }
+    headerTimer = armTimer(server.headersTimeout, () => {
+      headerTimer = null;
+      closeSocket();
+    });
+  };
+
+  const armKeepAliveTimer = () => {
+    keepAliveTimer = clearTimer(keepAliveTimer);
+    keepAliveTimer = armTimer(server.keepAliveTimeout, () => {
+      keepAliveTimer = null;
+      if (state === "head" && current === null) {
+        closeSocket();
+      }
+    });
+  };
+
+  const armRequestTimer = () => {
+    requestTimer = clearTimer(requestTimer);
+    requestTimer = armTimer(server.requestTimeout, () => {
+      requestTimer = null;
+      if (state !== "closed" && state !== "upgrade") {
+        closeSocket();
+      }
+    });
   };
 
   const fail = (message, code) => {
@@ -1052,8 +1105,14 @@ function setupConnection(server, socket) {
     if (!cur.bodyDone || state !== "body") {
       return;
     }
+    requestTimer = clearTimer(requestTimer);
     state = "head";
     current = null;
+    if (buffer.length > 0) {
+      armHeaderTimer();
+    } else {
+      armKeepAliveTimer();
+    }
     process();
   };
 
@@ -1088,6 +1147,8 @@ function setupConnection(server, socket) {
             }
             return;
           }
+          headerTimer = clearTimer(headerTimer);
+          keepAliveTimer = clearTimer(keepAliveTimer);
           const headText = buffer.subarray(0, marker).toString("latin1");
           buffer = buffer.subarray(marker + 4);
           let info;
@@ -1149,6 +1210,7 @@ function setupConnection(server, socket) {
           }
           current = cur;
           state = "body";
+          armRequestTimer();
           res.once("finish", () => {
             cur.responseDone = true;
             maybeFinish(cur);
@@ -1251,6 +1313,10 @@ function setupConnection(server, socket) {
     if (state === "closed" || state === "upgrade") {
       return;
     }
+    if (state === "head" && keepAliveTimer !== null) {
+      keepAliveTimer = clearTimer(keepAliveTimer);
+      armHeaderTimer();
+    }
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     buffer = buffer.length === 0 ? bytes : Buffer.concat([buffer, bytes]);
     process();
@@ -1288,10 +1354,22 @@ function setupConnection(server, socket) {
     detach();
   }
 
+  function onTimeout() {
+    if (state === "closed" || state === "upgrade") {
+      return;
+    }
+    server.emit("timeout", socket);
+  }
+
   socket.on("data", onData);
   socket.on("end", onEnd);
   socket.on("close", onClose);
   socket.on("error", onError);
+  socket.on("timeout", onTimeout);
+  if (typeof server.timeout === "number" && server.timeout > 0) {
+    socket.setTimeout(server.timeout);
+  }
+  armHeaderTimer();
 }
 
 class Server extends net.Server {
@@ -1302,6 +1380,11 @@ class Server extends net.Server {
     }
     super();
     this._httpOptions = options !== null && typeof options === "object" ? options : {};
+    this.headersTimeout = typeof this._httpOptions.headersTimeout === "number" ? this._httpOptions.headersTimeout : 60000;
+    this.requestTimeout = typeof this._httpOptions.requestTimeout === "number" ? this._httpOptions.requestTimeout : 300000;
+    this.keepAliveTimeout =
+      typeof this._httpOptions.keepAliveTimeout === "number" ? this._httpOptions.keepAliveTimeout : 5000;
+    this.timeout = typeof this._httpOptions.timeout === "number" ? this._httpOptions.timeout : 0;
     if (typeof requestListener === "function") {
       this.on("request", requestListener);
     }
@@ -1311,10 +1394,10 @@ class Server extends net.Server {
   }
 
   setTimeout(milliseconds, callback = undefined) {
+    this.timeout = Number(milliseconds) || 0;
     if (typeof callback === "function") {
       this.once("timeout", callback);
     }
-    void milliseconds;
     return this;
   }
 

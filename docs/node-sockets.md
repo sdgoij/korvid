@@ -51,12 +51,12 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
   A headless test covers HTTPS GET plus a TLS `upgrade` round-trip, and socket
   workers send a `close_notify` on peer EOF so TLS peers close cleanly.
 - Next: hardening (timeouts, backpressure, TLS options such as client
-  certificates). The separate `net_listen` capability is implemented
-  (optional, inherits `net` when unset) and covered by headless tests for
-  disablement, allowlist bind checks, and bind-without-outbound separation.
-  `net.Server.close()` now waits for active connections before emitting
-  `close`. A GPUI view test verifies dev reload drops the old realm's
-  `SocketManager`: accepted sockets close and the old listener stops accepting.
+  - Next: TLS options such as PKCS#12 `pfx` (currently rejected with a clear
+  error; PEM `cert`/`key`/`ca` client certificates and server `requestCert` are
+  supported). Socket writes now wait for a worker acknowledgement, so
+  `Socket.write()` returns `false` above the writable high-water mark and emits
+  `drain` when the worker flushes; `http.Server` enforces `headersTimeout`,
+  `requestTimeout`, `keepAliveTimeout` and `setTimeout` socket timeouts.
 
 ## Goals
 
@@ -198,8 +198,10 @@ destroys every socket from the previous realm (same pattern as
 - TLS servers (`https.createServer`) parse PEM `cert` and `key` options
   (PKCS#8, PKCS#1 or SEC1 private keys) and run the rustls server handshake on
   each accepted worker thread; the decrypted stream reuses the ordinary socket
-  I/O loop. Client certificate verification, `pfx`/`passphrase` and TLS
-  session resumption are out of scope for now.
+  I/O loop. `ca` + `requestCert: true` enables mTLS client-certificate
+  verification against the given CA, and accepted sockets report `authorized`
+  after verification. `pfx`/`passphrase` and TLS session resumption are out of
+  scope for now.
 
 ### 4. JS modules
 
@@ -217,7 +219,9 @@ idiomatic Node shapes:
   `Socket` (echo/read/write/destroy work through the same bridge), and
   `error`/`close` events. Unix domain socket paths are refused clearly.
 - Socket events: `connect`, `data`, `end`, `close`, `error`, `timeout`,
-  `drain`, `lookup` (synthetic).
+  `drain`, `lookup` (synthetic), plus the worker `written` acknowledgement used
+  internally for backpressure. `pfx` options are rejected with a clear error;
+  use PEM `cert`/`key`.
 - `setNoDelay`, `setKeepAlive`, `setTimeout`, `ref`/`unref`, `destroy`,
   `pause`/`resume`, `remoteAddress`/`remotePort`/`localPort`.
 - `encoding` handling: `setEncoding`, string writes with utf8/base64/hex, and
@@ -225,10 +229,11 @@ idiomatic Node shapes:
 
 #### `node:tls`
 
-`TLSSocket extends net.Socket`; `tls.connect(options[, callback])` requests a
+- `TLSSocket extends net.Socket`; `tls.connect(options[, callback])` requests a
 TLS worker (or upgrades through the `UpgradeTls` command) and maps certificate
-options (`servername`, `rejectUnauthorized`, `ca`, `cert`, `key` are parsed and
-forwarded; unsupported ones fail with a clear error). Default port is 443.
+options (`servername`, `rejectUnauthorized`, and PEM `cert`/`key` client
+identities are parsed and forwarded; `pfx` and other unsupported ones fail
+with a clear error). Default port is 443.
 
 #### `node:http` / `node:https`
 
@@ -258,9 +263,12 @@ header parsing:
   socket, head)` when an `Upgrade` header is present, leaving the socket live
   for `ws` handshakes. Responses use explicit `Content-Length` or HTTP/1.1 chunked
   encoding, and keep-alive connections are reused when the client allows it.
-  `https.createServer({ cert, key }, ...)` returns an `https.Server` whose
-  accepted sockets are TLS (`socket.encrypted === true`); the rest of the HTTP
-  server path is shared.
+  The server enforces `headersTimeout` (60s default), `requestTimeout` (300s),
+  `keepAliveTimeout` (5s) and `setTimeout` idle socket timeouts.
+  `https.createServer({ cert, key, ca?, requestCert? }, ...)` returns an
+  `https.Server` whose accepted sockets are TLS (`socket.encrypted === true`,
+  `socket.authorized` after client-certificate verification); the rest of the
+  HTTP server path is shared.
 
 ### 5. Event-loop integration
 

@@ -39,6 +39,9 @@ function normalizeArgs(args) {
   if (options.rejectUnauthorized === undefined) {
     options.rejectUnauthorized = true;
   }
+  if (options.pfx !== undefined && options.pfx !== null) {
+    throw new Error("tls: pfx client certificates are not supported; provide PEM cert/key");
+  }
   options.tls = true;
   return { options, callback };
 }

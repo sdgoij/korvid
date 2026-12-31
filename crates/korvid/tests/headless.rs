@@ -781,6 +781,71 @@ fn net_server_close_waits_for_open_connections() -> Result<(), String> {
     Ok(())
 }
 
+const HTTP_HEADERS_TIMEOUT_APP: &str = r#"
+import { div } from "korvid";
+import http from "node:http";
+
+export default async function main(app) {
+  let port = 0;
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Length": 0 });
+    res.end();
+  });
+  server.headersTimeout = 30;
+  server.on("listening", () => {
+    port = server.address().port;
+  });
+  server.listen(0, "127.0.0.1");
+  await app.openWindow({}, () => div().child("port=" + port));
+}
+"#;
+
+#[test]
+fn http_server_headers_timeout_closes_idle_connections() -> Result<(), String> {
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", HTTP_HEADERS_TIMEOUT_APP)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let port = loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if let Some(found) = current.split("port=").nth(1).and_then(|rest| rest.parse::<u16>().ok())
+            && found > 0
+        {
+            break found;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("http timeout server did not listen: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", port))
+        .map_err(|error| format!("connect 127.0.0.1:{port}: {error}"))?;
+    client
+        .set_read_timeout(Some(Duration::from_millis(25)))
+        .map_err(|error| error.to_string())?;
+    let mut buffer = [0u8; 16];
+    let closed_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let _ = app.render(1)?;
+        match std::io::Read::read(&mut client, &mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return Ok(()),
+        }
+        if Instant::now() > closed_deadline {
+            return Err("http headers timeout did not close the idle socket".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 const TLS_CERT: &[u8] = include_bytes!("fixtures/tls-cert.der");
 const TLS_KEY: &[u8] = include_bytes!("fixtures/tls-key.der");
 
@@ -1091,6 +1156,66 @@ fn node_http_upgrade_hands_over_the_socket_and_head_bytes() -> Result<(), String
     Ok(())
 }
 
+const NODE_NET_BACKPRESSURE_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import net from "node:net";
+
+export default async function main(app) {
+  let ok = null;
+  let drained = false;
+  let received = 0;
+  const socket = net.connect({ host: "127.0.0.1", port: __PORT__ });
+  socket.on("drain", () => {
+    drained = true;
+  });
+  socket.on("connect", () => {
+    ok = socket.write("x".repeat(20000));
+  });
+  socket.on("data", (chunk) => {
+    received += Buffer.from(chunk).length;
+  });
+  await app.openWindow({}, () =>
+    div().child("ok=" + ok + "|drained=" + drained + "|received=" + received),
+  );
+}
+"#;
+
+#[test]
+fn node_net_write_reports_backpressure_and_emits_drain() -> Result<(), String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+    let port = listener.local_addr().map_err(|error| error.to_string())?.port();
+    let server = std::thread::spawn(move || -> Result<(), String> {
+        let (mut stream, _) = listener.accept().map_err(|error| error.to_string())?;
+        let mut payload = vec![0u8; 20_000];
+        stream.read_exact(&mut payload).map_err(|error| error.to_string())?;
+        stream.write_all(&payload).map_err(|error| error.to_string())?;
+        stream.flush().map_err(|error| error.to_string())?;
+        Ok(())
+    });
+    let source = NODE_NET_BACKPRESSURE_APP.replace("__PORT__", &port.to_string());
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", &source)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "ok=false|drained=true|received=20000" {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("backpressure did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    server
+        .join()
+        .map_err(|error| format!("echo server panicked: {error:?}"))??;
+    Ok(())
+}
+
 const NODE_NET_SERVER_APP: &str = r#"
 import { div } from "korvid";
 import { Buffer } from "node:buffer";
@@ -1278,6 +1403,9 @@ fn node_http_server_answers_requests_and_upgrades() -> Result<(), String> {
     Ok(())
 }
 
+const TLS_CLIENT_CERT: &[u8] = include_bytes!("fixtures/tls-client-cert.der");
+const TLS_CLIENT_KEY: &[u8] = include_bytes!("fixtures/tls-client-key.der");
+
 fn pem_block(label: &str, der: &[u8]) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(der);
     let mut out = format!("-----BEGIN {label}-----\n");
@@ -1392,6 +1520,97 @@ fn node_https_server_answers_requests_and_upgrades() -> Result<(), String> {
         }
         if Instant::now() > deadline {
             return Err(format!("https server did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+const NODE_MTLS_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import https from "node:https";
+
+export default async function main(app) {
+  let status = 0;
+  let body = "";
+  let rejected = false;
+  let failure = "";
+  const cert = __CERT__;
+  const key = __KEY__;
+  const clientCert = __CLIENT_CERT__;
+  const clientKey = __CLIENT_KEY__;
+  const server = https.createServer({ cert, key, ca: cert, requestCert: true }, (req, res) => {
+    const text = "authorized=" + req.socket.authorized + "|encrypted=" + req.socket.encrypted;
+    res.writeHead(200, { "Content-Type": "text/plain", "Content-Length": text.length });
+    res.end(text);
+  });
+  server.on("error", (error) => {
+    failure += "listen:" + error.message;
+  });
+  server.on("listening", () => {
+    const port = server.address().port;
+    const req = https.get(
+      { host: "127.0.0.1", port, path: "/mtls", rejectUnauthorized: false, cert: clientCert, key: clientKey },
+      (res) => {
+        status = res.statusCode;
+        res.on("data", (chunk) => {
+          body += Buffer.from(chunk).toString();
+        });
+        res.on("end", () => {
+          const bad = https.get(
+            { host: "127.0.0.1", port, path: "/mtls", rejectUnauthorized: false },
+            () => {
+              failure += "unexpected-response";
+            },
+          );
+          bad.on("error", () => {
+            rejected = true;
+            server.close();
+          });
+        });
+      },
+    );
+    req.on("error", (error) => {
+      failure += "get:" + error.message;
+    });
+  });
+  server.listen(0, "127.0.0.1");
+
+  await app.openWindow({}, () =>
+    div().child(
+      "status=" + status + "|body=" + body + "|rejected=" + rejected + "|error=" + failure,
+    ),
+  );
+}
+"#;
+
+#[test]
+fn node_https_server_requires_a_client_certificate_when_configured() -> Result<(), String> {
+    let cert = serde_json::to_string(&pem_block("CERTIFICATE", TLS_CERT)).map_err(|error| error.to_string())?;
+    let key = serde_json::to_string(&pem_block("PRIVATE KEY", TLS_KEY)).map_err(|error| error.to_string())?;
+    let client_cert =
+        serde_json::to_string(&pem_block("CERTIFICATE", TLS_CLIENT_CERT)).map_err(|error| error.to_string())?;
+    let client_key =
+        serde_json::to_string(&pem_block("PRIVATE KEY", TLS_CLIENT_KEY)).map_err(|error| error.to_string())?;
+    let source = NODE_MTLS_APP
+        .replace("__CERT__", &cert)
+        .replace("__KEY__", &key)
+        .replace("__CLIENT_CERT__", &client_cert)
+        .replace("__CLIENT_KEY__", &client_key);
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", &source)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "status=200|body=authorized=true|encrypted=true|rejected=true|error=" {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("mtls server did not settle: {current}"));
         }
         std::thread::sleep(Duration::from_millis(5));
     }
