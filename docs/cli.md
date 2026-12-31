@@ -1095,7 +1095,9 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   `process.on('exit')` listeners run once with the exit code when a realm
   finishes, and `process.stdout`/`stderr` are minimal writable streams over
   the host console (following the child's stdio pipe/inherit/ignore). OS
-  signal listeners, process-tree termination, `process.ppid` and
+  On realm teardown non-detached children receive `SIGTERM` first, then
+  `SIGKILL` after a short grace period on Unix (Windows terminates directly).
+  OS signal listeners, automatic process-tree termination, `process.ppid` and
   `process.stdin` remain later phases. Spawned processes are ordinary OS processes under the
   user's account, so the allowlist is a guardrail, not a sandbox.
 

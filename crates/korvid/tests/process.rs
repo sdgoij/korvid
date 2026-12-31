@@ -647,6 +647,51 @@ fn negative_pid_signals_a_detached_process_group() -> Result<(), String> {
     wait_for(&app, "alive=true|killed=true|signal=SIGTERM")
 }
 
+#[cfg(unix)]
+#[test]
+fn realm_teardown_terminates_children_with_sigterm_first() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let marker = dir.path().join("terminated.txt");
+    let script = format!(
+        "trap 'echo term > {}; kill $! 2>/dev/null; exit 0' TERM; echo ready; sleep 10 & wait",
+        marker.display()
+    );
+    let main = format!(
+        r#"
+import {{ div }} from "korvid";
+import {{ spawn }} from "node:child_process";
+
+export default async function main(app) {{
+  let out = "pending";
+  const child = spawn("sh", ["-c", {}]);
+  child.stdout.on("data", (chunk) => {{
+    if (chunk.toString().indexOf("ready") !== -1) {{
+      out = "ready";
+    }}
+  }});
+  await app.openWindow({{}}, () => div().child(out));
+}}
+"#,
+        serde_json::to_string(&script).unwrap_or_default()
+    );
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", main)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "ready")?;
+    drop(app);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !marker.is_file() {
+        if Instant::now() > deadline {
+            return Err("child did not run its SIGTERM trap on realm teardown".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
 const PROCESS_KILL_DISABLED_MAIN: &str = r#"
 import { div } from "korvid";
 

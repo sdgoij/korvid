@@ -477,9 +477,12 @@ messages through their parent without colliding in the port hub. `child.kill`
 and `process.kill` forward named/numeric signals on Unix (`SIGTERM`, `SIGKILL`,
 `SIGINT`, ...), `process.kill(-pid, ...)` signals the process group of a
 `detached` child, while Windows terminates directly and unknown signals error.
-OS signal listeners/handlers (`process.on('SIGINT')`), automatic process-tree
-termination, Windows job objects, compiled snapshot fork, `process.stdin` and
-`process.ppid` remain open.
+Realm teardown (`teardown_native`) explicitly releases the process, worker and
+socket registries: non-detached children receive `SIGTERM` first and `SIGKILL`
+after a short grace period on Unix (Windows terminates directly), and workers
+are terminated and joined. OS signal listeners/handlers (`process.on('SIGINT')`),
+automatic process-tree termination, Windows job objects, compiled snapshot fork,
+`process.stdin` and `process.ppid` remain open.
 
 ## Files likely touched
 

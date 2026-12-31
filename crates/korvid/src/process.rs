@@ -22,6 +22,7 @@ use crate::runner::ProcessCapability;
 
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const PROCESS_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+const PROCESS_TERMINATE_GRACE: Duration = Duration::from_millis(100);
 const READ_BUFFER_SIZE: usize = 16 * 1024;
 const IPC_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const IPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -316,6 +317,17 @@ impl Drop for ProcessRegistry {
     }
 }
 
+fn terminate_child(handle: &ProcessHandle) {
+    #[cfg(unix)]
+    {
+        let _ = send_unix_signal(handle.pid, "SIGTERM", false);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = handle.kill.send(ChildCommand::Kill);
+    }
+}
+
 fn drop_processes(handles: &mut HashMap<u64, ProcessHandle>) {
     for handle in handles.values() {
         if !handle.detached
@@ -324,7 +336,7 @@ fn drop_processes(handles: &mut HashMap<u64, ProcessHandle>) {
             let _ = stdin.send(StdinCommand::Close);
         }
         if !handle.detached {
-            let _ = handle.kill.send(ChildCommand::Kill);
+            terminate_child(handle);
         }
         if let Some(ipc) = &handle.ipc {
             ipc.stop.store(true, Ordering::SeqCst);
@@ -352,6 +364,13 @@ fn drop_processes(handles: &mut HashMap<u64, ProcessHandle>) {
         let Some(join) = handle.join.take() else {
             continue;
         };
+        let grace = Instant::now() + PROCESS_TERMINATE_GRACE;
+        while !join.is_finished() && Instant::now() < grace {
+            thread::sleep(Duration::from_millis(1));
+        }
+        if !join.is_finished() {
+            let _ = handle.kill.send(ChildCommand::Kill);
+        }
         while !join.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }

@@ -1018,6 +1018,21 @@ impl Shared {
         }
         #[cfg(not(feature = "napi8"))]
         let _ = pointer;
+        // The bridge closures hold `Shared` inside the engine, so the realm is
+        // not reclaimed by refcounting; release realm-scoped resources here.
+        let (fork_ipc, processes, workers, sockets) = {
+            let mut state = state_rc.borrow_mut();
+            (
+                state.fork_ipc.take(),
+                std::mem::take(&mut state.processes),
+                std::mem::take(&mut state.workers),
+                std::mem::take(&mut state.sockets),
+            )
+        };
+        drop(fork_ipc);
+        drop(processes);
+        drop(workers);
+        drop(sockets);
     }
 
     /// Give a worker realm its own manager over the process-wide port hub.
