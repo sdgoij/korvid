@@ -442,7 +442,8 @@ through the same path namespace.
   specifier must resolve to a bundled file, and bare specifiers other than the
   built-ins (`korvid`, `korvid/react`, `korvid/test` and the supported `node:`
   modules: `node:assert`, `node:buffer`, `node:child_process`,
-  `node:crypto`, `node:diagnostics_channel`, `node:dns`, `node:events`,
+  `node:crypto`, `node:dgram`, `node:diagnostics_channel`, `node:dns`,
+  `node:events`,
   `node:fs`, `node:fs/promises`, `node:http`, `node:https`, `node:module`,
   `node:net`, `node:os`, `node:path`, `node:perf_hooks`, `node:process`,
   `node:querystring`, `node:stream`, `node:string_decoder`, `node:timers`,

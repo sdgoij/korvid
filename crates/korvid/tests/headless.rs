@@ -1070,6 +1070,166 @@ fn node_diagnostics_channel_publishes_and_traces() -> Result<(), String> {
     Ok(())
 }
 
+const NODE_DGRAM_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import dgram, { Socket, createSocket } from "node:dgram";
+
+export default async function main(app) {
+  const ok = [];
+  const errors = [];
+  let out = "pending";
+  await app.openWindow({}, () => div().child(out));
+  const receiver = createSocket("udp4");
+  const sender = createSocket({ type: "udp4" });
+  receiver.on("error", (error) => errors.push("receiver:" + error.message));
+  sender.on("error", (error) => errors.push("sender:" + error.message));
+  const bound = await new Promise((resolvePromise) => {
+    receiver.bind(0, "127.0.0.1", () => {
+      resolvePromise({
+        address: receiver.address(),
+        socket: receiver instanceof Socket && dgram.createSocket === createSocket,
+      });
+    });
+  });
+  ok.push(
+    bound.address.address === "127.0.0.1" &&
+      bound.address.family === "IPv4" &&
+      bound.address.port > 0 &&
+      bound.socket,
+  );
+  const port = bound.address.port;
+  const received = new Promise((resolvePromise) => {
+    receiver.once("message", (message, rinfo) => resolvePromise({ message, rinfo }));
+  });
+  const sent = await new Promise((resolvePromise) => {
+    sender.send(Buffer.from("ping"), port, "127.0.0.1", (error, bytes) =>
+      resolvePromise({ error, bytes }),
+    );
+  });
+  ok.push(sent.error === null && sent.bytes === 4);
+  ok.push(
+    sender.address().family === "IPv4" &&
+      sender.address().port > 0 &&
+      sender.address().port !== port,
+  );
+  const incoming = await received;
+  ok.push(
+    incoming.message.toString() === "ping" &&
+      incoming.rinfo.address === "127.0.0.1" &&
+      incoming.rinfo.family === "IPv4" &&
+      incoming.rinfo.port === sender.address().port &&
+      incoming.rinfo.size === 4,
+  );
+  const connectedReceived = new Promise((resolvePromise) => {
+    receiver.once("message", (message) => resolvePromise(message.toString()));
+  });
+  await new Promise((resolvePromise) => sender.connect(port, "127.0.0.1", resolvePromise));
+  ok.push(sender.remoteAddress().port === port && sender.remoteAddress().address === "127.0.0.1");
+  const connectedSend = await new Promise((resolvePromise) => {
+    sender.send("pong", (error, bytes) => resolvePromise({ error, bytes }));
+  });
+  ok.push(connectedSend.error === null && connectedSend.bytes === 4);
+  ok.push((await connectedReceived) === "pong");
+  const duplicate = createSocket("udp4");
+  const bindError = await new Promise((resolvePromise) => {
+    duplicate.once("error", (error) => resolvePromise(error));
+    duplicate.bind(port, "127.0.0.1");
+  });
+  ok.push(bindError.code === "EADDRINUSE");
+  duplicate.close();
+  let unsupportedCode = "";
+  try {
+    sender.setBroadcast(true);
+  } catch (error) {
+    unsupportedCode = error.code;
+  }
+  ok.push(unsupportedCode === "ERR_KORVID_UNSUPPORTED_DGRAM");
+  const senderClosed = await new Promise((resolvePromise) => {
+    let closed = false;
+    sender.once("close", () => {
+      closed = true;
+    });
+    sender.close(() => resolvePromise(closed));
+  });
+  ok.push(senderClosed);
+  const receiverClosed = await new Promise((resolvePromise) => {
+    let closed = false;
+    receiver.once("close", () => {
+      closed = true;
+    });
+    receiver.close(() => resolvePromise(closed));
+  });
+  ok.push(receiverClosed && errors.length === 0);
+  const failed = ok.map((value, index) => (value ? "" : String(index))).filter((value) => value !== "");
+  out = failed.length === 0 ? "ok" : "failed:" + failed.join(",") + "|" + errors.join(";");
+}
+"#;
+
+#[test]
+fn node_dgram_sends_and_receives_datagrams() -> Result<(), String> {
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", NODE_DGRAM_APP)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "ok" {
+            return Ok(());
+        }
+        if current.starts_with("failed:") {
+            return Err(format!("dgram checks failed: {current}"));
+        }
+        if Instant::now() > deadline {
+            return Err(format!("dgram test did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+const NODE_DGRAM_DENIED_APP: &str = r#"
+import { div } from "korvid";
+import dgram from "node:dgram";
+
+export default async function main(app) {
+  const socket = dgram.createSocket("udp4");
+  let bindMessage = "";
+  socket.once("error", (error) => {
+    bindMessage = error.message;
+  });
+  socket.bind(0, "127.0.0.1");
+  const sendError = await new Promise((resolvePromise) => {
+    socket.send("hello", 9, "127.0.0.1", (error) => resolvePromise(error));
+  });
+  socket.close();
+  await app.openWindow({}, () =>
+    div().child(
+      "bind=" + bindMessage.includes("network listening is disabled") +
+        "|send=" + (sendError && sendError.message.includes("network access is disabled")),
+    ),
+  );
+}
+"#;
+
+#[test]
+fn node_dgram_respects_the_network_capabilities() -> Result<(), String> {
+    let app = launch(NODE_DGRAM_DENIED_APP).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "bind=true|send=true" {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("dgram capability did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 const NODE_CRYPTO_APP: &str = r#"
 import { div } from "korvid";
 import { Buffer } from "node:buffer";

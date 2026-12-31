@@ -10,6 +10,7 @@ const BUILTIN_MODULES = [
   "buffer",
   "child_process",
   "crypto",
+  "dgram",
   "diagnostics_channel",
   "dns",
   "events",

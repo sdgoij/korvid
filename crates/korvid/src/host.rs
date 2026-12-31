@@ -21,6 +21,7 @@ use slag::{
 };
 
 use crate::assets::Assets;
+use crate::dgram::DgramManager;
 use crate::disk::{self, DiskConfig};
 use crate::host_builder::{HostBuilder, HostFactory, LaunchHook, NativeAssetsHook};
 use crate::hot;
@@ -261,6 +262,8 @@ struct HostState {
     /// Outbound TCP sockets for `node:net`; realm-scoped like the zlib
     /// streams, so dropping a reload closes every worker.
     sockets: SocketManager,
+    /// UDP sockets for `node:dgram`; realm-scoped like TCP sockets.
+    dgram: DgramManager,
     /// Worker threads for `node:worker_threads`; realm-scoped like sockets, so
     /// dropping a reload terminates every worker of the old realm.
     workers: WorkerManager,
@@ -1111,13 +1114,14 @@ impl Shared {
         let _ = pointer;
         // The bridge closures hold `Shared` inside the engine, so the realm is
         // not reclaimed by refcounting; release realm-scoped resources here.
-        let (fork_ipc, processes, workers, sockets, stdin, signals) = {
+        let (fork_ipc, processes, workers, sockets, dgram, stdin, signals) = {
             let mut state = state_rc.borrow_mut();
             (
                 state.fork_ipc.take(),
                 std::mem::take(&mut state.processes),
                 std::mem::take(&mut state.workers),
                 std::mem::take(&mut state.sockets),
+                std::mem::take(&mut state.dgram),
                 std::mem::take(&mut state.stdin),
                 std::mem::take(&mut state.signals),
             )
@@ -1128,6 +1132,7 @@ impl Shared {
         drop(processes);
         drop(workers);
         drop(sockets);
+        drop(dgram);
     }
 
     /// Give a worker realm its own manager over the process-wide port hub.
@@ -1288,6 +1293,10 @@ impl Shared {
                 active = true;
                 merge_pump_delay(&mut delay, Duration::from_millis(10));
             }
+            if state.dgram.has_active() {
+                active = true;
+                merge_pump_delay(&mut delay, Duration::from_millis(10));
+            }
             if state.processes.has_active() {
                 active = true;
                 merge_pump_delay(&mut delay, Duration::from_millis(10));
@@ -1435,6 +1444,10 @@ impl Shared {
             let state_rc = self.state();
             let state = state_rc.borrow();
             if state.sockets.has_active() {
+                active = true;
+                merge_pump_delay(&mut delay, Duration::from_millis(10));
+            }
+            if state.dgram.has_active() {
                 active = true;
                 merge_pump_delay(&mut delay, Duration::from_millis(10));
             }
@@ -1975,6 +1988,7 @@ impl Shared {
             || !state.dirty.is_empty()
             || !state.fetch_jobs.is_empty()
             || state.sockets.has_active()
+            || state.dgram.has_active()
             || state.processes.has_active()
             || state.workers.has_active()
             || state.stdin.has_pending()
@@ -2073,17 +2087,23 @@ impl Shared {
     /// Deliver queued socket worker events to JS. Returns `Ok(false)` when
     /// there was nothing to deliver.
     fn deliver_socket_events(&self) -> Result<bool, String> {
-        let payload = {
+        let (socket_payload, dgram_payload) = {
             let state_rc = self.state();
             let mut state = state_rc.borrow_mut();
-            state.sockets.take_events_json()
+            (state.sockets.take_events_json(), state.dgram.take_events_json())
         };
-        if payload.is_empty() {
-            return Ok(false);
+        let mut delivered = false;
+        if !socket_payload.is_empty() {
+            self.call_global("__korvid_socket_event", &[JsValue::string(socket_payload)])
+                .map_err(|error| format!("socket event: {error}"))?;
+            delivered = true;
         }
-        self.call_global("__korvid_socket_event", &[JsValue::string(payload)])
-            .map_err(|error| format!("socket event: {error}"))?;
-        Ok(true)
+        if !dgram_payload.is_empty() {
+            self.call_global("__korvid_dgram_event", &[JsValue::string(dgram_payload)])
+                .map_err(|error| format!("dgram event: {error}"))?;
+            delivered = true;
+        }
+        Ok(delivered)
     }
 
     fn deliver_socket_events_logged(&self) {
@@ -3349,6 +3369,11 @@ impl Shared {
         } else {
             None
         };
+        let dgram_delay = if self.state().borrow().dgram.has_active() {
+            Some(Duration::from_millis(16))
+        } else {
+            None
+        };
         let engine_rc = self.engine();
         let engine = engine_rc.borrow();
         let engine_delay = engine.next_timeout_ms().map(|milliseconds| {
@@ -3365,9 +3390,16 @@ impl Shared {
             None
         };
         let mut delay: Option<Duration> = None;
-        for candidate in [engine_delay, socket_delay, worker_delay, process_delay, signal_delay]
-            .into_iter()
-            .flatten()
+        for candidate in [
+            engine_delay,
+            socket_delay,
+            dgram_delay,
+            worker_delay,
+            process_delay,
+            signal_delay,
+        ]
+        .into_iter()
+        .flatten()
         {
             merge_pump_delay(&mut delay, candidate);
         }
@@ -4245,6 +4277,46 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
         Box::new(move |call| native_poll_socket_events(call, &poll_sockets_shared)),
     )?;
     bridge.set("pollSocketEvents", poll_sockets)?;
+
+    let dgram_create_shared = shared.clone();
+    let dgram_create = context.create_function(
+        "dgramCreate",
+        0,
+        Box::new(move |call| native_dgram_create(call, &dgram_create_shared)),
+    )?;
+    bridge.set("dgramCreate", dgram_create)?;
+
+    let dgram_bind_shared = shared.clone();
+    let dgram_bind = context.create_function(
+        "dgramBind",
+        3,
+        Box::new(move |call| native_dgram_bind(call, &dgram_bind_shared)),
+    )?;
+    bridge.set("dgramBind", dgram_bind)?;
+
+    let dgram_connect_shared = shared.clone();
+    let dgram_connect = context.create_function(
+        "dgramConnect",
+        3,
+        Box::new(move |call| native_dgram_connect(call, &dgram_connect_shared)),
+    )?;
+    bridge.set("dgramConnect", dgram_connect)?;
+
+    let dgram_send_shared = shared.clone();
+    let dgram_send = context.create_function(
+        "dgramSend",
+        4,
+        Box::new(move |call| native_dgram_send(call, &dgram_send_shared)),
+    )?;
+    bridge.set("dgramSend", dgram_send)?;
+
+    let dgram_close_shared = shared.clone();
+    let dgram_close = context.create_function(
+        "dgramClose",
+        1,
+        Box::new(move |call| native_dgram_close(call, &dgram_close_shared)),
+    )?;
+    bridge.set("dgramClose", dgram_close)?;
 
     let worker_spawn_shared = shared.clone();
     let worker_spawn = context.create_function(
@@ -5156,6 +5228,73 @@ fn native_poll_socket_events(_call: &FunctionCall<'_>, shared: &Shared) -> Resul
     let state_rc = shared.state();
     let payload = state_rc.borrow_mut().sockets.take_events_json();
     Ok(JsValue::string(payload))
+}
+
+fn native_dgram_create(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let state_rc = shared.state();
+    let id = state_rc.borrow_mut().dgram.create();
+    Ok(JsValue::number(id as f64))
+}
+
+fn dgram_host_arg(call: &FunctionCall<'_>, index: usize, label: &str) -> Result<String, JsError> {
+    call.arg(index)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error(format!("dgram: expected a host string for {label}")))
+}
+
+fn dgram_port_arg(call: &FunctionCall<'_>, index: usize, allow_zero: bool) -> Result<u16, JsError> {
+    let port = arg_u64(call, index, "dgram port")?;
+    let minimum = if allow_zero { 0 } else { 1 };
+    if port < minimum || port > 65535 {
+        return Err(type_error(format!("dgram: port must be between {minimum} and 65535")));
+    }
+    Ok(port as u16)
+}
+
+fn native_dgram_bind(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "dgramBind handle")?;
+    let host = dgram_host_arg(call, 1, "bind")?;
+    let port = dgram_port_arg(call, 2, true)?;
+    authorize_net_listen_host(shared, &host)?;
+    let state_rc = shared.state();
+    state_rc.borrow_mut().dgram.bind(id, &host, port);
+    Ok(JsValue::undefined())
+}
+
+fn native_dgram_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "dgramConnect handle")?;
+    let host = dgram_host_arg(call, 1, "connect")?;
+    let port = dgram_port_arg(call, 2, false)?;
+    authorize_net_host(shared, &host)?;
+    let state_rc = shared.state();
+    state_rc.borrow_mut().dgram.connect(id, &host, port);
+    Ok(JsValue::undefined())
+}
+
+fn native_dgram_send(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "dgramSend handle")?;
+    let data = arg_base64(call, 1, "dgramSend data")?;
+    let host = dgram_host_arg(call, 2, "send")?;
+    let port = dgram_port_arg(call, 3, true)?;
+    let target = if host.is_empty() && port == 0 {
+        None
+    } else {
+        if host.is_empty() {
+            return Err(type_error("dgramSend: a destination address is required"));
+        }
+        authorize_net_host(shared, &host)?;
+        Some((host, port))
+    };
+    let state_rc = shared.state();
+    let accepted = state_rc.borrow_mut().dgram.send(id, data, target);
+    Ok(JsValue::boolean(accepted))
+}
+
+fn native_dgram_close(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "dgramClose handle")?;
+    let state_rc = shared.state();
+    state_rc.borrow_mut().dgram.close(id);
+    Ok(JsValue::undefined())
 }
 
 #[derive(Default, serde::Deserialize)]

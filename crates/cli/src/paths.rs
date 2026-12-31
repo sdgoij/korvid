@@ -16,6 +16,7 @@ pub(crate) fn is_node_builtin(specifier: &str) -> bool {
             | "node:buffer"
             | "node:child_process"
             | "node:crypto"
+            | "node:dgram"
             | "node:diagnostics_channel"
             | "node:dns"
             | "node:events"

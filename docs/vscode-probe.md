@@ -152,9 +152,11 @@ The relevant current capabilities, from the Korvid design documents:
   no general runtime `require`, no dynamic `require(expr)`, no `require.resolve`.
 - **Node modules:** `node:assert`, `buffer`, `child_process` (spawn,
   fork with IPC, execFile, exec, sync spawn/execFile/exec variants, pipe stdio
-  streams, exit/close/error events, kill), `crypto`, `diagnostics_channel`
-  (named channels and a basic tracing channel without async context stores),
-  `events`, `fs`, `fs/promises`, `http`, `https`, `module` (builtin list, `isBuiltin`, and a
+  streams, exit/close/error events, kill), `crypto`, `dgram` (UDP sockets with
+  bind/connect/send/message/close, capability gated; no multicast or socket
+  options), `diagnostics_channel` (named channels and a basic tracing channel
+  without async context stores), `events`, `fs`, `fs/promises`, `http`,
+  `https`, `module` (builtin list, `isBuiltin`, and a
   JSON-only `createRequire`; JS/builtin `require` throws), `dns` (host-resolver
   `lookup`, `resolve4`/`resolve6` filtered from the same lookup, net-capability
   gated; other record types report a named error), `net` (outbound),
@@ -217,7 +219,7 @@ cannot start or run without it).
 | Subsystem | VS Code requirement | Korvid today | Gap / impact |
 |---|---|---|---|
 | **Module/runtime** | ESM and CJS packages; VS Code's own AMD/dynamic module loader; `vm`, `module`, `createRequire`; large module graph | ESM; static literal CJS; TypeScript erasure; `import.meta.url`, JSON-only `createRequire` and a sandbox-scoped `node:vm` (no separate realms or timeouts); no runtime `require` of JS or built-ins | **Blocker for unmodified VS Code / extensions.** VS Code's renderer and extension host load modules dynamically and through `amdX`; Korvid's module graph is deliberately static and snapshot-oriented. |
-| **Node stdlib** | `stream`, `crypto`, `zlib`, `http`/`https`/`net`/`tls`, `os`, `child_process`, `worker_threads`, `timers`, `dns`, `tty`, `module`, `vm`, `perf_hooks`, ... | Node modules listed above, including `worker_threads`, `child_process`, `os`, `timers`, `perf_hooks`, `tty`, `dns`, `vm`, `string_decoder` and `diagnostics_channel`; `module` partial (`isBuiltin`/`builtinModules`/JSON-only `createRequire`); `dns` partial (system resolver A/AAAA lookup, no wire-record queries); `vm` partial (sandbox-scoped eval, no separate realms/timeouts); `diagnostics_channel` partial (no async context stores) | **Blocker.** Extensions and VS Code services import these directly. Deno's `ext/node` is the natural semantics reference for incremental additions. |
+| **Node stdlib** | `stream`, `crypto`, `zlib`, `http`/`https`/`net`/`tls`, `os`, `child_process`, `worker_threads`, `timers`, `dns`, `tty`, `module`, `vm`, `perf_hooks`, ... | Node modules listed above, including `worker_threads`, `child_process`, `os`, `timers`, `perf_hooks`, `tty`, `dns`, `vm`, `dgram`, `string_decoder` and `diagnostics_channel`; `module` partial (`isBuiltin`/`builtinModules`/JSON-only `createRequire`); `dns` partial (system resolver A/AAAA lookup, no wire-record queries); `vm` partial (sandbox-scoped eval, no separate realms/timeouts); `diagnostics_channel` partial (no async context stores) | **Blocker.** Extensions and VS Code services import these directly. Deno's `ext/node` is the natural semantics reference for incremental additions. |
 | **Process model** | Electron main process; separate extension-host process; utility processes; child processes for LSP/DAP/tasks; IPC | One Slag realm on the UI thread; `child_process` spawn/exec/execFile and sync variants with pipe stdio and kill, plus `fork` IPC from source bundles and compiled snapshots | **Blocker.** A separate host process is required for an extension host and for keeping long-running work off the UI thread. |
 | **Workers/threads** | Web Workers in browser code; `worker_threads` in Node; background language services | `node:worker_threads` worker realms on OS threads with copied MessagePorts; no DOM/Web Workers | **Partial.** Long JS work can move off the UI thread, but extension-host integration and worker limits remain. |
 | **Native addons** | Many N-API/native packages, some built or selected per platform; libuv event loop for some addons | N-API 8 bridge; prebuilt assets; adapters; no uv loop; no install scripts | **Partial / blocker depending on package.** Some packages can load today (see compatibility matrix); `node-pty`, storage, watcher and OS integration need either prebuilt assets/adapters or runtime work. |

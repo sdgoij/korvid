@@ -49,7 +49,8 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   `"korvid/test"`
   modules, and the built-in
   `node:` modules (`node:assert`, `node:buffer`, `node:child_process`,
-  `node:crypto`, `node:diagnostics_channel`, `node:dns`, `node:events`,
+  `node:crypto`, `node:dgram`, `node:diagnostics_channel`, `node:dns`,
+  `node:events`,
   `node:fs`, `node:fs/promises`, `node:http`, `node:https`, `node:module`,
   `node:net`, `node:os`, `node:path`, `node:perf_hooks`, `node:process`,
   `node:querystring`, `node:stream`, `node:string_decoder`, `node:timers`,
@@ -77,7 +78,11 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   incomplete tail is carried across writes and flushed by `end()`);
   `node:diagnostics_channel` provides named `Channel` pub/sub plus a
   `tracingChannel` that publishes `start`/`end`/`error` around sync, promise
-  and callback calls (no async context store propagation);
+  and callback calls (no async context store propagation); `node:dgram`
+  provides UDP `createSocket`/`Socket` over the `dgramCreate`/`dgramBind`/
+  `dgramConnect`/`dgramSend`/`dgramClose` bridge functions with one worker
+  thread per socket, bind and send gated by `net_listen`/`net` (multicast and
+  socket options report `ERR_KORVID_UNSUPPORTED_DGRAM`);
 - implements `HostHooks` for the snapshot's module resolution (relative paths,
   dynamic imports, `"korvid"` built-in), sets `import.meta.url` (the specifier
   for built-ins, a `file://` URL for app modules) and routes console output

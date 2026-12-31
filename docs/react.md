@@ -1043,8 +1043,9 @@ run the app test suites headlessly; the example conformance tests load
   `EventTarget`/`Event`/`CustomEvent` and
   `AbortController`/`AbortSignal`/`AbortSignal.timeout`.
 - Milestone 3 adds the built-in `node:` modules `node:assert`,
-  `node:buffer`, `node:crypto`, `node:diagnostics_channel`, `node:dns`,
-  `node:events`, `node:fs`, `node:fs/promises`, `node:http`, `node:https`,
+  `node:buffer`, `node:crypto`, `node:dgram`, `node:diagnostics_channel`,
+  `node:dns`, `node:events`, `node:fs`, `node:fs/promises`, `node:http`,
+  `node:https`,
   `node:module`, `node:net`, `node:os`, `node:path`, `node:perf_hooks`,
   `node:process`, `node:querystring`, `node:stream`, `node:string_decoder`,
   `node:timers`, `node:tls`, `node:tty`, `node:url`, `node:util`, `node:vm`
@@ -1100,7 +1101,9 @@ run the app test suites headlessly; the example conformance tests load
    contexts and `compileFunction` over global `eval`/`Function`; not separate
    realms, no timeout), `node:string_decoder` (incremental UTF-8/UTF-16LE/
    base64 decoding), `node:diagnostics_channel` (named channels and a basic
-   tracing channel; no async context propagation), an outbound `node:net` socket
+   tracing channel; no async context propagation), `node:dgram` (UDP sockets
+   over per-socket worker threads, capability gated; no multicast options), an
+   outbound `node:net` socket
    (`Socket.connect`/`write`/`end`/`destroy`, data/end/error/close events,
    capability-gated), an outbound `node:tls` client over rustls
    (`tls.connect`, `secureConnect`, SNI, bundled roots and

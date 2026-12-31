@@ -1068,6 +1068,7 @@ impl Server {
             "node:buffer",
             "node:child_process",
             "node:crypto",
+            "node:dgram",
             "node:diagnostics_channel",
             "node:dns",
             "node:events",
