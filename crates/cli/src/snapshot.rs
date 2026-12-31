@@ -60,6 +60,8 @@ struct CapabilitiesJson<'a> {
     fs: FsJson<'a>,
     storage: FsJson<'a>,
     net: NetJson<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    net_listen: Option<NetJson<'a>>,
 }
 
 #[derive(Serialize)]
@@ -165,6 +167,16 @@ pub fn encode_payload(project: &Project, target: &str, program: Option<&[u8]>) -
                 NetSetting::Unrestricted => NetJson::Bool(true),
                 NetSetting::AllowList(patterns) => NetJson::Patterns(patterns),
             },
+            net_listen: project
+                .manifest
+                .capabilities
+                .net_listen
+                .as_ref()
+                .map(|setting| match setting {
+                    NetSetting::Disabled => NetJson::Bool(false),
+                    NetSetting::Unrestricted => NetJson::Bool(true),
+                    NetSetting::AllowList(patterns) => NetJson::Patterns(patterns),
+                }),
         },
         build: BuildJson {
             cli: CLI_VERSION,

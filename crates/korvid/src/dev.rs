@@ -151,6 +151,7 @@ mod tests {
             fs: None,
             storage: None,
             net: None,
+            net_listen: None,
             modules: BTreeMap::new(),
             resolved_imports: Default::default(),
             package_roots: Vec::new(),

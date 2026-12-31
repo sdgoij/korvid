@@ -177,6 +177,54 @@ pub enum SnapshotNet {
     AllowList(Vec<String>),
 }
 
+fn parse_snapshot_net(value: &Value, label: &str) -> Result<SnapshotNet, SnapshotError> {
+    match value {
+        Value::Bool(false) => Ok(SnapshotNet::Disabled),
+        Value::Bool(true) => Ok(SnapshotNet::Unrestricted),
+        Value::String(pattern) => {
+            if !net::is_valid_pattern(pattern) {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "{label} pattern `{pattern}` must be a hostname or `*.hostname`"
+                )));
+            }
+            Ok(SnapshotNet::AllowList(vec![pattern.clone()]))
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "{label} must allow at least one host"
+                )));
+            }
+            let mut patterns = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(pattern) = item.as_str() else {
+                    return Err(SnapshotError::InvalidManifest(format!(
+                        "{label} patterns must be strings, got {item}"
+                    )));
+                };
+                if !net::is_valid_pattern(pattern) {
+                    return Err(SnapshotError::InvalidManifest(format!(
+                        "{label} pattern `{pattern}` must be a hostname or `*.hostname`"
+                    )));
+                }
+                patterns.push(pattern.to_owned());
+            }
+            Ok(SnapshotNet::AllowList(patterns))
+        }
+        other => Err(SnapshotError::InvalidManifest(format!(
+            "{label} must be true, false, a host pattern or an array of patterns, got {other}"
+        ))),
+    }
+}
+
+fn snapshot_net_to_capability(net: SnapshotNet) -> NetCapability {
+    match net {
+        SnapshotNet::Disabled => NetCapability::Disabled,
+        SnapshotNet::Unrestricted => NetCapability::Unrestricted,
+        SnapshotNet::AllowList(patterns) => NetCapability::AllowList(patterns),
+    }
+}
+
 /// A validated snapshot payload: the manifest fields the runtime needs, the
 /// file table in sorted path order, and the compiled Slag program snapshot a
 /// compiled build carries (ADR 017).
@@ -188,6 +236,7 @@ pub struct Snapshot {
     pub fs: SnapshotFs,
     pub storage: SnapshotStorage,
     pub net: SnapshotNet,
+    pub net_listen: Option<SnapshotNet>,
     pub files: Vec<SourceFile>,
     pub program: Option<Vec<u8>>,
     pub native_assets: Vec<NativeAssetFile>,
@@ -237,44 +286,10 @@ impl Snapshot {
                 )));
             }
         };
-        let net = match manifest.capabilities.net {
-            Value::Bool(false) => SnapshotNet::Disabled,
-            Value::Bool(true) => SnapshotNet::Unrestricted,
-            Value::String(pattern) => {
-                if !net::is_valid_pattern(&pattern) {
-                    return Err(SnapshotError::InvalidManifest(format!(
-                        "capabilities.net pattern `{pattern}` must be a hostname or `*.hostname`"
-                    )));
-                }
-                SnapshotNet::AllowList(vec![pattern])
-            }
-            Value::Array(items) => {
-                if items.is_empty() {
-                    return Err(SnapshotError::InvalidManifest(
-                        "capabilities.net must allow at least one host".to_owned(),
-                    ));
-                }
-                let mut patterns = Vec::with_capacity(items.len());
-                for item in items {
-                    let Some(pattern) = item.as_str() else {
-                        return Err(SnapshotError::InvalidManifest(format!(
-                            "capabilities.net patterns must be strings, got {item}"
-                        )));
-                    };
-                    if !net::is_valid_pattern(pattern) {
-                        return Err(SnapshotError::InvalidManifest(format!(
-                            "capabilities.net pattern `{pattern}` must be a hostname or `*.hostname`"
-                        )));
-                    }
-                    patterns.push(pattern.to_owned());
-                }
-                SnapshotNet::AllowList(patterns)
-            }
-            other => {
-                return Err(SnapshotError::InvalidManifest(format!(
-                    "capabilities.net must be true, false, a host pattern or an array of patterns, got {other}"
-                )));
-            }
+        let net = parse_snapshot_net(&manifest.capabilities.net, "capabilities.net")?;
+        let net_listen = match manifest.capabilities.net_listen {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(parse_snapshot_net(&value, "capabilities.net_listen")?),
         };
         if !paths::is_canonical_bundle_path(&manifest.entry) {
             return Err(SnapshotError::InvalidManifest(format!(
@@ -538,6 +553,7 @@ impl Snapshot {
             fs,
             storage,
             net,
+            net_listen,
             files,
             program,
             native_assets,
@@ -616,11 +632,8 @@ impl Snapshot {
             }
             SnapshotStorage::Rooted(root) => StorageCapability::Persistent(base_dir.join(root)),
         };
-        let net = match self.net {
-            SnapshotNet::Disabled => NetCapability::Disabled,
-            SnapshotNet::Unrestricted => NetCapability::Unrestricted,
-            SnapshotNet::AllowList(patterns) => NetCapability::AllowList(patterns),
-        };
+        let net = snapshot_net_to_capability(self.net);
+        let net_listen = self.net_listen.map(snapshot_net_to_capability);
         let mut bundle = Bundle::new(self.entry)
             .with_name(self.name)
             .with_fs(fs)
@@ -628,6 +641,9 @@ impl Snapshot {
             .with_net(net)
             .with_argv(argv)
             .with_node_env(ts::NodeEnv::Production);
+        if let Some(net_listen) = net_listen {
+            bundle = bundle.with_net_listen(net_listen);
+        }
         for file in self.files {
             bundle = bundle.add_source_file(file);
         }
@@ -660,6 +676,8 @@ struct CapabilitiesJson {
     storage: Value,
     #[serde(default = "default_capability")]
     net: Value,
+    #[serde(default)]
+    net_listen: Option<Value>,
 }
 
 fn default_capability() -> Value {
@@ -1040,6 +1058,47 @@ mod tests {
                 Err(error) => error,
             };
             assert!(error.to_string().contains("capabilities.net"), "{error}");
+        }
+    }
+
+    #[test]
+    fn decodes_the_net_listen_capability_forms() {
+        let with_listen = |listen: &str| {
+            format!(
+                r#"{{"name":"demo","version":"0.1.0","entry":"src/main.js","capabilities":{{"fs":true,"storage":false,"net":true,"net_listen":{listen}}},"build":{{"cli":"0.1.0","slag_rev":"rev","target":"triple"}}}}"#
+            )
+        };
+        let missing = payload(MANIFEST, &[("src/main.js", 1, b"x")]);
+        assert_eq!(
+            match Snapshot::parse(&missing) {
+                Ok(snapshot) => snapshot.net_listen,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            None
+        );
+        let disabled = payload(&with_listen("false"), &[("src/main.js", 1, b"x")]);
+        assert_eq!(
+            match Snapshot::parse(&disabled) {
+                Ok(snapshot) => snapshot.net_listen,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            Some(SnapshotNet::Disabled)
+        );
+        let allowed = payload(&with_listen(r#""127.0.0.1""#), &[("src/main.js", 1, b"x")]);
+        assert_eq!(
+            match Snapshot::parse(&allowed) {
+                Ok(snapshot) => snapshot.net_listen,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            Some(SnapshotNet::AllowList(vec!["127.0.0.1".to_owned()]))
+        );
+        for bad in ["3", r#""https://bad.example""#] {
+            let data = payload(&with_listen(bad), &[("src/main.js", 1, b"x")]);
+            let error = match Snapshot::parse(&data) {
+                Ok(_) => panic!("{bad} must be rejected"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains("capabilities.net_listen"), "{error}");
         }
     }
 

@@ -78,6 +78,26 @@ pub enum DiskNet {
     List(Vec<String>),
 }
 
+fn parse_disk_net(setting: &Option<DiskNet>, label: &str) -> Result<NetCapability, String> {
+    let patterns = match setting {
+        None | Some(DiskNet::Toggle(false)) => return Ok(NetCapability::Disabled),
+        Some(DiskNet::Toggle(true)) => return Ok(NetCapability::Unrestricted),
+        Some(DiskNet::Single(pattern)) => vec![pattern.clone()],
+        Some(DiskNet::List(patterns)) => patterns.clone(),
+    };
+    if patterns.is_empty() {
+        return Err(format!("{label} must allow at least one host"));
+    }
+    for pattern in &patterns {
+        if !net::is_valid_pattern(pattern) {
+            return Err(format!(
+                "{label} pattern `{pattern}` must be a hostname or `*.hostname`"
+            ));
+        }
+    }
+    Ok(NetCapability::AllowList(patterns))
+}
+
 /// One reached npm package instance and its selected files (ADR 026).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskPackageRoot {
@@ -107,6 +127,9 @@ pub struct DiskConfig {
     pub storage: Option<DiskStorage>,
     #[serde(default)]
     pub net: Option<DiskNet>,
+    /// Optional separate listen policy; `None` inherits `net`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_listen: Option<DiskNet>,
     #[serde(default)]
     pub modules: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "ResolvedImports::is_empty")]
@@ -169,23 +192,14 @@ impl DiskConfig {
     }
 
     fn net_capability(&self) -> Result<NetCapability, String> {
-        let patterns = match &self.net {
-            None | Some(DiskNet::Toggle(false)) => return Ok(NetCapability::Disabled),
-            Some(DiskNet::Toggle(true)) => return Ok(NetCapability::Unrestricted),
-            Some(DiskNet::Single(pattern)) => vec![pattern.clone()],
-            Some(DiskNet::List(patterns)) => patterns.clone(),
-        };
-        if patterns.is_empty() {
-            return Err("capabilities.net must allow at least one host".to_owned());
+        parse_disk_net(&self.net, "capabilities.net")
+    }
+
+    fn net_listen_capability(&self) -> Result<Option<NetCapability>, String> {
+        match &self.net_listen {
+            None => Ok(None),
+            Some(setting) => Ok(Some(parse_disk_net(&Some(setting.clone()), "capabilities.net_listen")?)),
         }
-        for pattern in &patterns {
-            if !net::is_valid_pattern(pattern) {
-                return Err(format!(
-                    "capabilities.net pattern `{pattern}` must be a hostname or `*.hostname`"
-                ));
-            }
-        }
-        Ok(NetCapability::AllowList(patterns))
     }
 
     /// Read the project's included files from disk into a source bundle.
@@ -194,6 +208,7 @@ impl DiskConfig {
             .matching_paths()
             .map_err(|message| RunnerError::Startup(format!("cannot read project from disk: {message}")))?;
         let net = self.net_capability().map_err(RunnerError::Capability)?;
+        let net_listen = self.net_listen_capability().map_err(RunnerError::Capability)?;
         let env: ts::NodeEnv = self.node_env.into();
         let mut bundle = Bundle::new(self.entry.clone())
             .with_name(self.name.clone())
@@ -204,6 +219,9 @@ impl DiskConfig {
             .with_resolved_imports(self.resolved_imports.clone())
             .with_argv(argv)
             .with_node_env(env);
+        if let Some(net_listen) = net_listen {
+            bundle = bundle.with_net_listen(net_listen);
+        }
         let mut loaded = BTreeSet::new();
         for relative in paths {
             let full = self.root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -619,6 +637,7 @@ mod tests {
             fs: None,
             storage: None,
             net: None,
+            net_listen: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
             package_roots: Vec::new(),
@@ -775,6 +794,18 @@ mod tests {
         net.net = Some(DiskNet::List(vec!["https://bad.example".to_owned()]));
         assert!(net.net_capability().is_err());
 
+        let mut listen = config(dir.path());
+        assert_eq!(listen.net_listen_capability(), Ok(None));
+        listen.net_listen = Some(DiskNet::Toggle(true));
+        assert_eq!(listen.net_listen_capability(), Ok(Some(NetCapability::Unrestricted)));
+        listen.net_listen = Some(DiskNet::Single("127.0.0.1".to_owned()));
+        assert_eq!(
+            listen.net_listen_capability(),
+            Ok(Some(NetCapability::AllowList(vec!["127.0.0.1".to_owned()])))
+        );
+        listen.net_listen = Some(DiskNet::List(vec!["https://bad.example".to_owned()]));
+        assert!(listen.net_listen_capability().is_err());
+
         let json = serde_json::to_string(&rooted).map_err(|error| error.to_string())?;
         let parsed: DiskConfig = serde_json::from_str(&json).map_err(|error| error.to_string())?;
         assert_eq!(parsed, rooted);
@@ -837,6 +868,7 @@ mod tests {
             fs: None,
             storage: None,
             net: None,
+            net_listen: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
             package_roots: Vec::new(),
@@ -879,6 +911,7 @@ mod tests {
             fs: None,
             storage: None,
             net: None,
+            net_listen: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
             package_roots: Vec::new(),

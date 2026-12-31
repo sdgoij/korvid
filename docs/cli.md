@@ -176,6 +176,9 @@ storage = false
 # a string or array lists allowed host patterns (for example "api.example.com"
 # or "*.example.com").
 net = false
+# Optional separate listener policy for `node:net`/`node:http(s)` servers;
+# absent inherits `net`, accepting the same true/false/host-pattern forms.
+# net_listen = "127.0.0.1"
 
 # npm dependencies (ADR 026; `korvid import package.json` merges these and
 # `korvid install` resolves and installs them — see the rules below).
@@ -1046,12 +1049,17 @@ Network access is its own capability ([ADR 021](adr/0021-network-capability-and-
 - `net = false` (default) keeps `fetch` feature-detectable but every call
   rejects with a capability error; no transport or socket is created;
 - `net = true` allows any `http://` or `https://` destination and any
-  `node:net`/`node:tls` connect or listen host;
+  `node:net`/`node:tls` connect host;
 - `net = "host"` or `net = ["host", "*.example.com"]` allows only matching
   hostnames, with wildcard subdomain matching and ports ignored. Redirects are
   followed up to 10 hops and each hop is checked against the allowlist. The same
-  allowlist checks `node:net` outbound connects and server bind hosts
-  (`net.createServer(...).listen(...)`, `http.createServer(...)`).
+  allowlist checks `node:net` outbound connects.
+- `net_listen` optionally overrides listening (`node:net`/`node:http`/
+  `node:https` server binds) with the same forms; when absent it inherits
+  `net`, so existing configs keep working. `net = false` with
+  `net_listen = "127.0.0.1"` allows local servers without outbound access, and
+  `net_listen = false` blocks binds even when `net` allows outbound access. The
+  listen allowlist checks the bind host the same way.
 
 `fetch` is buffered (no streaming; request and response bodies are capped at
 64 MiB), has no cookie jar, origin/CORS or proxy model, requires absolute

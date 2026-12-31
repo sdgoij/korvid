@@ -34,6 +34,9 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
   upgrade with a live socket round-trip.
 - Missing optional peers now resolve to matching built-in adapters (`utf-8-validate`,
   `bufferutil`) in the package graph, so `ws@8.23.1` passes `korvid check`.
+- `[capabilities] net_listen` is an optional separate listen policy (inherits
+  `net` when unset); `netListen` checks the bind host against it and reports a
+  distinct error when listening is disabled or denied.
 - The server/listen slice is implemented: `net.Server` (`listen`, `address`,
   `close`, `connection`, `listening`, `error`, `close`, accepted sockets over
   the same `Socket`), `http.createServer` (request parsing, `IncomingMessage`
@@ -48,7 +51,9 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
   A headless test covers HTTPS GET plus a TLS `upgrade` round-trip, and socket
   workers send a `close_notify` on peer EOF so TLS peers close cleanly.
 - Next: hardening (timeouts, backpressure, reload stress, TLS options such as
-  client certificates) and the separate listen capability decision below.
+  client certificates). The separate `net_listen` capability is implemented
+  (optional, inherits `net` when unset) and covered by headless tests for
+  disablement, allowlist bind checks, and bind-without-outbound separation.
 
 ## Goals
 
@@ -172,14 +177,14 @@ destroys every socket from the previous realm (same pattern as
 
 ### 3. Capability and TLS
 
-- `netConnect` and `netListen` call the existing `host_allowed(&capability,
-  host)` and refuse `NetCapability::Disabled`, reusing the exact fetch error
-  shape.
-- Listening currently shares `[capabilities] net`: `net = false` refuses both
-  outbound connections and binds, and a host allowlist checks the bind address
-  the same way it checks a connect host. A separate `[capabilities] net_listen`
-  (host pattern grammar, loopback-only default) remains the proposed next step
-  so an app can make outbound connections without opening a port.
+- `netConnect` and `netListen` call the existing `host_allowed` check and
+  refuse disabled capabilities, reusing the fetch error shape. Outbound uses
+  `[capabilities] net`; listening uses `[capabilities] net_listen` when set,
+  otherwise it inherits `net` (so existing configs keep working). This lets an
+  app run a local server without outbound access (`net = false`,
+  `net_listen = "127.0.0.1"`) or allow outbound while blocking binds
+  (`net = true`, `net_listen = false`). The listen allowlist checks the bind
+  host the same way it checks a connect host.
 - TLS is rustls with a platform-independent root store (the same crate family
   `ureq` already brings in; pick the root source once and share it with the
   fetch transport if possible). SNI is the requested hostname unless
@@ -348,11 +353,11 @@ sequenceDiagram
 
 ## Open questions
 
-- **Listen capability name and grammar.** `[capabilities] net_listen` with host
-  patterns, or a boolean plus bind-address validation? Loopback-only default
-  seems safest for desktop apps. The current implementation reuses
-  `[capabilities] net` (bind host checked by the same allowlist) until this is
-  decided.
+- **Listen capability name and grammar.** Implemented as `[capabilities]
+  net_listen`, optional, accepting the same `true`/`false`/host-pattern forms
+  as `net` and inheriting `net` when absent. A loopback-only default for
+  unrestricted `net` could still be considered later; current tests use
+  explicit `net_listen` values.
 - **Worker model.** One thread per socket is simple and matches blocking TLS
   streams; if app workloads open hundreds of sockets, move to a single poller
   thread (mio/async) without changing the bridge contract.

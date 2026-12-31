@@ -222,6 +222,9 @@ pub struct CapabilitiesSection {
     pub storage: StorageSetting,
     #[serde(default)]
     pub net: NetSetting,
+    /// Optional separate listener policy; absent inherits `net`.
+    #[serde(default)]
+    pub net_listen: Option<NetSetting>,
 }
 
 /// `fs = true`, `fs = false` or `fs = "dir"`.
@@ -553,6 +556,20 @@ impl Manifest {
                 }
             }
         }
+        if let Some(NetSetting::AllowList(patterns)) = &self.capabilities.net_listen {
+            if patterns.is_empty() {
+                return Err(ManifestError::Invalid(
+                    "capabilities.net_listen must allow at least one host".to_owned(),
+                ));
+            }
+            for pattern in patterns {
+                if !is_valid_net_pattern(pattern) {
+                    return Err(ManifestError::Invalid(format!(
+                        "capabilities.net_listen pattern `{pattern}` must be a hostname or `*.hostname`"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -808,6 +825,39 @@ net = ["api.example.com", "*.cdn.example.com"]
         assert_eq!(manifest.capabilities.storage, StorageSetting::Disabled);
         assert_eq!(manifest.capabilities.net, NetSetting::Disabled);
         assert!(manifest.validate().is_ok());
+    }
+
+    #[test]
+    fn net_listen_is_optional_and_accepts_the_net_forms() {
+        let with_listen = match Manifest::parse(
+            "[package]\nname = \"demo\"\n[capabilities]\nnet = true\nnet_listen = \"127.0.0.1\"\n",
+        ) {
+            Ok(manifest) => manifest,
+            Err(error) => panic!("parse failed: {error}"),
+        };
+        assert_eq!(
+            with_listen.capabilities.net_listen,
+            Some(NetSetting::AllowList(vec!["127.0.0.1".to_owned()]))
+        );
+        assert!(with_listen.validate().is_ok());
+
+        let without_listen = match Manifest::parse("[package]\nname = \"demo\"\n[capabilities]\nnet = true\n") {
+            Ok(manifest) => manifest,
+            Err(error) => panic!("parse failed: {error}"),
+        };
+        assert_eq!(without_listen.capabilities.net_listen, None);
+
+        let bad = match Manifest::parse(
+            "[package]\nname = \"demo\"\n[capabilities]\nnet_listen = [\"https://bad.example\"]\n",
+        ) {
+            Ok(manifest) => manifest,
+            Err(error) => panic!("parse failed: {error}"),
+        };
+        let error = match bad.validate() {
+            Ok(()) => panic!("invalid net_listen pattern must be rejected"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("capabilities.net_listen"), "{error}");
     }
 
     #[test]

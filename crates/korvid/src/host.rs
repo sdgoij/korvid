@@ -184,6 +184,8 @@ struct HostState {
     clipboard: Option<String>,
     storage: StorageState,
     net: NetCapability,
+    /// The effective listen policy; inherits `net` unless set explicitly.
+    net_listen: NetCapability,
     net_transport: Option<Arc<dyn NetTransport>>,
     next_fetch_id: u64,
     fetch_jobs: Vec<FetchJob>,
@@ -472,6 +474,7 @@ impl Shared {
         }
         let engine = Rc::new(RefCell::new(context));
         let net_capability = bundle.net().clone();
+        let net_listen_capability = bundle.net_listen().cloned().unwrap_or_else(|| net_capability.clone());
         let net_transport = match (&injected_transport, &net_capability) {
             (Some(transport), _) => Some(transport.clone()),
             (None, NetCapability::Disabled) => None,
@@ -482,6 +485,7 @@ impl Shared {
             argv: bundle.argv().to_vec(),
             storage: StorageState::load(bundle.storage().clone()),
             net: net_capability,
+            net_listen: net_listen_capability,
             net_transport,
             host_modules: host_modules.clone(),
             ..HostState::default()
@@ -4047,6 +4051,21 @@ fn authorize_net_host(shared: &Shared, host: &str) -> Result<(), JsError> {
     Ok(())
 }
 
+fn authorize_net_listen_host(shared: &Shared, host: &str) -> Result<(), JsError> {
+    let capability = shared.state().borrow().net_listen.clone();
+    if matches!(capability, NetCapability::Disabled) {
+        return Err(type_error(
+            "korvid: network listening is disabled: set `[capabilities] net_listen` in korvid.toml",
+        ));
+    }
+    if !net::host_allowed(&capability, host) {
+        return Err(type_error(format!(
+            "korvid: listening on `{host}` is not allowed by [capabilities] net_listen"
+        )));
+    }
+    Ok(())
+}
+
 fn native_net_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let host = call
         .arg(0)
@@ -4094,7 +4113,7 @@ fn native_net_listen(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue
         serde_json::from_str(&options_json)
             .map_err(|error| type_error(format!("netListen: invalid options: {error}")))?
     };
-    authorize_net_host(shared, &host)?;
+    authorize_net_listen_host(shared, &host)?;
     let tls = match (options.cert_pem, options.key_pem) {
         (None, None) => None,
         (Some(cert_pem), Some(key_pem)) => Some(
@@ -5095,6 +5114,7 @@ mod tests {
             fs: None,
             storage: None,
             net: None,
+            net_listen: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
             package_roots: Vec::new(),

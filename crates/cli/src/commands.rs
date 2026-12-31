@@ -357,6 +357,16 @@ pub(crate) fn disk_config_value(
         NetSetting::Unrestricted => korvid::disk::DiskNet::Toggle(true),
         NetSetting::AllowList(patterns) => korvid::disk::DiskNet::List(patterns.clone()),
     };
+    let net_listen = project
+        .manifest
+        .capabilities
+        .net_listen
+        .as_ref()
+        .map(|setting| match setting {
+            NetSetting::Disabled => korvid::disk::DiskNet::Toggle(false),
+            NetSetting::Unrestricted => korvid::disk::DiskNet::Toggle(true),
+            NetSetting::AllowList(patterns) => korvid::disk::DiskNet::List(patterns.clone()),
+        });
     korvid::DiskConfig {
         root,
         name: project.manifest.package.name.clone(),
@@ -365,6 +375,7 @@ pub(crate) fn disk_config_value(
         fs: Some(fs),
         storage: Some(storage),
         net: Some(net),
+        net_listen,
         modules: project.manifest.module_aliases(dev),
         resolved_imports: project.resolved_imports.clone(),
         package_roots: project

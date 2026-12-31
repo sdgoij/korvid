@@ -557,7 +557,7 @@ fn node_net_server_respects_the_disabled_network_capability() -> Result<(), Stri
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
-        if current.contains("network access is disabled") {
+        if current.contains("listening is disabled") {
             break;
         }
         if Instant::now() > deadline {
@@ -566,6 +566,129 @@ fn node_net_server_respects_the_disabled_network_capability() -> Result<(), Stri
         std::thread::sleep(Duration::from_millis(5));
     }
     Ok(())
+}
+
+#[test]
+fn net_listen_can_be_disabled_while_net_is_unrestricted() -> Result<(), String> {
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", NODE_NET_SERVER_DENIED_APP)
+        .with_net(NetCapability::Unrestricted)
+        .with_net_listen(NetCapability::Disabled);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current.contains("network listening is disabled") {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("net_listen denial did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[test]
+fn net_listen_allowlist_checks_the_bind_host() -> Result<(), String> {
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", NODE_NET_SERVER_DENIED_APP)
+        .with_net(NetCapability::Unrestricted)
+        .with_net_listen(NetCapability::AllowList(vec!["allowed.example".to_owned()]));
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current.contains("listening on `127.0.0.1` is not allowed by [capabilities] net_listen") {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("net_listen allowlist error did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+const NET_LISTEN_ONLY_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import net from "node:net";
+
+export default async function main(app) {
+  let port = 0;
+  let received = "";
+  let outbound = "";
+  let failure = "";
+  const server = net.createServer((socket) => {
+    socket.on("data", (chunk) => {
+      received += Buffer.from(chunk).toString();
+      socket.write(chunk);
+    });
+    socket.on("error", (error) => {
+      failure += "server:" + error.message;
+    });
+  });
+  server.on("error", (error) => {
+    failure += "listen:" + error.message;
+  });
+  server.on("listening", () => {
+    port = server.address().port;
+    const client = net.connect({ host: "127.0.0.1", port });
+    client.on("error", (error) => {
+      outbound = error.message;
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await app.openWindow({}, () =>
+    div().child(
+      "port=" + port + "|received=" + received +
+        "|outbound=" + outbound + "|error=" + failure,
+    ),
+  );
+}
+"#;
+
+#[test]
+fn net_listen_works_without_outbound_network_access() -> Result<(), String> {
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", NET_LISTEN_ONLY_APP)
+        .with_net(NetCapability::Disabled)
+        .with_net_listen(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut connected = false;
+    let mut raw_client: Option<std::net::TcpStream> = None;
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if !connected
+            && current.contains("network access is disabled")
+            && let Some(port) = current
+                .split("port=")
+                .nth(1)
+                .and_then(|rest| rest.split('|').next())
+                .and_then(|value| value.parse::<u16>().ok())
+            && port > 0
+        {
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port))
+                .map_err(|error| format!("connect 127.0.0.1:{port}: {error}"))?;
+            stream.write_all(b"ping").map_err(|error| error.to_string())?;
+            stream.flush().map_err(|error| error.to_string())?;
+            raw_client = Some(stream);
+            connected = true;
+        }
+        if connected && current.contains("received=ping") && current.ends_with("error=") {
+            drop(raw_client);
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("net_listen separation did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 const TLS_CERT: &[u8] = include_bytes!("fixtures/tls-cert.der");

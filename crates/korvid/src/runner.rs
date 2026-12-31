@@ -85,6 +85,8 @@ pub struct Bundle {
     fs: FsCapability,
     storage: StorageCapability,
     net: NetCapability,
+    /// Optional listen policy; when absent, listening follows `net`.
+    net_listen: Option<NetCapability>,
     argv: Vec<String>,
     modules: BTreeMap<String, String>,
     program: Option<Vec<u8>>,
@@ -108,6 +110,7 @@ impl Bundle {
             fs: FsCapability::Full,
             storage: StorageCapability::Disabled,
             net: NetCapability::Disabled,
+            net_listen: None,
             argv: Vec::new(),
             modules: BTreeMap::new(),
             program: None,
@@ -202,6 +205,12 @@ impl Bundle {
         self
     }
 
+    /// Set a separate network-listen policy (defaults to following `net`).
+    pub fn with_net_listen(mut self, net_listen: NetCapability) -> Self {
+        self.net_listen = Some(net_listen);
+        self
+    }
+
     /// Set the `process.argv` array installed in the JS realm (empty omits the
     /// `process` global).
     pub fn with_argv(mut self, argv: Vec<String>) -> Self {
@@ -225,6 +234,10 @@ impl Bundle {
 
     pub(crate) fn net(&self) -> &NetCapability {
         &self.net
+    }
+
+    pub(crate) fn net_listen(&self) -> Option<&NetCapability> {
+        self.net_listen.as_ref()
     }
 
     pub(crate) fn argv(&self) -> &[String] {
