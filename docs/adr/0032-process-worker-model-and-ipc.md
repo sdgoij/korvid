@@ -445,19 +445,23 @@ children receive `Kill`). `node:child_process` provides `spawn`, `execFile`,
 process` (default `false`, true/false/executable-basename patterns) flows from
 manifest to disk config, snapshot manifest and `Bundle`/`HostState`.
 
-Phase 3 (`fork` and IPC) has landed for source bundles: `node:child_process.fork`
-re-resolves the module inside the current bundle, spawns the current Korvid
-executable (or `options.execPath`) with `KORVID_FORK_ENTRY`/`KORVID_FORK_ARGS`
-and an IPC channel, and the child bootstrap loads the same bundle from
+Phase 3 (`fork` and IPC) has landed: `node:child_process.fork` re-resolves the
+module inside the current bundle, spawns the current Korvid executable (or
+`options.execPath`) with `KORVID_FORK_ENTRY`/`KORVID_FORK_ARGS` and an IPC
+channel, and the child bootstrap loads the same bundle from
 `KORVID_DISK_CONFIG` (dev/stock/test) or the appended snapshot before evaluating
-the fork module instead of the app entry. `process.send`/`process.connected`/
+the fork module instead of the app entry. Compiled snapshots also carry every
+registered project module, so a packaged fork resolves the module from the
+restored module set and instantiates/evaluates it in the child; `options.execPath`
+can point at another packaged Korvid executable, which loads its own snapshot
+instead of inheriting the parent's disk config. `process.send`/`process.connected`/
 `process.channel`/`process.disconnect`, `child.send`/`child.disconnect`, the
 `message`/`disconnect` events, `process.execPath`/`argv0`, and the structured
 clone subset (buffers/typed arrays as base64) are available. The IPC transport
 is currently a loopback TCP listener on `127.0.0.1:0` with a random token
 handshake rather than Unix inherited fds/Windows named pipes; transfer lists
-and `sendHandle` are rejected or ignored. Compiled snapshots cannot run fork
-children yet (mirroring the worker restriction).
+and `sendHandle` are rejected or ignored. Worker threads inside compiled
+snapshots remain unavailable (the fork child path is separate).
 
 Phase 4 (sync APIs) has started: `spawnSync`, `execFileSync` and `execSync` run
 a child to completion on the calling realm's thread with the same capability
@@ -481,8 +485,8 @@ Realm teardown (`teardown_native`) explicitly releases the process, worker and
 socket registries: non-detached children receive `SIGTERM` first and `SIGKILL`
 after a short grace period on Unix (Windows terminates directly), and workers
 are terminated and joined. OS signal listeners/handlers (`process.on('SIGINT')`),
-automatic process-tree termination, Windows job objects, compiled snapshot fork,
-`process.stdin` and `process.ppid` remain open.
+automatic process-tree termination, Windows job objects, `process.stdin` and
+`process.ppid` remain open.
 
 ## Files likely touched
 

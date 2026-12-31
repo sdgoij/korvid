@@ -4,7 +4,7 @@
 //! the network transport runs on a background worker (ADR 021).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -196,6 +196,8 @@ struct HostState {
     exit_code: Option<i32>,
     /// `process.on('exit')` listeners have run for this realm.
     exit_hooks_ran: bool,
+    /// Module names restored from a compiled program snapshot (fork resolution).
+    compiled_modules: BTreeSet<String>,
     entry_path: String,
     argv: Vec<String>,
     clipboard: Option<String>,
@@ -480,6 +482,16 @@ impl Shared {
     /// (`launch`). A compiled bundle restores its program snapshot instead of
     /// compiling the module graph (ADR 017).
     pub(crate) fn prepare(bundle: &Bundle, host: HostBuilder) -> Result<(Self, PreparedEntry), RunnerError> {
+        Self::prepare_inner(bundle, host, false)
+    }
+
+    /// Like [`Shared::prepare`], but the entry is a fork child module that may
+    /// be un-evaluated inside a compiled program snapshot (ADR 032).
+    pub(crate) fn prepare_fork(bundle: &Bundle, host: HostBuilder) -> Result<(Self, PreparedEntry), RunnerError> {
+        Self::prepare_inner(bundle, host, true)
+    }
+
+    fn prepare_inner(bundle: &Bundle, host: HostBuilder, fork: bool) -> Result<(Self, PreparedEntry), RunnerError> {
         let injected_transport = host.net_transport.clone();
         let host_modules = host.module_specifiers();
         let file_paths = resolver_paths(bundle);
@@ -575,6 +587,7 @@ impl Shared {
             let restored = context
                 .read_snapshot_with_modules(program)
                 .map_err(|message| RunnerError::Engine(format!("compiled program restore failed: {message}")))?;
+            let compiled_modules: BTreeSet<String> = restored.iter().filter_map(|module| module.name()).collect();
             for module in &restored {
                 let is_host_placeholder = module
                     .as_api_module()
@@ -628,13 +641,14 @@ impl Shared {
                         bundle.entry()
                     ))
                 })?;
-            if entry.status() != ModuleStatus::Evaluated {
+            if !fork && entry.status() != ModuleStatus::Evaluated {
                 return Err(RunnerError::Entry(format!(
                     "compiled entry module `{}` is not evaluated ({:?})",
                     bundle.entry(),
                     entry.status()
                 )));
             }
+            shared.state().borrow_mut().compiled_modules = compiled_modules;
             return Ok((shared, PreparedEntry::Compiled(entry)));
         }
         let compiled = context.compile_module("korvid", Some("korvid"), PRELUDE_SOURCE);
@@ -1272,6 +1286,14 @@ impl Shared {
                 }
             }
             PreparedEntry::Compiled(module) => {
+                if module.status() == ModuleStatus::Uninstantiated
+                    && let Err(error) = engine.instantiate_module(&module)
+                {
+                    return Err(format!(
+                        "compiled entry module failed to link: {}",
+                        describe_js_error(&mut engine, &error)
+                    ));
+                }
                 if module.status() != ModuleStatus::Evaluated
                     && let Err(error) = engine.evaluate_module(&module)
                 {
@@ -4831,7 +4853,12 @@ fn normalize_bundle_path(path: &str) -> Option<String> {
     if parts.is_empty() { None } else { Some(parts.join("/")) }
 }
 
-fn resolve_bundle_module(bundle: &Bundle, requested: &str, label: &str) -> Result<String, String> {
+fn resolve_bundle_module(
+    bundle: &Bundle,
+    requested: &str,
+    label: &str,
+    compiled_modules: &BTreeSet<String>,
+) -> Result<String, String> {
     if requested.trim().is_empty() {
         return Err(format!("{label}: script path must be a non-empty string"));
     }
@@ -4856,6 +4883,9 @@ fn resolve_bundle_module(bundle: &Bundle, requested: &str, label: &str) -> Resul
         candidates.push(candidate);
     }
     for candidate in &candidates {
+        if compiled_modules.contains(candidate) {
+            return Ok(candidate.clone());
+        }
         if bundle
             .files()
             .iter()
@@ -4874,7 +4904,7 @@ fn resolve_bundle_module(bundle: &Bundle, requested: &str, label: &str) -> Resul
 }
 
 fn resolve_worker_entry(bundle: &Bundle, requested: &str) -> Result<String, String> {
-    resolve_bundle_module(bundle, requested, "Worker")
+    resolve_bundle_module(bundle, requested, "Worker", &BTreeSet::new())
 }
 
 fn native_worker_spawn(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
@@ -5119,12 +5149,27 @@ fn native_process_fork(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVal
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
     };
+    let explicit_exec = exec_path.is_some();
+    let current_exe = std::env::current_exe().ok();
     let program = match exec_path {
         Some(path) => path,
-        None => std::env::current_exe()
-            .map_err(|error| type_error(format!("fork: cannot locate the running executable: {error}")))?
+        None => current_exe
+            .as_ref()
+            .ok_or_else(|| type_error("fork: cannot locate the running executable"))?
             .to_string_lossy()
             .into_owned(),
+    };
+    let same_executable = match &current_exe {
+        Some(current) => {
+            let program_path = std::path::PathBuf::from(&program);
+            *current == program_path
+                || std::fs::canonicalize(current).ok().is_some_and(|current| {
+                    std::fs::canonicalize(&program_path)
+                        .ok()
+                        .is_some_and(|other| current == other)
+                })
+        }
+        None => !explicit_exec,
     };
     let (manager, bundle, capability, entry) = {
         let state_rc = shared.state();
@@ -5132,12 +5177,7 @@ fn native_process_fork(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVal
         let Some(bundle) = state.worker_bundle.clone() else {
             return Err(type_error("fork: this realm has no bundle template"));
         };
-        if bundle.program().is_some() {
-            return Err(type_error(
-                "fork: compiled snapshots cannot run fork children yet; run the app in dev or fork an external script",
-            ));
-        }
-        let entry = resolve_bundle_module(&bundle, &requested, "fork").map_err(type_error)?;
+        let entry = resolve_bundle_module(&bundle, &requested, "fork", &state.compiled_modules).map_err(type_error)?;
         (state.processes.clone(), bundle, state.process.clone(), entry)
     };
     let request = SpawnRequest::parse(program, "[]", &options_json).map_err(type_error)?;
@@ -5150,12 +5190,14 @@ fn native_process_fork(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVal
         .remove_env("KORVID_TEST")
         .remove_env("KORVID_TEST_FILTER")
         .with_ipc();
-    if let Some(config) = bundle.disk_config() {
-        request = request.with_extra_env(crate::disk::DISK_CONFIG_ENV, config.to_owned());
-    } else if let Ok(config) = std::env::var(crate::disk::DISK_CONFIG_ENV)
-        && !config.is_empty()
-    {
-        request = request.with_extra_env(crate::disk::DISK_CONFIG_ENV, config);
+    if same_executable && bundle.program().is_none() {
+        if let Some(config) = bundle.disk_config() {
+            request = request.with_extra_env(crate::disk::DISK_CONFIG_ENV, config.to_owned());
+        } else if let Ok(config) = std::env::var(crate::disk::DISK_CONFIG_ENV)
+            && !config.is_empty()
+        {
+            request = request.with_extra_env(crate::disk::DISK_CONFIG_ENV, config);
+        }
     }
     let spawned = match manager.spawn(request) {
         Ok(spawned) => spawned,

@@ -156,6 +156,60 @@ fn compiled_payload_round_trips_and_launches_headlessly() -> Result<(), String> 
 }
 
 #[test]
+fn compiled_snapshot_fork_child_runs_from_its_own_snapshot() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    write(
+        dir.path(),
+        "korvid.toml",
+        b"[package]\nname = \"forked\"\nversion = \"0.1.0\"\nentry = \"src/main.js\"\n\n[build]\ninclude = [\"src/**\"]\n\n[capabilities]\nfs = false\nprocess = true\n",
+    );
+    write(dir.path(), "src/main.js", b"export default function main() {}\n");
+    write(
+        dir.path(),
+        "src/child.js",
+        b"process.on(\"message\", (message) => {\n  process.send(\"compiled:\" + message + \"|argv=\" + process.argv.slice(2).join(\",\"));\n});\n",
+    );
+    let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
+    let built =
+        build::build_project(&project, &build::BuildOptions::default(), None).map_err(|error| error.to_string())?;
+    let artifact =
+        serde_json::to_string(&built.path.to_string_lossy().into_owned()).map_err(|error| error.to_string())?;
+    let main = format!(
+        r#"
+import {{ div }} from "korvid";
+import {{ fork }} from "node:child_process";
+
+export default async function main(app) {{
+  let out = "pending";
+  const child = fork("src/child.js", ["arg1"], {{ execPath: {artifact} }});
+  child.on("spawn", () => child.send("ping"));
+  child.on("message", (message) => {{ out = String(message); }});
+  child.on("error", (error) => {{ out = "error:" + error.message; }});
+  await app.openWindow({{}}, () => div().child(out));
+}}
+"#
+    );
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", main)
+            .add_source("src/child.js", "process.on(\"message\", () => {});\n")
+            .with_process(korvid::ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let tree = app.render(1).map_err(|error| error.to_string())?;
+        if tree.contains("compiled:ping|argv=arg1") {
+            return Ok(());
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(format!("compiled fork child did not answer: {tree}"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
 fn compiled_node_builtins_round_trip_and_launch() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
     write(

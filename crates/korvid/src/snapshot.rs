@@ -82,6 +82,124 @@ pub enum SnapshotError {
     InvalidNative(String),
 }
 
+fn read_footer(file: &mut File, end: u64, path: &Path) -> Result<Footer, SnapshotError> {
+    if end < FOOTER_LEN as u64 {
+        return Err(SnapshotError::TooShort(end));
+    }
+    file.seek(SeekFrom::Start(end - FOOTER_LEN as u64))
+        .map_err(|source| SnapshotError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut footer_bytes = [0u8; FOOTER_LEN];
+    file.read_exact(&mut footer_bytes).map_err(|source| SnapshotError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Footer::parse(&footer_bytes)
+}
+
+/// Signed macOS executables carry `LC_CODE_SIGNATURE` data after the snapshot
+/// footer. Return where that signature starts when it ends the file.
+fn macho_code_signature_start(file: &mut File, file_len: u64) -> Option<u64> {
+    if file_len < 32 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut header = [0u8; 32];
+    file.read_exact(&mut header).ok()?;
+    let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let header_len = match magic {
+        0xfeed_facf => 32u64,
+        0xfeed_face => 28u64,
+        _ => return None,
+    };
+    let ncmds = u32::from_le_bytes([header[16], header[17], header[18], header[19]]);
+    let sizeofcmds = u32::from_le_bytes([header[20], header[21], header[22], header[23]]);
+    let commands_len = usize::try_from(sizeofcmds).ok()?;
+    let header_len_usize = usize::try_from(header_len).ok()?;
+    if header_len_usize.checked_add(commands_len)? as u64 > file_len {
+        return None;
+    }
+    file.seek(SeekFrom::Start(header_len)).ok()?;
+    let mut commands = vec![0u8; commands_len];
+    file.read_exact(&mut commands).ok()?;
+    let mut offset = 0usize;
+    for _ in 0..ncmds {
+        if offset.checked_add(8).is_none_or(|end| end > commands.len()) {
+            return None;
+        }
+        let cmd = u32::from_le_bytes([
+            commands[offset],
+            commands[offset + 1],
+            commands[offset + 2],
+            commands[offset + 3],
+        ]);
+        let cmdsize = u32::from_le_bytes([
+            commands[offset + 4],
+            commands[offset + 5],
+            commands[offset + 6],
+            commands[offset + 7],
+        ]) as usize;
+        if cmdsize < 8 || offset.checked_add(cmdsize).is_none_or(|end| end > commands.len()) {
+            return None;
+        }
+        if cmd == 0x1d {
+            if cmdsize < 16 {
+                return None;
+            }
+            let dataoff = u64::from(u32::from_le_bytes([
+                commands[offset + 8],
+                commands[offset + 9],
+                commands[offset + 10],
+                commands[offset + 11],
+            ]));
+            let datasize = u64::from(u32::from_le_bytes([
+                commands[offset + 12],
+                commands[offset + 13],
+                commands[offset + 14],
+                commands[offset + 15],
+            ]));
+            if dataoff.checked_add(datasize) == Some(file_len) && dataoff >= FOOTER_LEN as u64 {
+                return Some(dataoff);
+            }
+        }
+        offset += cmdsize;
+    }
+    None
+}
+
+fn find_footer_before(
+    file: &mut File,
+    signature_start: u64,
+    path: &Path,
+) -> Result<Option<(u64, Footer)>, SnapshotError> {
+    for padding in 0..=64u64 {
+        let Some(end) = signature_start.checked_sub(padding) else {
+            break;
+        };
+        if end < FOOTER_LEN as u64 {
+            break;
+        }
+        file.seek(SeekFrom::Start(end - FOOTER_LEN as u64))
+            .map_err(|source| SnapshotError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let mut footer_bytes = [0u8; FOOTER_LEN];
+        file.read_exact(&mut footer_bytes).map_err(|source| SnapshotError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if &footer_bytes[0..16] != FOOTER_MAGIC {
+            continue;
+        }
+        let footer = Footer::parse(&footer_bytes)?;
+        return Ok(Some((end, footer)));
+    }
+    Ok(None)
+}
+
 /// The decoded 64-byte snapshot footer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Footer {
@@ -577,7 +695,8 @@ impl Snapshot {
 
     /// Load `[payload][footer]` from a file. The file may have a prefix before
     /// the payload (a runner executable); only the footer and the payload it
-    /// describes are read.
+    /// describes are read. A signed macOS executable has a code signature
+    /// appended after the footer, which is skipped.
     pub fn load_file(path: &Path) -> Result<Self, SnapshotError> {
         let mut file = File::open(path).map_err(|source| SnapshotError::Io {
             path: path.to_path_buf(),
@@ -590,28 +709,30 @@ impl Snapshot {
         if file_len < FOOTER_LEN as u64 {
             return Err(SnapshotError::TooShort(file_len));
         }
-        file.seek(SeekFrom::Start(file_len - FOOTER_LEN as u64))
-            .map_err(|source| SnapshotError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        let mut footer_bytes = [0u8; FOOTER_LEN];
-        file.read_exact(&mut footer_bytes).map_err(|source| SnapshotError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let footer = Footer::parse(&footer_bytes)?;
-        if footer.payload_len > file_len - FOOTER_LEN as u64 {
+        let (footer_end, footer) = match read_footer(&mut file, file_len, path) {
+            Ok(footer) => (file_len, footer),
+            Err(SnapshotError::BadFooterMagic) => {
+                let Some(signature_start) = macho_code_signature_start(&mut file, file_len) else {
+                    return Err(SnapshotError::BadFooterMagic);
+                };
+                match find_footer_before(&mut file, signature_start, path)? {
+                    Some(found) => found,
+                    None => return Err(SnapshotError::BadFooterMagic),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        if footer.payload_len > footer_end - FOOTER_LEN as u64 {
             return Err(SnapshotError::LengthOverrun {
                 payload_len: footer.payload_len,
-                file_len,
+                file_len: footer_end,
             });
         }
         let payload_len = usize::try_from(footer.payload_len).map_err(|_| SnapshotError::LengthOverrun {
             payload_len: footer.payload_len,
-            file_len,
+            file_len: footer_end,
         })?;
-        let payload_start = file_len - FOOTER_LEN as u64 - footer.payload_len;
+        let payload_start = footer_end - FOOTER_LEN as u64 - footer.payload_len;
         file.seek(SeekFrom::Start(payload_start))
             .map_err(|source| SnapshotError::Io {
                 path: path.to_path_buf(),
@@ -1170,6 +1291,40 @@ mod tests {
         artifact.extend_from_slice(&footer(&payload, API_VERSION));
         let dir = temp_dir();
         let path = dir.path().join("app.exe");
+        write_file(&path, &artifact);
+        let snapshot = match Snapshot::load_file(&path) {
+            Ok(snapshot) => snapshot,
+            Err(error) => panic!("load failed: {error}"),
+        };
+        assert_eq!(snapshot.entry, "src/main.js");
+        assert_eq!(snapshot.files.len(), 1);
+    }
+
+    #[test]
+    fn loads_an_appended_snapshot_before_a_macos_code_signature() {
+        let payload = payload(MANIFEST, &[("src/main.js", 1, b"export default function main() {}")]);
+        let signature = vec![0xAAu8; 32];
+        let mut artifact = Vec::new();
+        artifact.extend_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        artifact.resize(16, 0);
+        artifact.extend_from_slice(&1u32.to_le_bytes());
+        artifact.extend_from_slice(&16u32.to_le_bytes());
+        artifact.resize(32, 0);
+        let command = artifact.len();
+        artifact.extend_from_slice(&0x1du32.to_le_bytes());
+        artifact.extend_from_slice(&16u32.to_le_bytes());
+        artifact.extend_from_slice(&0u32.to_le_bytes());
+        artifact.extend_from_slice(&0u32.to_le_bytes());
+        artifact.extend_from_slice(&payload);
+        artifact.extend_from_slice(&footer(&payload, API_VERSION));
+        artifact.extend_from_slice(&[0u8; 6]);
+        let dataoff = u32::try_from(artifact.len()).unwrap_or(0);
+        let datasize = u32::try_from(signature.len()).unwrap_or(0);
+        artifact.extend_from_slice(&signature);
+        artifact[command + 8..command + 12].copy_from_slice(&dataoff.to_le_bytes());
+        artifact[command + 12..command + 16].copy_from_slice(&datasize.to_le_bytes());
+        let dir = temp_dir();
+        let path = dir.path().join("signed-app");
         write_file(&path, &artifact);
         let snapshot = match Snapshot::load_file(&path) {
             Ok(snapshot) => snapshot,

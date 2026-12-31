@@ -266,8 +266,8 @@ stdio streams and `exit`/`close`/`error` events, `kill`, and the
 executable basenames). `fork` and IPC have landed for source bundles: the
 child reuses the current Korvid executable, loads the same bundle, and exchanges
 cloned values through `child.send`/`process.send` and `message`/`disconnect`
-events (loopback TCP with a token handshake in v1; compiled snapshots cannot
-run fork children yet). Synchronous `spawnSync`/`execFileSync`/`execSync` are
+events (loopback TCP with a token handshake in v1), including children from
+compiled snapshot builds. Synchronous `spawnSync`/`execFileSync`/`execSync` are
 implemented and block the calling realm's thread (documented for the main UI
 realm). `process.kill` terminates tracked children, `process.exit`/
 `process.exitCode` set the fork/worker exit status, `process.on('exit')`

@@ -1079,7 +1079,8 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   `options.execPath`) with an internal entry handoff and loads the module from
   the same bundle; an allowlist therefore needs to include that executable's
   name. The fork child loads the project from `KORVID_DISK_CONFIG` in dev,
-  stock and test runs; compiled snapshot builds cannot run fork children yet.
+  stock and test runs, or from the snapshot appended to the executable in a
+  packaged build; `options.execPath` runs that executable's own snapshot.
   IPC uses a loopback TCP listener with a random token handshake in v1 (no
   Unix inherited fds/Windows named pipes, transfer lists or `sendHandle`).
   `spawnSync`/`execFileSync`/`execSync` are available and block the calling

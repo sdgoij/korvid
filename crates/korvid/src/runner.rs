@@ -712,15 +712,9 @@ fn run_fork_child_with_host(host: HostBuilder) -> Result<i32, RunnerError> {
             snapshot.into_bundle(&base_dir, argv)
         }
     };
-    if bundle.program().is_some() {
-        return Err(RunnerError::Startup(
-            "fork: compiled snapshots cannot run fork children yet; run the app in dev or fork an external script"
-                .to_owned(),
-        ));
-    }
     bundle = bundle.with_entry(entry_path);
     bundle.validate()?;
-    let (shared, entry) = Shared::prepare(&bundle, host)?;
+    let (shared, entry) = Shared::prepare_fork(&bundle, host)?;
     let address = std::env::var(crate::process::FORK_IPC_CHANNEL_ENV)
         .map_err(|_| RunnerError::Startup("fork: KORVID_IPC_CHANNEL is not set".to_owned()))?;
     let token = std::env::var(crate::process::FORK_IPC_TOKEN_ENV)
