@@ -400,6 +400,33 @@ fn node_crypto_hashes_and_generates_random_bytes() -> Result<(), String> {
     Ok(())
 }
 
+const NODE_QUERYSTRING_APP: &str = r#"
+import { div } from "korvid";
+import querystring, { escape, unescape, parse, stringify } from "node:querystring";
+
+export default async function main(app) {
+  const parsed = parse("a=1&b=x+y&b=2&c=%E2%9C%93");
+  const ok =
+    typeof querystring.parse === "function" &&
+    parsed.a === "1" &&
+    parsed.b[0] === "x y" &&
+    parsed.b[1] === "2" &&
+    parsed.c === "\u2713" &&
+    stringify({ a: 1, b: ["x", "2"], c: "a b" }) === "a=1&b=x&b=2&c=a%20b" &&
+    escape("a b/c") === "a%20b%2Fc" &&
+    unescape("a%20b%2Fc") === "a b/c";
+  await app.openWindow({}, () => div().child("querystring=" + ok));
+}
+"#;
+
+#[test]
+fn node_querystring_parses_and_serializes() -> Result<(), String> {
+    let app = launch(NODE_QUERYSTRING_APP).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(texts(&tree), vec!["querystring=true"]);
+    Ok(())
+}
+
 const FRAMES_APP: &str = r#"
 import { div, useEffect, useState } from "korvid";
 

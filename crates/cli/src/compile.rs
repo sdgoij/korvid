@@ -28,6 +28,7 @@ const NODE_MODULE_SOURCES: &[(&str, &str)] = &[
     ("node:fs/promises", include_str!("../../korvid/src/node/fs_promises.js")),
     ("node:path", include_str!("../../korvid/src/node/path.js")),
     ("node:process", include_str!("../../korvid/src/node/process.js")),
+    ("node:querystring", include_str!("../../korvid/src/node/querystring.js")),
     ("node:stream", include_str!("../../korvid/src/node/stream.js")),
     ("node:url", include_str!("../../korvid/src/node/url.js")),
     ("node:util", include_str!("../../korvid/src/node/util.js")),
