@@ -71,6 +71,10 @@ sha2 = "0.11"
 base64 = "0.23"
 # OS randomness for node:crypto (MIT OR Apache-2.0).
 getrandom = "0.2"
+# TLS client for node:tls (MIT OR Apache-2.0); same provider/root store family
+# as ureq, so the socket stack and fetch share one TLS implementation.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging", "aws-lc-rs"] }
+webpki-roots = { version = "1", default-features = false }
 
 # Cross-platform filesystem notifications for the dev watchers (CC0-1.0).
 notify = "8"

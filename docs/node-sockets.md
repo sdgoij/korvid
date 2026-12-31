@@ -23,8 +23,12 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
   host pump currently polls every 16 ms while a socket is active; the
   event-driven wake-up described below can replace that without changing the
   bridge contract.
-- Next: `node:tls`, `node:http`/`node:https` client with `upgrade`, then the
-  server/listen slice.
+- `node:tls` is implemented on the same socket workers (rustls with the
+  aws-lc provider, bundled webpki roots, SNI, `secureConnect`, and an explicit
+  `rejectUnauthorized: false` verifier). Self-signed fixtures cover both the
+  verified and insecure paths.
+- Next: `node:http`/`node:https` client with `upgrade`, then the server/listen
+  slice.
 
 ## Goals
 

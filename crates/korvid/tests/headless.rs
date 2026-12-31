@@ -7,6 +7,8 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
 use korvid::{
     Bundle, FileKind, FsCapability, Headless, HostBuilder, NetCapability, NetError, NetRequest, NetResponse,
     NetTransport, RunnerError, StorageCapability,
@@ -529,6 +531,146 @@ fn node_net_respects_the_disabled_network_capability() -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    Ok(())
+}
+
+const TLS_CERT: &[u8] = include_bytes!("fixtures/tls-cert.der");
+const TLS_KEY: &[u8] = include_bytes!("fixtures/tls-key.der");
+
+fn spawn_tls_echo_server() -> Result<(u16, std::thread::JoinHandle<Result<(), String>>), String> {
+    let certificate = CertificateDer::from(TLS_CERT.to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TLS_KEY.to_vec()));
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .map_err(|error| error.to_string())?;
+    let config = Arc::new(config);
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+    let port = listener.local_addr().map_err(|error| error.to_string())?.port();
+    let server = std::thread::spawn(move || -> Result<(), String> {
+        let (tcp, _) = listener.accept().map_err(|error| error.to_string())?;
+        let connection = rustls::ServerConnection::new(config).map_err(|error| error.to_string())?;
+        let mut stream = rustls::StreamOwned::new(connection, tcp);
+        let mut buffer = [0u8; 16];
+        let length = stream.read(&mut buffer).map_err(|error| error.to_string())?;
+        let mut reply = b"tls:".to_vec();
+        reply.extend_from_slice(&buffer[..length]);
+        stream.write_all(&reply).map_err(|error| error.to_string())?;
+        stream.flush().map_err(|error| error.to_string())?;
+        stream.conn.send_close_notify();
+        stream.flush().map_err(|error| error.to_string())?;
+        Ok(())
+    });
+    Ok((port, server))
+}
+
+const NODE_TLS_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import tls from "node:tls";
+
+export default async function main(app) {
+  const socket = tls.connect({
+    host: "127.0.0.1",
+    port: __PORT__,
+    rejectUnauthorized: false,
+  });
+  let out = "";
+  let secure = false;
+  let closed = false;
+  let failure = "";
+  socket.on("secureConnect", () => {
+    secure = true;
+    socket.write("ping");
+  });
+  socket.on("data", (chunk) => {
+    out += Buffer.from(chunk).toString();
+  });
+  socket.on("error", (error) => {
+    failure = error.message;
+  });
+  socket.on("close", () => {
+    closed = true;
+  });
+  await app.openWindow({}, () =>
+    div().child("tls=" + out + "|secure=" + secure + "|closed=" + closed + "|error=" + failure),
+  );
+}
+"#;
+
+#[test]
+fn node_tls_connects_and_round_trips_with_verification_disabled() -> Result<(), String> {
+    let (port, server) = spawn_tls_echo_server()?;
+    let source = NODE_TLS_APP.replace("__PORT__", &port.to_string());
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", &source)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "tls=tls:ping|secure=true|closed=true|error=" {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("tls socket did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    server
+        .join()
+        .map_err(|error| format!("tls server panicked: {error:?}"))??;
+    Ok(())
+}
+
+const NODE_TLS_UNTRUSTED_APP: &str = r#"
+import { div } from "korvid";
+import tls from "node:tls";
+
+export default async function main(app) {
+  const socket = tls.connect({ host: "127.0.0.1", port: __PORT__ });
+  let failure = "";
+  let secure = false;
+  let closed = false;
+  socket.on("secureConnect", () => {
+    secure = true;
+  });
+  socket.on("error", (error) => {
+    failure = error.message;
+  });
+  socket.on("close", () => {
+    closed = true;
+  });
+  await app.openWindow({}, () =>
+    div().child("secure=" + secure + "|closed=" + closed + "|error=" + failure),
+  );
+}
+"#;
+
+#[test]
+fn node_tls_rejects_an_untrusted_self_signed_certificate_by_default() -> Result<(), String> {
+    let (port, server) = spawn_tls_echo_server()?;
+    let source = NODE_TLS_UNTRUSTED_APP.replace("__PORT__", &port.to_string());
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", &source)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current.starts_with("secure=false|closed=true|error=") && !current.ends_with("error=") {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("tls rejection did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = server.join();
     Ok(())
 }
 

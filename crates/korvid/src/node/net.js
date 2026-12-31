@@ -125,6 +125,17 @@ export function isIP(host) {
   return 0;
 }
 
+function bridgeConnectOptions(options) {
+  const payload = {
+    tls: options.tls === true,
+    rejectUnauthorized: options.rejectUnauthorized !== false,
+  };
+  if (typeof options.servername === "string") {
+    payload.servername = options.servername;
+  }
+  return JSON.stringify(payload);
+}
+
 function parseConnectArgs(args) {
   let portOrOptions = args[0];
   let hostOrCallback = args[1];
@@ -198,7 +209,7 @@ export class Socket extends Duplex {
     this._connecting = true;
     let id;
     try {
-      id = bridge().netConnect(host, port, "{}");
+      id = bridge().netConnect(host, port, bridgeConnectOptions(options));
     } catch (error) {
       this._connecting = false;
       const failure = asError(error);
@@ -231,6 +242,9 @@ export class Socket extends Duplex {
         this._refreshTimeout();
         this.emit("connect");
         this.emit("ready");
+        break;
+      case "secureConnect":
+        this.emit("secureConnect");
         break;
       case "data":
         this._refreshTimeout();

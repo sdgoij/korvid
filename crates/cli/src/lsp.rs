@@ -1075,6 +1075,7 @@ impl Server {
             "node:process",
             "node:querystring",
             "node:stream",
+            "node:tls",
             "node:url",
             "node:util",
             "node:zlib",

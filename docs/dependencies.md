@@ -139,8 +139,8 @@ Relevant existing constraints:
   OXC before parsing; `.jsx`/`.tsx` use Slag's classic React JSX factory.
 - **Node built-ins:** a small set of `node:*` shims (`assert`, `buffer`,
   `crypto`, `events`, `fs`, `fs/promises`, `net`, `path`, `process`,
-  `querystring`, `stream`, `url`, `util`, `zlib`) is bundled with the runtime;
-  bare `path`/`fs` are not accepted.
+  `querystring`, `stream`, `tls`, `url`, `util`, `zlib`) is bundled with the
+  runtime; bare `path`/`fs` are not accepted.
 - **React template and example:** `react`/`react-reconciler`/`react-refresh`/
   `scheduler` declared in `[dependencies]` with matching `korvid.lock` files and
   no vendor files; `[modules]` and `[dev.modules]` map the `korvid-refresh`

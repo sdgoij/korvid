@@ -3791,6 +3791,7 @@ dependencies = [
  "libloading",
  "macros",
  "notify 8.2.2",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -3800,6 +3801,7 @@ dependencies = [
  "ts",
  "ureq",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]

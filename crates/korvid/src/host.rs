@@ -35,7 +35,7 @@ use crate::options::{
 use crate::paths;
 use crate::resolved::ResolvedImports;
 use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, RunnerError};
-use crate::sockets::SocketManager;
+use crate::sockets::{SocketManager, TlsClientOptions};
 use crate::storage::{StorageArea, StorageState};
 use crate::view::JsView;
 
@@ -4001,6 +4001,14 @@ fn sha1_digest(data: &[u8]) -> Vec<u8> {
     output
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct NetConnectOptions {
+    tls: bool,
+    servername: Option<String>,
+    reject_unauthorized: Option<bool>,
+}
+
 fn native_net_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let host = call
         .arg(0)
@@ -4010,6 +4018,13 @@ fn native_net_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValu
     if port == 0 || port > 65535 {
         return Err(type_error("netConnect: port must be between 1 and 65535"));
     }
+    let options_json = call.arg(2).and_then(|value| value.as_string()).unwrap_or_default();
+    let options: NetConnectOptions = if options_json.trim().is_empty() {
+        NetConnectOptions::default()
+    } else {
+        serde_json::from_str(&options_json)
+            .map_err(|error| type_error(format!("netConnect: invalid options: {error}")))?
+    };
     let capability = shared.state().borrow().net.clone();
     if matches!(capability, NetCapability::Disabled) {
         return Err(type_error(
@@ -4021,9 +4036,16 @@ fn native_net_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValu
             "korvid: network access to `{host}` is not allowed by [capabilities] net"
         )));
     }
+    let tls = options.tls.then(|| TlsClientOptions {
+        servername: options
+            .servername
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| host.clone()),
+        reject_unauthorized: options.reject_unauthorized.unwrap_or(true),
+    });
     let state_rc = shared.state();
     let mut state = state_rc.borrow_mut();
-    let id = state.sockets.connect(&host, port as u16);
+    let id = state.sockets.connect(&host, port as u16, tls);
     Ok(JsValue::number(id as f64))
 }
 

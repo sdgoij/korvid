@@ -436,7 +436,8 @@ through the same path namespace.
   built-ins (`korvid`, `korvid/react`, `korvid/test` and the supported `node:`
   modules: `node:assert`, `node:buffer`, `node:crypto`, `node:events`,
   `node:fs`, `node:fs/promises`, `node:net`, `node:path`, `node:process`,
-  `node:querystring`, `node:stream`, `node:url`, `node:util`, `node:zlib`) are
+  `node:querystring`, `node:stream`, `node:tls`, `node:url`, `node:util`,
+  `node:zlib`) are
   errors. Because the
   whole `src/**` tree is bundled by default, dynamic `import("./lazy.js")` also
   works for files under `src/`, resolved at runtime against the same table.
