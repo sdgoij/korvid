@@ -38,6 +38,7 @@ use crate::process::{
 };
 use crate::resolved::ResolvedImports;
 use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, ProcessCapability, RunnerError};
+use crate::signals::SignalSubscription;
 use crate::sockets::{SocketManager, TlsClientOptions};
 use crate::stdin::StdinReader;
 use crate::storage::{StorageArea, StorageState};
@@ -268,6 +269,8 @@ struct HostState {
     processes: ProcessManager,
     /// Shared process-stdin delivery for `process.stdin` (ADR 032).
     stdin: StdinReader,
+    /// OS signal listeners for `process.on('SIGINT')` and friends (ADR 032).
+    signals: SignalSubscription,
     /// The parent IPC channel of a `fork` child process (ADR 032).
     fork_ipc: Option<ForkIpc>,
 }
@@ -635,6 +638,16 @@ impl Shared {
                         describe_js_error(&mut context, &error)
                     ))
                 })?;
+            }
+            // Listeners registered while modules evaluated at build time are
+            // captured in the snapshot; bind them to this realm's signal thread.
+            if let Err(error) = context.eval(
+                "if (typeof globalThis.__korvid_process_signal_sync === \"function\") globalThis.__korvid_process_signal_sync();",
+            ) {
+                return Err(RunnerError::Engine(format!(
+                    "compiled signal listeners failed to restore: {}",
+                    describe_js_error(&mut context, &error)
+                )));
             }
             let entry = restored
                 .into_iter()
@@ -1038,7 +1051,7 @@ impl Shared {
         let _ = pointer;
         // The bridge closures hold `Shared` inside the engine, so the realm is
         // not reclaimed by refcounting; release realm-scoped resources here.
-        let (fork_ipc, processes, workers, sockets, stdin) = {
+        let (fork_ipc, processes, workers, sockets, stdin, signals) = {
             let mut state = state_rc.borrow_mut();
             (
                 state.fork_ipc.take(),
@@ -1046,10 +1059,12 @@ impl Shared {
                 std::mem::take(&mut state.workers),
                 std::mem::take(&mut state.sockets),
                 std::mem::take(&mut state.stdin),
+                std::mem::take(&mut state.signals),
             )
         };
         drop(fork_ipc);
         drop(stdin);
+        drop(signals);
         drop(processes);
         drop(workers);
         drop(sockets);
@@ -1224,6 +1239,10 @@ impl Shared {
                 active = true;
                 merge_pump_delay(&mut delay, Duration::from_millis(10));
             }
+            if state.signals.has_listeners() {
+                active = true;
+                merge_pump_delay(&mut delay, Duration::from_millis(10));
+            }
             if !state.pending_opens.is_empty() || !state.actions.is_empty() || !state.fetch_jobs.is_empty() {
                 active = true;
                 merge_pump_delay(&mut delay, Duration::from_millis(10));
@@ -1367,6 +1386,10 @@ impl Shared {
                 active = true;
             }
             if state.stdin.has_pending() {
+                active = true;
+                merge_pump_delay(&mut delay, Duration::from_millis(10));
+            }
+            if state.signals.has_listeners() {
                 active = true;
                 merge_pump_delay(&mut delay, Duration::from_millis(10));
             }
@@ -1895,6 +1918,7 @@ impl Shared {
             || state.processes.has_active()
             || state.workers.has_active()
             || state.stdin.has_pending()
+            || state.signals.has_pending()
             || (state.frame_requested && !state.frame_scheduled)
     }
 
@@ -1938,6 +1962,28 @@ impl Shared {
 
     fn deliver_stdin_events_logged(&self) {
         if let Err(error) = self.deliver_stdin_events() {
+            eprintln!("korvid: {error}");
+        }
+    }
+
+    /// Deliver queued OS signal events to JS. Returns `Ok(false)` when there
+    /// was nothing to deliver.
+    fn deliver_signal_events(&self) -> Result<bool, String> {
+        let payload = {
+            let state_rc = self.state();
+            let state = state_rc.borrow();
+            state.signals.take_events_json()
+        };
+        if payload.is_empty() {
+            return Ok(false);
+        }
+        self.call_global("__korvid_process_signal_event", &[JsValue::string(payload)])
+            .map_err(|error| format!("signal event: {error}"))?;
+        Ok(true)
+    }
+
+    fn deliver_signal_events_logged(&self) {
+        if let Err(error) = self.deliver_signal_events() {
             eprintln!("korvid: {error}");
         }
     }
@@ -2004,6 +2050,7 @@ impl Shared {
         self.sync_app_state(cx);
         self.deliver_process_events_logged();
         self.deliver_stdin_events_logged();
+        self.deliver_signal_events_logged();
         self.deliver_worker_events_logged();
         self.deliver_socket_events_logged();
         let (actions, opens, dirty) = {
@@ -3252,8 +3299,13 @@ impl Shared {
             };
             Duration::from_secs_f64(milliseconds / 1000.0)
         });
+        let signal_delay = if self.state().borrow().signals.has_listeners() {
+            Some(Duration::from_millis(16))
+        } else {
+            None
+        };
         let mut delay: Option<Duration> = None;
-        for candidate in [engine_delay, socket_delay, worker_delay, process_delay]
+        for candidate in [engine_delay, socket_delay, worker_delay, process_delay, signal_delay]
             .into_iter()
             .flatten()
         {
@@ -3389,6 +3441,7 @@ impl Shared {
     pub(crate) fn render_headless(&self, window_id: u64) -> Result<String, String> {
         self.deliver_process_events()?;
         self.deliver_stdin_events()?;
+        self.deliver_signal_events()?;
         self.deliver_worker_events()?;
         self.deliver_socket_events()?;
         self.run_animation_frame_headless()?;
@@ -3417,6 +3470,7 @@ impl Shared {
         for _ in 0..MAX_HEADLESS_SETTLE_ROUNDS {
             self.deliver_process_events()?;
             self.deliver_stdin_events()?;
+            self.deliver_signal_events()?;
             self.deliver_worker_events()?;
             self.deliver_socket_events()?;
             let (actions, opens) = {
@@ -3561,6 +3615,7 @@ impl Shared {
     pub(crate) fn pump_test_events(&self) -> Result<(), String> {
         self.deliver_process_events()?;
         self.deliver_stdin_events()?;
+        self.deliver_signal_events()?;
         self.deliver_worker_events()?;
         self.deliver_socket_events()?;
         self.run_jobs_headless()
@@ -4250,6 +4305,22 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
         Box::new(move |call| native_process_stdin_start(call, &process_stdin_start_shared)),
     )?;
     bridge.set("processStdinStart", process_stdin_start)?;
+
+    let process_signal_subscribe_shared = shared.clone();
+    let process_signal_subscribe = context.create_function(
+        "processSignalSubscribe",
+        1,
+        Box::new(move |call| native_process_signal_subscribe(call, &process_signal_subscribe_shared)),
+    )?;
+    bridge.set("processSignalSubscribe", process_signal_subscribe)?;
+
+    let process_signal_unsubscribe_shared = shared.clone();
+    let process_signal_unsubscribe = context.create_function(
+        "processSignalUnsubscribe",
+        1,
+        Box::new(move |call| native_process_signal_unsubscribe(call, &process_signal_unsubscribe_shared)),
+    )?;
+    bridge.set("processSignalUnsubscribe", process_signal_unsubscribe)?;
 
     let process_fork_shared = shared.clone();
     let process_fork = context.create_function(
@@ -5733,6 +5804,18 @@ fn write_process_stream(call: &FunctionCall<'_>, stderr: bool, what: &str) -> Re
 fn native_process_stdin_start(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let accepted = shared.state().borrow_mut().stdin.start();
     Ok(JsValue::boolean(accepted))
+}
+
+fn native_process_signal_subscribe(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let name = call.arg(0).and_then(|value| value.as_string()).unwrap_or_default();
+    let accepted = shared.state().borrow_mut().signals.subscribe(&name);
+    Ok(JsValue::boolean(accepted))
+}
+
+fn native_process_signal_unsubscribe(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let name = call.arg(0).and_then(|value| value.as_string()).unwrap_or_default();
+    let removed = shared.state().borrow_mut().signals.unsubscribe(&name);
+    Ok(JsValue::boolean(removed))
 }
 
 fn native_process_exit(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {

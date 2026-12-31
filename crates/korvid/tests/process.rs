@@ -753,3 +753,29 @@ fn kill_terminates_a_running_child() -> Result<(), String> {
     .map_err(|error| error.to_string())?;
     wait_for(&app, "killed=true|exited=true")
 }
+
+#[cfg(unix)]
+const PROCESS_SIGNAL_MAIN: &str = r#"
+import { div } from "korvid";
+
+export default async function main(app) {
+  let out = "listening";
+  process.on("SIGUSR1", (signal) => {
+    out = "signal=" + signal;
+    process.removeAllListeners("SIGUSR1");
+  });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[cfg(unix)]
+#[test]
+fn process_signal_listeners_receive_os_signals() -> Result<(), String> {
+    let app = Headless::launch(&Bundle::new("src/main.js").add_source("src/main.js", PROCESS_SIGNAL_MAIN))
+        .map_err(|error| error.to_string())?;
+    wait_for(&app, "listening")?;
+    let pid = i32::try_from(std::process::id()).map_err(|_| "the process id does not fit in i32".to_owned())?;
+    let target = rustix::process::Pid::from_raw(pid).ok_or_else(|| "invalid process id".to_owned())?;
+    rustix::process::kill_process(target, rustix::process::Signal::USR1).map_err(|error| format!("kill: {error}"))?;
+    wait_for(&app, "signal=SIGUSR1")
+}

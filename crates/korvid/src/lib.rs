@@ -29,6 +29,7 @@ mod plugin_bridge;
 mod process;
 mod refresh;
 pub mod resolved;
+mod signals;
 mod sockets;
 mod stdin;
 mod storage;

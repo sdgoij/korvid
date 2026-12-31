@@ -533,6 +533,7 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `processExecPath()` | The current executable path (`process.execPath`/`process.argv0`). |
 | `processStdout(dataBase64)` / `processStderr(dataBase64)` | Write bytes to the host process stdout/stderr for the `process.stdout`/`stderr` streams. |
 | `processStdinStart()` | Subscribe the realm to the shared stdin reader for `process.stdin`. |
+| `processSignalSubscribe(name)` / `processSignalUnsubscribe(name)` | Add or remove the realm's subscription to an OS signal for `process.on('SIGINT')`-style listeners (Unix; returns `false` for unknown names or unsupported platforms). |
 | `processExit(code)` | Request a realm exit with `code` (`process.exit`); `process.exitCode` itself is kept in JS and read through the `__korvid_process_exit_code` hook when a fork child or worker loop ends. |
 | `processKillPid(pid, signal)` | Terminate a child tracked by the realm for `process.kill` (`0` only probes); gated by `[capabilities] process`. |
 | `processSpawnSync(command, argsJson, optionsJson)` | Run a child to completion on the calling thread (`spawnSync`), returning JSON status/signal/stdout/stderr/error. |

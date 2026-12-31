@@ -5710,6 +5710,7 @@ function installProcessBasics() {
       processListeners.set(name, entries);
     }
     entries.push({ listener: listener, once: once === true });
+    syncProcessSignalSubscriptions();
     return processObject;
   }
   function removeProcessListener(event, listener) {
@@ -5726,7 +5727,54 @@ function installProcessBasics() {
         processListeners.delete(name);
       }
     }
+    syncProcessSignalSubscriptions();
     return processObject;
+  }
+
+  // OS signal names the host can subscribe to (mirrors crates/korvid/src/signals.rs).
+  const processSignalNames = [
+    "SIGHUP",
+    "SIGINT",
+    "SIGQUIT",
+    "SIGTERM",
+    "SIGUSR1",
+    "SIGUSR2",
+    "SIGWINCH",
+    "SIGCONT",
+    "SIGCHLD",
+    "SIGALRM",
+  ];
+  const processSignalSubscribed = new Set();
+  function syncProcessSignalSubscriptions() {
+    for (const name of processSignalNames) {
+      const entries = processListeners.get(name);
+      const wanted = entries !== undefined && entries.length > 0;
+      const subscribed = processSignalSubscribed.has(name);
+      if (wanted && !subscribed) {
+        let accepted = false;
+        try {
+          accepted = bridge().processSignalSubscribe(name) === true;
+        } catch (error) {
+          if (error !== null && typeof error === "object" && error.korvidBuildTime === true) {
+            // Build-time stub: the compiled snapshot re-syncs on restore.
+            return;
+          }
+          accepted = false;
+        }
+        if (accepted) {
+          processSignalSubscribed.add(name);
+        }
+      } else if (!wanted && subscribed) {
+        processSignalSubscribed.delete(name);
+        try {
+          bridge().processSignalUnsubscribe(name);
+        } catch (error) {
+          if (error !== null && typeof error === "object" && error.korvidBuildTime === true) {
+            return;
+          }
+        }
+      }
+    }
   }
   function emitProcessEvent(event, args) {
     const name = String(event);
@@ -5790,6 +5838,7 @@ function installProcessBasics() {
       } else {
         processListeners.delete(String(event));
       }
+      syncProcessSignalSubscriptions();
       return processObject;
     },
     writable: true,
@@ -5848,6 +5897,35 @@ function installProcessBasics() {
   Object.defineProperty(globalThis, "__korvid_process_exit_event", {
     value: function (code) {
       emitProcessEvent("exit", [code]);
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "__korvid_process_signal_event", {
+    value: function (eventsJson) {
+      let events;
+      try {
+        events = JSON.parse(eventsJson);
+      } catch (error) {
+        void error;
+        return;
+      }
+      if (!Array.isArray(events)) {
+        return;
+      }
+      for (const event of events) {
+        const name = String(event);
+        emitProcessEvent(name, [name]);
+      }
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "__korvid_process_signal_sync", {
+    value: function () {
+      syncProcessSignalSubscriptions();
     },
     writable: true,
     enumerable: false,

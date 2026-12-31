@@ -1097,12 +1097,17 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   finishes, `process.stdout`/`stderr` are minimal writable streams over the
   host console (following the child's stdio pipe/inherit/ignore), and
   `process.stdin` is a minimal readable stream over shared stdin (`data`/`end`
-  events, `setEncoding`, `resume`/`pause`, `pipe`). OS
+  events, `setEncoding`, `resume`/`pause`, `pipe`). On Unix
+  `process.on('SIGINT')`/`SIGTERM`/`SIGHUP`/`SIGQUIT`/`SIGUSR1`/`SIGUSR2`/
+  `SIGWINCH`/`SIGCONT`/`SIGCHLD`/`SIGALRM` listeners receive OS signals sent
+  to the process (a signal without any listener keeps its default action; a
+  realm with a signal listener stays alive); other names, and all names on
+  Windows, remain ordinary process events.
   On realm teardown non-detached children receive `SIGTERM` first, then
   `SIGKILL` after a short grace period on Unix (Windows terminates directly).
-  OS signal listeners and automatic process-tree termination remain later
-  phases. Spawned processes are ordinary OS processes under the
-  user's account, so the allowlist is a guardrail, not a sandbox.
+  Automatic process-tree termination remains a later phase. Spawned processes
+  are ordinary OS processes under the user's account, so the allowlist is a
+  guardrail, not a sandbox.
 
 `fetch` is buffered (no streaming; request and response bodies are capped at
 64 MiB), has no cookie jar, origin/CORS or proxy model, requires absolute

@@ -74,6 +74,9 @@ getrandom = "0.2"
 # Safe process/signal wrappers for child_process termination (unsafe is
 # forbidden in workspace code; rustix is already in the GPUI dependency graph).
 rustix = { version = "1", features = ["process"] }
+# OS signal listeners for `process.on('SIGINT')` on Unix (MIT OR Apache-2.0).
+# Its async-signal-safe registry keeps `unsafe` out of workspace code.
+signal-hook = "0.3"
 # Safe parent-process lookup on Windows for `process.ppid` (MIT).
 sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 # TLS client for node:tls (MIT OR Apache-2.0); same provider/root store family

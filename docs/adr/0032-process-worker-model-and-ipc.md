@@ -489,8 +489,13 @@ and `process.kill` forward named/numeric signals on Unix (`SIGTERM`, `SIGKILL`,
 Realm teardown (`teardown_native`) explicitly releases the process, worker and
 socket registries: non-detached children receive `SIGTERM` first and `SIGKILL`
 after a short grace period on Unix (Windows terminates directly), and workers
-are terminated and joined. OS signal listeners/handlers (`process.on('SIGINT')`),
-automatic process-tree termination and Windows job objects remain open.
+are terminated and joined. On Unix `process.on('SIGINT')`/`SIGTERM`/`SIGHUP`/
+`SIGQUIT`/`SIGUSR1`/`SIGUSR2`/`SIGWINCH`/`SIGCONT`/`SIGCHLD`/`SIGALRM`
+listeners subscribe through one process-wide signal thread (`signals.rs`) that
+queues events per realm and emulates the default action when no realm listens;
+unknown names (and all names on Windows) stay ordinary process events, and a
+realm with a signal listener counts as active work. Automatic process-tree
+termination and Windows job objects remain open.
 
 ## Files likely touched
 

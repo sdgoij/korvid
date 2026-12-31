@@ -902,6 +902,17 @@ process.stdin.on("end", () => {
 "#,
     );
     write_file(
+        &project.join("tests/child-signal.js"),
+        r#"process.on("SIGUSR1", (signal) => {
+  process.send("signal:" + signal);
+  process.exit(0);
+});
+process.on("message", (message) => {
+  process.send("ready:" + message);
+});
+"#,
+    );
+    write_file(
         &project.join("tests/fork.test.js"),
         r#"import { expect, test } from "korvid/test";
 import { fork } from "node:child_process";
@@ -993,6 +1004,32 @@ test("fork child reads process.stdin", async () => {
   });
   expect(code).toBe(0);
 });
+
+test("fork child receives OS signals", async () => {
+  if (process.platform === "win32") {
+    return;
+  }
+  const child = fork("tests/child-signal.js");
+  const messages = [];
+  const closed = new Promise((resolve) => child.once("close", (exitCode) => resolve(exitCode)));
+  const signal = await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.on("message", (message) => {
+      const text = String(message);
+      messages.push(text);
+      if (text === "ready:arm") {
+        child.kill("SIGUSR1");
+      }
+      if (text.startsWith("signal:")) {
+        resolve(text);
+      }
+    });
+    child.once("spawn", () => child.send("arm"));
+  });
+  expect(signal).toBe("signal:SIGUSR1");
+  expect(await closed).toBe(0);
+  expect(messages.join("|")).toBe("ready:arm|signal:SIGUSR1");
+});
 "#,
     );
     let run = korvid(&project, &["test"]);
@@ -1012,6 +1049,10 @@ test("fork child reads process.stdin", async () => {
     );
     assert!(
         text.contains("PASS tests/fork.test.js > fork child reads process.stdin"),
+        "{text}"
+    );
+    assert!(
+        text.contains("PASS tests/fork.test.js > fork child receives OS signals"),
         "{text}"
     );
 }

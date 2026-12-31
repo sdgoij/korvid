@@ -685,7 +685,8 @@ full VS Code `out/` build.
 4. Continue the process/worker work from
    [ADR 032](adr/0032-process-worker-model-and-ipc.md) (`worker_threads`,
    `child_process`/`fork`/IPC, `[capabilities] process`): worker threads,
-   child processes, source-bundle fork IPC and sync spawn/exec variants have
-   landed; signal hooks, process-tree teardown and richer clone values remain.
+   child processes, source-bundle fork IPC, sync spawn/exec variants and Unix
+   signal listeners have landed; process-tree teardown and richer clone values
+   remain.
 5. Start the P0 Node stdlib work using real package acceptance cases; this work
    is shared by options C and D.
