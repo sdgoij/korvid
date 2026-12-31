@@ -106,6 +106,8 @@ pub fn run_app_with_factory(
             shared_for_run.spawn_watcher(cx, config, factory, control);
         }
     });
+    let code = shared.exit_code().unwrap_or(0);
+    shared.run_exit_hooks(code);
     match shared.take_fatal() {
         Some(message) => Err(RunnerError::Startup(message)),
         None => Ok(()),

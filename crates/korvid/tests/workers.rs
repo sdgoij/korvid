@@ -295,22 +295,39 @@ import { Worker } from "node:worker_threads";
 
 export default async function main(app) {
   let out = "pending";
+  let message = "none";
+  let code = -1;
+  function check() {
+    if (message !== "none" && code !== -1) {
+      out = message + "|exit=" + code;
+    }
+  }
   const worker = new Worker("src/worker.js");
-  worker.on("exit", (code) => {
-    out = "exit=" + code;
+  worker.on("message", (value) => {
+    message = String(value);
+    check();
+  });
+  worker.on("exit", (exitCode) => {
+    code = exitCode;
+    check();
   });
   await app.openWindow({}, () => div().child(out));
 }
 "#;
 
 const EXIT_CODE_WORKER: &str = r#"
+import { parentPort } from "node:worker_threads";
+
+process.on("exit", (code) => {
+  parentPort.postMessage("hook:" + code);
+});
 process.exit(5);
 "#;
 
 #[test]
-fn worker_process_exit_sets_the_exit_code() -> Result<(), String> {
+fn worker_process_exit_sets_the_exit_code_and_runs_exit_hooks() -> Result<(), String> {
     let app = launch(EXIT_CODE_MAIN, EXIT_CODE_WORKER).map_err(|error| error.to_string())?;
-    wait_for(&app, "exit=5")
+    wait_for(&app, "hook:5|exit=5")
 }
 
 const NESTED_MAIN: &str = r#"

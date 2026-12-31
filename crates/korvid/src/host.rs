@@ -194,6 +194,8 @@ struct HostState {
     exit_requested: bool,
     /// `process.exitCode` / `process.exit` exit status for this realm.
     exit_code: Option<i32>,
+    /// `process.on('exit')` listeners have run for this realm.
+    exit_hooks_ran: bool,
     entry_path: String,
     argv: Vec<String>,
     clipboard: Option<String>,
@@ -1043,6 +1045,27 @@ impl Shared {
             .as_number()
             .filter(|number| number.is_finite())
             .map(|number| number.trunc() as i32)
+    }
+
+    /// Run `process.on('exit')` listeners once with `code` when a realm
+    /// finishes (ADR 032). Listener errors are reported, not fatal.
+    pub(crate) fn run_exit_hooks(&self, code: i32) {
+        let should_run = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            if state.exit_hooks_ran {
+                false
+            } else {
+                state.exit_hooks_ran = true;
+                true
+            }
+        };
+        if !should_run {
+            return;
+        }
+        if let Err(error) = self.call_global("__korvid_process_exit_event", &[JsValue::number(f64::from(code))]) {
+            eprintln!("korvid: process exit hook error: {error}");
+        }
     }
 
     pub(crate) fn set_fork_ipc(&self, ipc: ForkIpc) {

@@ -78,6 +78,8 @@ impl Headless {
 
 impl Drop for Headless {
     fn drop(&mut self) {
+        let code = self.shared.exit_code().unwrap_or(0);
+        self.shared.run_exit_hooks(code);
         self.shared.teardown_native();
     }
 }

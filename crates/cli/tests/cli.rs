@@ -875,6 +875,9 @@ process.exitCode = 3;
   process.send("exiting:" + message);
   process.exit(7);
 });
+process.on("exit", (code) => {
+  process.send("exit-hook:" + code);
+});
 "#,
     );
     write_file(
@@ -914,14 +917,17 @@ test("fork exchanges messages over IPC", async () => {
 
 test("fork child can exit with a code", async () => {
   const child = fork("tests/child-exit.js");
+  const messages = [];
+  child.on("message", (message) => messages.push(String(message)));
   const closed = new Promise((resolve) => child.once("close", (exitCode) => resolve(exitCode)));
-  const reply = await new Promise((resolve, reject) => {
+  const first = await new Promise((resolve, reject) => {
     child.once("error", reject);
     child.once("message", resolve);
     child.once("spawn", () => child.send("now"));
   });
-  expect(reply).toBe("exiting:now");
+  expect(first).toBe("exiting:now");
   expect(await closed).toBe(7);
+  expect(messages.join("|")).toBe("exiting:now|exit-hook:7");
 });
 "#,
     );

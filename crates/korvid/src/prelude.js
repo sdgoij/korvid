@@ -5845,6 +5845,14 @@ function installProcessBasics() {
     enumerable: false,
     configurable: true,
   });
+  Object.defineProperty(globalThis, "__korvid_process_exit_event", {
+    value: function (code) {
+      emitProcessEvent("exit", [code]);
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
   defineIfAbsent("argv", {
     get() {
       return processArgvFromBridge();

@@ -636,6 +636,9 @@ fn run_worker_realm(thread: &WorkerThread) -> WorkerOutcome {
         return WorkerOutcome::Error(message);
     }
     let outcome = run_worker_loop(&shared, thread);
+    if let WorkerOutcome::Exited(code) = outcome {
+        shared.run_exit_hooks(code);
+    }
     shared.teardown_native();
     outcome
 }

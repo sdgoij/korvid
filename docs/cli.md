@@ -1089,9 +1089,10 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   children tracked by the current realm (it does not signal arbitrary PIDs);
   `process.exit`/`process.exitCode` record the exit status used by fork
   children and worker realms (the main realm quits after the current turn).
-  Signal hooks, process-tree termination and `process.ppid` remain later
-  phases. Spawned processes are ordinary OS processes under the user's
-  account, so the allowlist is a guardrail, not a sandbox.
+  `process.on('exit')` listeners run once with the exit code when a realm
+  finishes. OS signal hooks, process-tree termination and `process.ppid`
+  remain later phases. Spawned processes are ordinary OS processes under the
+  user's account, so the allowlist is a guardrail, not a sandbox.
 
 `fetch` is buffered (no streaming; request and response bodies are capped at
 64 MiB), has no cookie jar, origin/CORS or proxy model, requires absolute

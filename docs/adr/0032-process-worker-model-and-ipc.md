@@ -468,9 +468,10 @@ child exits (documented; an opt-in/worker-only policy is a follow-up).
 capability; `0` probes existence) and `process.exit`/`process.exitCode` record
 an exit status: fork children and worker realms honor it when their loop ends,
 and the main realm requests a quit (JS continues the current turn before the
-loop stops). Workers can spawn nested workers: worker ids are process-global so
-nested realms do not collide in the shared port hub, and the nested worker's
-messages relay back through its parent worker. Accurate signal forwarding/hooks,
+loop stops). `process.on('exit')` listeners run once with the exit code when a
+realm finishes (main app quit, fork child exit or normal worker exit), and
+worker ids are process-global so nested workers relay messages through their
+parent without colliding in the port hub. Accurate OS signal forwarding,
 process-tree termination, Windows job objects, compiled snapshot fork and
 `process.ppid` remain open.
 

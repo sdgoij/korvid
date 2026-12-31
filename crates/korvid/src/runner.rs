@@ -736,6 +736,9 @@ fn run_fork_child_with_host(host: HostBuilder) -> Result<i32, RunnerError> {
         return Err(RunnerError::Startup(message));
     }
     let outcome = run_fork_loop(&shared);
+    if let Ok(code) = outcome {
+        shared.run_exit_hooks(code);
+    }
     shared.teardown_native();
     outcome
 }
@@ -826,6 +829,8 @@ pub(crate) fn run_with(application: gpui::Application, bundle: Bundle, host: Hos
     application.run(move |cx| {
         shared_for_run.launch(cx, entry_module);
     });
+    let code = shared.exit_code().unwrap_or(0);
+    shared.run_exit_hooks(code);
     shared.teardown_native();
     match shared.take_fatal() {
         Some(message) => Err(RunnerError::Startup(message)),
