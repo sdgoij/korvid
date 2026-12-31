@@ -674,6 +674,176 @@ fn node_tls_rejects_an_untrusted_self_signed_certificate_by_default() -> Result<
     Ok(())
 }
 
+fn read_http_headers(stream: &mut std::net::TcpStream) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let read = stream.read(&mut byte).map_err(|error| error.to_string())?;
+        if read == 0 {
+            return Err("connection closed before request headers".to_owned());
+        }
+        bytes.push(byte[0]);
+        if bytes.ends_with(b"\r\n\r\n") {
+            break;
+        }
+        if bytes.len() > 64 * 1024 {
+            return Err("request headers are too large".to_owned());
+        }
+    }
+    String::from_utf8(bytes).map_err(|error| error.to_string())
+}
+
+const NODE_HTTP_GET_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import http from "node:http";
+
+export default async function main(app) {
+  let status = 0;
+  let body = "";
+  let done = false;
+  let failure = "";
+  const req = http.get({ host: "127.0.0.1", port: __PORT__, path: "/hello" }, (res) => {
+    status = res.statusCode;
+    res.on("data", (chunk) => {
+      body += Buffer.from(chunk).toString();
+    });
+    res.on("end", () => {
+      done = true;
+    });
+  });
+  req.on("error", (error) => {
+    failure = error.message;
+  });
+  await app.openWindow({}, () =>
+    div().child("status=" + status + "|body=" + body + "|done=" + done + "|error=" + failure),
+  );
+}
+"#;
+
+#[test]
+fn node_http_get_reads_a_response() -> Result<(), String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+    let port = listener.local_addr().map_err(|error| error.to_string())?.port();
+    let server = std::thread::spawn(move || -> Result<(), String> {
+        let (mut stream, _) = listener.accept().map_err(|error| error.to_string())?;
+        let request = read_http_headers(&mut stream)?;
+        if !request.starts_with("GET /hello HTTP/1.1\r\n") {
+            return Err(format!("unexpected request: {request}"));
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            )
+            .map_err(|error| error.to_string())?;
+        stream.flush().map_err(|error| error.to_string())?;
+        Ok(())
+    });
+    let source = NODE_HTTP_GET_APP.replace("__PORT__", &port.to_string());
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", &source)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "status=200|body=hello|done=true|error=" {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("http response did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    server
+        .join()
+        .map_err(|error| format!("http server panicked: {error:?}"))??;
+    Ok(())
+}
+
+const NODE_HTTP_UPGRADE_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import http from "node:http";
+
+export default async function main(app) {
+  let upgraded = false;
+  let headText = "";
+  let received = "";
+  let failure = "";
+  const req = http.request({
+    host: "127.0.0.1",
+    port: __PORT__,
+    path: "/ws",
+    headers: { Connection: "Upgrade", Upgrade: "websocket" },
+  });
+  req.on("upgrade", (res, socket, head) => {
+    upgraded = true;
+    headText = Buffer.from(head).toString();
+    socket.on("data", (chunk) => {
+      received += Buffer.from(chunk).toString();
+    });
+    socket.write("ping");
+  });
+  req.on("error", (error) => {
+    failure = error.message;
+  });
+  req.end();
+  await app.openWindow({}, () =>
+    div().child(
+      "upgraded=" + upgraded + "|head=" + headText + "|received=" + received + "|error=" + failure,
+    ),
+  );
+}
+"#;
+
+#[test]
+fn node_http_upgrade_hands_over_the_socket_and_head_bytes() -> Result<(), String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+    let port = listener.local_addr().map_err(|error| error.to_string())?.port();
+    let server = std::thread::spawn(move || -> Result<(), String> {
+        let (mut stream, _) = listener.accept().map_err(|error| error.to_string())?;
+        let request = read_http_headers(&mut stream)?;
+        if !request.starts_with("GET /ws HTTP/1.1\r\n") {
+            return Err(format!("unexpected request: {request}"));
+        }
+        stream
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nhead")
+            .map_err(|error| error.to_string())?;
+        stream.flush().map_err(|error| error.to_string())?;
+        let mut ping = [0u8; 4];
+        stream.read_exact(&mut ping).map_err(|error| error.to_string())?;
+        if &ping != b"ping" {
+            return Err(format!("unexpected upgrade payload: {ping:?}"));
+        }
+        stream.write_all(b"pong").map_err(|error| error.to_string())?;
+        stream.flush().map_err(|error| error.to_string())?;
+        Ok(())
+    });
+    let source = NODE_HTTP_UPGRADE_APP.replace("__PORT__", &port.to_string());
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", &source)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "upgraded=true|head=head|received=pong|error=" {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("http upgrade did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    server
+        .join()
+        .map_err(|error| format!("upgrade server panicked: {error:?}"))??;
+    Ok(())
+}
+
 const FRAMES_APP: &str = r#"
 import { div, useEffect, useState } from "korvid";
 

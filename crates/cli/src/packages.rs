@@ -270,6 +270,8 @@ const SUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
     "events",
     "fs",
     "fs/promises",
+    "http",
+    "https",
     "net",
     "path",
     "process",
@@ -292,8 +294,6 @@ const UNSUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
     "diagnostics_channel",
     "dns",
     "domain",
-    "http",
-    "https",
     "inspector",
     "module",
     "os",
@@ -1911,7 +1911,7 @@ builtin-pkg = "^1.0.0"
 
     #[test]
     fn rejects_unsupported_node_builtins_naming_package_and_builtin() {
-        for (specifier, expected_builtin) in [("http", "http"), ("node:unknown", "node:unknown")] {
+        for (specifier, expected_builtin) in [("vm", "vm"), ("node:unknown", "node:unknown")] {
             let (_dir, root, store, manifest) = root_with_manifest(
                 r#"[package]
 name = "demo"
@@ -2659,7 +2659,7 @@ cjs-builtin = "^1.0.0"
 
     #[test]
     fn commonjs_require_rejects_unsupported_node_builtins() {
-        for (specifier, expected_builtin) in [("http", "http"), ("node:unknown", "node:unknown")] {
+        for (specifier, expected_builtin) in [("vm", "vm"), ("node:unknown", "node:unknown")] {
             let (_dir, root, store, manifest) = root_with_manifest(
                 r#"[package]
 name = "demo"

@@ -27,8 +27,13 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
   aws-lc provider, bundled webpki roots, SNI, `secureConnect`, and an explicit
   `rejectUnauthorized: false` verifier). Self-signed fixtures cover both the
   verified and insecure paths.
-- Next: `node:http`/`node:https` client with `upgrade`, then the server/listen
-  slice.
+- The `node:http`/`node:https` client is implemented in JS over those sockets:
+  request serialization, response parsing (Content-Length/chunked/close,
+  streaming `IncomingMessage`), `upgrade` with trailing head bytes, and basic
+  timeout/abort handling. Headless tests cover a GET response and a 101
+  upgrade with a live socket round-trip.
+- Next: the server/listen slice (`net.Server`, `http.createServer`), plus the
+  optional-peer graph gap reported by the `ws` probe (`utf-8-validate`).
 
 ## Goals
 

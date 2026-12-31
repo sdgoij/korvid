@@ -49,9 +49,9 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   `"korvid/test"`
   modules, and the built-in
   `node:` modules (`node:assert`, `node:buffer`, `node:crypto`, `node:events`,
-  `node:fs`, `node:fs/promises`, `node:net`, `node:path`, `node:process`,
-  `node:querystring`, `node:stream`, `node:tls`, `node:url`, `node:util`,
-  `node:zlib`) as
+  `node:fs`, `node:fs/promises`, `node:http`, `node:https`, `node:net`,
+  `node:path`, `node:process`, `node:querystring`, `node:stream`, `node:tls`,
+  `node:url`, `node:util`, `node:zlib`) as
   ordinary JS modules resolvable only by the explicit built-in specifier;
 - implements `HostHooks` for the snapshot's module resolution (relative paths,
   dynamic imports, `"korvid"` built-in) and routes console output through
