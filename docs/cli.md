@@ -442,11 +442,12 @@ through the same path namespace.
   specifier must resolve to a bundled file, and bare specifiers other than the
   built-ins (`korvid`, `korvid/react`, `korvid/test` and the supported `node:`
   modules: `node:assert`, `node:buffer`, `node:child_process`,
-  `node:crypto`, `node:dns`, `node:events`,
+  `node:crypto`, `node:diagnostics_channel`, `node:dns`, `node:events`,
   `node:fs`, `node:fs/promises`, `node:http`, `node:https`, `node:module`,
   `node:net`, `node:os`, `node:path`, `node:perf_hooks`, `node:process`,
-  `node:querystring`, `node:stream`, `node:timers`, `node:tls`, `node:tty`,
-  `node:url`, `node:util`, `node:vm`, `node:worker_threads`, `node:zlib`) are
+  `node:querystring`, `node:stream`, `node:string_decoder`, `node:timers`,
+  `node:tls`, `node:tty`, `node:url`, `node:util`, `node:vm`,
+  `node:worker_threads`, `node:zlib`) are
   errors. Because the
   whole `src/**` tree is bundled by default, dynamic `import("./lazy.js")` also
   works for files under `src/`, resolved at runtime against the same table.

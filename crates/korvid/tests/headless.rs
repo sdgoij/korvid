@@ -898,6 +898,178 @@ fn node_vm_runs_scripts_in_sandbox_contexts() -> Result<(), String> {
     Ok(())
 }
 
+const NODE_STRING_DECODER_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import stringDecoderDefault, { StringDecoder } from "node:string_decoder";
+
+export default async function main(app) {
+  const ok = [];
+  const euro = Buffer.from("€", "utf8");
+  const decoder = new StringDecoder("utf8");
+  let text = decoder.write(euro.subarray(0, 2));
+  text += decoder.write(euro.subarray(2));
+  text += decoder.write(Buffer.from(" ok"));
+  ok.push(text === "€ ok");
+  const partial = new StringDecoder("utf8");
+  ok.push(partial.write(euro.subarray(0, 1)) === "" && partial.end() === "\ufffd");
+  const bom = new StringDecoder("utf8");
+  const withBom = bom.write(Buffer.from([0xef, 0xbb, 0xbf, 0x61])) + bom.end();
+  ok.push(withBom === "\ufeffa");
+  const utf16 = new StringDecoder("utf16le");
+  const wideBytes = Buffer.from("hi", "utf16le");
+  let wide = utf16.write(wideBytes.subarray(0, 3));
+  wide += utf16.write(wideBytes.subarray(3));
+  wide += utf16.end();
+  ok.push(wide === "hi");
+  ok.push(new StringDecoder("ucs2").encoding === "utf16le");
+  const base64 = new StringDecoder("base64");
+  const raw = Buffer.from([0x01, 0x02, 0x03, 0x04]);
+  let encoded = base64.write(raw.subarray(0, 2));
+  ok.push(encoded === "");
+  encoded += base64.write(raw.subarray(2));
+  encoded += base64.end();
+  ok.push(encoded === raw.toString("base64"));
+  ok.push(new StringDecoder("latin1").write(Buffer.from([0x61, 0xff])) === "aÿ");
+  ok.push(new StringDecoder("hex").write(Buffer.from([0xab, 0xcd])) === "abcd");
+  let unknownCode = "";
+  try {
+    new StringDecoder("nope");
+  } catch (error) {
+    unknownCode = error.code;
+  }
+  ok.push(unknownCode === "ERR_UNKNOWN_ENCODING");
+  const reuse = new StringDecoder("utf8");
+  ok.push(reuse.write(euro.subarray(0, 2)) === "" && reuse.end() === "\ufffd");
+  ok.push(reuse.write(Buffer.from("x")) + reuse.end() === "x");
+  ok.push(stringDecoderDefault.StringDecoder === StringDecoder);
+  const failed = ok.map((value, index) => (value ? "" : String(index))).filter((value) => value !== "");
+  await app.openWindow({}, () => div().child(failed.length === 0 ? "ok" : "failed:" + failed.join(",")));
+}
+"#;
+
+#[test]
+fn node_string_decoder_handles_split_sequences() -> Result<(), String> {
+    let app = launch(NODE_STRING_DECODER_APP).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(texts(&tree), vec!["ok"]);
+    Ok(())
+}
+
+const NODE_DIAGNOSTICS_CHANNEL_APP: &str = r#"
+import { div } from "korvid";
+import dc, {
+  Channel,
+  channel,
+  hasSubscribers,
+  subscribe,
+  tracingChannel,
+  unsubscribe,
+} from "node:diagnostics_channel";
+
+export default async function main(app) {
+  const ok = [];
+  const events = [];
+  const ch = channel("korvid:test");
+  ok.push(ch instanceof Channel && ch === channel("korvid:test") && dc.channel("korvid:test") === ch);
+  ok.push(ch.name === "korvid:test" && ch.hasSubscribers === false && hasSubscribers("korvid:test") === false);
+  const listener = (message, name) => events.push(name + ":" + message);
+  ok.push(subscribe("korvid:test", listener) === true);
+  ok.push(subscribe("korvid:test", listener) === false);
+  ok.push(hasSubscribers("korvid:test") === true && ch.hasSubscribers === true);
+  ch.publish("one");
+  ok.push(events.join(",") === "korvid:test:one");
+  ok.push(unsubscribe("korvid:test", listener) === true && ch.hasSubscribers === false);
+  ok.push(unsubscribe("korvid:test", listener) === false);
+  ch.publish("ignored");
+  ok.push(events.length === 1);
+  let nameCode = "";
+  try {
+    channel(5);
+  } catch (error) {
+    nameCode = error.code;
+  }
+  ok.push(nameCode === "ERR_INVALID_ARG_TYPE");
+  let listenerCode = "";
+  try {
+    ch.subscribe("not a function");
+  } catch (error) {
+    listenerCode = error.code;
+  }
+  ok.push(listenerCode === "ERR_INVALID_ARG_TYPE");
+  const trace = tracingChannel("korvid:trace");
+  ok.push(trace.name === "korvid:trace" && trace.hasSubscribers === false);
+  const traceEvents = [];
+  const context = { id: 7 };
+  const traceHandlers = {
+    start: (ctx) => traceEvents.push("start:" + ctx.id),
+    end: (ctx) => traceEvents.push("end:" + ctx.result),
+    error: (ctx) => traceEvents.push("error:" + ctx.error.message),
+  };
+  trace.subscribe(traceHandlers);
+  ok.push(trace.hasSubscribers === true);
+  const value = trace.traceSync((a) => a * 2, context, undefined, 21);
+  ok.push(value === 42 && context.result === 42 && traceEvents.join(",") === "start:7,end:42");
+  let errorMessage = "";
+  try {
+    trace.traceSync(() => {
+      throw new Error("nope");
+    }, { id: 8 });
+  } catch (error) {
+    errorMessage = error.message;
+  }
+  ok.push(errorMessage === "nope" && traceEvents.includes("error:nope"));
+  ok.push((await trace.tracePromise(() => Promise.resolve(9), { id: 9 })) === 9);
+  let rejected = "";
+  try {
+    await trace.tracePromise(() => Promise.reject(new Error("bad")), { id: 10 });
+  } catch (error) {
+    rejected = error.message;
+  }
+  ok.push(rejected === "bad" && traceEvents.includes("error:bad"));
+  ok.push(trace.unsubscribe(traceHandlers) === true && trace.hasSubscribers === false);
+  const callbackEvents = [];
+  const callbackTrace = tracingChannel("korvid:callback");
+  callbackTrace.subscribe({
+    start: () => callbackEvents.push("start"),
+    asyncStart: () => callbackEvents.push("asyncStart"),
+    end: (ctx) => callbackEvents.push("end:" + ctx.result),
+    asyncEnd: () => callbackEvents.push("asyncEnd"),
+  });
+  let seen = 0;
+  const returned = callbackTrace.traceCallback(
+    (input, callback) => {
+      callback(null, input + 1);
+      return "returned";
+    },
+    1,
+    {},
+    undefined,
+    4,
+    (error, result) => {
+      void error;
+      seen = result;
+    },
+  );
+  ok.push(
+    returned === "returned" &&
+      seen === 5 &&
+      callbackEvents.join(",") === "start,asyncStart,end:null,asyncEnd",
+  );
+  ok.push(dc.tracingChannel === tracingChannel && dc.hasSubscribers === hasSubscribers);
+  const failed = ok.map((value, index) => (value ? "" : String(index))).filter((value) => value !== "");
+  await app.openWindow({}, () => div().child(failed.length === 0 ? "ok" : "failed:" + failed.join(",")));
+}
+"#;
+
+#[test]
+fn node_diagnostics_channel_publishes_and_traces() -> Result<(), String> {
+    let app = launch(NODE_DIAGNOSTICS_CHANNEL_APP).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(texts(&tree), vec!["ok"]);
+    Ok(())
+}
+
 const NODE_CRYPTO_APP: &str = r#"
 import { div } from "korvid";
 import { Buffer } from "node:buffer";

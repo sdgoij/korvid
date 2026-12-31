@@ -49,11 +49,12 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   `"korvid/test"`
   modules, and the built-in
   `node:` modules (`node:assert`, `node:buffer`, `node:child_process`,
-  `node:crypto`, `node:dns`, `node:events`,
+  `node:crypto`, `node:diagnostics_channel`, `node:dns`, `node:events`,
   `node:fs`, `node:fs/promises`, `node:http`, `node:https`, `node:module`,
   `node:net`, `node:os`, `node:path`, `node:perf_hooks`, `node:process`,
-  `node:querystring`, `node:stream`, `node:timers`, `node:tls`, `node:tty`,
-  `node:url`, `node:util`, `node:vm`, `node:worker_threads`, `node:zlib`) as
+  `node:querystring`, `node:stream`, `node:string_decoder`, `node:timers`,
+  `node:tls`, `node:tty`, `node:url`, `node:util`, `node:vm`,
+  `node:worker_threads`, `node:zlib`) as
   ordinary JS modules resolvable only by the explicit built-in specifier;
   `node:os` exposes host facts from `sysinfo` plus `osHomedir`/`osTmpdir`/
   `osUserInfo`/`osConstants` (`networkInterfaces()` currently returns `{}` and
@@ -72,6 +73,11 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   types report `ERR_KORVID_UNSUPPORTED_DNS_RRTYPE`); `node:vm` runs scripts over
   the engine's global `eval`/`Function` with sandbox objects as the scope (not
   separate realms; `timeout` reports `ERR_KORVID_UNSUPPORTED_VM_OPTION`);
+  `node:string_decoder` decodes UTF-8, UTF-16LE and base64 incrementally (the
+  incomplete tail is carried across writes and flushed by `end()`);
+  `node:diagnostics_channel` provides named `Channel` pub/sub plus a
+  `tracingChannel` that publishes `start`/`end`/`error` around sync, promise
+  and callback calls (no async context store propagation);
 - implements `HostHooks` for the snapshot's module resolution (relative paths,
   dynamic imports, `"korvid"` built-in), sets `import.meta.url` (the specifier
   for built-ins, a `file://` URL for app modules) and routes console output

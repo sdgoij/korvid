@@ -27,6 +27,10 @@ const NODE_MODULE_SOURCES: &[(&str, &str)] = &[
         include_str!("../../korvid/src/node/child_process.js"),
     ),
     ("node:crypto", include_str!("../../korvid/src/node/crypto.js")),
+    (
+        "node:diagnostics_channel",
+        include_str!("../../korvid/src/node/diagnostics_channel.js"),
+    ),
     ("node:dns", include_str!("../../korvid/src/node/dns.js")),
     ("node:events", include_str!("../../korvid/src/node/events.js")),
     ("node:fs", include_str!("../../korvid/src/node/fs.js")),
@@ -41,6 +45,10 @@ const NODE_MODULE_SOURCES: &[(&str, &str)] = &[
     ("node:process", include_str!("../../korvid/src/node/process.js")),
     ("node:querystring", include_str!("../../korvid/src/node/querystring.js")),
     ("node:stream", include_str!("../../korvid/src/node/stream.js")),
+    (
+        "node:string_decoder",
+        include_str!("../../korvid/src/node/string_decoder.js"),
+    ),
     ("node:timers", include_str!("../../korvid/src/node/timers.js")),
     ("node:tls", include_str!("../../korvid/src/node/tls.js")),
     ("node:tty", include_str!("../../korvid/src/node/tty.js")),
