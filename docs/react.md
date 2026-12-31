@@ -1034,8 +1034,9 @@ run the app test suites headlessly; the example conformance tests load
 - Korvid: `app`/`Window` handles, window actions/info, clipboard read/write,
   events/focus/input, canvas painting, assets, `korvid/test`, the `__korvid`
   native bridge and `[capabilities] fs`.
-- Milestone 1 adds pure-JS `TextEncoder`, UTF-8 `TextDecoder`, `atob`/`btoa`
-  and `performance.now`/`timeOrigin` (via the host bridge's `monotonicNow()`).
+- Milestone 1 adds pure-JS `TextEncoder`, UTF-8 and UTF-16LE `TextDecoder`,
+  `atob`/`btoa` and `performance.now`/`timeOrigin` (via the host bridge's
+  `monotonicNow()`).
 - Milestone 2 adds `URL`/`URLSearchParams` (hierarchical URLs, relative
   resolution, live `searchParams`), `structuredClone` (structured data, cycles,
   maps/sets, typed arrays; transfer lists and IDN hosts are deferred), plus
@@ -1051,7 +1052,8 @@ run the app test suites headlessly; the example conformance tests load
   queue driven by the `requestFrame` bridge: the next GPUI frame runs callbacks
   before drawing, with a 16 ms timer fallback, and each headless render advances
   one frame), `navigator.clipboard` (`readText`/`writeText` promises over the
-  existing clipboard bridge), `ResizeObserver` over host nodes/refs using the
+  existing clipboard bridge), `navigator.userAgent` (`Korvid/<version>`) and
+  `navigator.platform` compatibility fields, `ResizeObserver` over host nodes/refs using the
   existing element-bounds host op and frame loop, and capability-backed
   `localStorage`/`sessionStorage` (ADR 020: app-scoped store, disabled by
   default, persistent `localStorage` JSON, in-memory `sessionStorage`).
@@ -1061,10 +1063,10 @@ run the app test suites headlessly; the example conformance tests load
 ### Milestones
 
 1. **Encoding and clock basics (done).** Pure-JS `TextEncoder` and
-   UTF-8 `TextDecoder` (label aliases, `fatal`, `ignoreBOM`, streaming,
+   UTF-8/UTF-16LE `TextDecoder` (label aliases, `fatal`, `ignoreBOM`, streaming,
    `encodeInto`), `atob`/`btoa` (forgiving-base64 whitespace), and
    `performance.now`/`timeOrigin` backed by a Rust monotonic clock on the host
-   bridge. Legacy encodings (windows-1252, UTF-16, Shift_JIS, ...) are deferred;
+   bridge. Legacy encodings (windows-1252, UTF-16BE, Shift_JIS, ...) are deferred;
    errors that browsers report as `DOMException` carry the spec error name on
    `Error.name` until a `DOMException` type lands.
 2. **Core neutral objects (done).** `URL`/`URLSearchParams`, `structuredClone`
@@ -1087,7 +1089,9 @@ run the app test suites headlessly; the example conformance tests load
    `requestAnimationFrame`/`cancelAnimationFrame` map to the host frame loop
    (GPUI window `on_next_frame` plus a 16 ms timer fallback; headless renders
    advance one frame each). `navigator.clipboard` maps to the existing clipboard
-   bridge as promises. `ResizeObserver` observes host nodes/refs (or
+   bridge as promises; `navigator.userAgent` reports `Korvid/<version>` and
+   `navigator.platform` maps the host OS to a browser-style platform string.
+   `ResizeObserver` observes host nodes/refs (or
    `{ windowId, elementId }`) with `getBoundingClientRect`/element-bounds
    measurements on the frame loop. `localStorage`/`sessionStorage` are
    app-scoped stores gated by `[capabilities] storage` (ADR 020): disabled by
@@ -1113,10 +1117,11 @@ run the app test suites headlessly; the example conformance tests load
 | Browser API | Korvid mapping | Status |
 |---|---|---|
 | `setTimeout`/`setInterval`/`queueMicrotask` | Slag timer/job queue + GPUI pump | exists |
-| `TextEncoder`/`TextDecoder`, `atob`/`btoa` | pure-JS prelude globals | milestone 1 |
+| `TextEncoder`/`TextDecoder` (UTF-8, UTF-16LE), `atob`/`btoa` | pure-JS prelude globals | milestone 1 |
 | `performance.now`/`timeOrigin` | Rust `Instant` via host bridge | milestone 1 |
 | `requestAnimationFrame`/`cancelAnimationFrame` | prelude queue on `requestFrame`: next GPUI frame before draw, 16 ms timer fallback | milestone 4 |
 | `navigator.clipboard` | existing clipboard bridge as Promise-based `readText`/`writeText` | milestone 4 |
+| `navigator.userAgent`/`platform` | `Korvid/<version>` and host OS mapped to `Win32`/`MacIntel`/`Linux x86_64` | compatibility fields |
 | `window`/`document`/elements | not mapped; use Korvid `app`/`Window` and the React host tree | non-goal |
 | `fetch`/`Headers`/`Request`/`Response` | buffered async HTTP via host bridge, gated by `[capabilities] net` (host allowlist, redirect checks) | milestone 5 |
 | `localStorage`/`sessionStorage` | app-scoped store gated by `[capabilities] storage` (persistent `localStorage`, session-only `sessionStorage`) | milestone 4 |

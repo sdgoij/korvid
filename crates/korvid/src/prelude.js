@@ -314,7 +314,7 @@ class TextEncoder {
   }
 }
 
-function utf8EncodingLabel(label) {
+function textDecoderEncodingLabel(label) {
   const normalized = String(label).replace(ASCII_WHITESPACE_TRIM, "").toLowerCase();
   switch (normalized) {
     case "unicode-1-1-utf-8":
@@ -324,13 +324,29 @@ function utf8EncodingLabel(label) {
     case "utf8":
     case "x-unicode20utf8":
       return "utf-8";
+    case "csunicode":
+    case "iso-10646-ucs-2":
+    case "ucs-2":
+    case "unicode":
+    case "unicodefeff":
+    case "utf-16":
+    case "utf-16le":
+      return "utf-16le";
     default:
       return null;
   }
 }
 
-function newTextDecoderState() {
+function newTextDecoderState(encoding = "utf-8") {
+  if (encoding === "utf-16le") {
+    return {
+      encoding,
+      bomChecked: false,
+      pendingByte: -1,
+    };
+  }
   return {
+    encoding,
     needed: 0,
     codePoint: 0,
     lower: 0x80,
@@ -338,6 +354,46 @@ function newTextDecoderState() {
     bomChecked: false,
     bomPending: [],
   };
+}
+
+function decodeUtf16le(bytes, state, fatal, ignoreBOM, stream) {
+  let data = bytes;
+  if (state.pendingByte >= 0) {
+    data = new Uint8Array(bytes.length + 1);
+    data[0] = state.pendingByte;
+    data.set(bytes, 1);
+    state.pendingByte = -1;
+  }
+  let start = 0;
+  if (!state.bomChecked) {
+    if (data.length < 2 && stream) {
+      if (data.length === 1) {
+        state.pendingByte = data[0];
+      }
+      return "";
+    }
+    state.bomChecked = true;
+    if (data.length >= 2 && !ignoreBOM && data[0] === 0xff && data[1] === 0xfe) {
+      start = 2;
+    }
+  }
+  let out = "";
+  let index = start;
+  while (index + 1 < data.length) {
+    const unit = data[index] | (data[index + 1] << 8);
+    out += String.fromCharCode(unit);
+    index += 2;
+  }
+  if (index < data.length) {
+    if (stream) {
+      state.pendingByte = data[index];
+    } else if (fatal) {
+      throw new TypeError("TextDecoder: invalid UTF-16LE sequence");
+    } else {
+      out += "\ufffd";
+    }
+  }
+  return out;
 }
 
 function decodeUtf8(bytes, state, fatal, ignoreBOM, stream) {
@@ -471,7 +527,7 @@ function decodeUtf8(bytes, state, fatal, ignoreBOM, stream) {
 
 class TextDecoder {
   constructor(label = "utf-8", options = undefined) {
-    const encoding = utf8EncodingLabel(label);
+    const encoding = textDecoderEncodingLabel(label);
     if (encoding === null) {
       throw new RangeError("TextDecoder: unsupported encoding label `" + String(label) + "`");
     }
@@ -487,7 +543,7 @@ class TextDecoder {
     this._encoding = encoding;
     this._fatal = fatal;
     this._ignoreBOM = ignoreBOM;
-    this._state = newTextDecoderState();
+    this._state = newTextDecoderState(encoding);
   }
 
   get encoding() {
@@ -520,9 +576,11 @@ class TextDecoder {
       }
       stream = Boolean(options.stream);
     }
-    const result = decodeUtf8(bytes, this._state, this._fatal, this._ignoreBOM, stream);
+    const result = this._encoding === "utf-16le"
+      ? decodeUtf16le(bytes, this._state, this._fatal, this._ignoreBOM, stream)
+      : decodeUtf8(bytes, this._state, this._fatal, this._ignoreBOM, stream);
     if (!stream) {
-      this._state = newTextDecoderState();
+      this._state = newTextDecoderState(this._encoding);
     }
     return result;
   }
@@ -2707,7 +2765,26 @@ function fetch(input, init = undefined) {
   });
 }
 
+function navigatorPlatform() {
+  switch (bridge().processPlatform()) {
+    case "win32":
+      return "Win32";
+    case "darwin":
+      return "MacIntel";
+    case "linux":
+      return "Linux x86_64";
+    default:
+      return "";
+  }
+}
+
 const navigatorObject = {
+  get userAgent() {
+    return "Korvid/" + bridge().processVersion();
+  },
+  get platform() {
+    return navigatorPlatform();
+  },
   clipboard: {
     readText() {
       try {

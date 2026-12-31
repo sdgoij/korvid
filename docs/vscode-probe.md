@@ -540,7 +540,7 @@ full VS Code `out/` build.
 | **TextMate/oniguruma WASM** | `vscode-textmate@9.4.1` + `vscode-oniguruma@1.7.0` (VS Code's pinned versions) from npm; `onig.wasm` imported as a project asset | `korvid install`: 2 packages; `korvid check`: ok, 1,367,144-byte payload. After runtime shims, Oniguruma WASM scans and TextMate tokenizes a small grammar in `korvid test`. | UMD/CJS packages resolve as default-only (`import * as` gives no named exports); host `console.log`/`console.warn`/`console.error` lack `Function.prototype.bind` (emscripten calls `.bind`); `vscode-oniguruma@2.0.1` also needs `TextDecoder("utf-16le")`, which Korvid's pure-JS decoder rejects. |
 | **Pure JS package** | `katex@0.16.47` | `korvid check`: ok, 3,360,080-byte payload. | Pure ESM/CJS packages can compile, but snapshot size grows quickly; payload/startup budgeting is required. |
 | **Node networking package** | `ws@8.23.1` | `korvid install` warns about optional `bufferutil`/`utf-8-validate`; `korvid check` fails: `cannot resolve stream for package ws@8.23.1: stream is not declared in the package's dependencies or peerDependencies`. | Node stream/network standard library is a hard blocker before socket/WebSocket packages. |
-| **Headless terminal package** | `@xterm/headless@6.1.0-beta.335` | Initial `korvid check` evaluation fails with `Cannot read properties of null` because the package probes `navigator.userAgent`/`process.title`; with `navigator.userAgent`, `navigator.platform` and `process.title` shims, `korvid check` passes (1,211,326-byte payload) and the module imports. `new Terminal(...)` still fails with `Cannot read properties of null` and needs diagnosis. | Browser/Node global probing is pervasive in browser-oriented packages; module evaluation must not assume a browser or full Node global. Terminal construction is a follow-up runtime/module-semantics investigation. |
+| **Headless terminal package** | `@xterm/headless@6.1.0-beta.335` | Initial `korvid check` evaluation failed because the package probes `navigator.userAgent`; the prelude now supplies `navigator.userAgent`/`platform`, so the package evaluates without shims. Its official ESM build (`lib-headless/xterm-headless.mjs`) constructs a terminal and writes a line in `korvid test`; the UMD `main` build still fails during `new Terminal(...)` with `Cannot read properties of null`. | Global probing is addressed by `navigator` compatibility fields. The UMD failure is now isolated to the CJS/UMD path and needs a Slag/CJS-transform investigation; using the ESM build is the current workaround. |
 | **DOM/CSS translation prototype** | JS-only spike: `document.createElement`/text nodes, `id`/`class`/`classList`, inline style, append/remove/insert, simple selector/cascade parser, ~20 CSS properties mapped to GPUI descriptors; workbench-like DOM tree | `korvid check`: ok, 959,556-byte payload; 3 headless tests pass (workbench rendering, cascade/inline override, DOM mutation re-render). | Confirms the descriptor pipeline can express the basic DOM/CSS subset. It does **not** validate ADR 030's host-owned tree, incremental GPUI updates, synchronous layout readback, events/observers, IME/contenteditable, 2D canvas or performance; the prototype rebuilds descriptors per render and is not the accepted architecture. |
 | **Host-owned DOM/layout prototype** | Standalone Rust spike over Taffy: retained `DomId` tree, append/remove/style mutations, dirty layout flush on first `bounds()` read, repeated clean reads, viewport 720×520 | Assertions pass for title/workspace/sidebar/content/status bounds; one layout pass for a batch of reads, one more after a width mutation, one more after removal; 3 total layout passes. | Validates host-owned IDs, batched mutation semantics, dirty layout, and synchronous bounds readback in isolation. It does not yet use the Slag bridge, GPUI text/measure/paint, CSS cascade, or incremental Taffy updates; next step is wiring the retained tree into `crates/korvid` behind an opt-in boundary. |
 
@@ -556,6 +556,11 @@ full VS Code `out/` build.
   `stream` to the next missing builtin (`zlib`).
 - The first host-owned DOM/layout spike is recorded above; the JS-only
   descriptor prototype remains scratch evidence only.
+- `TextDecoder` now supports UTF-16LE (`utf-16`, `utf-16le`, `ucs-2` labels,
+  BOM, streaming); `navigator.userAgent` is `Korvid/<version>` and
+  `navigator.platform` maps the host OS. The `@xterm/headless` ESM build now
+  constructs a terminal without test shims; the UMD build failure remains a
+  CJS-transform follow-up.
 
 **Actionable follow-ups from the spikes:**
 
@@ -564,14 +569,16 @@ full VS Code `out/` build.
 2. ~~Decide CJS named-import handling~~ — decided in
    [ADR 031](adr/0031-commonjs-named-imports.md): default-only CommonJS plus
    explicit wrappers/adapters.
-3. Add UTF-16LE/LE decoding to `TextDecoder` when needed (the oniguruma 2.x
-   package uses it; VS Code's pinned 1.7.0 does not).
-4. Add compatibility shims for common Node/browser probes (`navigator.userAgent`,
-   `navigator.platform`, `process.title`) or provide them through the
-   browser/node compatibility layer with explicit semantics.
+3. ~~Add UTF-16LE decoding to `TextDecoder`~~ — done (oniguruma 2.x can now
+   use it; VS Code's pinned 1.7.0 did not need it).
+4. ~~Add compatibility fields for common Node/browser probes~~ — done for
+   `navigator.userAgent` and `navigator.platform`; revisit when the DOM/CSS
+   layer defines its browser identity.
 5. Continue the Node socket stack after `node:stream`: `zlib`, `crypto`, `net`,
    `tls`, `http`/`https`; keep these demand-driven via real package cases.
-6. Diagnose `@xterm/headless` `Terminal` construction after module load.
+6. Investigate why `@xterm/headless`'s UMD build fails during Terminal
+   construction while its ESM build succeeds; this is a CJS/UMD transform
+   follow-up.
 7. Wire the host-owned DOM/layout spike into `crates/korvid` behind an opt-in
    boundary and add Slag/GPUI text measurement, events and readback tests.
 
@@ -613,10 +620,10 @@ full VS Code `out/` build.
    keep the native shell + service-host path (option D) as the companion track
    and shared runtime foundation.
 2. The first spikes and follow-up fixes are complete (see "Spike results"):
-   console wrapping, ADR 031, `node:stream`, and the host-owned layout spike.
-   Next fix the remaining surfaced gaps: UTF-16LE, compatibility globals, the
-   Node socket stack (`zlib`/`crypto`/`net`/`tls`/`http`), and the
-   `@xterm/headless` Terminal construction failure.
+   console wrapping, ADR 031, `node:stream`, UTF-16LE/navigator compatibility,
+   and the host-owned layout spike. Next: the Node socket stack
+   (`zlib`/`crypto`/`net`/`tls`/`http`) and the `@xterm/headless` UMD
+   Terminal-construction investigation.
 3. Wire the host-owned DOM tree into `crates/korvid` behind the ADR 030 opt-in
    boundary, then add Slag/GPUI text measure, events and readback tests.
 4. Run the still-open native-package and process/worker spikes, and write the

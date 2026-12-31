@@ -4246,6 +4246,26 @@ mod tests {
         assert!(second >= first, "{second} < {first}");
         let decoded = eval_value(&shared, "new TextDecoder().decode(new TextEncoder().encode('ok'))")?;
         assert_eq!(decoded.as_string().as_deref(), Some("ok"));
+        let utf16 = eval_value(
+            &shared,
+            "new TextDecoder('utf-16le').decode(new Uint8Array([0xff, 0xfe, 0x68, 0x00, 0x69, 0x00]))",
+        )?;
+        assert_eq!(utf16.as_string().as_deref(), Some("hi"));
+        let utf16_ignore_bom = eval_value(
+            &shared,
+            "new TextDecoder('utf-16le', { ignoreBOM: true }).decode(new Uint8Array([0xff, 0xfe, 0x68, 0x00])).length",
+        )?;
+        assert_eq!(utf16_ignore_bom.as_number(), Some(2.0));
+        let utf16_stream = eval_value(
+            &shared,
+            "(() => { const d = new TextDecoder('utf-16le'); return d.decode(new Uint8Array([0x68]), { stream: true }) + d.decode(new Uint8Array([0x00, 0x69, 0x00]), { stream: true }) + d.decode(); })()",
+        )?;
+        assert_eq!(utf16_stream.as_string().as_deref(), Some("hi"));
+        let navigator = eval_value(
+            &shared,
+            "navigator.userAgent.startsWith('Korvid/') && typeof navigator.platform === 'string'",
+        )?;
+        assert_eq!(navigator.as_boolean(), Some(true));
         Ok(())
     }
 
