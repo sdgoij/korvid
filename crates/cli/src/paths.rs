@@ -14,6 +14,7 @@ pub(crate) fn is_node_builtin(specifier: &str) -> bool {
         specifier,
         "node:assert"
             | "node:buffer"
+            | "node:crypto"
             | "node:events"
             | "node:fs"
             | "node:fs/promises"
@@ -74,6 +75,7 @@ mod tests {
         assert!(is_node_builtin("node:fs/promises"));
         assert!(is_node_builtin("node:stream"));
         assert!(is_node_builtin("node:zlib"));
+        assert!(is_node_builtin("node:crypto"));
         assert!(!is_node_builtin("node:unknown"));
     }
 

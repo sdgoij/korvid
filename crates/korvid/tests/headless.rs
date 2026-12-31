@@ -356,6 +356,50 @@ fn node_zlib_round_trips_sync_and_raw_streams() -> Result<(), String> {
     Ok(())
 }
 
+const NODE_CRYPTO_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import crypto, {
+  createHash,
+  randomBytes,
+  randomFillSync,
+  randomUUID,
+  timingSafeEqual,
+} from "node:crypto";
+
+export default async function main(app) {
+  const sha1 = createHash("sha1").update("abc").digest("hex");
+  const sha256 = createHash("sha256").update("a").update("bc").digest("hex");
+  const nonce = randomBytes(16);
+  const filled = Buffer.alloc(4);
+  randomFillSync(filled, 0, 4);
+  const uuid = randomUUID();
+  const ok =
+    typeof crypto.createHash === "function" &&
+    sha1 === "a9993e364706816aba3e25717850c26c9cd0d89d" &&
+    sha256 === "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" &&
+    nonce.length === 16 &&
+    filled.length === 4 &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(uuid) &&
+    timingSafeEqual(Buffer.from("ab"), Buffer.from("ab")) &&
+    !timingSafeEqual(Buffer.from("ab"), Buffer.from("ac"));
+  await app.openWindow({}, () =>
+    div().child("crypto=" + ok + "|sha1=" + createHash("SHA-1").update("abc").digest("hex")),
+  );
+}
+"#;
+
+#[test]
+fn node_crypto_hashes_and_generates_random_bytes() -> Result<(), String> {
+    let app = launch(NODE_CRYPTO_APP).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(
+        texts(&tree),
+        vec!["crypto=true|sha1=a9993e364706816aba3e25717850c26c9cd0d89d"]
+    );
+    Ok(())
+}
+
 const FRAMES_APP: &str = r#"
 import { div, useEffect, useState } from "korvid";
 

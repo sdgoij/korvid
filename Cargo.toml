@@ -69,6 +69,8 @@ tar = { version = "0.4", default-features = false }
 sha2 = "0.11"
 # Standard base64 decoding for SRI integrity payloads (MIT OR Apache-2.0).
 base64 = "0.23"
+# OS randomness for node:crypto (MIT OR Apache-2.0).
+getrandom = "0.2"
 
 # Cross-platform filesystem notifications for the dev watchers (CC0-1.0).
 notify = "8"

@@ -1066,6 +1066,7 @@ impl Server {
         const NODE_BUILTINS: &[&str] = &[
             "node:assert",
             "node:buffer",
+            "node:crypto",
             "node:events",
             "node:fs",
             "node:fs/promises",

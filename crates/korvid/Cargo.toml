@@ -60,6 +60,7 @@ gpui-base = { workspace = true, optional = true }
 gpui-component = { workspace = true, optional = true }
 gpui-kit-assets = { workspace = true, optional = true }
 flate2.workspace = true
+getrandom.workspace = true
 glob.workspace = true
 macros.workspace = true
 notify.workspace = true

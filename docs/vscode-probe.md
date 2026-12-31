@@ -150,7 +150,7 @@ The relevant current capabilities, from the Korvid design documents:
   `korvid.lock`, a global store and an explicit one-way `package.json` import.
 - **CommonJS:** static literal `require` analysis and an OXC transform to ESM;
   no general runtime `require`, no dynamic `require(expr)`, no `require.resolve`.
-- **Node modules:** `node:assert`, `buffer`, `events`, `fs`,
+- **Node modules:** `node:assert`, `buffer`, `crypto`, `events`, `fs`,
   `fs/promises`, `path`, `process`, `stream`, `url`, `util`, `zlib`; `process` is a subset
   (`argv`, env, cwd, platform, arch, version, pid, nextTick) and
   `NODE_ENV` is fixed by mode.
@@ -539,7 +539,7 @@ full VS Code `out/` build.
 |---|---|---|---|
 | **TextMate/oniguruma WASM** | `vscode-textmate@9.4.1` + `vscode-oniguruma@1.7.0` (VS Code's pinned versions) from npm; `onig.wasm` imported as a project asset | `korvid install`: 2 packages; `korvid check`: ok, 1,367,144-byte payload. After runtime shims, Oniguruma WASM scans and TextMate tokenizes a small grammar in `korvid test`. | UMD/CJS packages resolve as default-only (`import * as` gives no named exports); host `console.log`/`console.warn`/`console.error` lack `Function.prototype.bind` (emscripten calls `.bind`); `vscode-oniguruma@2.0.1` also needs `TextDecoder("utf-16le")`, which Korvid's pure-JS decoder rejects. |
 | **Pure JS package** | `katex@0.16.47` | `korvid check`: ok, 3,360,080-byte payload. | Pure ESM/CJS packages can compile, but snapshot size grows quickly; payload/startup budgeting is required. |
-| **Node networking package** | `ws@8.23.1` | `korvid install` warns about optional `bufferutil`/`utf-8-validate`. `korvid check` now resolves `node:stream` and `node:zlib` and fails at the next missing builtin: `package ws@8.23.1 imports unsupported Node builtin crypto`. | Node `crypto` (`randomBytes`, `randomFillSync`, `createHash`) and the socket stack are still hard blockers before `ws` can compile and connect. |
+| **Node networking package** | `ws@8.23.1` | `korvid install` warns about optional `bufferutil`/`utf-8-validate`. `korvid check` now resolves `node:stream`, `node:zlib` and `node:crypto` and fails at the next missing builtin: `package ws@8.23.1 imports unsupported Node builtin https`. | The socket stack (`http`/`https`/`net`/`tls`) is the remaining blocker before `ws` can compile and connect. |
 | **Headless terminal package** | `@xterm/headless@6.1.0-beta.335` | Initial `korvid check` evaluation failed because the package probes `navigator.userAgent`; the prelude now supplies `navigator.userAgent`/`platform`, so the package evaluates without shims. Its official ESM build (`lib-headless/xterm-headless.mjs`) evaluates without shims and constructs a terminal. The UMD `main` build also constructs a terminal and writes a line after the Slag fix below. | Root cause isolated to a Slag lexical-scoping bug: UMD's `_setupOptions` closes over the module `t`, but a minifier-created `for (const t in ...)` loop variable shadows it; a minimal closure test reproduces the failure, while the ESM build uses different names and works. Fixed upstream in Slag `d9104e9` (scope-aware closure capture resolution); Korvid now pins that revision and the UMD probe passes without shims or a wrapper. |
 | **DOM/CSS translation prototype** | JS-only spike: `document.createElement`/text nodes, `id`/`class`/`classList`, inline style, append/remove/insert, simple selector/cascade parser, ~20 CSS properties mapped to GPUI descriptors; workbench-like DOM tree | `korvid check`: ok, 959,556-byte payload; 3 headless tests pass (workbench rendering, cascade/inline override, DOM mutation re-render). | Confirms the descriptor pipeline can express the basic DOM/CSS subset. It does **not** validate ADR 030's host-owned tree, incremental GPUI updates, synchronous layout readback, events/observers, IME/contenteditable, 2D canvas or performance; the prototype rebuilds descriptors per render and is not the accepted architecture. |
 | **Host-owned DOM/layout prototype** | Standalone Rust spike over Taffy: retained `DomId` tree, append/remove/style mutations, dirty layout flush on first `bounds()` read, repeated clean reads, viewport 720×520 | Assertions pass for title/workspace/sidebar/content/status bounds; one layout pass for a batch of reads, one more after a width mutation, one more after removal; 3 total layout passes. | Validates host-owned IDs, batched mutation semantics, dirty layout, and synchronous bounds readback in isolation. It does not yet use the Slag bridge, GPUI text/measure/paint, CSS cascade, or incremental Taffy updates; next step is wiring the retained tree into `crates/korvid` behind an opt-in boundary. |
@@ -555,9 +555,13 @@ full VS Code `out/` build.
   `finished`) is implemented and tested.
 - `node:zlib` is implemented over a stateful flate2 host bridge: deflate/
   inflate/raw/gzip one-shot helpers and streaming deflate/inflate with
-  `Z_SYNC_FLUSH` and context reset; gzip/gunzip streams buffer until end. The
-  `ws` probe now advances past `stream` and `zlib` to the next missing builtin
-  (`crypto`).
+  `Z_SYNC_FLUSH` and context reset; gzip/gunzip streams buffer until end.
+- `node:crypto` adds OS randomness (`randomBytes`, `randomFillSync`,
+  `randomFill`, `randomUUID`, `randomInt`), one-shot hash objects
+  (`createHash` for sha1/sha224/sha256/sha384/sha512) and `timingSafeEqual`;
+  HMAC, ciphers, key derivation and WebCrypto remain out of scope for now.
+  The `ws` probe now advances past `stream`, `zlib` and `crypto` to the next
+  missing builtin (`https`, the socket stack).
 - The first host-owned DOM/layout spike is recorded above; the JS-only
   descriptor prototype remains scratch evidence only.
 - `TextDecoder` now supports UTF-16LE (`utf-16`, `utf-16le`, `ucs-2` labels,
@@ -581,8 +585,9 @@ full VS Code `out/` build.
 4. ~~Add compatibility fields for common Node/browser probes~~ — done for
    `navigator.userAgent` and `navigator.platform`; revisit when the DOM/CSS
    layer defines its browser identity.
-5. Continue the Node socket stack after `node:stream` and `node:zlib`: `crypto`,
-   `net`, `tls`, `http`/`https`; keep these demand-driven via real package cases.
+5. Continue the Node socket stack after `node:stream`, `node:zlib` and
+   `node:crypto`: `net`, `tls`, `http`/`https`; keep these demand-driven via
+   real package cases.
 6. ~~Report the Slag closure-scoping bug reproduced by `@xterm/headless`'s
    UMD `_setupOptions`~~ — fixed upstream in Slag `d9104e9`; Korvid now pins that
    revision and the UMD build passes without a wrapper.
@@ -629,8 +634,8 @@ full VS Code `out/` build.
 2. The first spikes and follow-up fixes are complete (see "Spike results"):
    console wrapping, ADR 031, `node:stream`, UTF-16LE/navigator compatibility,
    the host-owned layout spike, the Slag closure-scoping fix behind the
-   `@xterm/headless` UMD build, and `node:zlib`. Next: the Node socket stack
-   (`crypto`/`net`/`tls`/`http`).
+   `@xterm/headless` UMD build, `node:zlib`, and `node:crypto`. Next: the Node
+   socket stack (`net`/`tls`/`http`/`https`).
 3. Wire the host-owned DOM tree into `crates/korvid` behind the ADR 030 opt-in
    boundary, then add Slag/GPUI text measure, events and readback tests.
 4. Run the still-open native-package and process/worker spikes, and write the

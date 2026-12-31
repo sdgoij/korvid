@@ -434,9 +434,9 @@ through the same path namespace.
 - Static imports are validated at build time (see `check`): each relative
   specifier must resolve to a bundled file, and bare specifiers other than the
   built-ins (`korvid`, `korvid/react`, `korvid/test` and the supported `node:`
-  modules: `node:assert`, `node:buffer`, `node:events`, `node:fs`,
-  `node:fs/promises`, `node:path`, `node:process`, `node:stream`, `node:url`,
-  `node:util`, `node:zlib`) are
+  modules: `node:assert`, `node:buffer`, `node:crypto`, `node:events`,
+  `node:fs`, `node:fs/promises`, `node:path`, `node:process`, `node:stream`,
+  `node:url`, `node:util`, `node:zlib`) are
   errors. Because the
   whole `src/**` tree is bundled by default, dynamic `import("./lazy.js")` also
   works for files under `src/`, resolved at runtime against the same table.

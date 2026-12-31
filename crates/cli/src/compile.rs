@@ -22,6 +22,7 @@ const LOADER_MODULE_SOURCES: &[(&str, &str)] =
 const NODE_MODULE_SOURCES: &[(&str, &str)] = &[
     ("node:assert", include_str!("../../korvid/src/node/assert.js")),
     ("node:buffer", include_str!("../../korvid/src/node/buffer.js")),
+    ("node:crypto", include_str!("../../korvid/src/node/crypto.js")),
     ("node:events", include_str!("../../korvid/src/node/events.js")),
     ("node:fs", include_str!("../../korvid/src/node/fs.js")),
     ("node:fs/promises", include_str!("../../korvid/src/node/fs_promises.js")),
@@ -81,6 +82,8 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     zlibProcess: "zlib",
     zlibReset: "zlib",
     zlibClose: "zlib",
+    cryptoRandomBytes: "crypto randomness",
+    cryptoHash: "crypto hashing",
   };
   const stub = {};
   for (const name of Object.keys(labels)) {

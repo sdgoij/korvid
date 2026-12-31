@@ -266,6 +266,7 @@ fn lockfile_error_message(error: deps::DepError) -> String {
 const SUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
     "assert",
     "buffer",
+    "crypto",
     "events",
     "fs",
     "fs/promises",
@@ -284,7 +285,6 @@ const UNSUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
     "child_process",
     "cluster",
     "constants",
-    "crypto",
     "dgram",
     "diagnostics_channel",
     "dns",
@@ -1911,7 +1911,7 @@ builtin-pkg = "^1.0.0"
 
     #[test]
     fn rejects_unsupported_node_builtins_naming_package_and_builtin() {
-        for (specifier, expected_builtin) in [("crypto", "crypto"), ("node:unknown", "node:unknown")] {
+        for (specifier, expected_builtin) in [("http", "http"), ("node:unknown", "node:unknown")] {
             let (_dir, root, store, manifest) = root_with_manifest(
                 r#"[package]
 name = "demo"
@@ -2659,7 +2659,7 @@ cjs-builtin = "^1.0.0"
 
     #[test]
     fn commonjs_require_rejects_unsupported_node_builtins() {
-        for (specifier, expected_builtin) in [("crypto", "crypto"), ("node:unknown", "node:unknown")] {
+        for (specifier, expected_builtin) in [("http", "http"), ("node:unknown", "node:unknown")] {
             let (_dir, root, store, manifest) = root_with_manifest(
                 r#"[package]
 name = "demo"
