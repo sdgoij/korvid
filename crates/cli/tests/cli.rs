@@ -881,6 +881,15 @@ process.on("exit", (code) => {
 "#,
     );
     write_file(
+        &project.join("tests/child-stdio.js"),
+        r#"process.stdout.write("out:" + process.argv.slice(2).join(",") + "\n");
+process.stderr.write("err:bytes\n");
+process.on("message", (message) => {
+  process.send("execArgv=" + Array.isArray(process.execArgv) + "|" + message);
+});
+"#,
+    );
+    write_file(
         &project.join("tests/fork.test.js"),
         r#"import { expect, test } from "korvid/test";
 import { fork } from "node:child_process";
@@ -929,6 +938,31 @@ test("fork child can exit with a code", async () => {
   expect(await closed).toBe(7);
   expect(messages.join("|")).toBe("exiting:now|exit-hook:7");
 });
+
+test("fork child stdio pipes and process streams", async () => {
+  const child = fork("tests/child-stdio.js", ["x"], { silent: true });
+  let out = "";
+  let err = "";
+  child.stdout.on("data", (chunk) => {
+    out += chunk.toString();
+  });
+  child.stderr.on("data", (chunk) => {
+    err += chunk.toString();
+  });
+  const reply = await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("message", resolve);
+    child.once("spawn", () => child.send("ping"));
+  });
+  expect(reply).toBe("execArgv=true|ping");
+  const code = await new Promise((resolve) => {
+    child.once("close", (exitCode) => resolve(exitCode));
+    child.disconnect();
+  });
+  expect(code).toBe(0);
+  expect(out.trim()).toBe("out:x");
+  expect(err.trim()).toBe("err:bytes");
+});
 "#,
     );
     let run = korvid(&project, &["test"]);
@@ -940,6 +974,10 @@ test("fork child can exit with a code", async () => {
     );
     assert!(
         text.contains("PASS tests/fork.test.js > fork child can exit with a code"),
+        "{text}"
+    );
+    assert!(
+        text.contains("PASS tests/fork.test.js > fork child stdio pipes and process streams"),
         "{text}"
     );
 }

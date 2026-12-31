@@ -270,6 +270,7 @@ events (loopback TCP with a token handshake in v1; compiled snapshots cannot
 run fork children yet). Synchronous `spawnSync`/`execFileSync`/`execSync` are
 implemented and block the calling realm's thread (documented for the main UI
 realm). `process.kill` terminates tracked children, `process.exit`/
-`process.exitCode` set the fork/worker exit status, and `process.on('exit')`
-listeners run when a realm finishes. OS signal hooks, process-tree termination,
-`process.ppid` and richer clone/transferables remain open.
+`process.exitCode` set the fork/worker exit status, `process.on('exit')`
+listeners run when a realm finishes, and `process.stdout`/`stderr` are minimal
+writable streams. OS signal hooks, process-tree termination, `process.ppid`,
+`process.stdin` and richer clone/transferables remain open.

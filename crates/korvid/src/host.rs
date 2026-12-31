@@ -4144,6 +4144,20 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("processExecPath", process_exec_path)?;
 
+    let process_stdout = context.create_function(
+        "processStdout",
+        1,
+        Box::new(|call| write_process_stream(call, false, "processStdout")),
+    )?;
+    bridge.set("processStdout", process_stdout)?;
+
+    let process_stderr = context.create_function(
+        "processStderr",
+        1,
+        Box::new(|call| write_process_stream(call, true, "processStderr")),
+    )?;
+    bridge.set("processStderr", process_stderr)?;
+
     let process_fork_shared = shared.clone();
     let process_fork = context.create_function(
         "processFork",
@@ -5582,6 +5596,23 @@ fn native_storage_keys(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVal
     let keys = state.storage.keys(area).map_err(storage_failure)?;
     let json = serde_json::to_string(&keys).map_err(|error| type_error(format!("storageKeys: {error}")))?;
     Ok(JsValue::string(json))
+}
+
+fn write_process_stream(call: &FunctionCall<'_>, stderr: bool, what: &str) -> Result<JsValue, JsError> {
+    use std::io::Write;
+    let encoded = call
+        .arg(0)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error(format!("{what}: expected base64 data")))?;
+    let bytes = crate::base64::decode(&encoded).map_err(|message| type_error(format!("{what}: {message}")))?;
+    let result = if stderr {
+        let mut stream = std::io::stderr().lock();
+        stream.write_all(&bytes).and_then(|()| stream.flush())
+    } else {
+        let mut stream = std::io::stdout().lock();
+        stream.write_all(&bytes).and_then(|()| stream.flush())
+    };
+    Ok(JsValue::boolean(result.is_ok()))
 }
 
 fn native_process_exit(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {

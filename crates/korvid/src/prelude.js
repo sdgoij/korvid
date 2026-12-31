@@ -5998,6 +5998,136 @@ function installProcessBasics() {
     enumerable: true,
     configurable: true,
   });
+  function processStreamBytes(chunk) {
+    if (typeof chunk === "string") {
+      const Encoder = globalThis.TextEncoder;
+      if (typeof Encoder !== "function") {
+        throw new Error("process streams require TextEncoder for string chunks");
+      }
+      return new Encoder().encode(chunk);
+    }
+    if (chunk instanceof Uint8Array) {
+      return chunk;
+    }
+    if (chunk instanceof ArrayBuffer) {
+      return new Uint8Array(chunk);
+    }
+    if (ArrayBuffer.isView(chunk)) {
+      return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    }
+    throw new TypeError("process stream write: chunk must be a string, Buffer, TypedArray or ArrayBuffer");
+  }
+  function createProcessStream(writer, fd) {
+    const stream = {
+      isTTY: false,
+      writable: true,
+      fd: fd,
+      write: function write(chunk, encoding = undefined, callback = undefined) {
+        let cb = callback;
+        if (typeof encoding === "function") {
+          cb = encoding;
+        }
+        if (typeof cb !== "function") {
+          cb = undefined;
+        }
+        let bytes;
+        try {
+          bytes = processStreamBytes(chunk);
+        } catch (error) {
+          if (cb !== undefined) {
+            Promise.resolve().then(function () {
+              cb(error);
+            });
+            return false;
+          }
+          throw error;
+        }
+        let accepted = false;
+        try {
+          accepted = bridge()[writer](encodeBase64(bytes)) === true;
+        } catch (error) {
+          if (cb !== undefined) {
+            Promise.resolve().then(function () {
+              cb(error);
+            });
+            return false;
+          }
+          throw error;
+        }
+        if (cb !== undefined) {
+          Promise.resolve().then(function () {
+            cb();
+          });
+        }
+        return accepted;
+      },
+      end: function end(chunk = undefined, encoding = undefined, callback = undefined) {
+        const cb =
+          typeof chunk === "function"
+            ? chunk
+            : typeof encoding === "function"
+              ? encoding
+              : typeof callback === "function"
+                ? callback
+                : undefined;
+        if (chunk !== undefined && chunk !== null && typeof chunk !== "function") {
+          stream.write(chunk, typeof encoding === "function" ? undefined : encoding);
+        }
+        if (cb !== undefined) {
+          Promise.resolve().then(function () {
+            cb();
+          });
+        }
+        return stream;
+      },
+      ref: function () {
+        return stream;
+      },
+      unref: function () {
+        return stream;
+      },
+      on: function () {
+        return stream;
+      },
+      once: function () {
+        return stream;
+      },
+      off: function () {
+        return stream;
+      },
+      addListener: function () {
+        return stream;
+      },
+      removeListener: function () {
+        return stream;
+      },
+      removeAllListeners: function () {
+        return stream;
+      },
+      emit: function () {
+        return false;
+      },
+    };
+    return stream;
+  }
+  defineIfAbsent("stdout", {
+    value: createProcessStream("processStdout", 1),
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("stderr", {
+    value: createProcessStream("processStderr", 2),
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("execArgv", {
+    value: [],
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
   defineIfAbsent("nextTick", {
     value: function nextTick(callback, ...args) {
       if (typeof callback !== "function") {

@@ -1090,7 +1090,9 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   `process.exit`/`process.exitCode` record the exit status used by fork
   children and worker realms (the main realm quits after the current turn).
   `process.on('exit')` listeners run once with the exit code when a realm
-  finishes. OS signal hooks, process-tree termination and `process.ppid`
+  finishes, and `process.stdout`/`stderr` are minimal writable streams over
+  the host console (following the child's stdio pipe/inherit/ignore). OS
+  signal hooks, process-tree termination, `process.ppid` and `process.stdin`
   remain later phases. Spawned processes are ordinary OS processes under the
   user's account, so the allowlist is a guardrail, not a sandbox.
 

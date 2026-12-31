@@ -469,11 +469,13 @@ capability; `0` probes existence) and `process.exit`/`process.exitCode` record
 an exit status: fork children and worker realms honor it when their loop ends,
 and the main realm requests a quit (JS continues the current turn before the
 loop stops). `process.on('exit')` listeners run once with the exit code when a
-realm finishes (main app quit, fork child exit or normal worker exit), and
-worker ids are process-global so nested workers relay messages through their
-parent without colliding in the port hub. Accurate OS signal forwarding,
-process-tree termination, Windows job objects, compiled snapshot fork and
-`process.ppid` remain open.
+realm finishes (main app quit, fork child exit or normal worker exit),
+`process.stdout`/`stderr` are minimal writable streams over the host's
+stdout/stderr (pipe/inherit/ignore follow the child's stdio), `process.execArgv`
+is an empty array, and worker ids are process-global so nested workers relay
+messages through their parent without colliding in the port hub. Accurate OS
+signal forwarding, process-tree termination, Windows job objects, compiled
+snapshot fork, `process.stdin` and `process.ppid` remain open.
 
 ## Files likely touched
 
