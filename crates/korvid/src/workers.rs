@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -20,6 +20,9 @@ use crate::runner::Bundle;
 const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 const WORKER_IO_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Worker ids name `RealmId::Worker(id)` in the shared port hub, so they must
+/// be unique across nested realms, not per registry.
+static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The realm that currently receives messages addressed to a port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -333,14 +336,12 @@ fn drop_workers(handles: &mut HashMap<u64, WorkerHandle>) {
 }
 
 struct WorkerRegistry {
-    next_id: u64,
     handles: HashMap<u64, WorkerHandle>,
 }
 
 impl WorkerRegistry {
     fn new() -> Self {
         Self {
-            next_id: 1,
             handles: HashMap::new(),
         }
     }
@@ -484,23 +485,15 @@ impl WorkerManager {
     pub(crate) fn spawn(&self, bundle: Bundle, worker_data_json: String) -> Result<WorkerSpawned, String> {
         let worker_queue = EventQueue::new();
         let terminated = Arc::new(AtomicBool::new(false));
-        let (worker_id, main_port, worker_port) = {
-            let mut registry = match self.shared.registry.lock() {
-                Ok(registry) => registry,
-                Err(_) => return Err("worker registry is unavailable".to_owned()),
-            };
-            let worker_id = registry.next_id;
-            registry.next_id += 1;
-            let (main_port, worker_port) = match self.shared.hub.lock() {
-                Ok(mut hub) => hub.create_pair(
-                    self.realm,
-                    self.shared.events.clone(),
-                    RealmId::Worker(worker_id),
-                    worker_queue.clone(),
-                ),
-                Err(_) => return Err("message port registry is unavailable".to_owned()),
-            };
-            (worker_id, main_port, worker_port)
+        let worker_id = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
+        let (main_port, worker_port) = match self.shared.hub.lock() {
+            Ok(mut hub) => hub.create_pair(
+                self.realm,
+                self.shared.events.clone(),
+                RealmId::Worker(worker_id),
+                worker_queue.clone(),
+            ),
+            Err(_) => return Err("message port registry is unavailable".to_owned()),
         };
         let parent_events = self.shared.events.clone();
         let hub = self.shared.hub.clone();

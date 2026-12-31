@@ -289,6 +289,77 @@ export default async function main(app) {
 }
 "#;
 
+const EXIT_CODE_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const worker = new Worker("src/worker.js");
+  worker.on("exit", (code) => {
+    out = "exit=" + code;
+  });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+const EXIT_CODE_WORKER: &str = r#"
+process.exit(5);
+"#;
+
+#[test]
+fn worker_process_exit_sets_the_exit_code() -> Result<(), String> {
+    let app = launch(EXIT_CODE_MAIN, EXIT_CODE_WORKER).map_err(|error| error.to_string())?;
+    wait_for(&app, "exit=5")
+}
+
+const NESTED_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const worker = new Worker("src/worker.js");
+  worker.on("message", (message) => {
+    out = String(message);
+  });
+  worker.on("error", (error) => {
+    out = "error:" + error.message;
+  });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+const NESTED_WORKER: &str = r#"
+import { Worker, parentPort } from "node:worker_threads";
+
+const leaf = new Worker("src/leaf.js");
+leaf.on("message", (message) => {
+  parentPort.postMessage("nested:" + message);
+});
+leaf.on("error", (error) => {
+  parentPort.postMessage("error:" + error.message);
+});
+"#;
+
+const NESTED_LEAF: &str = r#"
+import { parentPort } from "node:worker_threads";
+
+parentPort.postMessage("leaf-ready");
+"#;
+
+#[test]
+fn nested_workers_relay_messages_to_the_main_realm() -> Result<(), String> {
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", NESTED_MAIN)
+            .add_source("src/worker.js", NESTED_WORKER)
+            .add_source("src/leaf.js", NESTED_LEAF),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "nested:leaf-ready")
+}
+
 #[test]
 fn message_channel_supports_the_onmessage_property() -> Result<(), String> {
     let app = Headless::launch(&Bundle::new("src/main.js").add_source("src/main.js", ONMESSAGE_MAIN))

@@ -258,8 +258,8 @@ Worker-thread support has started per
 [ADR 032](adr/0032-process-worker-model-and-ipc.md): `node:worker_threads`
 runs a worker script on its own OS thread with a fresh Slag realm and stock
 bridge, `MessageChannel`/`MessagePort` copy messages between realms (with port
-transfer), `parentPort`/`workerData`/`terminate`/`ref`/`unref` are available,
-and dev reload terminates the old realm's workers. Child processes are
+transfer), `parentPort`/`workerData`/`terminate`/`ref`/`unref` and nested
+workers are available, and dev reload terminates the old realm's workers. Child processes are
 implemented too: `node:child_process` `spawn`/`execFile`/`exec` with pipe
 stdio streams and `exit`/`close`/`error` events, `kill`, and the
 `[capabilities] process` manifest policy (default disabled, allowlists match
