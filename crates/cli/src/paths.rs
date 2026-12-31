@@ -22,6 +22,7 @@ pub(crate) fn is_node_builtin(specifier: &str) -> bool {
             | "node:stream"
             | "node:url"
             | "node:util"
+            | "node:zlib"
     )
 }
 
@@ -72,6 +73,7 @@ mod tests {
         assert!(is_node_builtin("node:path"));
         assert!(is_node_builtin("node:fs/promises"));
         assert!(is_node_builtin("node:stream"));
+        assert!(is_node_builtin("node:zlib"));
         assert!(!is_node_builtin("node:unknown"));
     }
 

@@ -303,6 +303,59 @@ fn node_builtins_load_through_the_host_module_resolver() -> Result<(), String> {
     Ok(())
 }
 
+const NODE_ZLIB_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import zlib, {
+  constants,
+  deflateSync,
+  inflateSync,
+  deflateRawSync,
+  inflateRawSync,
+  gzipSync,
+  gunzipSync,
+  createDeflateRaw,
+  createInflateRaw,
+} from "node:zlib";
+
+export default async function main(app) {
+  const text = "hello hello hello hello";
+  const syncOk =
+    inflateSync(deflateSync(text)).toString() === text &&
+    inflateRawSync(deflateRawSync(text)).toString() === text &&
+    gunzipSync(gzipSync(text)).toString() === text &&
+    typeof zlib.createDeflateRaw === "function";
+
+  const chunks = [];
+  const inflate = createInflateRaw();
+  inflate.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+  const deflate = createDeflateRaw();
+  deflate.on("data", (chunk) => inflate.write(chunk));
+  deflate.write("hello ");
+  deflate.write("world");
+  deflate.flush(constants.Z_SYNC_FLUSH, () => {
+    inflate.write(Buffer.from([0, 0, 0xff, 0xff]));
+    inflate.flush(() => {
+      globalThis.__zlib_stream_out = Buffer.concat(chunks).toString();
+      deflate.close();
+      inflate.close();
+    });
+  });
+
+  await app.openWindow({}, () =>
+    div().child("sync=" + syncOk + "|stream=" + globalThis.__zlib_stream_out),
+  );
+}
+"#;
+
+#[test]
+fn node_zlib_round_trips_sync_and_raw_streams() -> Result<(), String> {
+    let app = launch(NODE_ZLIB_APP).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(texts(&tree), vec!["sync=true|stream=hello world"]);
+    Ok(())
+}
+
 const FRAMES_APP: &str = r#"
 import { div, useEffect, useState } from "korvid";
 

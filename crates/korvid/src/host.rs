@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use gpui::{
     AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardItem, Context, Entity, FocusHandle, Pixels,
     Subscription, Window, WindowHandle, WindowOptions,
@@ -225,6 +226,10 @@ struct HostState {
     /// The `korvid/kit` theme configuration, carried across realm reloads.
     #[cfg(feature = "kit")]
     kit_theme: crate::kit::KitThemeState,
+    /// Open native zlib streams for `node:zlib` (deflate/inflate state kept
+    /// across writes); realm-scoped, so a reload drops them.
+    zlib_streams: HashMap<u64, ZlibState>,
+    next_zlib_id: u64,
 }
 
 struct WindowSlot {
@@ -3404,6 +3409,41 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     let utf8_is_valid = context.create_function("utf8IsValid", 1, Box::new(native_utf8_is_valid))?;
     bridge.set("utf8IsValid", utf8_is_valid)?;
 
+    let zlib_sync = context.create_function("zlibSync", 3, Box::new(native_zlib_sync))?;
+    bridge.set("zlibSync", zlib_sync)?;
+
+    let zlib_create_shared = shared.clone();
+    let zlib_create = context.create_function(
+        "zlibCreate",
+        2,
+        Box::new(move |call| native_zlib_create(call, &zlib_create_shared)),
+    )?;
+    bridge.set("zlibCreate", zlib_create)?;
+
+    let zlib_process_shared = shared.clone();
+    let zlib_process = context.create_function(
+        "zlibProcess",
+        3,
+        Box::new(move |call| native_zlib_process(call, &zlib_process_shared)),
+    )?;
+    bridge.set("zlibProcess", zlib_process)?;
+
+    let zlib_reset_shared = shared.clone();
+    let zlib_reset = context.create_function(
+        "zlibReset",
+        1,
+        Box::new(move |call| native_zlib_reset(call, &zlib_reset_shared)),
+    )?;
+    bridge.set("zlibReset", zlib_reset)?;
+
+    let zlib_close_shared = shared.clone();
+    let zlib_close = context.create_function(
+        "zlibClose",
+        1,
+        Box::new(move |call| native_zlib_close(call, &zlib_close_shared)),
+    )?;
+    bridge.set("zlibClose", zlib_close)?;
+
     #[cfg(feature = "kit")]
     {
         let kit_get_shared = shared.clone();
@@ -3527,6 +3567,255 @@ fn buffer_bytes(value: &JsValue) -> Option<Vec<u8>> {
         return None;
     }
     info.block.read(0, info.byte_length).ok()
+}
+
+/// A stateful zlib stream kept for `node:zlib` (deflate/inflate with
+/// `Z_SYNC_FLUSH` and context takeover across writes).
+enum ZlibState {
+    Deflate { compress: Compress },
+    Inflate { decompress: Decompress, zlib_header: bool },
+}
+
+impl ZlibState {
+    fn create(kind: u32, level: i32) -> Result<Self, String> {
+        let compression = compression_level(level);
+        match kind {
+            0 => Ok(Self::Deflate {
+                compress: Compress::new(compression, true),
+            }),
+            1 => Ok(Self::Inflate {
+                decompress: Decompress::new(true),
+                zlib_header: true,
+            }),
+            2 => Ok(Self::Deflate {
+                compress: Compress::new(compression, false),
+            }),
+            3 => Ok(Self::Inflate {
+                decompress: Decompress::new(false),
+                zlib_header: false,
+            }),
+            _ => Err(format!("zlib: unsupported stream kind {kind}")),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::Deflate { compress } => compress.reset(),
+            Self::Inflate {
+                decompress,
+                zlib_header,
+            } => decompress.reset(*zlib_header),
+        }
+    }
+
+    fn process(&mut self, input: &[u8], flush_kind: u32) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Deflate { compress } => {
+                let (flush, finish) = match flush_kind {
+                    0 => (FlushCompress::None, false),
+                    3 => (FlushCompress::Full, false),
+                    4 => (FlushCompress::Finish, true),
+                    _ => (FlushCompress::Sync, false),
+                };
+                compress_stream(compress, input, flush, finish)
+            }
+            Self::Inflate { decompress, .. } => {
+                let flush = match flush_kind {
+                    0 => FlushDecompress::None,
+                    4 => FlushDecompress::Finish,
+                    _ => FlushDecompress::Sync,
+                };
+                decompress_stream(decompress, input, flush)
+            }
+        }
+    }
+}
+
+fn compression_level(level: i32) -> Compression {
+    if (0..=9).contains(&level) {
+        Compression::new(level as u32)
+    } else {
+        Compression::new(6)
+    }
+}
+
+fn compress_stream(
+    compress: &mut Compress,
+    input: &[u8],
+    flush: FlushCompress,
+    finish: bool,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len().saturating_mul(2).saturating_add(64));
+    let mut consumed = 0usize;
+    loop {
+        if out.len() == out.capacity() {
+            out.reserve(out.capacity().max(64));
+        }
+        let before_in = compress.total_in() as usize;
+        let before_out = compress.total_out() as usize;
+        let status = compress
+            .compress_vec(&input[consumed..], &mut out, flush)
+            .map_err(|error| format!("zlib: {error}"))?;
+        let used_in = compress.total_in() as usize - before_in;
+        let produced = compress.total_out() as usize - before_out;
+        consumed += used_in;
+        let filled = out.len() == out.capacity();
+        if matches!(status, Status::StreamEnd) {
+            break;
+        }
+        if finish {
+            if filled {
+                out.reserve(out.capacity().max(64));
+            } else if used_in == 0 && produced == 0 && consumed >= input.len() {
+                return Err("zlib: compressed stream did not finish".to_owned());
+            }
+        } else if consumed >= input.len() && !filled {
+            break;
+        } else if filled {
+            out.reserve(out.capacity().max(64));
+        } else if used_in == 0 && produced == 0 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn decompress_stream(decompress: &mut Decompress, input: &[u8], flush: FlushDecompress) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len().saturating_mul(4).saturating_add(64));
+    let mut consumed = 0usize;
+    loop {
+        if out.len() == out.capacity() {
+            out.reserve(out.capacity().max(64));
+        }
+        let before_in = decompress.total_in() as usize;
+        let before_out = decompress.total_out() as usize;
+        let status = decompress
+            .decompress_vec(&input[consumed..], &mut out, flush)
+            .map_err(|error| format!("zlib: {error}"))?;
+        let used_in = decompress.total_in() as usize - before_in;
+        let produced = decompress.total_out() as usize - before_out;
+        consumed += used_in;
+        let filled = out.len() == out.capacity();
+        if matches!(status, Status::StreamEnd) {
+            break;
+        }
+        if filled {
+            out.reserve(out.capacity().max(64));
+        } else if consumed >= input.len() || (used_in == 0 && produced == 0) {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn deflate_sync(input: &[u8], header: bool, level: i32) -> Result<Vec<u8>, String> {
+    let mut compress = Compress::new(compression_level(level), header);
+    compress_stream(&mut compress, input, FlushCompress::Finish, true)
+}
+
+fn inflate_sync(input: &[u8], header: bool) -> Result<Vec<u8>, String> {
+    let mut decompress = Decompress::new(header);
+    decompress_stream(&mut decompress, input, FlushDecompress::Finish)
+}
+
+fn gzip_sync(input: &[u8], level: i32) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), compression_level(level));
+    encoder.write_all(input).map_err(|error| format!("zlib: {error}"))?;
+    encoder.finish().map_err(|error| format!("zlib: {error}"))
+}
+
+fn gunzip_sync(input: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut decoder = flate2::read::GzDecoder::new(input);
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|error| format!("zlib: {error}"))?;
+    Ok(out)
+}
+
+fn zlib_sync(kind: u32, level: i32, input: &[u8]) -> Result<Vec<u8>, String> {
+    match kind {
+        0 => deflate_sync(input, true, level),
+        1 => inflate_sync(input, true),
+        2 => deflate_sync(input, false, level),
+        3 => inflate_sync(input, false),
+        4 => gzip_sync(input, level),
+        5 => gunzip_sync(input),
+        _ => Err(format!("zlib: unsupported transform kind {kind}")),
+    }
+}
+
+fn arg_base64(call: &FunctionCall<'_>, index: usize, what: &str) -> Result<Vec<u8>, JsError> {
+    let encoded = call
+        .arg(index)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error(format!("{what}: expected a base64 string")))?;
+    crate::base64::decode(&encoded).map_err(|message| type_error(format!("{what}: {message}")))
+}
+
+fn arg_level(call: &FunctionCall<'_>, index: usize) -> i32 {
+    call.arg(index)
+        .and_then(|value| value.as_number())
+        .filter(|value| value.is_finite())
+        .map_or(-1, |value| value.trunc() as i32)
+}
+
+fn native_zlib_sync(call: &FunctionCall<'_>) -> Result<JsValue, JsError> {
+    let kind = arg_u64(call, 0, "zlibSync kind")? as u32;
+    let level = arg_level(call, 1);
+    let input = arg_base64(call, 2, "zlibSync input")?;
+    let output = zlib_sync(kind, level, &input).map_err(|message| JsError::new(ErrorKind::Error, message))?;
+    Ok(JsValue::string(crate::base64::encode(&output)))
+}
+
+fn native_zlib_create(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let kind = arg_u64(call, 0, "zlibCreate kind")? as u32;
+    let level = arg_level(call, 1);
+    let stream = ZlibState::create(kind, level).map_err(|message| JsError::new(ErrorKind::Error, message))?;
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    let handle = state.next_zlib_id;
+    state.next_zlib_id += 1;
+    state.zlib_streams.insert(handle, stream);
+    Ok(JsValue::number(handle as f64))
+}
+
+fn native_zlib_process(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let handle = arg_u64(call, 0, "zlibProcess handle")?;
+    let input = arg_base64(call, 1, "zlibProcess input")?;
+    let flush_kind = arg_u64(call, 2, "zlibProcess flush kind")? as u32;
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    let stream = state
+        .zlib_streams
+        .get_mut(&handle)
+        .ok_or_else(|| JsError::new(ErrorKind::Error, "zlibProcess: the stream is closed".into()))?;
+    let output = stream
+        .process(&input, flush_kind)
+        .map_err(|message| JsError::new(ErrorKind::Error, message))?;
+    Ok(JsValue::string(crate::base64::encode(&output)))
+}
+
+fn native_zlib_reset(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let handle = arg_u64(call, 0, "zlibReset handle")?;
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    let stream = state
+        .zlib_streams
+        .get_mut(&handle)
+        .ok_or_else(|| JsError::new(ErrorKind::Error, "zlibReset: the stream is closed".into()))?;
+    stream.reset();
+    Ok(JsValue::undefined())
+}
+
+fn native_zlib_close(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let handle = arg_u64(call, 0, "zlibClose handle")?;
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    state.zlib_streams.remove(&handle);
+    Ok(JsValue::undefined())
 }
 
 fn arg_u64(call: &FunctionCall<'_>, index: usize, what: &str) -> Result<u64, JsError> {

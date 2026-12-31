@@ -3777,6 +3777,7 @@ dependencies = [
  "accesskit",
  "contract",
  "deps",
+ "flate2",
  "glob 0.1.0",
  "gpui",
  "gpui-base",

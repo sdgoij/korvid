@@ -1074,6 +1074,7 @@ impl Server {
             "node:stream",
             "node:url",
             "node:util",
+            "node:zlib",
         ];
         let mut candidates: BTreeMap<String, (lsp_types::CompletionItemKind, String)> = BTreeMap::new();
         let mut add = |label: String, kind: lsp_types::CompletionItemKind, detail: String| {

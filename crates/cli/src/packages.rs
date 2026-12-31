@@ -274,6 +274,7 @@ const SUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
     "stream",
     "url",
     "util",
+    "zlib",
 ];
 
 // Unsupported Node builtins fail with a named diagnostic rather than falling
@@ -310,7 +311,6 @@ const UNSUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
     "vm",
     "wasi",
     "worker_threads",
-    "zlib",
 ];
 
 fn bare_node_builtin_target(specifier: &str) -> Option<String> {

@@ -30,6 +30,7 @@ const NODE_MODULE_SOURCES: &[(&str, &str)] = &[
     ("node:stream", include_str!("../../korvid/src/node/stream.js")),
     ("node:url", include_str!("../../korvid/src/node/url.js")),
     ("node:util", include_str!("../../korvid/src/node/util.js")),
+    ("node:zlib", include_str!("../../korvid/src/node/zlib.js")),
 ];
 /// First line of every host-module placeholder module; the runtime reads it to
 /// check that each bare specifier a compiled app imported is registered by the
@@ -75,6 +76,11 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     fetchStart: "fetch",
     fetchAbort: "fetch",
     utf8IsValid: "builtin:utf8-validate adapter",
+    zlibSync: "zlib",
+    zlibCreate: "zlib",
+    zlibProcess: "zlib",
+    zlibReset: "zlib",
+    zlibClose: "zlib",
   };
   const stub = {};
   for (const name of Object.keys(labels)) {
