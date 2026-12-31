@@ -335,7 +335,7 @@ payloads).
 |---|---|---|
 | `node:worker_threads` | `Worker`, `parentPort`, `workerData`, `postMessage`/`on('message')`, `terminate`, `ref`/`unref`, `exit`/`error`/`message` events, `MessageChannel`, `MessagePort`, `isMainThread` | nested workers, `receiveMessageOnPort`, `eval`/`data:` entries, worker `resourceLimits` |
 | `node:child_process` | `spawn`, `execFile`, `fork`, `exec`, `ChildProcess` streams/events, `kill` | `spawnSync`/`execFileSync`/`execSync`, `send` handles, shell quoting helpers, detached/process groups |
-| `process` | `pid`/`ppid`/`argv0`/`execPath`, `send`/`disconnect`/`connected`, `exit`/`exitCode`, `kill` | signals and exit hooks, `stdin` stream, `chdir` policy |
+| `process` | `pid`/`ppid`/`argv0`/`execPath`, `send`/`disconnect`/`connected`, `exit`/`exitCode`, `kill`, `stdin` stream | OS signal listeners, `chdir` policy |
 | bridge | `processSpawn`/`processWrite`/`processEnd`/`processKill`/`processSend`/`pollProcessEvents`, `workerSpawn`/`workerSend`/`workerTerminate`/`pollWorkerEvents`, `portCreate`/`portPost`/`portClose` | handle passing, transferables |
 | capabilities | `[capabilities] process` | worker limits, shell allowlist semantics refinement |
 
@@ -479,8 +479,10 @@ realm finishes (main app quit, fork child exit or normal worker exit),
 `process.stdout`/`stderr` are minimal writable streams over the host's
 stdout/stderr (pipe/inherit/ignore follow the child's stdio), `process.execArgv`
 is an empty array, `process.ppid` reports the OS parent (rustix on Unix,
-sysinfo on Windows), and worker ids are process-global so nested workers relay
-messages through their parent without colliding in the port hub. `child.kill`
+sysinfo on Windows), `process.stdin` is a minimal readable EventEmitter stream
+fed by one shared stdin reader thread (data/end events, `setEncoding` utf8/hex/
+base64, `resume`/`pause`, `pipe`), and worker ids are process-global so nested
+workers relay messages through their parent without colliding in the port hub. `child.kill`
 and `process.kill` forward named/numeric signals on Unix (`SIGTERM`, `SIGKILL`,
 `SIGINT`, ...), `process.kill(-pid, ...)` signals the process group of a
 `detached` child, while Windows terminates directly and unknown signals error.
@@ -488,8 +490,7 @@ Realm teardown (`teardown_native`) explicitly releases the process, worker and
 socket registries: non-detached children receive `SIGTERM` first and `SIGKILL`
 after a short grace period on Unix (Windows terminates directly), and workers
 are terminated and joined. OS signal listeners/handlers (`process.on('SIGINT')`),
-automatic process-tree termination, Windows job objects and `process.stdin`
-remain open.
+automatic process-tree termination and Windows job objects remain open.
 
 ## Files likely touched
 

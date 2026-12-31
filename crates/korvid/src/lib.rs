@@ -30,6 +30,7 @@ mod process;
 mod refresh;
 pub mod resolved;
 mod sockets;
+mod stdin;
 mod storage;
 mod view;
 mod workers;

@@ -6129,6 +6129,241 @@ function installProcessBasics() {
     enumerable: true,
     configurable: true,
   });
+  function decodeStdinBytes(bytes, encoding) {
+    if (encoding === undefined || encoding === null || encoding === "buffer") {
+      return bytes;
+    }
+    const normalized = String(encoding).toLowerCase();
+    if (normalized === "hex") {
+      let out = "";
+      for (let index = 0; index < bytes.length; index++) {
+        const hex = bytes[index].toString(16);
+        out += hex.length === 1 ? "0" + hex : hex;
+      }
+      return out;
+    }
+    if (normalized === "base64") {
+      return encodeBase64(bytes);
+    }
+    const Decoder = globalThis.TextDecoder;
+    if (typeof Decoder === "function") {
+      return new Decoder("utf-8").decode(bytes);
+    }
+    return bytes;
+  }
+  let processStdinStarted = false;
+  let processStdinFlowing = false;
+  let processStdinEnded = false;
+  let processStdinEncoding = undefined;
+  const processStdinPending = [];
+  const processStdinListeners = new Map();
+  function removeStdinListener(event, listener) {
+    const name = String(event);
+    const entries = processStdinListeners.get(name);
+    if (entries !== undefined) {
+      for (let index = entries.length - 1; index >= 0; index--) {
+        if (entries[index].listener === listener) {
+          entries.splice(index, 1);
+          break;
+        }
+      }
+      if (entries.length === 0) {
+        processStdinListeners.delete(name);
+      }
+    }
+  }
+  function addStdinListener(event, listener, once) {
+    if (typeof listener !== "function") {
+      throw new TypeError("process.stdin.on: listener is not a function");
+    }
+    const name = String(event);
+    let entries = processStdinListeners.get(name);
+    if (entries === undefined) {
+      entries = [];
+      processStdinListeners.set(name, entries);
+    }
+    entries.push({ listener: listener, once: once === true });
+  }
+  function emitStdinEvent(event, args) {
+    const name = String(event);
+    const entries = processStdinListeners.get(name);
+    if (entries === undefined || entries.length === 0) {
+      return false;
+    }
+    const snapshot = entries.slice();
+    for (const entry of snapshot) {
+      if (entry.once) {
+        removeStdinListener(name, entry.listener);
+      }
+      entry.listener.apply(processStdin, args);
+    }
+    return true;
+  }
+  function startStdin() {
+    if (processStdinStarted) {
+      return;
+    }
+    processStdinStarted = true;
+    try {
+      bridge().processStdinStart();
+    } catch (error) {
+      emitStdinEvent("error", [error]);
+    }
+  }
+  function pushStdinEvent(event) {
+    if (event.type === "end") {
+      if (processStdinFlowing) {
+        if (!processStdinEnded) {
+          processStdinEnded = true;
+          emitStdinEvent("end", []);
+        }
+      } else {
+        processStdinPending.push({ type: "end" });
+      }
+      return;
+    }
+    if (event.type !== "data") {
+      return;
+    }
+    let bytes;
+    try {
+      bytes = decodeBase64(String(event.data));
+    } catch (error) {
+      emitStdinEvent("error", [error]);
+      return;
+    }
+    const chunk = decodeStdinBytes(bytes, processStdinEncoding);
+    if (processStdinFlowing) {
+      emitStdinEvent("data", [chunk]);
+    } else {
+      processStdinPending.push({ type: "data", chunk: chunk });
+    }
+  }
+  function flushStdinPending() {
+    while (processStdinFlowing && processStdinPending.length > 0) {
+      const event = processStdinPending.shift();
+      if (event.type === "end") {
+        if (!processStdinEnded) {
+          processStdinEnded = true;
+          emitStdinEvent("end", []);
+        }
+      } else {
+        emitStdinEvent("data", [event.chunk]);
+      }
+    }
+  }
+  const processStdin = {
+    readable: true,
+    writable: false,
+    isTTY: false,
+    fd: 0,
+    setEncoding: function (encoding) {
+      processStdinEncoding = encoding === undefined || encoding === null ? undefined : String(encoding);
+      return processStdin;
+    },
+    resume: function () {
+      processStdinFlowing = true;
+      startStdin();
+      flushStdinPending();
+      return processStdin;
+    },
+    pause: function () {
+      processStdinFlowing = false;
+      return processStdin;
+    },
+    on: function (event, listener) {
+      addStdinListener(event, listener, false);
+      if (String(event) === "data" || String(event) === "readable") {
+        processStdinFlowing = true;
+        startStdin();
+        flushStdinPending();
+      }
+      return processStdin;
+    },
+    addListener: function (event, listener) {
+      return processStdin.on(event, listener);
+    },
+    once: function (event, listener) {
+      addStdinListener(event, listener, true);
+      if (String(event) === "data" || String(event) === "readable") {
+        processStdinFlowing = true;
+        startStdin();
+        flushStdinPending();
+      }
+      return processStdin;
+    },
+    off: function (event, listener) {
+      removeStdinListener(event, listener);
+      return processStdin;
+    },
+    removeListener: function (event, listener) {
+      removeStdinListener(event, listener);
+      return processStdin;
+    },
+    removeAllListeners: function (event = undefined) {
+      if (event === undefined) {
+        processStdinListeners.clear();
+      } else {
+        processStdinListeners.delete(String(event));
+      }
+      return processStdin;
+    },
+    emit: function (event, ...args) {
+      return emitStdinEvent(event, args);
+    },
+    pipe: function (dest) {
+      processStdin.on("data", function (chunk) {
+        if (dest !== null && dest !== undefined && typeof dest.write === "function") {
+          dest.write(chunk);
+        }
+      });
+      processStdin.on("end", function () {
+        if (dest !== null && dest !== undefined && typeof dest.end === "function") {
+          dest.end();
+        }
+      });
+      return dest;
+    },
+    destroy: function () {
+      processStdinFlowing = false;
+      processStdinEnded = true;
+      return processStdin;
+    },
+    ref: function () {
+      return processStdin;
+    },
+    unref: function () {
+      return processStdin;
+    },
+  };
+  defineIfAbsent("stdin", {
+    value: processStdin,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "__korvid_process_stdin_event", {
+    value: function (eventsJson) {
+      let events;
+      try {
+        events = JSON.parse(eventsJson);
+      } catch (error) {
+        void error;
+        return;
+      }
+      if (!Array.isArray(events)) {
+        return;
+      }
+      for (const event of events) {
+        if (event !== null && typeof event === "object") {
+          pushStdinEvent(event);
+        }
+      }
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
   defineIfAbsent("execArgv", {
     value: [],
     writable: true,

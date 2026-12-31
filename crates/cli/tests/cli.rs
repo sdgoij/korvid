@@ -890,6 +890,18 @@ process.on("message", (message) => {
 "#,
     );
     write_file(
+        &project.join("tests/child-stdin.js"),
+        r#"process.stdin.setEncoding("utf8");
+let input = "";
+process.stdin.on("data", (chunk) => {
+  input += chunk;
+});
+process.stdin.on("end", () => {
+  process.send("stdin:" + input.trim());
+});
+"#,
+    );
+    write_file(
         &project.join("tests/fork.test.js"),
         r#"import { expect, test } from "korvid/test";
 import { fork } from "node:child_process";
@@ -963,6 +975,24 @@ test("fork child stdio pipes and process streams", async () => {
   expect(out.trim()).toBe("out:x");
   expect(err.trim()).toBe("err:bytes");
 });
+
+test("fork child reads process.stdin", async () => {
+  const child = fork("tests/child-stdin.js", [], { silent: true });
+  const reply = await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("message", resolve);
+    child.once("spawn", () => {
+      child.stdin.write("from parent\n");
+      child.stdin.end();
+    });
+  });
+  expect(reply).toBe("stdin:from parent");
+  const code = await new Promise((resolve) => {
+    child.once("close", (exitCode) => resolve(exitCode));
+    child.disconnect();
+  });
+  expect(code).toBe(0);
+});
 "#,
     );
     let run = korvid(&project, &["test"]);
@@ -978,6 +1008,77 @@ test("fork child stdio pipes and process streams", async () => {
     );
     assert!(
         text.contains("PASS tests/fork.test.js > fork child stdio pipes and process streams"),
+        "{text}"
+    );
+    assert!(
+        text.contains("PASS tests/fork.test.js > fork child reads process.stdin"),
+        "{text}"
+    );
+}
+
+#[test]
+fn process_stdin_delivers_data_and_end_to_tests() {
+    use std::io::Write;
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => panic!("temp dir: {error}"),
+    };
+    let project = dir.path().join("stdin-app");
+    if let Err(error) = std::fs::create_dir_all(project.join("src")) {
+        panic!("create src dir: {error}");
+    }
+    if let Err(error) = std::fs::create_dir_all(project.join("tests")) {
+        panic!("create tests dir: {error}");
+    }
+    write_file(
+        &project.join("korvid.toml"),
+        "[package]\nname = \"stdin-app\"\nversion = \"0.1.0\"\nentry = \"src/main.js\"\n\n[build]\ninclude = [\"src/**\", \"tests/**\"]\n\n[capabilities]\nfs = true\n",
+    );
+    write_file(&project.join("src/main.js"), "export default function main() {}\n");
+    write_file(
+        &project.join("tests/stdin.test.js"),
+        r#"import { expect, test } from "korvid/test";
+
+test("reads process.stdin", async () => {
+  process.stdin.setEncoding("utf8");
+  let input = "";
+  await new Promise((resolve) => {
+    process.stdin.on("data", (chunk) => {
+      input += chunk;
+    });
+    process.stdin.on("end", resolve);
+  });
+  expect(input).toBe("hello stdin\n");
+});
+"#,
+    );
+    let mut child = match Command::new(env!("CARGO_BIN_EXE_korvid"))
+        .args(["test", "--quiet"])
+        .current_dir(&project)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => panic!("cannot run korvid test: {error}"),
+    };
+    match child.stdin.take() {
+        Some(mut stdin) => {
+            if let Err(error) = stdin.write_all(b"hello stdin\n") {
+                panic!("write stdin: {error}");
+            }
+        }
+        None => panic!("korvid test stdin was not piped"),
+    }
+    let output = match child.wait_with_output() {
+        Ok(output) => output,
+        Err(error) => panic!("wait for korvid test: {error}"),
+    };
+    assert_eq!(code(&output), 0, "{}\n{}", stdout(&output), stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("PASS tests/stdin.test.js > reads process.stdin"),
         "{text}"
     );
 }

@@ -273,6 +273,6 @@ implemented and block the calling realm's thread (documented for the main UI
 realm). `process.kill` terminates tracked children, `process.exit`/
 `process.exitCode` set the fork/worker exit status, `process.on('exit')`
 listeners run when a realm finishes, and `process.stdout`/`stderr` are minimal
-writable streams, and `process.ppid` is available. OS signal hooks,
-process-tree termination, `process.stdin` and richer clone/transferables remain
-open.
+writable streams, a minimal `process.stdin` readable stream, and `process.ppid`
+are available. OS signal hooks, process-tree termination and richer
+clone/transferables remain open.

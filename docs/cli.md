@@ -1094,12 +1094,14 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   `process.exit`/`process.exitCode` record the exit status used by fork
   children and worker realms (the main realm quits after the current turn).
   `process.on('exit')` listeners run once with the exit code when a realm
-  finishes, and `process.stdout`/`stderr` are minimal writable streams over
-  the host console (following the child's stdio pipe/inherit/ignore). OS
+  finishes, `process.stdout`/`stderr` are minimal writable streams over the
+  host console (following the child's stdio pipe/inherit/ignore), and
+  `process.stdin` is a minimal readable stream over shared stdin (`data`/`end`
+  events, `setEncoding`, `resume`/`pause`, `pipe`). OS
   On realm teardown non-detached children receive `SIGTERM` first, then
   `SIGKILL` after a short grace period on Unix (Windows terminates directly).
-  OS signal listeners, automatic process-tree termination and `process.stdin`
-  remain later phases. Spawned processes are ordinary OS processes under the
+  OS signal listeners and automatic process-tree termination remain later
+  phases. Spawned processes are ordinary OS processes under the
   user's account, so the allowlist is a guardrail, not a sandbox.
 
 `fetch` is buffered (no streaming; request and response bodies are capped at

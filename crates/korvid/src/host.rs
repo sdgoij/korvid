@@ -39,6 +39,7 @@ use crate::process::{
 use crate::resolved::ResolvedImports;
 use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, ProcessCapability, RunnerError};
 use crate::sockets::{SocketManager, TlsClientOptions};
+use crate::stdin::StdinReader;
 use crate::storage::{StorageArea, StorageState};
 use crate::view::JsView;
 use crate::workers::WorkerManager;
@@ -265,6 +266,8 @@ struct HostState {
     /// Child processes for `node:child_process`; realm-scoped like sockets,
     /// so dropping a reload terminates non-detached children.
     processes: ProcessManager,
+    /// Shared process-stdin delivery for `process.stdin` (ADR 032).
+    stdin: StdinReader,
     /// The parent IPC channel of a `fork` child process (ADR 032).
     fork_ipc: Option<ForkIpc>,
 }
@@ -1035,16 +1038,18 @@ impl Shared {
         let _ = pointer;
         // The bridge closures hold `Shared` inside the engine, so the realm is
         // not reclaimed by refcounting; release realm-scoped resources here.
-        let (fork_ipc, processes, workers, sockets) = {
+        let (fork_ipc, processes, workers, sockets, stdin) = {
             let mut state = state_rc.borrow_mut();
             (
                 state.fork_ipc.take(),
                 std::mem::take(&mut state.processes),
                 std::mem::take(&mut state.workers),
                 std::mem::take(&mut state.sockets),
+                std::mem::take(&mut state.stdin),
             )
         };
         drop(fork_ipc);
+        drop(stdin);
         drop(processes);
         drop(workers);
         drop(sockets);
@@ -1215,6 +1220,10 @@ impl Shared {
             if state.workers.has_active() {
                 active = true;
             }
+            if state.stdin.has_pending() {
+                active = true;
+                merge_pump_delay(&mut delay, Duration::from_millis(10));
+            }
             if !state.pending_opens.is_empty() || !state.actions.is_empty() || !state.fetch_jobs.is_empty() {
                 active = true;
                 merge_pump_delay(&mut delay, Duration::from_millis(10));
@@ -1356,6 +1365,10 @@ impl Shared {
             }
             if state.workers.has_active() {
                 active = true;
+            }
+            if state.stdin.has_pending() {
+                active = true;
+                merge_pump_delay(&mut delay, Duration::from_millis(10));
             }
             if !state.pending_opens.is_empty() || !state.actions.is_empty() || !state.fetch_jobs.is_empty() {
                 active = true;
@@ -1881,6 +1894,7 @@ impl Shared {
             || state.sockets.has_active()
             || state.processes.has_active()
             || state.workers.has_active()
+            || state.stdin.has_pending()
             || (state.frame_requested && !state.frame_scheduled)
     }
 
@@ -1902,6 +1916,28 @@ impl Shared {
 
     fn deliver_process_events_logged(&self) {
         if let Err(error) = self.deliver_process_events() {
+            eprintln!("korvid: {error}");
+        }
+    }
+
+    /// Deliver queued process-stdin events to JS. Returns `Ok(false)` when
+    /// there was nothing to deliver.
+    fn deliver_stdin_events(&self) -> Result<bool, String> {
+        let payload = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            state.stdin.take_events_json()
+        };
+        if payload.is_empty() {
+            return Ok(false);
+        }
+        self.call_global("__korvid_process_stdin_event", &[JsValue::string(payload)])
+            .map_err(|error| format!("stdin event: {error}"))?;
+        Ok(true)
+    }
+
+    fn deliver_stdin_events_logged(&self) {
+        if let Err(error) = self.deliver_stdin_events() {
             eprintln!("korvid: {error}");
         }
     }
@@ -1967,6 +2003,7 @@ impl Shared {
     fn process_effects_app(&self, cx: &mut App) {
         self.sync_app_state(cx);
         self.deliver_process_events_logged();
+        self.deliver_stdin_events_logged();
         self.deliver_worker_events_logged();
         self.deliver_socket_events_logged();
         let (actions, opens, dirty) = {
@@ -3351,6 +3388,7 @@ impl Shared {
     /// queued and pump jobs, matching the order of a GPUI frame.
     pub(crate) fn render_headless(&self, window_id: u64) -> Result<String, String> {
         self.deliver_process_events()?;
+        self.deliver_stdin_events()?;
         self.deliver_worker_events()?;
         self.deliver_socket_events()?;
         self.run_animation_frame_headless()?;
@@ -3378,6 +3416,7 @@ impl Shared {
     fn process_effects_headless(&self) -> Result<(), String> {
         for _ in 0..MAX_HEADLESS_SETTLE_ROUNDS {
             self.deliver_process_events()?;
+            self.deliver_stdin_events()?;
             self.deliver_worker_events()?;
             self.deliver_socket_events()?;
             let (actions, opens) = {
@@ -3521,6 +3560,7 @@ impl Shared {
     /// events, then run due timers and promise/timer jobs.
     pub(crate) fn pump_test_events(&self) -> Result<(), String> {
         self.deliver_process_events()?;
+        self.deliver_stdin_events()?;
         self.deliver_worker_events()?;
         self.deliver_socket_events()?;
         self.run_jobs_headless()
@@ -4202,6 +4242,14 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
         Box::new(|call| write_process_stream(call, true, "processStderr")),
     )?;
     bridge.set("processStderr", process_stderr)?;
+
+    let process_stdin_start_shared = shared.clone();
+    let process_stdin_start = context.create_function(
+        "processStdinStart",
+        0,
+        Box::new(move |call| native_process_stdin_start(call, &process_stdin_start_shared)),
+    )?;
+    bridge.set("processStdinStart", process_stdin_start)?;
 
     let process_fork_shared = shared.clone();
     let process_fork = context.create_function(
@@ -5680,6 +5728,11 @@ fn write_process_stream(call: &FunctionCall<'_>, stderr: bool, what: &str) -> Re
         stream.write_all(&bytes).and_then(|()| stream.flush())
     };
     Ok(JsValue::boolean(result.is_ok()))
+}
+
+fn native_process_stdin_start(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let accepted = shared.state().borrow_mut().stdin.start();
+    Ok(JsValue::boolean(accepted))
 }
 
 fn native_process_exit(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {

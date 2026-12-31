@@ -532,6 +532,7 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `processPpid()` | The runner parent process id (`process.ppid`). |
 | `processExecPath()` | The current executable path (`process.execPath`/`process.argv0`). |
 | `processStdout(dataBase64)` / `processStderr(dataBase64)` | Write bytes to the host process stdout/stderr for the `process.stdout`/`stderr` streams. |
+| `processStdinStart()` | Subscribe the realm to the shared stdin reader for `process.stdin`. |
 | `processExit(code)` | Request a realm exit with `code` (`process.exit`); `process.exitCode` itself is kept in JS and read through the `__korvid_process_exit_code` hook when a fork child or worker loop ends. |
 | `processKillPid(pid, signal)` | Terminate a child tracked by the realm for `process.kill` (`0` only probes); gated by `[capabilities] process`. |
 | `processSpawnSync(command, argsJson, optionsJson)` | Run a child to completion on the calling thread (`spawnSync`), returning JSON status/signal/stdout/stderr/error. |
@@ -665,7 +666,8 @@ the frame, so expensive work must be chunked (or moved to a worker thread).
 a fresh Slag realm, stock bridge and 8 MiB stack, exchanging copied messages
 through the host pump; workers are realm-scoped, run from source or compiled
 snapshot bundles, may spawn nested workers (worker ids are process-global in
-the shared port hub) and are terminated on dev reload.
+the shared port hub) and are terminated on dev reload. One shared reader thread
+fans `process.stdin` chunks out to realms that started consuming stdin.
 `node:child_process` runs children as OS processes with pipe stdio and, for
 `fork`, an IPC channel (loopback TCP with a random token handshake in v1). A
 fork child boots a fresh realm from the same bundle, evaluates the requested
