@@ -839,6 +839,81 @@ fn import_reports_a_missing_package_json_as_a_command_failure() {
 }
 
 #[test]
+fn fork_runs_a_bundled_module_and_exchanges_ipc_messages() {
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => panic!("temp dir: {error}"),
+    };
+    let project = dir.path().join("forked");
+    if let Err(error) = std::fs::create_dir_all(project.join("src")) {
+        panic!("create src dir: {error}");
+    }
+    if let Err(error) = std::fs::create_dir_all(project.join("tests")) {
+        panic!("create tests dir: {error}");
+    }
+    write_file(
+        &project.join("korvid.toml"),
+        "[package]\nname = \"forked\"\nversion = \"0.1.0\"\nentry = \"src/main.js\"\n\n[build]\ninclude = [\"src/**\", \"tests/**\"]\n\n[capabilities]\nfs = true\nprocess = true\n",
+    );
+    write_file(&project.join("src/main.js"), "export default function main() {}\n");
+    write_file(
+        &project.join("tests/child.js"),
+        r#"process.on("message", (message) => {
+  process.send({
+    echo: message,
+    args: process.argv.slice(2).join(","),
+    connected: process.connected,
+    hasChannel: process.channel !== null && typeof process.send === "function",
+  });
+});
+"#,
+    );
+    write_file(
+        &project.join("tests/fork.test.js"),
+        r#"import { expect, test } from "korvid/test";
+import { fork } from "node:child_process";
+
+test("fork exchanges messages over IPC", async () => {
+  const child = fork("tests/child.js", ["alpha", "beta"]);
+  expect(child.connected).toBe(true);
+  expect(child.pid > 0).toBe(true);
+  const reply = await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("message", resolve);
+    child.once("spawn", () => {
+      child.send({ hello: "parent", list: [1, 2], bytes: new Uint8Array([1, 2, 3]) });
+    });
+  });
+  expect(reply.echo.hello).toBe("parent");
+  expect(reply.echo.list).toEqual([1, 2]);
+  expect(Array.from(reply.echo.bytes).join(",")).toBe("1,2,3");
+  expect(reply.args).toBe("alpha,beta");
+  expect(reply.connected).toBe(true);
+  expect(reply.hasChannel).toBe(true);
+  let disconnected = false;
+  child.on("disconnect", () => {
+    disconnected = true;
+  });
+  const closeCode = await new Promise((resolve) => {
+    child.once("close", (code) => resolve(code));
+    child.disconnect();
+  });
+  expect(disconnected).toBe(true);
+  expect(child.connected).toBe(false);
+  expect(closeCode).toBe(0);
+});
+"#,
+    );
+    let run = korvid(&project, &["test"]);
+    assert_eq!(code(&run), 0, "{}\n{}", stdout(&run), stderr(&run));
+    let text = stdout(&run);
+    assert!(
+        text.contains("PASS tests/fork.test.js > fork exchanges messages over IPC"),
+        "{text}"
+    );
+}
+
+#[test]
 fn install_without_dependencies_succeeds_and_creates_no_lockfile() {
     let dir = match tempfile::tempdir() {
         Ok(dir) => dir,

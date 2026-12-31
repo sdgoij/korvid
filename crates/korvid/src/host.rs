@@ -33,7 +33,9 @@ use crate::options::{
     WindowOptionsSpec,
 };
 use crate::paths;
-use crate::process::{ProcessManager, SpawnRequest, authorize_spawn};
+use crate::process::{
+    FORK_ARGS_ENV, FORK_ENTRY_ENV, ForkInbound, ForkIpc, ProcessManager, SpawnRequest, authorize_spawn,
+};
 use crate::resolved::ResolvedImports;
 use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, ProcessCapability, RunnerError};
 use crate::sockets::{SocketManager, TlsClientOptions};
@@ -255,6 +257,8 @@ struct HostState {
     /// Child processes for `node:child_process`; realm-scoped like sockets,
     /// so dropping a reload terminates non-detached children.
     processes: ProcessManager,
+    /// The parent IPC channel of a `fork` child process (ADR 032).
+    fork_ipc: Option<ForkIpc>,
 }
 
 struct WindowSlot {
@@ -1015,6 +1019,148 @@ impl Shared {
         self.state().borrow_mut().workers = manager;
     }
 
+    pub(crate) fn set_fork_ipc(&self, ipc: ForkIpc) {
+        self.state().borrow_mut().fork_ipc = Some(ipc);
+    }
+
+    /// Install `process.send`/`connected`/`channel`/`disconnect` on a fork
+    /// child's `process` object. Called after the prelude and before the fork
+    /// entry module evaluates.
+    pub(crate) fn install_fork_globals(&self) -> Result<(), String> {
+        let script = r#"(() => {
+  const processObject = globalThis.process;
+  const native = globalThis.__korvid;
+  if (!processObject || !native) return;
+  Object.defineProperty(processObject, "connected", {
+    get: function () { return native.ipcConnected() === true; },
+    enumerable: true,
+    configurable: true,
+  });
+  Object.defineProperty(processObject, "channel", {
+    value: {
+      ref: function () { native.ipcRef(true); return this; },
+      unref: function () { native.ipcRef(false); return this; },
+    },
+    enumerable: true,
+    configurable: true,
+  });
+  Object.defineProperty(processObject, "send", {
+    value: function send(message, sendHandle, options, callback) {
+      const cb = typeof sendHandle === "function" ? sendHandle : typeof options === "function" ? options : typeof callback === "function" ? callback : null;
+      let encoded;
+      try {
+        encoded = JSON.stringify(globalThis.__korvid_clone_encode(message, []));
+      } catch (error) {
+        if (cb !== null) {
+          Promise.resolve().then(function () { cb(error); });
+          return false;
+        }
+        throw error;
+      }
+      const accepted = native.ipcSend(encoded) === true;
+      if (cb !== null) {
+        const error = accepted ? null : new Error("process.send: channel closed");
+        Promise.resolve().then(function () { cb(error); });
+      }
+      return accepted;
+    },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  Object.defineProperty(processObject, "disconnect", {
+    value: function disconnect() { native.ipcDisconnect(); },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+})();"#;
+        let engine_rc = self.engine();
+        let mut engine = engine_rc.borrow_mut();
+        engine
+            .eval(script)
+            .map(|_| ())
+            .map_err(|error| format!("fork globals: {}", describe_js_error(&mut engine, &error)))
+    }
+
+    /// One fork-child pump turn: IPC messages/disconnect, queued process/socket
+    /// events, fetches and promise/timer jobs.
+    pub(crate) fn pump_fork_realm(&self) -> Result<(), String> {
+        let inbound = {
+            let state_rc = self.state();
+            let state = state_rc.borrow();
+            state.fork_ipc.as_ref().map(ForkIpc::take_inbound).unwrap_or_default()
+        };
+        for event in inbound {
+            match event {
+                ForkInbound::Message(data) => {
+                    self.call_global("__korvid_process_message", &[JsValue::string(data)])?;
+                }
+                ForkInbound::Disconnect => {
+                    self.call_global("__korvid_process_disconnect", &[])?;
+                }
+            }
+        }
+        self.process_effects_headless()
+    }
+
+    /// Whether a fork child still has work, and the delay until the next timer
+    /// or socket/process poll drain.
+    pub(crate) fn fork_realm_status(&self) -> (bool, Option<Duration>) {
+        let mut active = false;
+        let mut delay: Option<Duration> = None;
+        {
+            let engine_rc = self.engine();
+            let engine = engine_rc.borrow();
+            if let Some(milliseconds) = engine.next_timeout_ms() {
+                active = true;
+                let milliseconds = if milliseconds.is_finite() {
+                    milliseconds.clamp(0.0, 86_400_000.0)
+                } else {
+                    0.0
+                };
+                merge_pump_delay(&mut delay, Duration::from_secs_f64(milliseconds / 1000.0));
+            }
+        }
+        {
+            let state_rc = self.state();
+            let state = state_rc.borrow();
+            if state.sockets.has_active() {
+                active = true;
+                merge_pump_delay(&mut delay, Duration::from_millis(10));
+            }
+            if state.processes.has_active() {
+                active = true;
+                merge_pump_delay(&mut delay, Duration::from_millis(10));
+            }
+            if state.workers.has_active() {
+                active = true;
+            }
+            if !state.pending_opens.is_empty() || !state.actions.is_empty() || !state.fetch_jobs.is_empty() {
+                active = true;
+                merge_pump_delay(&mut delay, Duration::from_millis(10));
+            }
+            if let Some(ipc) = state.fork_ipc.as_ref() {
+                if ipc.has_inbound() {
+                    active = true;
+                    merge_pump_delay(&mut delay, Duration::ZERO);
+                }
+                if ipc.connected() && ipc.is_refed() {
+                    active = true;
+                }
+            }
+        }
+        (active, delay)
+    }
+
+    pub(crate) fn wait_fork_inbound(&self, timeout: Duration) {
+        let state_rc = self.state();
+        let state = state_rc.borrow();
+        if let Some(ipc) = state.fork_ipc.as_ref() {
+            ipc.wait_timeout(timeout);
+        }
+    }
+
     /// Expose the worker identity and `workerData` clone to the worker's
     /// prelude and `node:worker_threads` module before the entry evaluates.
     pub(crate) fn install_worker_globals(
@@ -1045,7 +1191,7 @@ impl Shared {
             PreparedEntry::Source(module) => {
                 if let Err(error) = engine.evaluate_module(&module) {
                     return Err(format!(
-                        "worker entry module failed to evaluate: {}",
+                        "entry module failed to evaluate: {}",
                         describe_js_error(&mut engine, &error)
                     ));
                 }
@@ -1056,15 +1202,32 @@ impl Shared {
                             Some(value) => engine.describe_thrown(&JsValue::from(value)),
                             None => "module evaluation failed".to_owned(),
                         };
-                        Err(format!("worker entry module failed to evaluate: {message}"))
+                        Err(format!("entry module failed to evaluate: {message}"))
                     }
-                    status => Err(format!("worker entry module did not finish evaluating ({status:?})")),
+                    status => Err(format!("entry module did not finish evaluating ({status:?})")),
                 }
             }
-            PreparedEntry::Compiled(module) => match module.status() {
-                ModuleStatus::Evaluated => Ok(()),
-                status => Err(format!("compiled worker entry is not evaluated ({status:?})")),
-            },
+            PreparedEntry::Compiled(module) => {
+                if module.status() != ModuleStatus::Evaluated
+                    && let Err(error) = engine.evaluate_module(&module)
+                {
+                    return Err(format!(
+                        "compiled entry module failed to evaluate: {}",
+                        describe_js_error(&mut engine, &error)
+                    ));
+                }
+                match module.status() {
+                    ModuleStatus::Evaluated => Ok(()),
+                    ModuleStatus::Errored => {
+                        let message = match module.exception() {
+                            Some(value) => engine.describe_thrown(&JsValue::from(value)),
+                            None => "module evaluation failed".to_owned(),
+                        };
+                        Err(format!("compiled entry module failed to evaluate: {message}"))
+                    }
+                    status => Err(format!("compiled entry module is not evaluated ({status:?})")),
+                }
+            }
         }
     }
 
@@ -3267,6 +3430,15 @@ impl Shared {
             .map(|_| ())
     }
 
+    /// One headless test pump turn: deliver queued process, worker and socket
+    /// events, then run due timers and promise/timer jobs.
+    pub(crate) fn pump_test_events(&self) -> Result<(), String> {
+        self.deliver_process_events()?;
+        self.deliver_worker_events()?;
+        self.deliver_socket_events()?;
+        self.run_jobs_headless()
+    }
+
     pub(crate) fn run_jobs_headless(&self) -> Result<(), String> {
         let error = {
             let engine_rc = self.engine();
@@ -3842,6 +4014,70 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
         Box::new(move |call| native_poll_process_events(call, &poll_processes_shared)),
     )?;
     bridge.set("pollProcessEvents", poll_processes)?;
+
+    let process_send_shared = shared.clone();
+    let process_send = context.create_function(
+        "processSend",
+        2,
+        Box::new(move |call| native_process_send(call, &process_send_shared)),
+    )?;
+    bridge.set("processSend", process_send)?;
+
+    let process_disconnect_shared = shared.clone();
+    let process_disconnect = context.create_function(
+        "processDisconnect",
+        1,
+        Box::new(move |call| native_process_disconnect(call, &process_disconnect_shared)),
+    )?;
+    bridge.set("processDisconnect", process_disconnect)?;
+
+    let ipc_send_shared = shared.clone();
+    let ipc_send = context.create_function(
+        "ipcSend",
+        1,
+        Box::new(move |call| native_ipc_send(call, &ipc_send_shared)),
+    )?;
+    bridge.set("ipcSend", ipc_send)?;
+
+    let ipc_disconnect_shared = shared.clone();
+    let ipc_disconnect = context.create_function(
+        "ipcDisconnect",
+        0,
+        Box::new(move |call| native_ipc_disconnect(call, &ipc_disconnect_shared)),
+    )?;
+    bridge.set("ipcDisconnect", ipc_disconnect)?;
+
+    let ipc_connected_shared = shared.clone();
+    let ipc_connected = context.create_function(
+        "ipcConnected",
+        0,
+        Box::new(move |call| native_ipc_connected(call, &ipc_connected_shared)),
+    )?;
+    bridge.set("ipcConnected", ipc_connected)?;
+
+    let ipc_ref_shared = shared.clone();
+    let ipc_ref = context.create_function("ipcRef", 1, Box::new(move |call| native_ipc_ref(call, &ipc_ref_shared)))?;
+    bridge.set("ipcRef", ipc_ref)?;
+
+    let process_exec_path = context.create_function(
+        "processExecPath",
+        0,
+        Box::new(|_call| {
+            let path = std::env::current_exe()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Ok(JsValue::string(path))
+        }),
+    )?;
+    bridge.set("processExecPath", process_exec_path)?;
+
+    let process_fork_shared = shared.clone();
+    let process_fork = context.create_function(
+        "processFork",
+        3,
+        Box::new(move |call| native_process_fork(call, &process_fork_shared)),
+    )?;
+    bridge.set("processFork", process_fork)?;
 
     #[cfg(feature = "kit")]
     {
@@ -4493,9 +4729,9 @@ fn normalize_bundle_path(path: &str) -> Option<String> {
     if parts.is_empty() { None } else { Some(parts.join("/")) }
 }
 
-fn resolve_worker_entry(bundle: &Bundle, requested: &str) -> Result<String, String> {
+fn resolve_bundle_module(bundle: &Bundle, requested: &str, label: &str) -> Result<String, String> {
     if requested.trim().is_empty() {
-        return Err("Worker: script path must be a non-empty string".to_owned());
+        return Err(format!("{label}: script path must be a non-empty string"));
     }
     let requested = if let Some(rest) = requested.strip_prefix("file://") {
         rest.strip_prefix("localhost").unwrap_or(rest).trim_start_matches('/')
@@ -4528,11 +4764,15 @@ fn resolve_worker_entry(bundle: &Bundle, requested: &str) -> Result<String, Stri
     }
     if let Some(file) = bundle.files().iter().find(|file| candidates.contains(&file.path)) {
         return Err(format!(
-            "Worker: script `{requested}` (`{}`) is not a JavaScript module",
+            "{label}: script `{requested}` (`{}`) is not a JavaScript module",
             file.path
         ));
     }
-    Err(format!("Worker: Cannot find module '{requested}' in the bundle"))
+    Err(format!("{label}: Cannot find module '{requested}' in the bundle"))
+}
+
+fn resolve_worker_entry(bundle: &Bundle, requested: &str) -> Result<String, String> {
+    resolve_bundle_module(bundle, requested, "Worker")
 }
 
 fn native_worker_spawn(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
@@ -4708,6 +4948,138 @@ fn native_poll_process_events(_call: &FunctionCall<'_>, shared: &Shared) -> Resu
     let state_rc = shared.state();
     let payload = state_rc.borrow().processes.take_events_json();
     Ok(JsValue::string(payload))
+}
+
+fn native_process_send(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "processSend process")?;
+    let data = call
+        .arg(1)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error("processSend: expected a JSON payload"))?;
+    let state_rc = shared.state();
+    let accepted = state_rc.borrow().processes.send(id, data);
+    Ok(JsValue::boolean(accepted))
+}
+
+fn native_process_disconnect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "processDisconnect process")?;
+    let state_rc = shared.state();
+    let accepted = state_rc.borrow().processes.disconnect(id);
+    Ok(JsValue::boolean(accepted))
+}
+
+fn native_process_fork(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let requested = call
+        .arg(0)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error("fork: module path must be a string"))?;
+    let args_json = call.arg(1).and_then(|value| value.as_string()).unwrap_or_default();
+    let options_json = call.arg(2).and_then(|value| value.as_string()).unwrap_or_default();
+    let args: Vec<String> = if args_json.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&args_json).map_err(|error| type_error(format!("fork: invalid args: {error}")))?
+    };
+    let exec_path = if options_json.trim().is_empty() {
+        None
+    } else {
+        let value: serde_json::Value = serde_json::from_str(&options_json)
+            .map_err(|error| type_error(format!("fork: invalid options: {error}")))?;
+        value
+            .get("execPath")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let program = match exec_path {
+        Some(path) => path,
+        None => std::env::current_exe()
+            .map_err(|error| type_error(format!("fork: cannot locate the running executable: {error}")))?
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let (manager, bundle, capability, entry) = {
+        let state_rc = shared.state();
+        let state = state_rc.borrow();
+        let Some(bundle) = state.worker_bundle.clone() else {
+            return Err(type_error("fork: this realm has no bundle template"));
+        };
+        if bundle.program().is_some() {
+            return Err(type_error(
+                "fork: compiled snapshots cannot run fork children yet; run the app in dev or fork an external script",
+            ));
+        }
+        let entry = resolve_bundle_module(&bundle, &requested, "fork").map_err(type_error)?;
+        (state.processes.clone(), bundle, state.process.clone(), entry)
+    };
+    let request = SpawnRequest::parse(program, "[]", &options_json).map_err(type_error)?;
+    authorize_spawn(&capability, &request.program).map_err(type_error)?;
+    let args_json =
+        serde_json::to_string(&args).map_err(|error| type_error(format!("fork: cannot encode args: {error}")))?;
+    let mut request = request
+        .with_extra_env(FORK_ENTRY_ENV, entry)
+        .with_extra_env(FORK_ARGS_ENV, args_json)
+        .remove_env("KORVID_TEST")
+        .remove_env("KORVID_TEST_FILTER")
+        .with_ipc();
+    if let Some(config) = bundle.disk_config() {
+        request = request.with_extra_env(crate::disk::DISK_CONFIG_ENV, config.to_owned());
+    } else if let Ok(config) = std::env::var(crate::disk::DISK_CONFIG_ENV)
+        && !config.is_empty()
+    {
+        request = request.with_extra_env(crate::disk::DISK_CONFIG_ENV, config);
+    }
+    let spawned = match manager.spawn(request) {
+        Ok(spawned) => spawned,
+        Err(message) => {
+            return Ok(JsValue::string(serde_json::json!({ "error": message }).to_string()));
+        }
+    };
+    Ok(JsValue::string(
+        serde_json::json!({ "id": spawned.id, "pid": spawned.pid }).to_string(),
+    ))
+}
+
+fn native_ipc_send(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let data = call
+        .arg(0)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error("ipcSend: expected a JSON payload"))?;
+    let state_rc = shared.state();
+    let state = state_rc.borrow();
+    let accepted = state.fork_ipc.as_ref().is_some_and(|ipc| ipc.send(data));
+    Ok(JsValue::boolean(accepted))
+}
+
+fn native_ipc_disconnect(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let state_rc = shared.state();
+    let state = state_rc.borrow();
+    if let Some(ipc) = state.fork_ipc.as_ref() {
+        ipc.disconnect();
+    }
+    Ok(JsValue::undefined())
+}
+
+fn native_ipc_connected(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let state_rc = shared.state();
+    let state = state_rc.borrow();
+    let connected = state.fork_ipc.as_ref().is_some_and(ForkIpc::connected);
+    Ok(JsValue::boolean(connected))
+}
+
+fn native_ipc_ref(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let refed = call
+        .arg(0)
+        .and_then(|value| value.as_boolean())
+        .ok_or_else(|| type_error("ipcRef: expected a boolean"))?;
+    let state_rc = shared.state();
+    let state = state_rc.borrow();
+    if let Some(ipc) = state.fork_ipc.as_ref() {
+        ipc.set_ref(refed);
+        Ok(JsValue::boolean(true))
+    } else {
+        Ok(JsValue::boolean(false))
+    }
 }
 
 fn arg_u64(call: &FunctionCall<'_>, index: usize, what: &str) -> Result<u64, JsError> {

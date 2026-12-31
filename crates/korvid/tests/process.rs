@@ -338,6 +338,67 @@ export default async function main(app) {
 }
 "#;
 
+const FORK_MAIN: &str = r#"
+import { div } from "korvid";
+import { fork } from "node:child_process";
+
+export default async function main(app) {
+  let out = "pending";
+  try {
+    fork("src/child.js");
+    out = "spawned";
+  } catch (error) {
+    out = "error=" + error.message;
+  }
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+const FORK_CHILD: &str = r#"
+process.on("message", () => {});
+"#;
+
+#[test]
+fn fork_is_refused_when_process_capability_is_disabled() -> Result<(), String> {
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", FORK_MAIN)
+            .add_source("src/child.js", FORK_CHILD),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(
+        &app,
+        "error=korvid: process spawning is disabled: set `[capabilities] process` in korvid.toml",
+    )
+}
+
+const FORK_MISSING_MAIN: &str = r#"
+import { div } from "korvid";
+import { fork } from "node:child_process";
+
+export default async function main(app) {
+  let out = "pending";
+  try {
+    fork("src/missing.js");
+    out = "spawned";
+  } catch (error) {
+    out = "error=" + error.message;
+  }
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[test]
+fn fork_reports_a_missing_bundle_module_before_spawning() -> Result<(), String> {
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", FORK_MISSING_MAIN)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "error=fork: Cannot find module 'src/missing.js' in the bundle")
+}
+
 #[test]
 fn kill_terminates_a_running_child() -> Result<(), String> {
     #[cfg(unix)]

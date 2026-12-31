@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::Platform;
 use thiserror::Error;
@@ -114,6 +115,8 @@ pub struct Bundle {
     native_assets: Vec<NativeAssetFile>,
     /// The `process.env.NODE_ENV` mode installed in the JS realm.
     node_env: ts::NodeEnv,
+    /// Serialized disk config forwarded to fork children in dev runs.
+    disk_config: Option<String>,
 }
 
 impl Bundle {
@@ -134,6 +137,7 @@ impl Bundle {
             resolved_imports: ResolvedImports::default(),
             native_assets: Vec::new(),
             node_env: ts::NodeEnv::Development,
+            disk_config: None,
         }
     }
 
@@ -201,6 +205,15 @@ impl Bundle {
     /// The compiled Slag snapshot, when this bundle is a compiled build.
     pub fn program(&self) -> Option<&[u8]> {
         self.program.as_deref()
+    }
+
+    pub(crate) fn with_disk_config(mut self, disk_config: String) -> Self {
+        self.disk_config = Some(disk_config);
+        self
+    }
+
+    pub(crate) fn disk_config(&self) -> Option<&str> {
+        self.disk_config.as_deref()
     }
 
     /// Set the `fs` capability policy.
@@ -484,6 +497,9 @@ pub fn run_default() -> Result<(), RunnerError> {
 /// Like [`run_default`], with a host crate's [`HostBuilder`] applied to the
 /// app.
 pub fn run_default_with(host: HostBuilder) -> Result<(), RunnerError> {
+    if fork_child_requested() {
+        return run_fork_child_with_host(host);
+    }
     let (snapshot, base_dir) = load_default_snapshot()?;
     let argv: Vec<String> = std::env::args_os()
         .map(|argument| argument.to_string_lossy().into_owned())
@@ -572,6 +588,9 @@ pub fn run_packaged_with_plugin<P: HostPlugin + 'static>(plugin: P) -> u8 {
 /// It reads the internal `KORVID_DISK_CONFIG` (and `KORVID_TEST`) handoff and
 /// runs the disk-backed dev session or headless tests with the plugin linked in.
 pub fn run_dev_with_plugin<P: HostPlugin + 'static>(plugin: P) -> u8 {
+    if fork_child_requested() {
+        return run_fork_child_with_plugin(plugin);
+    }
     if test_mode_requested() {
         return match run_disk_tests_with_plugin(plugin) {
             Ok(report) => {
@@ -613,8 +632,113 @@ pub fn run_host(host: HostBuilder) -> u8 {
 }
 
 fn run_packaged_with_factory(factory: &HostFactory) -> Result<(), RunnerError> {
+    if fork_child_requested() {
+        return run_fork_child_with_factory(factory);
+    }
     let host = host_for_factory(factory)?;
     run_default_with(host)
+}
+
+/// How often a fork child wakes up to check timers, sockets and child
+/// processes while the IPC channel is quiet (ADR 032).
+const FORK_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// True when this process was started as a `child_process.fork` child: the
+/// parent passed the internal entry handoff (`KORVID_FORK_ENTRY`).
+pub fn fork_child_requested() -> bool {
+    std::env::var_os(crate::process::FORK_ENTRY_ENV).is_some_and(|value| !value.is_empty())
+}
+
+/// Run the `fork` child bootstrap for a host plugin (ADR 032): evaluate the
+/// requested module against the parent's bundle and pump its IPC channel until
+/// it closes. Returns the process exit code.
+pub fn run_fork_child_with_plugin<P: HostPlugin + 'static>(plugin: P) -> u8 {
+    let factory = crate::dev::plugin_factory(plugin);
+    match run_fork_child_with_factory(&factory) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("korvid fork child: {error}");
+            1
+        }
+    }
+}
+
+/// Like [`run_fork_child_with_plugin`], with the stock (plugin-less) host.
+pub fn run_fork_child_default() -> u8 {
+    let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
+    match run_fork_child_with_factory(&factory) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("korvid fork child: {error}");
+            1
+        }
+    }
+}
+
+fn run_fork_child_with_factory(factory: &HostFactory) -> Result<(), RunnerError> {
+    let host = host_for_factory(factory)?;
+    run_fork_child_with_host(host)
+}
+
+fn run_fork_child_with_host(host: HostBuilder) -> Result<(), RunnerError> {
+    let entry_path = std::env::var(crate::process::FORK_ENTRY_ENV)
+        .map_err(|_| RunnerError::Startup("fork: KORVID_FORK_ENTRY is not set".to_owned()))?;
+    if entry_path.trim().is_empty() {
+        return Err(RunnerError::Startup("fork: the entry module path is empty".to_owned()));
+    }
+    let fork_args: Vec<String> = match std::env::var(crate::process::FORK_ARGS_ENV) {
+        Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)
+            .map_err(|error| RunnerError::Startup(format!("fork: invalid KORVID_FORK_ARGS: {error}")))?,
+        _ => Vec::new(),
+    };
+    let exe = std::env::current_exe()
+        .map_err(|error| RunnerError::Startup(format!("fork: cannot locate the running executable: {error}")))?;
+    let mut argv = vec![exe.to_string_lossy().into_owned(), entry_path.clone()];
+    argv.extend(fork_args);
+    let mut bundle = match DiskConfig::from_env().map_err(RunnerError::Startup)? {
+        Some(config) => config.load_bundle(argv)?,
+        None => {
+            let (snapshot, base_dir) = load_default_snapshot()?;
+            snapshot.into_bundle(&base_dir, argv)
+        }
+    };
+    if bundle.program().is_some() {
+        return Err(RunnerError::Startup(
+            "fork: compiled snapshots cannot run fork children yet; run the app in dev or fork an external script"
+                .to_owned(),
+        ));
+    }
+    bundle = bundle.with_entry(entry_path);
+    bundle.validate()?;
+    let (shared, entry) = Shared::prepare(&bundle, host)?;
+    let address = std::env::var(crate::process::FORK_IPC_CHANNEL_ENV)
+        .map_err(|_| RunnerError::Startup("fork: KORVID_IPC_CHANNEL is not set".to_owned()))?;
+    let token = std::env::var(crate::process::FORK_IPC_TOKEN_ENV)
+        .map_err(|_| RunnerError::Startup("fork: KORVID_IPC_TOKEN is not set".to_owned()))?;
+    let ipc = crate::process::ForkIpc::connect(&address, &token).map_err(RunnerError::Startup)?;
+    shared.set_fork_ipc(ipc);
+    if let Err(message) = shared.install_fork_globals() {
+        shared.teardown_native();
+        return Err(RunnerError::Startup(message));
+    }
+    if let Err(message) = shared.evaluate_prepared(entry) {
+        shared.teardown_native();
+        return Err(RunnerError::Startup(message));
+    }
+    let outcome = run_fork_loop(&shared);
+    shared.teardown_native();
+    outcome
+}
+
+fn run_fork_loop(shared: &Shared) -> Result<(), RunnerError> {
+    loop {
+        shared.pump_fork_realm().map_err(RunnerError::Startup)?;
+        let (active, delay) = shared.fork_realm_status();
+        if !active {
+            return Ok(());
+        }
+        shared.wait_fork_inbound(delay.unwrap_or(FORK_POLL_INTERVAL));
+    }
 }
 
 fn run_disk_app_with_plugin<P: HostPlugin + 'static>(plugin: P) -> Result<(), RunnerError> {

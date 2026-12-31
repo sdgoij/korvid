@@ -263,5 +263,9 @@ and dev reload terminates the old realm's workers. Child processes are
 implemented too: `node:child_process` `spawn`/`execFile`/`exec` with pipe
 stdio streams and `exit`/`close`/`error` events, `kill`, and the
 `[capabilities] process` manifest policy (default disabled, allowlists match
-executable basenames). `fork` IPC, `process.send`, sync variants and signal
-hardening remain open.
+executable basenames). `fork` and IPC have landed for source bundles: the
+child reuses the current Korvid executable, loads the same bundle, and exchanges
+cloned values through `child.send`/`process.send` and `message`/`disconnect`
+events (loopback TCP with a token handshake in v1; compiled snapshots cannot
+run fork children yet). Sync variants, signal hooks, process-tree termination,
+`process.ppid`/`exit` hooks and richer clone/transferables remain open.

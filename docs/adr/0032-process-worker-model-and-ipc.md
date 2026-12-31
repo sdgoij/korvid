@@ -443,9 +443,22 @@ children receive `Kill`). `node:child_process` provides `spawn`, `execFile`,
 `exec`, `ChildProcess` stdio streams with `written` acknowledgements,
 `exit`/`close`/`error` events, `kill`, `ref`/`unref`, and `[capabilities]
 process` (default `false`, true/false/executable-basename patterns) flows from
-manifest to disk config, snapshot manifest and `Bundle`/`HostState`. `fork`
-IPC, `process.send`, sync variants and signal-accurate termination remain for
-phases 3–4; `child.kill()` currently terminates the child directly.
+manifest to disk config, snapshot manifest and `Bundle`/`HostState`.
+
+Phase 3 (`fork` and IPC) has landed for source bundles: `node:child_process.fork`
+re-resolves the module inside the current bundle, spawns the current Korvid
+executable (or `options.execPath`) with `KORVID_FORK_ENTRY`/`KORVID_FORK_ARGS`
+and an IPC channel, and the child bootstrap loads the same bundle from
+`KORVID_DISK_CONFIG` (dev/stock/test) or the appended snapshot before evaluating
+the fork module instead of the app entry. `process.send`/`process.connected`/
+`process.channel`/`process.disconnect`, `child.send`/`child.disconnect`, the
+`message`/`disconnect` events, `process.execPath`/`argv0`, and the structured
+clone subset (buffers/typed arrays as base64) are available. The IPC transport
+is currently a loopback TCP listener on `127.0.0.1:0` with a random token
+handshake rather than Unix inherited fds/Windows named pipes; transfer lists
+and `sendHandle` are rejected or ignored. Compiled snapshots cannot run fork
+children yet (mirroring the worker restriction), and sync variants, signals,
+process-tree termination and `process.ppid`/`exit` hooks remain for phase 4.
 
 ## Files likely touched
 

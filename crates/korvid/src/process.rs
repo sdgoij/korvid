@@ -8,10 +8,12 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -21,6 +23,14 @@ use crate::runner::ProcessCapability;
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const PROCESS_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const READ_BUFFER_SIZE: usize = 16 * 1024;
+const IPC_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const IPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const IPC_MAX_FRAME: usize = 64 * 1024 * 1024;
+
+pub(crate) const FORK_ENTRY_ENV: &str = "KORVID_FORK_ENTRY";
+pub(crate) const FORK_ARGS_ENV: &str = "KORVID_FORK_ARGS";
+pub(crate) const FORK_IPC_CHANNEL_ENV: &str = "KORVID_IPC_CHANNEL";
+pub(crate) const FORK_IPC_TOKEN_ENV: &str = "KORVID_IPC_TOKEN";
 
 #[derive(Clone, Copy)]
 enum StdioMode {
@@ -45,6 +55,9 @@ pub(crate) struct SpawnRequest {
     env: Option<BTreeMap<String, String>>,
     stdio: Option<Vec<String>>,
     detached: bool,
+    extra_env: BTreeMap<String, String>,
+    remove_env: Vec<String>,
+    ipc: bool,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -82,7 +95,25 @@ impl SpawnRequest {
             env: options.env,
             stdio: options.stdio,
             detached: options.detached,
+            extra_env: BTreeMap::new(),
+            remove_env: Vec::new(),
+            ipc: false,
         })
+    }
+
+    pub(crate) fn with_extra_env(mut self, key: &str, value: String) -> Self {
+        self.extra_env.insert(key.to_owned(), value);
+        self
+    }
+
+    pub(crate) fn remove_env(mut self, key: &str) -> Self {
+        self.remove_env.push(key.to_owned());
+        self
+    }
+
+    pub(crate) fn with_ipc(mut self) -> Self {
+        self.ipc = true;
+        self
     }
 
     fn stdio_modes(&self) -> Result<[StdioMode; 3], String> {
@@ -142,6 +173,13 @@ pub(crate) enum ProcessEvent {
         code: Option<i32>,
         signal: Option<String>,
     },
+    IpcMessage {
+        id: u64,
+        data: String,
+    },
+    IpcDisconnect {
+        id: u64,
+    },
 }
 
 impl ProcessEvent {
@@ -186,6 +224,17 @@ impl ProcessEvent {
                 "signal": signal,
             })
             .to_string(),
+            Self::IpcMessage { id, data } => serde_json::json!({
+                "type": "message",
+                "id": id,
+                "data": data,
+            })
+            .to_string(),
+            Self::IpcDisconnect { id } => serde_json::json!({
+                "type": "disconnect",
+                "id": id,
+            })
+            .to_string(),
         }
     }
 
@@ -193,6 +242,19 @@ impl ProcessEvent {
         match self {
             Self::Close { id, .. } => Some(*id),
             _ => None,
+        }
+    }
+
+    fn process_id(&self) -> u64 {
+        match self {
+            Self::Data { id, .. }
+            | Self::Written { id, .. }
+            | Self::End { id, .. }
+            | Self::Error { id, .. }
+            | Self::Exit { id, .. }
+            | Self::Close { id, .. }
+            | Self::IpcMessage { id, .. }
+            | Self::IpcDisconnect { id } => *id,
         }
     }
 }
@@ -207,9 +269,21 @@ enum StdinCommand {
     Close,
 }
 
+enum IpcCommand {
+    Send(String),
+    Disconnect,
+}
+
+struct IpcHandle {
+    commands: Sender<IpcCommand>,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
 struct ProcessHandle {
     kill: Sender<ChildCommand>,
     stdin: Option<Sender<StdinCommand>>,
+    ipc: Option<IpcHandle>,
     program: String,
     detached: bool,
     refed: bool,
@@ -232,9 +306,26 @@ fn drop_processes(handles: &mut HashMap<u64, ProcessHandle>) {
         if !handle.detached {
             let _ = handle.kill.send(ChildCommand::Kill);
         }
+        if let Some(ipc) = &handle.ipc {
+            ipc.stop.store(true, Ordering::SeqCst);
+            let _ = ipc.commands.send(IpcCommand::Disconnect);
+        }
     }
     let deadline = Instant::now() + PROCESS_JOIN_TIMEOUT;
     for (_, mut handle) in handles.drain() {
+        if let Some(mut ipc) = handle.ipc.take()
+            && let Some(join) = ipc.join.take()
+        {
+            while !join.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if join.is_finished() {
+                match join.join() {
+                    Ok(()) => {}
+                    Err(_) => eprintln!("korvid: IPC thread panicked during teardown"),
+                }
+            }
+        }
         if handle.detached {
             continue;
         }
@@ -299,7 +390,7 @@ impl ProcessManager {
     }
 
     pub(crate) fn take_events_json(&self) -> String {
-        let events = match self.events.lock() {
+        let mut events = match self.events.lock() {
             Ok(mut queue) => queue.drain(..).collect::<Vec<_>>(),
             Err(_) => Vec::new(),
         };
@@ -313,15 +404,29 @@ impl ProcessManager {
             }
         }
         let mut joins = Vec::new();
+        let mut ipc_joins = Vec::new();
         if !closed.is_empty()
             && let Ok(mut registry) = self.inner.lock()
         {
             for id in closed {
-                if let Some(mut handle) = registry.processes.remove(&id)
-                    && let Some(join) = handle.join.take()
-                {
-                    joins.push(join);
+                if let Some(mut handle) = registry.processes.remove(&id) {
+                    if let Some(mut ipc) = handle.ipc.take() {
+                        ipc.stop.store(true, Ordering::SeqCst);
+                        let _ = ipc.commands.send(IpcCommand::Disconnect);
+                        if let Some(join) = ipc.join.take() {
+                            ipc_joins.push(join);
+                        }
+                    }
+                    if let Some(join) = handle.join.take() {
+                        joins.push(join);
+                    }
                 }
+            }
+        }
+        for join in ipc_joins {
+            match join.join() {
+                Ok(()) => {}
+                Err(_) => eprintln!("korvid: IPC thread panicked"),
             }
         }
         for join in joins {
@@ -330,11 +435,37 @@ impl ProcessManager {
                 Err(_) => eprintln!("korvid: child process watcher panicked"),
             }
         }
+        // A closed child's IPC thread may flush its last messages and the
+        // disconnect while we were joining it; deliver those before `close`.
+        let late = match self.events.lock() {
+            Ok(mut queue) => queue.drain(..).collect::<Vec<_>>(),
+            Err(_) => Vec::new(),
+        };
+        if !late.is_empty() {
+            let mut merged = Vec::with_capacity(events.len() + late.len());
+            let mut late = late;
+            for event in events {
+                if let ProcessEvent::Close { id, .. } = &event {
+                    let id = *id;
+                    let mut index = 0;
+                    while index < late.len() {
+                        if late[index].process_id() == id {
+                            merged.push(late.remove(index));
+                        } else {
+                            index += 1;
+                        }
+                    }
+                }
+                merged.push(event);
+            }
+            merged.extend(late);
+            events = merged;
+        }
         let encoded = events.iter().map(ProcessEvent::to_json).collect::<Vec<_>>().join(",");
         format!("[{encoded}]")
     }
 
-    pub(crate) fn spawn(&self, request: SpawnRequest) -> Result<Spawned, String> {
+    pub(crate) fn spawn(&self, mut request: SpawnRequest) -> Result<Spawned, String> {
         let modes = request.stdio_modes()?;
         let id = match self.inner.lock() {
             Ok(mut registry) => {
@@ -344,6 +475,18 @@ impl ProcessManager {
             }
             Err(_) => return Err("child_process: process registry is unavailable".to_owned()),
         };
+        let ipc_setup = if request.ipc {
+            let setup = create_ipc_listener()?;
+            request
+                .extra_env
+                .insert(FORK_IPC_CHANNEL_ENV.to_owned(), setup.address.clone());
+            request
+                .extra_env
+                .insert(FORK_IPC_TOKEN_ENV.to_owned(), setup.token.clone());
+            Some(setup)
+        } else {
+            None
+        };
         let mut command = Command::new(&request.program);
         command.args(&request.args);
         if let Some(cwd) = &request.cwd {
@@ -352,6 +495,17 @@ impl ProcessManager {
         if let Some(env) = &request.env {
             command.env_clear();
             command.envs(env);
+        }
+        command.envs(&request.extra_env);
+        for key in &request.remove_env {
+            command.env_remove(key);
+        }
+        if !request.ipc {
+            // Internal fork handoff variables never leak into ordinary
+            // children; a fork child is configured explicitly below.
+            for key in [FORK_ENTRY_ENV, FORK_ARGS_ENV, FORK_IPC_CHANNEL_ENV, FORK_IPC_TOKEN_ENV] {
+                command.env_remove(key);
+            }
         }
         command
             .stdin(stdio_for(modes[0]))
@@ -370,6 +524,31 @@ impl ProcessManager {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
         let child = Arc::new(Mutex::new(child));
+        let ipc = match ipc_setup {
+            Some(setup) => {
+                let (commands, receiver) = mpsc::channel();
+                let stop = Arc::new(AtomicBool::new(false));
+                let thread_stop = stop.clone();
+                let events = self.events.clone();
+                match thread::Builder::new()
+                    .name(format!("korvid-ipc-{id}"))
+                    .spawn(move || run_ipc_parent(id, setup, events, thread_stop, receiver))
+                {
+                    Ok(join) => Some(IpcHandle {
+                        commands,
+                        stop,
+                        join: Some(join),
+                    }),
+                    Err(error) => {
+                        if let Ok(mut child) = child.lock() {
+                            let _ = child.kill();
+                        }
+                        return Err(format!("child_process: cannot start IPC channel: {error}"));
+                    }
+                }
+            }
+            None => None,
+        };
 
         let (stdin_sender, stdin_join) = match stdin_pipe {
             Some(stdin) => match spawn_stdin_writer(id, stdin, self.events.clone()) {
@@ -429,6 +608,10 @@ impl ProcessManager {
                 if let Some(stdin) = &stdin_sender {
                     let _ = stdin.send(StdinCommand::Close);
                 }
+                if let Some(ipc) = &ipc {
+                    ipc.stop.store(true, Ordering::SeqCst);
+                    let _ = ipc.commands.send(IpcCommand::Disconnect);
+                }
                 return Err(format!("child_process: cannot start process watcher: {error}"));
             }
         };
@@ -436,6 +619,10 @@ impl ProcessManager {
             Ok(registry) => registry,
             Err(_) => {
                 let _ = kill_sender.send(ChildCommand::Kill);
+                if let Some(ipc) = &ipc {
+                    ipc.stop.store(true, Ordering::SeqCst);
+                    let _ = ipc.commands.send(IpcCommand::Disconnect);
+                }
                 return Err("child_process: process registry is unavailable".to_owned());
             }
         };
@@ -444,6 +631,7 @@ impl ProcessManager {
             ProcessHandle {
                 kill: kill_sender,
                 stdin: stdin_sender,
+                ipc,
                 program: request.program,
                 detached: request.detached,
                 refed: true,
@@ -469,6 +657,26 @@ impl ProcessManager {
         };
         match registry.processes.get(&id).and_then(|handle| handle.stdin.as_ref()) {
             Some(stdin) => stdin.send(StdinCommand::End).is_ok(),
+            None => false,
+        }
+    }
+
+    pub(crate) fn send(&self, id: u64, data: String) -> bool {
+        let Ok(registry) = self.inner.lock() else {
+            return false;
+        };
+        match registry.processes.get(&id).and_then(|handle| handle.ipc.as_ref()) {
+            Some(ipc) => ipc.commands.send(IpcCommand::Send(data)).is_ok(),
+            None => false,
+        }
+    }
+
+    pub(crate) fn disconnect(&self, id: u64) -> bool {
+        let Ok(registry) = self.inner.lock() else {
+            return false;
+        };
+        match registry.processes.get(&id).and_then(|handle| handle.ipc.as_ref()) {
+            Some(ipc) => ipc.commands.send(IpcCommand::Disconnect).is_ok(),
             None => false,
         }
     }
@@ -766,6 +974,415 @@ fn pattern_matches(patterns: &[String], name: &str) -> bool {
             candidates.iter().any(|candidate| candidate == &pattern)
         }
     })
+}
+
+struct IpcSetup {
+    listener: TcpListener,
+    token: String,
+    address: String,
+}
+
+fn create_ipc_listener() -> Result<IpcSetup, String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| format!("cannot bind the IPC channel: {error}"))?;
+    let address = listener
+        .local_addr()
+        .map_err(|error| format!("cannot read the IPC channel address: {error}"))?
+        .to_string();
+    let mut random = [0u8; 16];
+    getrandom::getrandom(&mut random).map_err(|error| format!("cannot generate an IPC token: {error}"))?;
+    let token = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| format!("cannot configure the IPC channel: {error}"))?;
+    Ok(IpcSetup {
+        listener,
+        token,
+        address,
+    })
+}
+
+fn write_ipc_frame(stream: &mut TcpStream, payload: &str) -> std::io::Result<()> {
+    let bytes = payload.as_bytes();
+    let length = u32::try_from(bytes.len())
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "IPC frame is too large"))?;
+    stream.write_all(&length.to_le_bytes())?;
+    stream.write_all(bytes)?;
+    stream.flush()
+}
+
+fn read_exact_or_eof(stream: &mut TcpStream, mut buffer: &mut [u8]) -> std::io::Result<bool> {
+    while !buffer.is_empty() {
+        match stream.read(buffer) {
+            Ok(0) => return Ok(false),
+            Ok(count) => {
+                let (_, rest) = buffer.split_at_mut(count);
+                buffer = rest;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
+}
+
+fn read_ipc_frame_blocking(stream: &mut TcpStream) -> std::io::Result<Option<String>> {
+    let mut header = [0u8; 4];
+    if !read_exact_or_eof(stream, &mut header)? {
+        return Ok(None);
+    }
+    let length = u32::from_le_bytes(header) as usize;
+    if length > IPC_MAX_FRAME {
+        return Err(std::io::Error::new(ErrorKind::InvalidData, "IPC frame is too large"));
+    }
+    let mut payload = vec![0u8; length];
+    if !read_exact_or_eof(stream, &mut payload)? {
+        return Ok(None);
+    }
+    String::from_utf8(payload)
+        .map(Some)
+        .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))
+}
+
+fn take_ipc_frame(buffer: &mut Vec<u8>) -> Option<Result<String, String>> {
+    if buffer.len() < 4 {
+        return None;
+    }
+    let length = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
+    if length > IPC_MAX_FRAME {
+        buffer.clear();
+        return Some(Err("IPC frame is too large".to_owned()));
+    }
+    if buffer.len() < 4 + length {
+        return None;
+    }
+    let payload = buffer[4..4 + length].to_vec();
+    buffer.drain(..4 + length);
+    Some(String::from_utf8(payload).map_err(|_| "IPC message is not UTF-8".to_owned()))
+}
+
+fn accept_ipc_connection(setup: &IpcSetup, stop: &AtomicBool) -> Result<TcpStream, String> {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err("IPC channel closed".to_owned());
+        }
+        match setup.listener.accept() {
+            Ok((stream, _)) => {
+                stream
+                    .set_nonblocking(false)
+                    .map_err(|error| format!("cannot configure the IPC stream: {error}"))?;
+                return Ok(stream);
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(format!("IPC accept failed: {error}")),
+        }
+    }
+}
+
+fn verify_ipc_token(stream: &mut TcpStream, token: &str, stop: &AtomicBool) -> Result<Vec<u8>, String> {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .map_err(|error| format!("cannot configure the IPC handshake: {error}"))?;
+    let deadline = Instant::now() + IPC_HANDSHAKE_TIMEOUT;
+    let mut buffer = Vec::new();
+    while !buffer.contains(&b'\n') {
+        if stop.load(Ordering::SeqCst) {
+            return Err("IPC handshake cancelled".to_owned());
+        }
+        if Instant::now() > deadline {
+            return Err("IPC handshake timed out".to_owned());
+        }
+        let mut chunk = [0u8; 256];
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err("IPC channel closed during handshake".to_owned()),
+            Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(format!("IPC handshake failed: {error}")),
+        }
+    }
+    let position = buffer.iter().position(|byte| *byte == b'\n').unwrap_or(buffer.len());
+    let line = String::from_utf8_lossy(&buffer[..position]);
+    if line.trim_end() != token {
+        return Err("IPC handshake rejected".to_owned());
+    }
+    Ok(buffer[position + 1..].to_vec())
+}
+
+fn run_ipc_parent(
+    id: u64,
+    setup: IpcSetup,
+    events: Arc<Mutex<VecDeque<ProcessEvent>>>,
+    stop: Arc<AtomicBool>,
+    commands: Receiver<IpcCommand>,
+) {
+    let connected = accept_ipc_connection(&setup, &stop).and_then(|mut stream| {
+        let remainder = verify_ipc_token(&mut stream, &setup.token, &stop)?;
+        Ok((stream, remainder))
+    });
+    let (mut stream, mut buffer) = match connected {
+        Ok(connected) => connected,
+        Err(_) => {
+            if !stop.load(Ordering::SeqCst) {
+                push_event(&events, ProcessEvent::IpcDisconnect { id });
+            }
+            return;
+        }
+    };
+    if let Err(error) = stream.set_read_timeout(Some(IPC_POLL_INTERVAL)) {
+        push_event(
+            &events,
+            ProcessEvent::Error {
+                id,
+                message: format!("IPC channel: {error}"),
+            },
+        );
+        push_event(&events, ProcessEvent::IpcDisconnect { id });
+        return;
+    }
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            drain_ipc_frames(&mut stream, &mut buffer, &events, id);
+            break;
+        }
+        let mut close = false;
+        loop {
+            match commands.try_recv() {
+                Ok(IpcCommand::Send(data)) => {
+                    if write_ipc_frame(&mut stream, &data).is_err() {
+                        close = true;
+                        break;
+                    }
+                }
+                Ok(IpcCommand::Disconnect) | Err(TryRecvError::Disconnected) => {
+                    close = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        if close {
+            drain_ipc_frames(&mut stream, &mut buffer, &events, id);
+            break;
+        }
+        let mut failed = false;
+        loop {
+            match take_ipc_frame(&mut buffer) {
+                Some(Ok(data)) => push_event(&events, ProcessEvent::IpcMessage { id, data }),
+                Some(Err(message)) => {
+                    push_event(&events, ProcessEvent::Error { id, message });
+                    failed = true;
+                    break;
+                }
+                None => break,
+            }
+        }
+        if failed {
+            break;
+        }
+        let mut chunk = [0u8; 4096];
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+    push_event(&events, ProcessEvent::IpcDisconnect { id });
+}
+
+/// Read whatever the child already wrote before the channel closes, so its
+/// last messages still reach the parent.
+fn drain_ipc_frames(
+    stream: &mut TcpStream,
+    buffer: &mut Vec<u8>,
+    events: &Arc<Mutex<VecDeque<ProcessEvent>>>,
+    id: u64,
+) {
+    if stream.set_nonblocking(true).is_err() {
+        return;
+    }
+    loop {
+        let mut chunk = [0u8; 4096];
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => break,
+            Err(_) => break,
+        }
+    }
+    while let Some(frame) = take_ipc_frame(buffer) {
+        match frame {
+            Ok(data) => push_event(events, ProcessEvent::IpcMessage { id, data }),
+            Err(message) => {
+                push_event(events, ProcessEvent::Error { id, message });
+                break;
+            }
+        }
+    }
+}
+
+pub(crate) enum ForkInbound {
+    Message(String),
+    Disconnect,
+}
+
+struct ForkQueue {
+    items: Mutex<VecDeque<ForkInbound>>,
+    ready: Condvar,
+}
+
+impl ForkQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            items: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn push(&self, item: ForkInbound) {
+        if let Ok(mut items) = self.items.lock() {
+            items.push_back(item);
+        }
+        self.ready.notify_all();
+    }
+
+    fn take_all(&self) -> Vec<ForkInbound> {
+        match self.items.lock() {
+            Ok(mut items) => items.drain(..).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.lock().is_ok_and(|items| items.is_empty())
+    }
+
+    fn wait_timeout(&self, timeout: Duration) {
+        let Ok(items) = self.items.lock() else {
+            return;
+        };
+        if !items.is_empty() {
+            return;
+        }
+        if let Ok((_guard, _)) = self.ready.wait_timeout(items, timeout) {}
+    }
+}
+
+fn mark_fork_disconnected(queue: &Arc<ForkQueue>, connected: &Arc<AtomicBool>, sent: &Arc<AtomicBool>) {
+    connected.store(false, Ordering::SeqCst);
+    if !sent.swap(true, Ordering::SeqCst) {
+        queue.push(ForkInbound::Disconnect);
+    }
+}
+
+/// The child side of a `fork` IPC channel.
+pub(crate) struct ForkIpc {
+    writer: Mutex<TcpStream>,
+    queue: Arc<ForkQueue>,
+    connected: Arc<AtomicBool>,
+    refed: Arc<AtomicBool>,
+    disconnect_sent: Arc<AtomicBool>,
+}
+
+impl ForkIpc {
+    pub(crate) fn connect(address: &str, token: &str) -> Result<Self, String> {
+        let mut stream = TcpStream::connect(address)
+            .map_err(|error| format!("cannot connect to the parent IPC channel `{address}`: {error}"))?;
+        stream
+            .write_all(token.as_bytes())
+            .and_then(|()| stream.write_all(b"\n"))
+            .and_then(|()| stream.flush())
+            .map_err(|error| format!("cannot authenticate the parent IPC channel: {error}"))?;
+        let mut reader = stream
+            .try_clone()
+            .map_err(|error| format!("cannot split the parent IPC channel: {error}"))?;
+        let queue = ForkQueue::new();
+        let connected = Arc::new(AtomicBool::new(true));
+        let refed = Arc::new(AtomicBool::new(true));
+        let disconnect_sent = Arc::new(AtomicBool::new(false));
+        let thread_queue = queue.clone();
+        let thread_connected = connected.clone();
+        let thread_sent = disconnect_sent.clone();
+        thread::Builder::new()
+            .name("korvid-ipc-reader".to_owned())
+            .spawn(move || {
+                while let Ok(Some(data)) = read_ipc_frame_blocking(&mut reader) {
+                    thread_queue.push(ForkInbound::Message(data));
+                }
+                mark_fork_disconnected(&thread_queue, &thread_connected, &thread_sent);
+            })
+            .map_err(|error| format!("cannot start the parent IPC reader: {error}"))?;
+        Ok(Self {
+            writer: Mutex::new(stream),
+            queue,
+            connected,
+            refed,
+            disconnect_sent,
+        })
+    }
+
+    pub(crate) fn send(&self, data: String) -> bool {
+        if !self.connected.load(Ordering::SeqCst) {
+            return false;
+        }
+        let Ok(mut stream) = self.writer.lock() else {
+            return false;
+        };
+        if write_ipc_frame(&mut stream, &data).is_ok() {
+            true
+        } else {
+            drop(stream);
+            self.mark_disconnected();
+            false
+        }
+    }
+
+    pub(crate) fn disconnect(&self) {
+        if self.connected.swap(false, Ordering::SeqCst)
+            && let Ok(stream) = self.writer.lock()
+        {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        mark_fork_disconnected(&self.queue, &self.connected, &self.disconnect_sent);
+    }
+
+    pub(crate) fn connected(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_ref(&self, refed: bool) {
+        self.refed.store(refed, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_refed(&self) -> bool {
+        self.refed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn take_inbound(&self) -> Vec<ForkInbound> {
+        self.queue.take_all()
+    }
+
+    pub(crate) fn has_inbound(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
+    pub(crate) fn wait_timeout(&self, timeout: Duration) {
+        self.queue.wait_timeout(timeout);
+    }
+
+    fn mark_disconnected(&self) {
+        mark_fork_disconnected(&self.queue, &self.connected, &self.disconnect_sent);
+    }
 }
 
 #[cfg(test)]

@@ -1069,15 +1069,22 @@ Network access is its own capability ([ADR 021](adr/0021-network-capability-and-
 Child processes are gated by `[capabilities] process` (ADR 032):
 
 - `process = false` (default) makes `child_process.spawn`/`execFile`/`exec`
-  throw a capability error before any process starts; `child.kill` is gated
-  the same way;
+  and `fork` throw a capability error before any process starts; `child.kill`
+  is gated the same way;
 - `process = true` allows spawning any executable;
 - `process = "git"` or `process = ["git", "node"]` matches the basename of the
   resolved executable using the same `host`/`*.suffix` grammar as `net`;
 - worker threads are not gated by `process` (they share the realm's
-  privileges); `fork` IPC and sync variants are later phases. Spawned
-  processes are ordinary OS processes under the user's account, so the
-  allowlist is a guardrail, not a sandbox.
+  privileges). `fork` launches the current Korvid executable (or
+  `options.execPath`) with an internal entry handoff and loads the module from
+  the same bundle; an allowlist therefore needs to include that executable's
+  name. The fork child loads the project from `KORVID_DISK_CONFIG` in dev,
+  stock and test runs; compiled snapshot builds cannot run fork children yet.
+  IPC uses a loopback TCP listener with a random token handshake in v1 (no
+  Unix inherited fds/Windows named pipes, transfer lists or `sendHandle`), and
+  sync variants, signal hooks, process-tree termination and `process.ppid`
+  remain later phases. Spawned processes are ordinary OS processes under the
+  user's account, so the allowlist is a guardrail, not a sandbox.
 
 `fetch` is buffered (no streaming; request and response bodies are capped at
 64 MiB), has no cookie jar, origin/CORS or proxy model, requires absolute

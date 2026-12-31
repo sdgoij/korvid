@@ -128,6 +128,14 @@ function nativeOptions(options) {
   return result;
 }
 
+function encodeIpcMessage(message) {
+  return JSON.stringify(globalThis.__korvid_clone_encode(message, []));
+}
+
+function decodeIpcMessage(data) {
+  return globalThis.__korvid_clone_decode(JSON.parse(data));
+}
+
 function startProcess(program, args, options, spawnfile, spawnargs) {
   const modes = normalizeStdio(options.stdio);
   const payload = nativeOptions(options);
@@ -165,6 +173,8 @@ export class ChildProcess extends EventEmitter {
     this.exitCode = null;
     this.signalCode = null;
     this.connected = false;
+    this.channel = null;
+    this._disconnectEmitted = false;
     this._exited = false;
     this._closed = false;
     this._pendingWrite = null;
@@ -258,6 +268,25 @@ export class ChildProcess extends EventEmitter {
       }
       return;
     }
+    if (event.type === "message") {
+      let value;
+      try {
+        value = decodeIpcMessage(event.data);
+      } catch (error) {
+        this.emit("error", error);
+        return;
+      }
+      this.emit("message", value);
+      return;
+    }
+    if (event.type === "disconnect") {
+      this.connected = false;
+      if (!this._disconnectEmitted) {
+        this._disconnectEmitted = true;
+        this.emit("disconnect");
+      }
+      return;
+    }
     if (event.type === "error") {
       this.emit("error", new Error(String(event.message)));
       return;
@@ -287,10 +316,83 @@ export class ChildProcess extends EventEmitter {
         this.exitCode = event.code === undefined ? null : event.code;
         this.signalCode = event.signal === undefined ? null : event.signal;
       }
+      if (this.channel !== null && !this._disconnectEmitted) {
+        this._disconnectEmitted = true;
+        this.connected = false;
+        this.emit("disconnect");
+      }
       if (this._id > 0) {
         children.delete(this._id);
       }
       this.emit("close", this.exitCode, this.signalCode);
+    }
+  }
+
+  send(message, sendHandle = undefined, options = undefined, callback = undefined) {
+    let cb = callback;
+    if (typeof sendHandle === "function") {
+      cb = sendHandle;
+    } else if (typeof options === "function") {
+      cb = options;
+    }
+    if (typeof cb !== "function") {
+      cb = undefined;
+    }
+    if (!this.connected) {
+      const error = new Error("channel closed");
+      if (cb !== undefined) {
+        defer(function () {
+          cb(error);
+        });
+        return false;
+      }
+      throw error;
+    }
+    let encoded;
+    try {
+      encoded = encodeIpcMessage(message);
+    } catch (error) {
+      if (cb !== undefined) {
+        defer(function () {
+          cb(error);
+        });
+        return false;
+      }
+      throw error;
+    }
+    let accepted = false;
+    try {
+      accepted = bridge().processSend(this._id, encoded) === true;
+    } catch (error) {
+      if (cb !== undefined) {
+        defer(function () {
+          cb(error);
+        });
+        return false;
+      }
+      throw error;
+    }
+    if (!accepted) {
+      this.connected = false;
+    }
+    if (cb !== undefined) {
+      const error = accepted ? null : new Error("channel closed");
+      defer(function () {
+        cb(error);
+      });
+    }
+    return accepted;
+  }
+
+  disconnect() {
+    if (!this.connected) {
+      return;
+    }
+    this.connected = false;
+    try {
+      bridge().processDisconnect(this._id);
+    } catch (error) {
+      void error;
     }
   }
 
@@ -486,6 +588,100 @@ export function execFile(file, args = undefined, options = undefined, callback =
   return child;
 }
 
+function parseForkArgs(modulePath, args, options) {
+  if (typeof modulePath !== "string" || modulePath.length === 0) {
+    throw new TypeError("child_process.fork: modulePath must be a non-empty string");
+  }
+  let normalizedArgs = args;
+  let normalizedOptions = options;
+  if (normalizedArgs === undefined || normalizedArgs === null) {
+    normalizedArgs = [];
+    normalizedOptions = normalizedOptions === undefined || normalizedOptions === null ? {} : normalizedOptions;
+  } else if (!Array.isArray(normalizedArgs)) {
+    if (typeof normalizedArgs === "object") {
+      normalizedOptions = normalizedArgs;
+      normalizedArgs = [];
+    } else {
+      throw new TypeError("child_process.fork: args must be an array");
+    }
+  } else if (normalizedOptions === undefined || normalizedOptions === null) {
+    normalizedOptions = {};
+  }
+  if (
+    normalizedOptions === null ||
+    typeof normalizedOptions !== "object" ||
+    Array.isArray(normalizedOptions)
+  ) {
+    throw new TypeError("child_process.fork: options must be an object");
+  }
+  return {
+    args: normalizedArgs.map(String),
+    options: normalizedOptions,
+  };
+}
+
+export function fork(modulePath, args = undefined, options = undefined) {
+  const normalized = parseForkArgs(modulePath, args, options);
+  const callOptions = normalized.options;
+  const forkOptions = {};
+  for (const key of Object.keys(callOptions)) {
+    if (key === "execPath" || key === "silent" || key === "serialization") {
+      continue;
+    }
+    forkOptions[key] = callOptions[key];
+  }
+  if (forkOptions.stdio === undefined || forkOptions.stdio === null) {
+    const mode = callOptions.silent === true ? "pipe" : "inherit";
+    forkOptions.stdio = [mode, mode, mode];
+  }
+  const payload = nativeOptions(forkOptions);
+  const modes = normalizeStdio(forkOptions.stdio);
+  payload.stdio = modes;
+  let execPath;
+  if (typeof callOptions.execPath === "string" && callOptions.execPath.length > 0) {
+    execPath = callOptions.execPath;
+    payload.execPath = execPath;
+  } else {
+    execPath = process.execPath;
+  }
+  const spawnargs = [execPath, modulePath].concat(normalized.args);
+  const info = JSON.parse(
+    bridge().processFork(modulePath, JSON.stringify(normalized.args), JSON.stringify(payload)),
+  );
+  if (info.error !== undefined) {
+    const child = new ChildProcess(0, undefined, modes, execPath, spawnargs);
+    child._exited = true;
+    const error = new Error(String(info.error));
+    defer(function () {
+      child.emit("error", error);
+      child._onEvent({ type: "close", code: null, signal: null });
+    });
+    return child;
+  }
+  const child = new ChildProcess(info.id, info.pid, modes, execPath, spawnargs);
+  child.connected = true;
+  child.channel = {
+    ref: function () {
+      try {
+        bridge().processRef(child._id, true);
+      } catch (error) {
+        void error;
+      }
+      return this;
+    },
+    unref: function () {
+      try {
+        bridge().processRef(child._id, false);
+      } catch (error) {
+        void error;
+      }
+      return this;
+    },
+  };
+  scheduleSpawn(child);
+  return child;
+}
+
 export function exec(command, options = undefined, callback = undefined) {
   if (typeof command !== "string" || command.length === 0) {
     throw new TypeError("child_process.exec: command must be a non-empty string");
@@ -545,6 +741,7 @@ globalThis.__korvid_process_event = function (eventsJson) {
 export default {
   ChildProcess,
   spawn,
+  fork,
   execFile,
   exec,
 };

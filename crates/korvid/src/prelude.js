@@ -1643,6 +1643,201 @@ function structuredClone(value, options = undefined) {
   return cloneStructuredValue(value, new Map());
 }
 
+// Structured-clone subset for process/worker IPC frames (tagged JSON).
+// Buffers/typed arrays cross as base64; functions, symbols and cycles fail
+// with DataCloneError. Kept in the prelude so `process.send` works in fork
+// children without importing a Node module.
+function encodeIpcClone(value, seen) {
+  if (value === undefined) {
+    return ["u"];
+  }
+  if (value === null) {
+    return null;
+  }
+  const type = typeof value;
+  if (type === "boolean" || type === "string") {
+    return value;
+  }
+  if (type === "number") {
+    if (Number.isFinite(value)) {
+      return value;
+    }
+    if (Number.isNaN(value)) {
+      return ["n", "NaN"];
+    }
+    return ["n", value > 0 ? "Infinity" : "-Infinity"];
+  }
+  if (type === "bigint") {
+    return ["i", value.toString()];
+  }
+  if (type === "function" || type === "symbol") {
+    throw webApiError("DataCloneError", type + " values cannot be cloned");
+  }
+  if (value instanceof Uint8Array) {
+    return ["b", encodeBase64(value)];
+  }
+  if (value instanceof ArrayBuffer) {
+    return ["y", encodeBase64(new Uint8Array(value))];
+  }
+  if (ArrayBuffer.isView(value)) {
+    const name =
+      value.constructor !== undefined && typeof value.constructor.name === "string"
+        ? value.constructor.name
+        : "Uint8Array";
+    return ["v", name, encodeBase64(new Uint8Array(value.buffer, value.byteOffset, value.byteLength))];
+  }
+  if (value instanceof Date) {
+    return ["d", value.getTime()];
+  }
+  if (value instanceof RegExp) {
+    return ["r", value.source, value.flags];
+  }
+  if (value instanceof Error) {
+    return ["e", value.name, value.message, typeof value.stack === "string" ? value.stack : ""];
+  }
+  if (seen.has(value)) {
+    throw webApiError("DataCloneError", "cyclic object cannot be cloned");
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const items = [];
+      for (const item of value) {
+        items.push(encodeIpcClone(item, seen));
+      }
+      return ["a", items];
+    }
+    if (value instanceof Map) {
+      const entries = [];
+      for (const [key, item] of value) {
+        entries.push([encodeIpcClone(key, seen), encodeIpcClone(item, seen)]);
+      }
+      return ["m", entries];
+    }
+    if (value instanceof Set) {
+      const items = [];
+      for (const item of value) {
+        items.push(encodeIpcClone(item, seen));
+      }
+      return ["s", items];
+    }
+    const entries = [];
+    for (const key of Object.keys(value)) {
+      entries.push([key, encodeIpcClone(value[key], seen)]);
+    }
+    return ["o", entries];
+  } finally {
+    seen.delete(value);
+  }
+}
+
+const IPC_TYPED_ARRAYS = {
+  Int8Array: typeof Int8Array === "function" ? Int8Array : undefined,
+  Uint8Array: typeof Uint8Array === "function" ? Uint8Array : undefined,
+  Uint8ClampedArray: typeof Uint8ClampedArray === "function" ? Uint8ClampedArray : undefined,
+  Int16Array: typeof Int16Array === "function" ? Int16Array : undefined,
+  Uint16Array: typeof Uint16Array === "function" ? Uint16Array : undefined,
+  Int32Array: typeof Int32Array === "function" ? Int32Array : undefined,
+  Uint32Array: typeof Uint32Array === "function" ? Uint32Array : undefined,
+  Float32Array: typeof Float32Array === "function" ? Float32Array : undefined,
+  Float64Array: typeof Float64Array === "function" ? Float64Array : undefined,
+  BigInt64Array: typeof BigInt64Array === "function" ? BigInt64Array : undefined,
+  BigUint64Array: typeof BigUint64Array === "function" ? BigUint64Array : undefined,
+};
+
+function decodeIpcClone(encoded) {
+  if (encoded === null) {
+    return null;
+  }
+  if (!Array.isArray(encoded)) {
+    return encoded;
+  }
+  const tag = encoded[0];
+  if (tag === "u") {
+    return undefined;
+  }
+  if (tag === "n") {
+    return encoded[1] === "NaN" ? NaN : encoded[1] === "Infinity" ? Infinity : -Infinity;
+  }
+  if (tag === "i") {
+    return BigInt(encoded[1]);
+  }
+  if (tag === "b") {
+    return decodeBase64(encoded[1]);
+  }
+  if (tag === "y") {
+    const bytes = decodeBase64(encoded[1]);
+    const buffer = new ArrayBuffer(bytes.length);
+    new Uint8Array(buffer).set(bytes);
+    return buffer;
+  }
+  if (tag === "v") {
+    const bytes = decodeBase64(encoded[2]);
+    const Constructor = IPC_TYPED_ARRAYS[encoded[1]];
+    if (typeof Constructor !== "function") {
+      return bytes;
+    }
+    const buffer = new ArrayBuffer(bytes.length);
+    new Uint8Array(buffer).set(bytes);
+    return new Constructor(buffer);
+  }
+  if (tag === "d") {
+    return new Date(encoded[1]);
+  }
+  if (tag === "r") {
+    return new RegExp(encoded[1], encoded[2]);
+  }
+  if (tag === "e") {
+    const error = new Error(encoded[2]);
+    error.name = encoded[1] || "Error";
+    if (typeof encoded[3] === "string" && encoded[3].length > 0) {
+      try {
+        error.stack = encoded[3];
+      } catch (ignored) {
+        void ignored;
+      }
+    }
+    return error;
+  }
+  if (tag === "a") {
+    const items = [];
+    for (const item of encoded[1]) {
+      items.push(decodeIpcClone(item));
+    }
+    return items;
+  }
+  if (tag === "m") {
+    const map = new Map();
+    for (const entry of encoded[1]) {
+      map.set(decodeIpcClone(entry[0]), decodeIpcClone(entry[1]));
+    }
+    return map;
+  }
+  if (tag === "s") {
+    const set = new Set();
+    for (const item of encoded[1]) {
+      set.add(decodeIpcClone(item));
+    }
+    return set;
+  }
+  if (tag === "o") {
+    const object = {};
+    for (const entry of encoded[1]) {
+      object[entry[0]] = decodeIpcClone(entry[1]);
+    }
+    return object;
+  }
+  throw webApiError("DataCloneError", "unsupported clone tag `" + String(tag) + "`");
+}
+
+globalThis.__korvid_clone_encode = function (value, transfers = undefined) {
+  if (transfers !== undefined && transfers !== null && transfers.length > 0) {
+    throw webApiError("DataCloneError", "IPC transfer lists are not supported");
+  }
+  return encodeIpcClone(value, new Set());
+};
+globalThis.__korvid_clone_decode = decodeIpcClone;
+
 // ---------------------------------------------------------------------------
 // DOM events and AbortController (EventTarget/Event/CustomEvent)
 // ---------------------------------------------------------------------------
@@ -5503,18 +5698,70 @@ function installProcessBasics() {
       Object.defineProperty(processObject, name, descriptor);
     }
   }
-  // Minimal event support for Node-API 10 threadsafe-function callbacks: only
-  // `uncaughtException` listeners are kept; other event names are ignored.
-  const uncaughtExceptionListeners = [];
+  const processListeners = new Map();
+  function addProcessListener(event, listener, once) {
+    if (typeof listener !== "function") {
+      throw new TypeError("process.on: listener is not a function");
+    }
+    const name = String(event);
+    let entries = processListeners.get(name);
+    if (entries === undefined) {
+      entries = [];
+      processListeners.set(name, entries);
+    }
+    entries.push({ listener: listener, once: once === true });
+    return processObject;
+  }
+  function removeProcessListener(event, listener) {
+    const name = String(event);
+    const entries = processListeners.get(name);
+    if (entries !== undefined) {
+      for (let index = entries.length - 1; index >= 0; index--) {
+        if (entries[index].listener === listener) {
+          entries.splice(index, 1);
+          break;
+        }
+      }
+      if (entries.length === 0) {
+        processListeners.delete(name);
+      }
+    }
+    return processObject;
+  }
+  function emitProcessEvent(event, args) {
+    const name = String(event);
+    const entries = processListeners.get(name);
+    if (entries === undefined || entries.length === 0) {
+      return false;
+    }
+    const snapshot = entries.slice();
+    for (const entry of snapshot) {
+      if (entry.once) {
+        removeProcessListener(name, entry.listener);
+      }
+      entry.listener.apply(processObject, args);
+    }
+    return true;
+  }
   defineIfAbsent("on", {
     value: function on(event, listener) {
-      if (typeof listener !== "function") {
-        throw new TypeError("process.on: listener is not a function");
-      }
-      if (event === "uncaughtException") {
-        uncaughtExceptionListeners.push(listener);
-      }
-      return processObject;
+      return addProcessListener(event, listener, false);
+    },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("addListener", {
+    value: function addListener(event, listener) {
+      return addProcessListener(event, listener, false);
+    },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("once", {
+    value: function once(event, listener) {
+      return addProcessListener(event, listener, true);
     },
     writable: true,
     enumerable: true,
@@ -5522,11 +5769,26 @@ function installProcessBasics() {
   });
   defineIfAbsent("off", {
     value: function off(event, listener) {
-      if (event === "uncaughtException") {
-        const index = uncaughtExceptionListeners.indexOf(listener);
-        if (index !== -1) {
-          uncaughtExceptionListeners.splice(index, 1);
-        }
+      return removeProcessListener(event, listener);
+    },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("removeListener", {
+    value: function removeListener(event, listener) {
+      return removeProcessListener(event, listener);
+    },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("removeAllListeners", {
+    value: function removeAllListeners(event = undefined) {
+      if (event === undefined) {
+        processListeners.clear();
+      } else {
+        processListeners.delete(String(event));
       }
       return processObject;
     },
@@ -5534,15 +5796,50 @@ function installProcessBasics() {
     enumerable: true,
     configurable: true,
   });
+  defineIfAbsent("emit", {
+    value: function emit(event, ...args) {
+      const entries = processListeners.get(String(event));
+      if (String(event) === "error" && (entries === undefined || entries.length === 0)) {
+        const error = args.length > 0 && args[0] instanceof Error ? args[0] : new Error("Unhandled error");
+        throw error;
+      }
+      return emitProcessEvent(event, args);
+    },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
   Object.defineProperty(globalThis, "__korvidDispatchUncaughtException", {
     value: function (error) {
-      if (uncaughtExceptionListeners.length === 0) {
+      const entries = processListeners.get("uncaughtException");
+      if (entries === undefined || entries.length === 0) {
         return false;
       }
-      for (const listener of uncaughtExceptionListeners.slice()) {
-        listener(error);
-      }
+      emitProcessEvent("uncaughtException", [error]);
       return true;
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "__korvid_process_message", {
+    value: function (dataJson) {
+      let value;
+      try {
+        value = globalThis.__korvid_clone_decode(JSON.parse(dataJson));
+      } catch (error) {
+        void error;
+        return;
+      }
+      emitProcessEvent("message", [value]);
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "__korvid_process_disconnect", {
+    value: function () {
+      emitProcessEvent("disconnect", []);
     },
     writable: true,
     enumerable: false,
@@ -5605,6 +5902,20 @@ function installProcessBasics() {
   defineIfAbsent("pid", {
     get() {
       return bridge().processPid();
+    },
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("execPath", {
+    get() {
+      return bridge().processExecPath();
+    },
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("argv0", {
+    get() {
+      return bridge().processExecPath();
     },
     enumerable: true,
     configurable: true,

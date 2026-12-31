@@ -69,7 +69,8 @@ pub use net::{NetError, NetRequest, NetResponse, NetTransport};
 pub use resolved::{ResolvedImports, ResolvedPackageImports};
 pub use runner::{
     Bundle, FileKind, FsCapability, Launch, NetCapability, ProcessCapability, RunnerError, SourceFile,
-    StorageCapability, run, run_bundle, run_default, run_default_with, run_dev_with_plugin, run_host,
-    run_packaged_with_plugin, run_tests_default, run_tests_default_with, test_mode_requested,
+    StorageCapability, fork_child_requested, run, run_bundle, run_default, run_default_with, run_dev_with_plugin,
+    run_fork_child_default, run_fork_child_with_plugin, run_host, run_packaged_with_plugin, run_tests_default,
+    run_tests_default_with, test_mode_requested,
 };
 pub use testing::{TestReport, TestResult};

@@ -529,6 +529,10 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `processArch()` | Node architecture name (`x64`, `arm64`, ...). |
 | `processVersion()` | The runner's package version (`process.version`/`versions`). |
 | `processPid()` | The runner process id (`process.pid`). |
+| `processExecPath()` | The current executable path (`process.execPath`/`process.argv0`). |
+| `processFork(modulePath, argsJson, optionsJson)` | Resolve and spawn a `fork` child from the current executable, returning `{ id, pid }` JSON or `{ error }`. |
+| `processSend(id, dataJson)` / `processDisconnect(id)` | Queue an IPC frame or close the IPC channel of a child process. |
+| `ipcSend(dataJson)` / `ipcDisconnect()` / `ipcConnected()` / `ipcRef(refed)` | Fork-child side of the IPC channel (`process.send`, `process.disconnect`, `process.connected`, `process.channel`). |
 | `assetList()` | JSON array of every snapshot path, sorted. |
 | `assetHas(path)` | Whether the path exists in the snapshot. |
 | `assetReadBase64(path)` | Base64 bytes, or `null` when the path is missing. |
@@ -655,6 +659,13 @@ the frame, so expensive work must be chunked (or moved to a worker thread).
 `node:worker_threads` (ADR 032) runs a worker script on its own OS thread with
 a fresh Slag realm, stock bridge and 8 MiB stack, exchanging copied messages
 through the host pump; workers are realm-scoped and terminated on dev reload.
+`node:child_process` runs children as OS processes with pipe stdio and, for
+`fork`, an IPC channel (loopback TCP with a random token handshake in v1). A
+fork child boots a fresh realm from the same bundle, evaluates the requested
+module, and pumps its IPC queue in a headless loop until the channel closes or
+no referenced work remains; its structured clone subset covers primitives,
+arrays, plain objects, Date/RegExp/Error, Map/Set and binary views as base64
+(no transferables). Spawning and fork are gated by `[capabilities] process`.
 The `fetch` transport is the one other off-thread operation: only its Rust HTTP
 exchange and JSON/base64 preparation run on a background worker, and the Slag
 promise is settled after returning to the UI thread through

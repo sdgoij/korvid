@@ -8,6 +8,7 @@
 //! the Rust side pumps jobs so `async` tests can await promises.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use slag::JsValue;
@@ -16,8 +17,12 @@ use crate::host::Shared;
 use crate::host_builder::HostBuilder;
 use crate::runner::{Bundle, FileKind, RunnerError, SourceFile};
 
-/// The most microtask rounds a pending `async` test may take.
-const MAX_TEST_JOB_ROUNDS: usize = 100;
+/// How long a pending `async` test may wait for timers, sockets, workers or
+/// child processes before it fails as unsettled.
+const TEST_JOB_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the test harness sleeps between empty pump turns while an `async`
+/// test waits on external I/O.
+const TEST_JOB_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// Whether a bundle path is a test module (`*.test.js`, `*.test.mjs`,
 /// `*.test.ts`, `*.test.tsx` or `*.test.mts`).
@@ -164,8 +169,9 @@ fn test_matches(needle: &str, file: &str, name: &str) -> bool {
 fn run_test_case(shared: &Shared, file: &str, index: u64) -> Result<TestResult, RunnerError> {
     let mut outcome = call_outcome(shared, "__korvid_test_run", &[JsValue::number(index as f64)])?;
     if outcome.pending {
-        for _ in 0..MAX_TEST_JOB_ROUNDS {
-            if let Err(message) = shared.run_jobs_headless() {
+        let deadline = Instant::now() + TEST_JOB_TIMEOUT;
+        while outcome.pending {
+            if let Err(message) = shared.pump_test_events() {
                 outcome.pending = false;
                 outcome.passed = false;
                 outcome.message = message;
@@ -175,10 +181,13 @@ fn run_test_case(shared: &Shared, file: &str, index: u64) -> Result<TestResult, 
             if !outcome.pending {
                 break;
             }
-        }
-        if outcome.pending {
-            outcome.passed = false;
-            outcome.message = format!("test did not settle after {MAX_TEST_JOB_ROUNDS} rounds of pending jobs");
+            if Instant::now() >= deadline {
+                outcome.pending = false;
+                outcome.passed = false;
+                outcome.message = format!("test did not settle within {} seconds", TEST_JOB_TIMEOUT.as_secs());
+                break;
+            }
+            std::thread::sleep(TEST_JOB_POLL_INTERVAL);
         }
     }
     Ok(TestResult {

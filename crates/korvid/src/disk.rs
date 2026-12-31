@@ -238,12 +238,16 @@ impl DiskConfig {
         let net_listen = self.net_listen_capability().map_err(RunnerError::Capability)?;
         let process = self.process_capability().map_err(RunnerError::Capability)?;
         let env: ts::NodeEnv = self.node_env.into();
+        let disk_config = serde_json::to_string(self).map_err(|error| {
+            RunnerError::Startup(format!("cannot encode the disk config for fork children: {error}"))
+        })?;
         let mut bundle = Bundle::new(self.entry.clone())
             .with_name(self.name.clone())
             .with_fs(self.capability())
             .with_storage(self.storage_capability())
             .with_net(net)
             .with_process(process)
+            .with_disk_config(disk_config)
             .with_modules(self.modules.clone())
             .with_resolved_imports(self.resolved_imports.clone())
             .with_argv(argv)

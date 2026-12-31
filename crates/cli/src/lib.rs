@@ -133,6 +133,9 @@ pub fn help_text() -> &'static str {
 /// Dispatch a CLI invocation (arguments after the program name) and return the
 /// process exit code. Errors carry an exit code and a message for stderr.
 pub fn run(args: &[String]) -> Result<u8, Error> {
+    if korvid::runner::fork_child_requested() {
+        return Ok(korvid::runner::run_fork_child_default());
+    }
     let Some((command, rest)) = args.split_first() else {
         return Err(Error::Usage("missing command; run `korvid --help`".to_owned()));
     };

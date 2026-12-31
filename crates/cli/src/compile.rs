@@ -117,6 +117,14 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     processKill: "node:child_process",
     processRef: "node:child_process",
     pollProcessEvents: "node:child_process",
+    processSend: "child_process IPC",
+    processDisconnect: "child_process IPC",
+    processFork: "node:child_process",
+    processExecPath: "process.execPath",
+    ipcSend: "process.send",
+    ipcDisconnect: "process.disconnect",
+    ipcConnected: "process.connected",
+    ipcRef: "process.channel",
   };
   const stub = {};
   for (const name of Object.keys(labels)) {
