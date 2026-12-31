@@ -1,0 +1,609 @@
+# Running VS Code on Korvid: feature probe
+
+**Status:** research / feature probe. No implementation is proposed here.
+
+**Baseline:** Korvid at `54cedd1`; VS Code `microsoft/vscode` `main`
+(`1.152.0` at probe time, Electron `45.8.2`); Korvid capability descriptions
+from [`bindings.md`](bindings.md), [`react.md`](react.md),
+[`dependencies.md`](dependencies.md) and
+[`native-packages.md`](native-packages.md).
+
+## Summary
+
+**Unmodified desktop VS Code cannot run as a Korvid project today, and it is
+not a short path away.** VS Code is not one application runtime that Korvid can
+absorb by adding a few Node modules. It is three large runtimes cooperating:
+
+1. **Electron main process** — native windows, menus, dialogs, updates,
+   single-instance IPC, policies, file associations and privileged services.
+2. **Browser renderer** — the workbench, Monaco editor and xterm terminal are
+   DOM/CSS/Canvas applications that assume a browser layout and event model.
+3. **Node extension host** — a separate Node process that loads arbitrary
+   extension packages, talks to the renderer over an IPC protocol and spawns
+   language servers, debug adapters, terminals and tasks.
+
+Korvid currently has a single-threaded Slag realm, a **declarative GPUI host
+tree** rather than a DOM, a React custom renderer, a narrow Node standard
+library subset, and a prebuilt-addon N-API bridge. Those are good foundations
+for a native application platform, but they deliberately do not implement the
+browser or Electron compatibility layers that VS Code relies on.
+
+The practical conclusions from this probe are:
+
+- **Running unmodified VS Code** requires a browser-compatible renderer *and* a
+  much larger Node/Electron service runtime. Embedding a web engine is the
+  cheap compatibility route, but it turns Korvid into a browser embedder and
+  misses the point of the declarative renderer. The architecturally aligned
+  route is a **DOM/CSS translation layer over GPUI**: an ambitious, scoped
+  browser compatibility surface rather than a small shim. It is viable only
+  with a narrow target and measurable milestones.
+- **Porting VS Code's UI to Korvid's native renderer** is a multi-year
+  reimplementation of the workbench, editor and terminal, and it would still
+  not run most VS Code extensions or webviews unchanged. It can produce a
+  VS Code-like IDE, not VS Code.
+- **The pragmatic near-term path** is a Korvid-native shell plus a
+  Node-compatible worker/extension-host process. That service/process work is
+  also required by the translation-layer route, so it is not wasted whichever
+  renderer track wins. Start with the runtime and process model, then the
+  compatibility surface and IDE pieces.
+- **Useful parts of VS Code can be reused much sooner**: TextMate
+  tokenization/oniguruma WASM, pure language-service libraries, LSP/DAP
+  clients, and plain ESM/CommonJS packages that do not assume a DOM.
+
+## What "run VS Code" can mean
+
+The answer changes completely depending on which of these is meant:
+
+| Target | Description | Current verdict |
+|---|---|---|
+| **1. Unmodified desktop VS Code** | Start the VS Code Electron app (main process + Chromium renderer + Node extension host) as a Korvid-managed app | **Blocked at multiple layers.** Needs Electron, a browser DOM/CSS renderer, Node extension host, native addons and OS shell APIs. |
+| **2. VS Code Web in a Korvid window** | Embed the existing browser workbench in a web engine and provide file/system services through Korvid | **Not possible today.** Korvid has no webview/web-engine primitive, DOM, IndexedDB, WebSocket or Web Worker runtime. |
+| **3. Korvid-native VS Code port** | Rewrite the workbench, Monaco/editor and terminal against Korvid's React/GPUI host tree and kit components | **Long-term possibility for a subset.** Core shell is plausible with current primitives; full extension/API compatibility is not. |
+| **4. Korvid-native IDE with VS Code-compatible pieces** | Build a Korvid IDE using Korvid UI, reuse pure JS language/WASM libraries, and add a Node-compatible extension host process | **Pragmatic delivery path.** Depends on the P0 runtime investments below; option C is the ambitious browser-compatibility track. |
+
+This probe treats **target 4** as the practical path and uses targets 1–3 to
+identify the platform features Korvid would need.
+
+## VS Code architecture (verified in `main`)
+
+VS Code's build is a pnpm/Node/gulp/TypeScript pipeline. The root
+`package.json` has `"type": "module"` and `"main": "./out/main.js"`;
+`src/tsconfig.base.json` sets `"module": "nodenext"` and targets ES2024.
+Current source therefore emits ESM, while some bundled dependencies (for
+example xterm) are loaded through the custom `AMDModuleImporter` in
+`src/vs/amdX.ts`. The loader uses `document.createElement("script")` in the
+renderer, `import()` for workers, and a Node `vm` wrapper in Node. This matters
+to Korvid because module loading is not just static ESM: VS Code carries its
+own dynamic/AMD loader for older dependencies.
+
+```mermaid
+flowchart TB
+  Main["Electron main process: windows, menus, dialogs, updates, policies, IPC"]
+  Renderer["Renderer: workbench DOM and CSS, Monaco, xterm"]
+  ExtHost["Extension host (Node): vscode API, extensions, language and debug clients"]
+  Utility["Utility, shared, PTY and GPU processes"]
+  Main <--> Renderer
+  Renderer <--> ExtHost
+  Renderer <--> Utility
+  Main <--> Utility
+```
+
+### Verified entry points and UI assumptions
+
+- **Electron main:** `src/vs/code/electron-main/main.ts` imports `electron`
+  `app`/`dialog`, claims a single-instance IPC server, manages state, policy,
+  updates, logging and native protocol handling, and starts `CodeApplication`.
+- **Desktop workbench:** `src/vs/workbench/workbench.desktop.main.ts` imports
+  the common workbench plus Electron-specific services. The workbench is
+  constructed with an `HTMLElement`.
+- **Workbench rendering:** `src/vs/workbench/browser/workbench.ts` calls
+  `document.createElement(...)`, manipulates `classList`, uses
+  `mainWindow.addEventListener("unhandledrejection", ...)`, restores font
+  metrics, and appends the workbench container to a parent DOM element. The
+  workbench parts are title bar, banner, activity bar, sidebar, editor, panel,
+  auxiliary bar, status bar and notifications.
+- **Web workbench:** `src/vs/workbench/browser/web.main.ts` takes an
+  `HTMLElement`, creates the workbench, registers IndexedDB-backed file system
+  providers and uses `document.location`, cookies and browser socket factories.
+  "VS Code Web" is still a browser application, not a DOM-free JavaScript
+  bundle.
+- **Extension host:** `src/vs/workbench/api/node/extensionHostProcess.ts`
+  imports Node `net`, uses `process`, `createRequire(import.meta.url)`, IPC
+  sockets/MessagePorts and `@vscode/native-watchdog`. It loads extensions in a
+  separate Node process and communicates with the renderer through a
+  persistent message protocol.
+- **Terminal:** `src/vs/workbench/contrib/terminal/browser/terminalInstance.ts`
+  imports `@xterm/xterm` through the AMD loader and attaches xterm to an
+  `HTMLElement`; the terminal package includes WebGL and canvas addons.
+- **Webviews:** VS Code's webview contributions use browser iframes, scripts
+  and a message-passing boundary. Korvid has no iframe or webview equivalent.
+
+### Dependency inventory
+
+The root dependency list shows the breadth of the compatibility surface. The
+categories below are the ones that matter for Korvid, not an exhaustive list.
+
+| Category | Examples from `package.json` | Why VS Code needs it | Korvid fit today |
+|---|---|---|---|
+| **Native addons** | `node-pty`, `@vscode/sqlite3`, `@vscode/spdlog`, `@parcel/watcher`, `native-keymap`, `native-is-elevated`, `@vscode/windows-mutex`, `@vscode/windows-process-tree`, `@vscode/windows-registry`, `@vscode/native-watchdog`, `@vscode/policy-watcher`, `@vscode/deviceid`, `@vscode/sudo-prompt`, `@vscode/os-proxy-resolver`, `kerberos`, `@vscode/sandbox-runtime` | PTYs, SQLite storage, logging, file watching, keyboard layouts, Windows integration, policy and OS services | **Partial.** The N-API 8 bridge exists, but there is no libuv event loop, no install scripts, and only prebuilt target-matching assets or package-specific adapters are supported. |
+| **WASM/language** | `vscode-oniguruma`, `@vscode/tree-sitter-wasm`, `@vscode/vscode-languagedetection` | Syntax highlighting, Tree-sitter parsing, language detection | **Promising.** Korvid imports `.wasm` and exposes `WebAssembly`; package loaders and any browser assumptions need spikes. |
+| **Browser UI/terminal** | `@xterm/xterm` and addons, `@xterm/headless`, `vscode-textmate`, `vscode-regexpp` | Terminal rendering, tokenization, regex handling | **Mostly blocked for UI packages.** xterm expects DOM/Canvas/WebGL; TextMate/oniguruma may be reusable separately. |
+| **Network/remote** | `ws`, `undici`, `ssh2`, `tar`, `yauzl`, `yazl`, `http-proxy-agent`, `https-proxy-agent`, Microsoft dev-tunnel packages, `libsodium-wrappers`, `@hpke/core` | Extension marketplace, remote SSH/tunnels, authentication, downloads, sync | **Mostly missing.** `fetch` is buffered HTTP only; there are no WebSockets, TLS/SSH, proxy/cookie or streaming APIs. |
+| **Build/dev/test** | `typescript`, `playwright`, `playwright-core`, `chrome-remote-interface`, gulp/pnpm scripts | Building, testing and smoke-testing VS Code | Not a runtime requirement for a port, but shows the existing pipeline is not a Korvid project. |
+| **Pure JS libraries** | `zod`, `minimist`, `katex`, `vscode-regexpp`, much of the VS Code workbench code itself | Schema validation, CLI parsing, math rendering, utilities | **Often portable** if they avoid DOM and unsupported Node modules; package graph and CJS breadth still matter. |
+
+## What Korvid provides today
+
+The relevant current capabilities, from the Korvid design documents:
+
+- **UI:** declarative element descriptors converted to GPUI; `div`, `text`,
+  `img`, `svg`, `canvas`, `input`, `uniformList`; flex styling, spacing,
+  borders, text, overflow and scroll; `hover`/`active`/`focus` states;
+  accessibility, focus, text input, clipboard and window actions. `canvas` is
+  a GPUI paint callback (`paintRect`/`paintPath`), not `HTMLCanvasElement`.
+- **Components:** `react` custom renderer over the host tree; `gpui-kit`
+  components including `Dock`, `Table`, `Tree`, `Chart`, `CodeEditor`,
+  `Markdown`, `Resizable`, `Grid`, overlays and form controls; React fast
+  refresh and in-process state-preserving dev reload.
+- **JavaScript:** Slag engine, ESM modules, TypeScript erasure via OXC,
+  built-in `korvid`/`korvid/test` modules, npm dependencies with
+  `korvid.lock`, a global store and an explicit one-way `package.json` import.
+- **CommonJS:** static literal `require` analysis and an OXC transform to ESM;
+  no general runtime `require`, no dynamic `require(expr)`, no `require.resolve`.
+- **Node modules:** `node:assert`, `buffer`, `events`, `fs`,
+  `fs/promises`, `path`, `process`, `url`, `util`; `process` is a subset
+  (`argv`, env, cwd, platform, arch, version, pid, nextTick) and
+  `NODE_ENV` is fixed by mode.
+- **Native packages:** Node-API 8 bridge (145 functions), async work,
+  threadsafe functions, promises, classes, buffers and finalizers; loader
+  shims for `node-gyp-build` and `bindings`; package adapters; prebuilt
+  target-matching `.node` assets. `napi_get_uv_event_loop` returns failure.
+- **WebAssembly:** `.wasm` module imports and `WebAssembly` APIs; assets
+  available by logical path.
+- **Web APIs:** pure-JS `TextEncoder`/`TextDecoder`, `URL`, `structuredClone`,
+  `EventTarget`, `AbortController`; host-backed `requestAnimationFrame`,
+  `navigator.clipboard`, `ResizeObserver`, `localStorage`/`sessionStorage`
+  (capability-gated) and buffered `fetch` (capability-gated, HTTP/HTTPS only).
+- **Filesystem:** `fs` wrappers over Slag, capability-gated; text reads/writes,
+  directory listing, stats; **binary writes are rejected by the host**, and
+  there is no JS-visible file watcher.
+- **OS shell:** app/window handles, window title/close/focus/refresh, clipboard,
+  assets and the GPUI renderer. There is no native menu, file dialog, tray,
+  single-instance lock, deep-link handler, auto-update, global shortcut or
+  process supervisor in the public JS surface.
+- **Concurrency:** one Slag realm on the GPUI UI thread. Timers/promises run on
+  that thread; `fetch` runs its Rust exchange off-thread and settles back on
+  the UI thread. There are no JS workers or child processes.
+- **Development:** in-process disk loading and reload driven by Korvid's own
+  watcher; the watcher is an internal dev mechanism, not an API for apps.
+
+## Gap analysis
+
+Status labels: **Present** (usable), **Partial** (a subset exists but a
+meaningful gap remains), **Missing** (not available), **Blocker** (VS Code
+cannot start or run without it).
+
+| Subsystem | VS Code requirement | Korvid today | Gap / impact |
+|---|---|---|---|
+| **Module/runtime** | ESM and CJS packages; VS Code's own AMD/dynamic module loader; `vm`, `module`, `createRequire`; large module graph | ESM; static literal CJS; TypeScript erasure; no runtime `require`; no `vm`/`module` | **Blocker for unmodified VS Code / extensions.** VS Code's renderer and extension host load modules dynamically and through `amdX`; Korvid's module graph is deliberately static and snapshot-oriented. |
+| **Node stdlib** | `stream`, `crypto`, `zlib`, `http`/`https`/`net`/`tls`, `os`, `child_process`, `worker_threads`, `timers`, `dns`, `tty`, `module`, `vm`, `perf_hooks`, ... | 9 modules listed above | **Blocker.** Extensions and VS Code services import these directly. Deno's `ext/node` is the natural semantics reference for incremental additions. |
+| **Process model** | Electron main process; separate extension-host process; utility processes; child processes for LSP/DAP/tasks; IPC | One Slag realm on the UI thread; no child process spawn or IPC | **Blocker.** A separate host process is required for an extension host and for keeping long-running work off the UI thread. |
+| **Workers/threads** | Web Workers in browser code; `worker_threads` in Node; background language services | No JS worker; only Rust-side off-thread `fetch` | **Blocker for responsiveness and extension host.** Long JS work blocks the GPUI frame. |
+| **Native addons** | Many N-API/native packages, some built or selected per platform; libuv event loop for some addons | N-API 8 bridge; prebuilt assets; adapters; no uv loop; no install scripts | **Partial / blocker depending on package.** Some packages can load today (see compatibility matrix); `node-pty`, storage, watcher and OS integration need either prebuilt assets/adapters or runtime work. |
+| **Filesystem** | Full Node `fs`, binary reads/writes, permissions, recursive operations, watching, atomic patterns, rename/link | Text-oriented `fs` subset; binary writes rejected; no watch API exposed | **Major gap.** VS Code file editing, extension installs, backups, SCM and watchers all need a fuller filesystem contract. |
+| **Networking** | Streaming HTTP, WebSockets, TLS/SSH, proxies, cookies, certificate stores, downloads, tunnel/marketplace clients | Buffered `fetch`, capability-gated, absolute HTTP/HTTPS, no cookies/proxy/CORS | **Major gap.** Remote development, extension marketplace, GitHub/Copilot and many extensions depend on these. |
+| **Web platform** | DOM, CSSOM, HTML, forms, IndexedDB, Web Workers, WebSockets, Web File System Access, browser history | No DOM/CSSOM; capability-backed storage, RAF, clipboard, ResizeObserver; buffered fetch | **Blocker for unmodified UI.** The workbench and Monaco are DOM/CSS applications. |
+| **Canvas/WebGL** | Monaco/xterm rendering and optional WebGL terminal addon; HTMLCanvasElement/2D/WebGL | Korvid `canvas` paint callback only; no HTMLCanvasElement/2D/WebGL | **Blocker for xterm/Monaco as-is.** A native terminal/editor would be required, or a web engine. |
+| **OS shell** | Menus, file dialogs, tray, single instance, file associations, deep links, auto-update, recent files, global shortcuts, native keymap, process tree, policies, Windows registry/mutex | Window actions, clipboard, title/close/focus, assets | **Major gap.** Needed for desktop parity even before VS Code's own features. |
+| **Editor/terminal** | Monaco editor with large-document, multi-cursor, selection, IME, syntax highlighting, decorations, minimap; xterm terminal with PTY | Simple `CodeEditor` kit component; no terminal/PTY; paint-only canvas | **Major UI effort.** Reusing VS Code's editor code would require a DOM/CSS implementation or a deep adapter. |
+| **Extension host/API** | Load extension packages, provide `vscode` API, main-thread/ext-host RPC, webviews, language/debug/task services | No extension host, no `vscode` API, no webview, no LSP/DAP client | **Blocker for VS Code extension compatibility.** This is a separate product-scale layer. |
+| **Build/distribution** | pnpm/gulp/TypeScript/Electron build, ASAR, marketplace, signing/notarization, auto-update | `korvid.toml`, snapshot payload, CLI build, host plugins, signing ADR | **Different pipeline.** A port would need its own build and distribution model; unmodified VS Code's build assumes Node/Electron. |
+| **Dev loop** | Watch, reload, debug, tests, Chrome DevTools | In-process dev reload, watcher, headless tests, no Chrome DevTools | **Different tooling.** Korvid's loop is good for Korvid-native apps; it does not replace Electron's debugging ecosystem. |
+
+## Architectural options
+
+### A. Embed a web engine in GPUI and run VS Code Web
+
+Add a webview/web-engine primitive (WebView2 on Windows, WKWebView on macOS,
+WebKitGTK/CEF/Chromium on Linux or a cross-platform engine) and run the browser
+workbench inside it. File, process and OS operations are exposed to the page
+through a Korvid preload/protocol bridge.
+
+**Pros**
+
+- Fastest path to showing VS Code's actual workbench and Monaco code.
+- Keeps browser-oriented dependencies (xterm, DOM, CSS, IndexedDB) inside the
+  engine where they already work.
+- Also unlocks arbitrary Electron-style web apps and third-party webviews.
+
+**Cons / costs**
+
+- Contradicts the current declarative GPUI renderer as the primary UI model;
+  Korvid becomes an embedder of a browser runtime.
+- Adds a large binary, a second security boundary, a second event/layout model,
+  platform-specific engine versions and a new IPC/lifecycle surface.
+- Still does not provide a Node/Electron main process or extension host:
+  VS Code Web expects browser services and a worker/extension story, and the
+  desktop extension host still needs a Node-compatible process.
+- Requires an explicit ADR and a webview capability/permission model.
+
+**Verdict:** only if "run web/Electron apps" is a product requirement. It does
+not, by itself, make unmodified desktop VS Code run.
+
+### B. Port the workbench, Monaco and terminal to Korvid's native renderer
+
+Reimplement the workbench parts with Korvid's React/GPUI host tree and kit
+components, and build a native editor and terminal.
+
+**Pros**
+
+- Fits Korvid's architecture: small runtime, native rendering, no browser
+  dependency, consistent with React custom-renderer work.
+- Can produce an IDE that feels native and shares Korvid's capability,
+  packaging and signing model.
+- Pure JS language services, parsers and WASM components can be reused.
+
+**Cons / costs**
+
+- Monaco and the workbench are not small libraries to port; editor features
+  (large files, multi-cursor, selection, IME, syntax highlighting, folding,
+  diff, notebooks) are years of work.
+- VS Code extensions are written against the DOM-oriented `vscode` API and
+  webviews; most will not run unchanged.
+- The result is a VS Code-like IDE, not VS Code, and not a drop-in Electron
+  replacement.
+
+**Verdict:** good long-term product direction for a Korvid IDE; not a way to
+"run VS Code".
+
+### C. DOM/CSS translation layer over GPUI
+
+This boundary is accepted in [ADR 030](adr/0030-dom-css-compatibility-layer.md).
+Run browser-oriented JavaScript unchanged against a compatibility surface that
+maps `document`, `Element`, CSS and browser events to GPUI. This is the
+ambitious path that keeps Korvid's declarative renderer instead of embedding a
+browser. It is effectively a browser engine restricted to a declared target —
+first the VS Code workbench, Monaco and xterm, not arbitrary web pages.
+
+```mermaid
+flowchart TB
+  Web["Browser-oriented JS: VS Code workbench, Monaco, xterm"]
+  DOM["DOM and CSSOM compatibility surface: nodes, styles, events, observers"]
+  Layout["Style resolution and layout: CSS subset, Taffy, text measurement"]
+  Bridge["Korvid host bridge: nodes, input, clipboard, capabilities"]
+  GPUI["GPUI: retained tree, text shaping, painting, windows"]
+  Services["Services: storage, network, workers, filesystem, extension host"]
+  Web --> DOM
+  DOM --> Layout
+  Layout --> Bridge
+  Bridge --> GPUI
+  DOM --> Services
+```
+
+**What has to be translated**
+
+- **DOM and mutation:** `Document`, `Element`, `Text`, attributes, classes,
+  style declarations, tree mutation and measured properties. HTML parsing is
+  only needed for the APIs the target uses (`innerHTML`, templates, parsing
+  webview content); it should not be assumed to be free.
+- **CSS and layout:** selectors/cascade/specificity, custom properties,
+  inheritance, flex/grid/position/overflow, stacking and clipping, transforms,
+  transitions and animations, scrolling and text layout. The current GPUI
+  style converter covers a useful flex subset, not CSS semantics.
+- **Text editing:** text measurement, line breaking, selection, caret, IME and
+  `contenteditable` behavior. This is the hardest part for Monaco; GPUI's
+  single-line input bridge is not sufficient.
+- **Events and focus:** capture/bubble dispatch, pointer/keyboard/wheel,
+  focus/blur, `preventDefault`/`stopPropagation`, synthetic events and
+  `ResizeObserver`/`MutationObserver` over host nodes.
+- **Measurement and readback:** synchronous `getBoundingClientRect`,
+  `getComputedStyle`, `offsetWidth`/`offsetHeight`, `elementFromPoint` and
+  scroll metrics. Browser code reads layout immediately after mutation, so
+  the translation layer needs a coherent flush/invalidation model.
+- **Canvas/2D:** `HTMLCanvasElement` and a 2D context mapped to GPUI paint
+  operations for terminal/editor use cases. WebGL/WebGPU is a later, larger
+  surface.
+- **Browser services:** IndexedDB, Web Workers, WebSockets, streaming fetch,
+  history/location and storage where the target requires them. These are not
+  renderer translation, but VS Code Web assumes them.
+- **Module loading:** VS Code's ESM code still uses its `amdX` loader for some
+  packages; Korvid currently has no runtime script/AMD loader. A port may need
+  either a build-time bundling step or a dynamic module-loading primitive.
+- **Node/Electron services:** the extension host, PTYs, native windows,
+  dialogs, menus and process supervision remain separate runtime work.
+
+**Implementation shape**
+
+- Keep a retained DOM tree with stable node ids and incremental mutations;
+  do not serialize and rebuild the whole tree every frame. Monaco and xterm
+  mutate many nodes and read layout back during editing.
+- Parse and resolve CSS in Rust or a shared layer using existing CSS/layout
+  building blocks (for example `cssparser`/`lightningcss`-style parsing, Taffy
+  layout and GPUI text shaping), then map computed values to GPUI styles.
+- Keep the translation layer behind the existing host bridge and capability
+  model. The React renderer can remain the native-app path; browser-oriented
+  code enters through the compatibility surface.
+- Build a conformance corpus from small DOM/CSS tests and VS Code UI fixtures,
+  and measure frame time, layout-read cost and memory for representative
+  Monaco/xterm workloads.
+
+**Pros**
+
+- Preserves Korvid's native renderer and packaging model instead of embedding
+  a second browser runtime.
+- Can reuse GPUI's layout, text shaping, painting and input stack; the Rust
+  side already has the primitives a translation layer needs.
+- Lets existing browser-oriented code and libraries run on Korvid, including
+  VS Code's workbench and Monaco, without rewriting them for a new host tree.
+- Directly grows a general platform capability (web compatibility) rather
+  than only serving one IDE.
+
+**Cons / costs**
+
+- This is a scoped browser engine, not a small adapter. CSS fidelity,
+  synchronous layout reads, text selection/IME, canvas and dynamic DOM
+  performance are the same hard problems a browser engine solves.
+- Partial compatibility can pass simple demos and still fail in Monaco, xterm
+  or the workbench's layout paths; the target and test corpus must be explicit.
+- It is not a replacement for the Node/extension-host process, native OS shell
+  or native packages. Those must be built alongside it.
+
+**Verdict:** ambitious and architecturally aligned; viable if scoped to a
+known compatibility target and delivered in measured layers. Pair it with the
+service/extension-host work in option D. Do not claim general web compatibility
+until the corpus proves it. See [ADR 030](adr/0030-dom-css-compatibility-layer.md)
+for the accepted boundary and delivery phases.
+
+### D. Korvid-native shell plus a Node-compatible service/extension-host process
+
+Build the IDE shell (layout, explorer, editor, terminal, panels) on Korvid's
+native UI, and run Node-compatible services in a separate process (or a
+multi-realm worker host) behind an IPC protocol. Reuse VS Code's pure JS/WASM
+language pieces where they do not need the DOM.
+
+```mermaid
+flowchart LR
+  UI["Korvid native UI: React renderer, Dock, kit"]
+  Host["Korvid host bridge and capabilities"]
+  Worker["Korvid service process: Node-compatible stdlib, extension host, LSP/DAP"]
+  Native["Native packages and adapters: PTY, SQLite, watcher, keymap"]
+  Webview["Optional webview primitive"]
+  UI <--> Host
+  Host <--> Worker
+  Host <--> Native
+  UI <--> Webview
+```
+
+**Pros**
+
+- Uses Korvid's strengths and keeps the declarative renderer.
+- A separate process gives a real extension-host boundary, prevents UI stalls,
+  and matches VS Code's own process isolation shape.
+- Can be delivered incrementally: first language services and tools, then a
+  subset of the extension API, then webviews if needed.
+- Native packages and PTYs can be implemented as audited host capabilities or
+  adapters rather than a full Electron compatibility layer.
+
+**Cons / costs**
+
+- Requires a substantial runtime investment: process/worker spawning, IPC,
+  Node stdlib breadth, streaming I/O, full fs, networking and packaging.
+- Full VS Code extension API compatibility remains a large compatibility
+  project; webviews still need a web engine or a different extension model.
+- Two runtimes (Korvid/Slag and the service process) must be packaged, signed
+  and updated together.
+
+**Verdict:** the pragmatic delivery path for native Korvid apps and the
+service/extension-host process. It is the companion to option C, not a
+replacement for it: both need the process model, Node runtime and native
+package work.
+
+## Feature investments
+
+### P0 — Electron/Node-class runtime foundations
+
+These are useful for any serious desktop app, not only VS Code.
+
+- **Process and worker model:** spawn child processes, worker threads/realms or
+  a service-host process, with message ports/IPC, lifecycle and cancellation.
+  This is the prerequisite for an extension host and for keeping JS work off
+  the UI thread.
+- **Node standard library breadth:** add modules in demand-driven slices,
+  using Deno's `ext/node` as a semantics/test oracle: `stream`, `crypto`,
+  `zlib`, `os`, `http`/`https`/`net`/`tls`, `child_process`,
+  `worker_threads`, `module`, `vm`, `timers`, `dns`, `tty`, `perf_hooks`.
+- **Full filesystem contract:** binary read/write, rename/link/symlink,
+  recursive operations, permissions, atomic-write patterns and a JS-visible
+  watcher. Keep capability gating and add per-path policies where needed.
+- **Streaming and socket network stack:** streaming request/response bodies,
+  WebSocket/EventSource, TLS certificate handling, proxy configuration, cookies
+  and a host allowlist model. Preserve the current capability gate and add
+  explicit runtime permissions for extensions.
+- **Native addon gaps:** test real VS Code native packages, add a libuv event
+  loop or a compatibility layer for addons that require one, and decide the
+  adapter vs prebuilt-asset policy per package. Keep the N-API feature ladder
+  (`napi8` baseline) explicit.
+- **WASM verification:** prove `vscode-oniguruma`/`@vscode/tree-sitter-wasm`
+  load and run under Korvid with thin package shims. This is a high-value,
+  low-risk reuse path.
+- **OS shell APIs:** native menus, file dialogs, tray, single-instance lock,
+  file associations/deep links, recent files, global shortcuts, auto-update
+  hooks and platform keymap/elevation services as capability-gated host
+  modules.
+
+### P1 — DOM/CSS translation layer (option C)
+
+- **DOM/CSS core:** a retained DOM tree with stable node ids, incremental
+  mutations, style/class/attribute updates, CSS parsing and cascade, a GPUI
+  style mapping, Taffy-based layout and a coherent synchronous layout-read
+  model (`getBoundingClientRect`, `getComputedStyle`, scroll metrics).
+- **Interaction:** capture/bubble events, pointer/keyboard/focus, hover/active
+  states, `ResizeObserver`/`MutationObserver`, scrolling, clipping, stacking
+  and transforms.
+- **Text and painting:** multi-line text layout, selection/caret, IME and
+  `contenteditable`; images, backgrounds, borders, SVG and a 2D canvas context.
+  WebGL/WebGPU is a separate, later scope.
+- **Compatibility services:** browser APIs the target uses (Web Workers,
+  IndexedDB, WebSocket, streaming fetch, storage, history/location) and a
+  dynamic module/AMD loading or build-time bundling strategy.
+- **Conformance and performance:** a DOM/CSS corpus, VS Code UI fixtures,
+  invalidation/batching rules and frame-time benchmarks for representative
+  Monaco and xterm mutations.
+
+### P2 — IDE shell and developer services
+
+- **Editor:** a serious native editor component (or a thin adapter around a
+  reusable text engine): large files, selection/copy/paste, undo/redo,
+  multi-cursor, IME, syntax highlighting, folding, search, diagnostics and
+  decorations. The kit `CodeEditor` is a starting point, not Monaco parity.
+- **Terminal:** PTY host API (ConPTY on Windows, forkpty on Unix) plus a
+  terminal renderer; xterm's parser/headless pieces may be reusable, but the
+  DOM/Canvas/WebGL UI is not portable as-is.
+- **Workbench shell:** command palette, keybindings, menus, settings,
+  notifications, quick open, file explorer, tabs, split editors, panels and
+  status bar using the React renderer, `Dock`, `Table`, `Tree` and overlays.
+- **Language/debug services:** LSP and DAP client APIs, process/task
+  orchestration, output channels and problem markers. These can be built
+  before a full extension host.
+- **File watching:** app-level watcher API and change events, with debouncing
+  and reload integration for non-React apps too.
+- **Webview decision:** if extension webviews are required, add a scoped webview
+  primitive with strict capability and scripting boundaries; if not, define
+  the supported extension model explicitly.
+
+### P3 — Extension ecosystem compatibility
+
+- A Node-compatible **extension host process** with a message protocol to the
+  Korvid UI, extension activation, `vscode` API namespaces, commands,
+  configuration, storage, diagnostics, languages, terminals, tasks and
+  debugging.
+- Extension packaging/install from a marketplace or local VSIX, with
+  permission declarations and a migration policy for packages that assume
+  DOM, `child_process`, native addons or webviews.
+- LSP/DAP/language-server lifecycle, remote SSH/container/tunnel services and
+  user-data sync as separate capability modules.
+- Source control, notebooks, AI/chat and Copilot integrations are product-level
+  layers on top of the core; they should not drive the platform design.
+
+### P4 — Web compatibility deployment
+
+- Ship the translation layer behind a clear compatibility contract (target
+  apps/libraries, supported DOM/CSS/API subset, known-unsupported diagnostics)
+  and keep the native renderer as the default for Korvid apps.
+- Treat an embedded web engine as a fallback only if the product needs full
+  browser compatibility before the translation layer is ready. Either way,
+  the choice needs an explicit ADR with its own security, packaging and
+  performance budget.
+
+## Spikes
+
+These are small, measurable probes that should precede a large feature
+commitment.
+
+1. **Module-graph probe.** Build a small subset of VS Code's `out/` and run
+   `korvid check` over the compiled ESM plus its package dependencies. Record
+   which failures are unsupported Node builtins, dynamic `require`/AMD loader
+   usage, unsupported package conditions, or lifecycle-script native packages.
+2. **TextMate/oniguruma WASM spike.** Load `vscode-oniguruma` WASM and
+   `vscode-textmate`, tokenize a representative file, and measure startup,
+   memory and per-edit latency. Success here proves a reusable language stack
+   without a browser.
+3. **Native-package probe.** Try one or two VS Code native packages (for
+   example `@vscode/sqlite3` or `@parcel/watcher`) through the N-API bridge
+   using prebuilt assets or an adapter. Record failures caused by
+   `napi_get_uv_event_loop`, async work, loaders or missing OS APIs.
+4. **Process/worker prototype.** Prototype a second Slag realm or child
+   Korvid process with a message channel and a long-running job. Measure UI
+   responsiveness and startup cost; this informs the extension-host boundary.
+5. **Mini workbench spike.** Build an Explorer + tabbed editor + status bar +
+   terminal placeholder using the React renderer, `Dock`, `Table`, `Tree` and
+   `CodeEditor` (the `examples/dock` and `examples/kit` apps are the starting
+   points). Measure what layout, text, focus and performance gaps appear.
+6. **DOM/CSS translation prototype.** Implement the smallest useful
+   `document`/`Element`/style/event subset over the existing GPUI host tree,
+   render a small browser-style UI and measure mutation, layout-read and paint
+   costs. Then try a narrow slice of the VS Code workbench (a panel plus a
+   Monaco/terminal surface) to expose the real CSS, selection and IME gaps.
+7. **Webview viability spike.** Only if the cheap compatibility route is still
+   on the table: evaluate WebView2/CEF/WKWebView/WebKitGTK integration in GPUI
+   for packaging, IPC, permissions, binary size and crash isolation.
+
+### Spike results (2026-12-31)
+
+Environment: Windows 11, `x86_64-pc-windows-msvc`, debug `korvid` at
+`54cedd1`; Node v24.12.0, npm 11.7.0, pnpm 10.28.2. Scratch projects live in
+`scratch/vscode-spike/` (ignored). These are small package-level probes, not a
+full VS Code `out/` build.
+
+| Probe | Setup | Result | Gaps found |
+|---|---|---|---|
+| **TextMate/oniguruma WASM** | `vscode-textmate@9.4.1` + `vscode-oniguruma@1.7.0` (VS Code's pinned versions) from npm; `onig.wasm` imported as a project asset | `korvid install`: 2 packages; `korvid check`: ok, 1,367,144-byte payload. After runtime shims, Oniguruma WASM scans and TextMate tokenizes a small grammar in `korvid test`. | UMD/CJS packages resolve as default-only (`import * as` gives no named exports); host `console.log`/`console.warn`/`console.error` lack `Function.prototype.bind` (emscripten calls `.bind`); `vscode-oniguruma@2.0.1` also needs `TextDecoder("utf-16le")`, which Korvid's pure-JS decoder rejects. |
+| **Pure JS package** | `katex@0.16.47` | `korvid check`: ok, 3,360,080-byte payload. | Pure ESM/CJS packages can compile, but snapshot size grows quickly; payload/startup budgeting is required. |
+| **Node networking package** | `ws@8.23.1` | `korvid install` warns about optional `bufferutil`/`utf-8-validate`; `korvid check` fails: `cannot resolve stream for package ws@8.23.1: stream is not declared in the package's dependencies or peerDependencies`. | Node stream/network standard library is a hard blocker before socket/WebSocket packages. |
+| **Headless terminal package** | `@xterm/headless@6.1.0-beta.335` | Initial `korvid check` evaluation fails with `Cannot read properties of null` because the package probes `navigator.userAgent`/`process.title`; with `navigator.userAgent`, `navigator.platform` and `process.title` shims, `korvid check` passes (1,211,326-byte payload) and the module imports. `new Terminal(...)` still fails with `Cannot read properties of null` and needs diagnosis. | Browser/Node global probing is pervasive in browser-oriented packages; module evaluation must not assume a browser or full Node global. Terminal construction is a follow-up runtime/module-semantics investigation. |
+| **DOM/CSS translation prototype** | JS-only spike: `document.createElement`/text nodes, `id`/`class`/`classList`, inline style, append/remove/insert, simple selector/cascade parser, ~20 CSS properties mapped to GPUI descriptors; workbench-like DOM tree | `korvid check`: ok, 959,556-byte payload; 3 headless tests pass (workbench rendering, cascade/inline override, DOM mutation re-render). | Confirms the descriptor pipeline can express the basic DOM/CSS subset. It does **not** validate ADR 030's host-owned tree, incremental GPUI updates, synchronous layout readback, events/observers, IME/contenteditable, 2D canvas or performance; the prototype rebuilds descriptors per render and is not the accepted architecture. |
+
+**Actionable follow-ups from the spikes:**
+
+1. Make host-installed functions (at least `console.*`) expose the normal
+   function surface, or wrap console methods in the prelude; UMD/emscripten
+   packages call `.bind` during module/lifecycle setup.
+2. Decide whether the CJS layer needs named-export synthesis for UMD/CommonJS
+   packages, or keep default-only imports and adapt packages through wrappers.
+3. Add UTF-16LE/LE decoding to `TextDecoder` when needed (the oniguruma 2.x
+   package uses it; VS Code's pinned 1.7.0 does not).
+4. Add compatibility shims for common Node/browser probes (`navigator.userAgent`,
+   `navigator.platform`, `process.title`) or provide them through the
+   browser/node compatibility layer with explicit semantics.
+5. Implement `node:stream` (and the socket stack) before claiming `ws` or
+   networking packages; keep these demand-driven via real package cases.
+6. Diagnose `@xterm/headless` `Terminal` construction after module load.
+7. Make the next DOM/CSS spike host-owned and synchronous-readback-focused; the
+   descriptor prototype only proves the style mapping and UI expressiveness.
+
+## Risks and open questions
+
+- **Target ambiguity is the biggest risk.** "Take over from Electron" can mean
+  a browser compatibility layer (option C), an embedded web engine (option A)
+  or a better native app platform (option D). These lead to very different
+  investments; choose explicitly and define the compatibility corpus before
+  building.
+- **Translation-layer scope and performance.** A DOM/CSS layer is a scoped
+  browser engine. Synchronous layout reads, CSS fidelity, contenteditable/IME,
+  canvas and dense Monaco/xterm mutations can consume the project if they are
+  not constrained by a target and measured per milestone.
+- **Security model.** VS Code extensions are arbitrary code with Node/process/
+  network access. Korvid's current capability model is compile-time and
+  app-scoped, not a runtime extension permission system. An extension host
+  needs its own boundary and permission story.
+- **Performance.** Keeping all JS on the UI thread is not viable for a
+  workbench plus language services. Worker/process support must land before
+  measuring editor/extension performance.
+- **Snapshot/startup size.** Adding Node stdlib and web APIs grows the snapshot
+  payload; incremental, demand-driven modules are required (see the browser API
+  plan in `react.md`).
+- **Platform packaging.** A second runtime/process, native addons, PTYs,
+  signing, updates and crash reporting must work on Windows, Linux and macOS
+  without turning every app into a platform engineering project.
+- **Webviews and marketplace terms.** A VS Code-compatible product must decide
+  what extension sources, marketplace access and webview isolation mean for
+  its distribution. This is not only a runtime question.
+- **Licensing/compatibility of reused code.** Pure JS/WASM components from VS
+  Code and its dependencies can be reused under their licenses, but a port
+  must track notices and avoid assuming proprietary services or marketplace
+  access.
+
+## Recommended next steps
+
+1. The DOM/CSS translation layer boundary is accepted in [ADR 030](adr/0030-dom-css-compatibility-layer.md);
+   keep the native shell + service-host path (option D) as the companion track
+   and shared runtime foundation.
+2. The first spikes are complete (see "Spike results"): fix the surfaced
+   runtime/package gaps (console function surface, UTF-16LE, compatibility
+   globals, `node:stream`) and diagnose `@xterm/headless` Terminal construction.
+3. Replace the JS-only DOM prototype with a host-owned DOM tree + synchronous
+   layout-readback spike, then attempt the mini workbench/editor slice.
+4. Run the still-open native-package and process/worker spikes, and write the
+   process/worker and extension-permission ADRs.
+5. Start the P0 Node stdlib work using real package acceptance cases; this work
+   is shared by options C and D.

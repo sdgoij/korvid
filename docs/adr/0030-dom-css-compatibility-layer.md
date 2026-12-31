@@ -1,0 +1,217 @@
+# ADR 030 — DOM/CSS compatibility layer over GPUI
+
+- Status: Accepted
+- Date: 2026-12-31
+- Related: ADR 003 (async windows), ADR 010 (direct GPUI backends),
+  ADR 012 (native input), ADR 018 (contract schema), ADR 020/021
+  (capabilities), ADR 029 (gpui-kit), [`docs/vscode-probe.md`](../vscode-probe.md),
+  [`docs/bindings.md`](../bindings.md)
+
+## Context
+
+Korvid's rendering model is a declarative host tree: JavaScript builds
+descriptors and Rust converts them to GPUI. That is the right model for
+Korvid-native apps and for the React custom renderer, but it cannot run
+browser-oriented code unchanged. VS Code's workbench, Monaco and xterm assume
+`document`, `Element`, CSS, browser events, synchronous layout reads and
+canvas. Running them on Korvid either needs an embedded web engine or a
+compatibility surface that maps the browser-facing APIs onto GPUI.
+
+The probe in [`docs/vscode-probe.md`](../vscode-probe.md) concluded that
+embedding WebView2/CEF is the cheap compatibility route but abandons Korvid's
+declarative renderer as the primary UI model. A DOM/CSS translation layer is
+more ambitious, but it keeps the renderer native and grows a capability that
+serves web-oriented libraries beyond VS Code. It must be scoped explicitly:
+this is not a plan for a general-purpose browser engine.
+
+## Decision
+
+- **Build an opt-in DOM/CSS compatibility layer, not a web-view embed.** The
+  layer maps a declared browser-facing subset to GPUI and is enabled only for a
+  project or window that asks for it. Native Korvid apps keep the descriptor
+  and React-renderer path and do not get `document`/`window` globals by
+  default. No WebView2/CEF/Servo dependency is introduced by this decision.
+- **Compatibility target is explicit.** The first target is browser-oriented
+  code used by the VS Code probe — the workbench, Monaco and xterm — plus
+  ordinary packages that exercise the same APIs. Arbitrary web pages, full
+  HTML/CSS conformance, WebGL/WebGPU and Service Workers are not implied.
+  Supported DOM, CSS and browser APIs live in a tested compatibility matrix;
+  unsupported surfaces fail with named diagnostics rather than pretending to
+  work.
+- **The authoritative DOM tree is host-owned and retained.** The host keeps a
+  tree of nodes with stable `NodeId`s; JavaScript objects are wrappers over
+  those ids. Mutations are sent through the existing host bridge, batched per
+  JS turn, and applied incrementally to the GPUI tree. JavaScript does not
+  serialize and rebuild the complete tree on every frame. Removed subtrees
+  release their host nodes; wrapper lifetime and node-handle validity are part
+  of the bridge contract.
+- **CSS resolution and layout stay on the host side.** CSS parsing, selector
+  matching/cascade, custom properties, inheritance and computed styles run
+  against the retained tree. Layout uses GPUI/Taffy and GPUI text shaping;
+  computed values map to GPUI styles through one conversion table. The initial
+  subset covers box model, flex and absolute positioning, overflow/scroll,
+  stacking/clipping, text, borders/backgrounds, transforms and the
+  pseudo-class states the target uses. New CSS features are added only with
+  conformance cases and a measurable target need.
+- **Layout reads are synchronous at the JS boundary.** `getBoundingClientRect`,
+  `getComputedStyle`, `offsetWidth`/`offsetHeight`, scroll metrics and
+  `elementFromPoint` force pending style/layout work to a coherent flush before
+  returning. The layer therefore needs an explicit invalidation model; it
+  cannot return last frame's stale bounds and remain browser-compatible.
+- **Input and events cross the host bridge.** GPUI pointer, keyboard, focus,
+  wheel and window events route to the focused/target DOM node, then through
+  capture/target/bubble dispatch in JavaScript. `preventDefault`,
+  `stopPropagation`, focus/blur, hover/active state, `ResizeObserver` and
+  `MutationObserver` are part of this boundary. Synthetic event semantics are
+  tested against the compatibility corpus.
+- **Text editing is its own milestone.** Text measurement, line breaking,
+  selection, caret, IME and `contenteditable` are required for Monaco and
+  terminal-like UI. The existing single-line GPUI input bridge is not enough;
+  the layer reuses GPUI's input handler where it fits and extends it for
+  multi-line selection and composition. This is accepted as a large part of
+  the work, not hidden behind "DOM support".
+- **Painting is native.** The layer maps DOM boxes, text runs, images/SVG,
+  borders, backgrounds, clipping and transforms to GPUI painting. A 2D canvas
+  context records a display list and paints through GPUI for xterm/editor use
+  cases. WebGL/WebGPU is out of scope for the initial phases.
+- **Existing capabilities remain authoritative.** Network, storage, filesystem
+  and other host-backed browser APIs continue to go through the existing
+  capability gates (ADR 020/021). The translation layer must not add a second
+  path around them. Browser services that the target needs but Korvid does not
+  yet provide — Web Workers, IndexedDB, WebSocket, streaming bodies,
+  history/location — are added as explicit, capability-aware slices.
+- **Runtime module loading is a separate decision.** The initial compatibility
+  target may be bundled at build time so static ESM/CommonJS rules continue to
+  apply. VS Code's `amdX`/dynamic script loading is not solved by this ADR; if
+  unmodified VS Code loading is required, a separate ADR must define a runtime
+  module loader and its security/snapshot implications.
+- **Node and the extension host are outside this boundary.** A separate
+  process/runtime ADR provides `child_process`, `worker_threads`, Node stdlib
+  breadth, IPC and the extension-host lifecycle. The DOM/CSS layer only owns
+  the browser-rendering compatibility surface.
+
+### Boundary and ownership
+
+- A new crate (working name `crates/web`) owns the retained DOM model, CSS
+  resolution, layout invalidation, event dispatch and canvas display list.
+- `crates/korvid` owns the host bridge, GPUI integration, window/input routing
+  and capability plumbing. It exposes the compatibility surface behind one
+  opt-in feature/module; native apps do not pay for it unless enabled.
+- `crates/contract` declares the browser-facing JS API that the layer supports;
+  `types/korvid.d.ts` remains generated from the contract and must not be
+  hand-edited.
+- The existing React renderer and descriptor pipeline remain the native path.
+  Browser-oriented code enters through the compatibility surface; the two
+  trees are not merged implicitly.
+
+```mermaid
+flowchart LR
+  WebJS["Browser-oriented JS: workbench, Monaco, xterm"]
+  Web["crates/web: DOM, CSS, layout invalidation, events, canvas"]
+  Host["crates/korvid: host bridge, GPUI routing, capabilities"]
+  GPUI["GPUI: retained tree, Taffy, text shaping, paint"]
+  Services["Existing capability-backed services"]
+  WebJS --> Web
+  Web --> Host
+  Host --> GPUI
+  Web --> Services
+```
+
+### Delivery phases
+
+1. **Boundary and DOM core.** Host-owned node tree, wrapper objects, mutation
+   batching, node lifetime, basic style/layout/paint, event routing and a
+   headless test path. Prove a small DOM/CSS app renders without per-frame JSON
+   tree rebuilds.
+2. **CSS and layout toward the target.** Cascade/selectors/custom properties,
+   measurement/readback, overflow/scroll, transforms, observers and the CSS
+   features the workbench panels need. Measure layout-read and mutation costs.
+3. **Text editing and canvas.** Multi-line selection/caret, IME,
+   `contenteditable`, 2D canvas and the widget assumptions needed for a
+   Monaco-like editor and xterm-like terminal.
+4. **Browser services and target run.** Workers, IndexedDB, WebSocket,
+   streaming fetch, storage/history as required by the chosen target, followed
+   by workbench/Monaco/xterm slices. Module loading is decided separately.
+5. **Hardening.** Conformance corpus, performance budgets, platform behavior,
+   unsupported-surface diagnostics and integration with the separate Node/
+   extension-host process.
+
+## Consequences
+
+- Korvid can host browser-oriented libraries without embedding a browser
+  runtime, while native apps remain on the smaller descriptor/React path.
+- The workspace gains a substantial subsystem with its own CSS/layout
+  semantics, performance cliff and maintenance surface. The opt-in boundary
+  keeps that cost proportional to apps that use it.
+- The host bridge needs high-frequency node/style/event operations and batching;
+  the current JSON-per-call design may need a typed/batched path for this
+  feature. That change must preserve the existing descriptor bridge contract.
+- Synchronous layout reads and `contenteditable`/IME will force careful
+  integration with GPUI's frame loop. "Render it next frame" is not sufficient
+  for browser-compatible measurement and editing.
+- Node/extension-host work is still required for VS Code-like functionality;
+  this ADR does not make the platform Node-compatible by itself.
+- A compatibility matrix and benchmark corpus become part of the definition of
+  done for every DOM/CSS/API addition. A feature that only works in a toy demo
+  is not complete.
+
+## Alternatives considered
+
+- **Embed WebView2/CEF/Servo (probe option A).** Fastest to run existing web
+  UI, including VS Code Web, and provides webviews/third-party web content. It
+  also adds a second engine, binary and security boundary and makes Korvid an
+  embedder rather than a native renderer. Rejected as the default; remains a
+  possible fallback if full browser compatibility becomes a hard requirement.
+- **Port the workbench/Monaco/terminal natively (probe option B).** Keeps the
+  small declarative model and is attractive for a Korvid-native IDE, but it
+  cannot run existing browser-oriented libraries and is a multi-year rewrite.
+  The native path remains available; it is not the browser-compatibility
+  solution.
+- **JavaScript-only DOM shim that emits descriptors each frame.** Simple to
+  prototype, but cannot provide correct synchronous layout, text editing,
+  incremental mutation or acceptable performance for Monaco/xterm. Rejected
+  because it puts the browser semantics in the wrong layer.
+- **Build-time source translation of DOM/CSS calls.** Dynamic DOM construction,
+  CSSOM mutation and third-party libraries make static rewriting unreliable;
+  the translation belongs at the runtime boundary.
+- **Full browser engine from scratch.** Not justified; the target is a scoped
+  compatibility surface and a general browser is a much larger project.
+
+## Risks and open questions
+
+- **Scope drift.** "Browser compatibility" can expand without limit. The
+  target corpus, supported API list and phase gates are the control; a new
+  feature needs a concrete target use case.
+- **CSS fidelity and performance.** Selector/cascade correctness, layout
+  invalidation and synchronous reads are the main risk. We need benchmarks for
+  typical workbench panels and dense Monaco/xterm updates before committing to
+  the full target.
+- **Text editing.** Selection/caret/IME/`contenteditable` may be the largest
+  single piece. It should be prototyped early, before wide DOM/CSS work.
+- **Node lifetime and GC.** Slag wrappers and host `NodeId`s need a clear
+  invalidation/lifetime model when nodes are detached or scripts drop
+  references.
+- **Bridge throughput.** Per-call JSON serialization may not support Monaco's
+  mutation rate; a batched or typed host-op layer may be required.
+- **Browser services and workers.** VS Code Web/workbench expectations include
+  IndexedDB, Web Workers, WebSocket and streaming network. These are not part
+  of DOM/CSS and need their own capability and process-model decisions.
+- **Module loading.** If the target must load VS Code's `amdX`/dynamic modules
+  without a bundling step, a runtime loader is a separate design with snapshot
+  and security consequences.
+- **Naming and packaging.** Final crate/feature/module names are decided when
+  the first implementation lands; the boundary and opt-in rule are fixed here.
+
+## Suggested implementation order
+
+1. Prototype the host-owned DOM tree, wrapper lifetime and batched mutation/
+   event bridge behind an opt-in feature; add a headless DOM/CSS smoke test.
+2. Add CSS cascade/layout/paint for the first target slice and a synchronous
+   layout-read flush; measure mutation and layout costs.
+3. Prototype multi-line editing/IME and 2D canvas early; record what GPUI
+   already provides and what must be extended.
+4. Build the conformance corpus and take the first workbench/Monaco/xterm
+   slices; only then decide which browser services and module-loading work are
+   required.
+5. Write the separate Node/process/extension-host ADR in parallel; do not
+   couple it to DOM/CSS delivery.

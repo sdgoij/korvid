@@ -84,6 +84,7 @@ per-target `gpui_platform_*` backend crates, Rust `1.100.1` ([ADR 009](adr/0009-
 | [024](adr/0024-dynamic-plugin-loading-for-dev.md) | Dynamic plugin (`cdylib`) loading is an optional, dev-only path for host plugins |
 | [025](adr/0025-in-process-typescript-erasure.md) | TypeScript is erased in process by a shared OXC-based `ts` crate; no type checker, original `.ts` paths stay module keys |
 | [026](adr/0026-npm-dependencies.md) | npm dependencies, `korvid.lock` and `[npm]` policy are owned by `korvid.toml`; an in-process installer populates a Cargo-like global cache and precomputed resolved import table; root `package.json` is an explicit one-way import source |
+| [030](adr/0030-dom-css-compatibility-layer.md) | An opt-in host-owned DOM/CSS compatibility layer over GPUI for a scoped browser-oriented target; no web engine embed, existing capabilities stay authoritative, Node/extension host is separate |
 
 ## Remaining open questions
 
