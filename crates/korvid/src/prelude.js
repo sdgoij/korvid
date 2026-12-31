@@ -1531,6 +1531,10 @@ class URL {
 // the source buffer and copy its bytes into the clone)
 // ---------------------------------------------------------------------------
 
+function isSharedArrayBufferValue(value) {
+  return typeof SharedArrayBuffer === "function" && value instanceof SharedArrayBuffer;
+}
+
 function cloneStructuredValue(value, seen) {
   const kind = typeof value;
   if (
@@ -1548,6 +1552,9 @@ function cloneStructuredValue(value, seen) {
   }
   if (seen.has(value)) {
     return seen.get(value);
+  }
+  if (isSharedArrayBufferValue(value)) {
+    throw webApiError("DataCloneError", "structuredClone: SharedArrayBuffer is not supported");
   }
   if (value instanceof Date) {
     const out = new Date(value.getTime());
@@ -1570,6 +1577,9 @@ function cloneStructuredValue(value, seen) {
     return out;
   }
   if (ArrayBuffer.isView(value)) {
+    if (isSharedArrayBufferValue(value.buffer)) {
+      throw webApiError("DataCloneError", "structuredClone: SharedArrayBuffer is not supported");
+    }
     if (value.buffer !== null && value.buffer !== undefined && value.buffer.detached === true) {
       throw webApiError("DataCloneError", "structuredClone: ArrayBuffer is detached and could not be cloned");
     }
@@ -1697,6 +1707,9 @@ function encodeIpcClone(value, seen) {
   if (type === "function" || type === "symbol") {
     throw webApiError("DataCloneError", type + " values cannot be cloned");
   }
+  if (isSharedArrayBufferValue(value)) {
+    throw webApiError("DataCloneError", "SharedArrayBuffer is not supported");
+  }
   const existing = seen.get(value);
   if (existing !== undefined) {
     return ["x", existing];
@@ -1713,6 +1726,9 @@ function encodeIpcClone(value, seen) {
     return ["y", encodeBase64(new Uint8Array(value))];
   }
   if (ArrayBuffer.isView(value)) {
+    if (isSharedArrayBufferValue(value.buffer)) {
+      throw webApiError("DataCloneError", "SharedArrayBuffer is not supported");
+    }
     if (value.buffer !== null && value.buffer !== undefined && value.buffer.detached === true) {
       throw webApiError("DataCloneError", "ArrayBuffer is detached and could not be cloned");
     }
@@ -1729,7 +1745,11 @@ function encodeIpcClone(value, seen) {
     return ["r", value.source, value.flags];
   }
   if (value instanceof Error) {
-    return ["e", value.name, value.message, typeof value.stack === "string" ? value.stack : ""];
+    const encoded = ["e", value.name, value.message, typeof value.stack === "string" ? value.stack : ""];
+    if ("cause" in value) {
+      encoded.push(encodeIpcClone(value.cause, seen));
+    }
+    return encoded;
   }
   if (Array.isArray(value)) {
     const items = [];
@@ -1771,6 +1791,7 @@ const IPC_TYPED_ARRAYS = {
   Float64Array: typeof Float64Array === "function" ? Float64Array : undefined,
   BigInt64Array: typeof BigInt64Array === "function" ? BigInt64Array : undefined,
   BigUint64Array: typeof BigUint64Array === "function" ? BigUint64Array : undefined,
+  DataView: typeof DataView === "function" ? DataView : undefined,
 };
 
 function decodeIpcClone(encoded, nodes = []) {
@@ -1830,6 +1851,7 @@ function decodeIpcClone(encoded, nodes = []) {
   if (tag === "e") {
     const error = new Error(encoded[2]);
     error.name = encoded[1] || "Error";
+    nodes.push(error);
     if (typeof encoded[3] === "string" && encoded[3].length > 0) {
       try {
         error.stack = encoded[3];
@@ -1837,7 +1859,9 @@ function decodeIpcClone(encoded, nodes = []) {
         void ignored;
       }
     }
-    nodes.push(error);
+    if (encoded.length > 4) {
+      error.cause = decodeIpcClone(encoded[4], nodes);
+    }
     return error;
   }
   if (tag === "a") {

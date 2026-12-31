@@ -384,12 +384,14 @@ payloads).
   (registered functions/modules callable from workers) is needed for a plugin
   that wants worker extensions, and is a follow-up decision.
 - **Structured clone coverage.** The first version copies JSON-compatible
-  values plus buffers as base64. `Map`/`Set`/typed arrays/`Error` and
-  transferable `ArrayBuffer`s are covered; `ArrayBuffer` transfer detaches the
-  sender through `ArrayBuffer.prototype.transfer` while the bytes cross as
-  base64, and `structuredClone` supports the same transfer list. Cycles and
-  shared references are preserved. `SharedArrayBuffer`, `sendHandle` and
-  Windows named-pipe IPC remain for later phases.
+  values plus buffers as base64. `Map`/`Set`/typed arrays/`DataView`/`Error`
+  (with `cause`) and transferable `ArrayBuffer`s are covered; `ArrayBuffer`
+  transfer detaches the sender through `ArrayBuffer.prototype.transfer` while
+  the bytes cross as base64, and `structuredClone` supports the same transfer
+  list. Cycles and shared references are preserved. `SharedArrayBuffer` is
+  rejected with `DataCloneError` (true cross-realm shared memory is not
+  exposed), and `sendHandle` plus Windows named-pipe IPC remain for later
+  phases.
 - **Windows process and IPC primitives.** Named pipes, handle inheritance and
   process-tree termination need a platform module; job objects and console
   signal behavior (Ctrl-C) need explicit tests. POSIX `signals` map to
@@ -443,9 +445,10 @@ Worker entries may be bundle modules, `data:` URLs or `eval: true` inline
 sources (compiled builds compile the inline source into the restored realm),
 and `resourceLimits.stackSizeMb` sizes the worker thread stack (heap limits are
 accepted but Slag does not enforce them). Messages use a JSON clone subset
-(primitives, arrays, plain objects, Date/RegExp/Error, Map/Set and binary
-views as base64, with shared references and cycles preserved through reference
-tags); ports and `ArrayBuffer`s can be transferred (ports move
+(primitives, arrays, plain objects, Date/RegExp/Error with `cause`, Map/Set,
+`DataView` and binary views as base64, with shared references and cycles
+preserved through reference tags; `SharedArrayBuffer` is rejected with
+`DataCloneError`); ports and `ArrayBuffer`s can be transferred (ports move
 their endpoint id; transferring a buffer copies its bytes into the frame and
 detaches the sender's buffer through `ArrayBuffer.prototype.transfer`, and
 detached buffers are rejected with `DataCloneError`). Dev reload drops the old

@@ -3926,6 +3926,16 @@ for (const value of [() => {}, Symbol("x")]) {
     cloneErrors.push(error.name);
   }
 }
+const sharedBuffer = new SharedArrayBuffer(4);
+const sharedErrors = [];
+for (const value of [sharedBuffer, new Uint8Array(sharedBuffer)]) {
+  try {
+    structuredClone(value);
+    sharedErrors.push("none");
+  } catch (error) {
+    sharedErrors.push(error.name);
+  }
+}
 
 const target = new EventTarget();
 const order = [];
@@ -4049,6 +4059,7 @@ globalThis.__core_probe = {
     structuredClone(10n) === 10n,
   ],
   cloneErrors: cloneErrors,
+  sharedErrors: sharedErrors.join(","),
   cloneTransfer: [
     transferBuffer.byteLength,
     transferBuffer.detached,
@@ -4142,6 +4153,7 @@ globalThis.__core_probe = {
         probe["cloneErrors"],
         serde_json::json!(["DataCloneError", "DataCloneError"])
     );
+    assert_eq!(probe["sharedErrors"], "DataCloneError,DataCloneError");
     assert_eq!(
         probe["cloneTransfer"],
         serde_json::json!([0, true, 4, "5,6,7,8", "DataCloneError,DataCloneError,DataCloneError"])

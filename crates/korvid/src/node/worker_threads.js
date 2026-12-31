@@ -35,6 +35,10 @@ function isPort(value) {
   return value !== null && typeof value === "object" && value.__korvidPort === true;
 }
 
+function isSharedArrayBufferValue(value) {
+  return typeof SharedArrayBuffer === "function" && value instanceof SharedArrayBuffer;
+}
+
 function decodeDataUrl(href) {
   const comma = href.indexOf(",");
   if (comma === -1) {
@@ -81,6 +85,7 @@ const TYPED_ARRAYS = {
   Float64Array: typeof Float64Array === "function" ? Float64Array : undefined,
   BigInt64Array: typeof BigInt64Array === "function" ? BigInt64Array : undefined,
   BigUint64Array: typeof BigUint64Array === "function" ? BigUint64Array : undefined,
+  DataView: typeof DataView === "function" ? DataView : undefined,
 };
 
 function encodeClone(value, transfers, seen) {
@@ -118,6 +123,9 @@ function encodeClone(value, transfers, seen) {
     }
     return ["p", value._portId];
   }
+  if (isSharedArrayBufferValue(value)) {
+    throw dataCloneError("SharedArrayBuffer is not supported");
+  }
   const existing = seen.get(value);
   if (existing !== undefined) {
     return ["x", existing];
@@ -131,6 +139,9 @@ function encodeClone(value, transfers, seen) {
     return ["y", encodeBytes(new Uint8Array(value))];
   }
   if (ArrayBuffer.isView(value)) {
+    if (isSharedArrayBufferValue(value.buffer)) {
+      throw dataCloneError("SharedArrayBuffer is not supported");
+    }
     if (value.buffer !== null && value.buffer !== undefined && value.buffer.detached === true) {
       throw dataCloneError("ArrayBuffer is detached and could not be cloned");
     }
@@ -149,7 +160,11 @@ function encodeClone(value, transfers, seen) {
     return ["r", value.source, value.flags];
   }
   if (value instanceof Error) {
-    return ["e", value.name, value.message, typeof value.stack === "string" ? value.stack : ""];
+    const encoded = ["e", value.name, value.message, typeof value.stack === "string" ? value.stack : ""];
+    if ("cause" in value) {
+      encoded.push(encodeClone(value.cause, transfers, seen));
+    }
+    return encoded;
   }
   if (Array.isArray(value)) {
     const items = [];
@@ -235,6 +250,7 @@ function decodeClone(encoded, nodes = []) {
     case "e": {
       const error = new Error(encoded[2]);
       error.name = encoded[1] || "Error";
+      nodes.push(error);
       if (typeof encoded[3] === "string" && encoded[3].length > 0) {
         try {
           error.stack = encoded[3];
@@ -242,7 +258,9 @@ function decodeClone(encoded, nodes = []) {
           void ignored;
         }
       }
-      nodes.push(error);
+      if (encoded.length > 4) {
+        error.cause = decodeClone(encoded[4], nodes);
+      }
       return error;
     }
     case "a": {

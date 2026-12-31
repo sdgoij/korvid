@@ -941,6 +941,12 @@ test("fork exchanges messages over IPC", async () => {
     child.once("spawn", () => {
       const shared = { n: 1 };
       const message = { hello: "parent", list: [1, 2], bytes: new Uint8Array([1, 2, 3]) };
+      const viewBuffer = new ArrayBuffer(3);
+      new Uint8Array(viewBuffer).set([4, 5, 6]);
+      message.view = new DataView(viewBuffer);
+      const error = new Error("boom");
+      error.cause = { code: 7 };
+      message.error = error;
       message.self = message;
       message.first = shared;
       message.second = shared;
@@ -952,6 +958,14 @@ test("fork exchanges messages over IPC", async () => {
   expect(Array.from(reply.echo.bytes).join(",")).toBe("1,2,3");
   expect(reply.echo.self === reply.echo).toBe(true);
   expect(reply.echo.first === reply.echo.second).toBe(true);
+  expect(reply.echo.view instanceof DataView).toBe(true);
+  expect(
+    Array.from(
+      new Uint8Array(reply.echo.view.buffer, reply.echo.view.byteOffset, reply.echo.view.byteLength),
+    ).join(","),
+  ).toBe("4,5,6");
+  expect(reply.echo.error.message).toBe("boom");
+  expect(reply.echo.error.cause.code).toBe(7);
   expect(reply.args).toBe("alpha,beta");
   expect(reply.connected).toBe(true);
   expect(reply.hasChannel).toBe(true);

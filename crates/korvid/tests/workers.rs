@@ -621,3 +621,44 @@ fn worker_messages_preserve_cycles_and_shared_references() -> Result<(), String>
     let app = launch(CYCLIC_MAIN, CYCLIC_WORKER).map_err(|error| error.to_string())?;
     wait_for(&app, "self=true|a=true|a.self=true|value=3")
 }
+
+const DATAVIEW_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const worker = new Worker("src/worker.js");
+  worker.on("message", (message) => {
+    const view = message.view;
+    const bytes =
+      view instanceof DataView
+        ? Array.from(new Uint8Array(view.buffer, view.byteOffset, view.byteLength)).join(",")
+        : "not-dataview";
+    out =
+      "view=" +
+      bytes +
+      "|error=" +
+      message.error.message +
+      "|cause=" +
+      message.error.cause.code +
+      "|causeSelf=" +
+      (message.error.cause.error === message.error);
+  });
+  worker.on("error", (error) => {
+    out = "error:" + error.message;
+  });
+  const buffer = new ArrayBuffer(3);
+  new Uint8Array(buffer).set([4, 5, 6]);
+  const error = new Error("boom");
+  error.cause = { code: 7, error: error };
+  worker.postMessage({ view: new DataView(buffer), error: error });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[test]
+fn worker_messages_preserve_dataviews_and_error_causes() -> Result<(), String> {
+    let app = launch(DATAVIEW_MAIN, CYCLIC_WORKER).map_err(|error| error.to_string())?;
+    wait_for(&app, "view=4,5,6|error=boom|cause=7|causeSelf=true")
+}
