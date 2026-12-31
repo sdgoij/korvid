@@ -9,7 +9,11 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::Shutdown;
+#[cfg(not(unix))]
+use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -1360,20 +1364,76 @@ fn pattern_matches(patterns: &[String], name: &str) -> bool {
 }
 
 struct IpcSetup {
-    listener: TcpListener,
+    listener: IpcListener,
     token: String,
     address: String,
 }
 
-fn create_ipc_listener() -> Result<IpcSetup, String> {
+#[cfg(unix)]
+type IpcListener = UnixListener;
+#[cfg(unix)]
+type IpcStream = UnixStream;
+#[cfg(not(unix))]
+type IpcListener = TcpListener;
+#[cfg(not(unix))]
+type IpcStream = TcpStream;
+
+impl Drop for IpcSetup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&self.address);
+        }
+    }
+}
+
+fn random_ipc_token() -> Result<String, String> {
+    let mut random = [0u8; 16];
+    getrandom::getrandom(&mut random).map_err(|error| format!("cannot generate an IPC token: {error}"))?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(unix)]
+fn bind_ipc_listener(token: String) -> Result<IpcSetup, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut random = [0u8; 8];
+    getrandom::getrandom(&mut random).map_err(|error| format!("cannot generate an IPC socket name: {error}"))?;
+    let name = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    // Socket paths are limited to sizeof(sun_path) (104 bytes on macOS); fall
+    // back to /tmp when the platform temp directory is too deep.
+    let file_name = format!("kv-{name}.sock");
+    let mut candidates = vec![std::env::temp_dir()];
+    let fallback = std::path::PathBuf::from("/tmp");
+    if candidates[0] != fallback {
+        candidates.push(fallback);
+    }
+    let path = candidates
+        .into_iter()
+        .map(|dir| dir.join(&file_name))
+        .find(|candidate| candidate.to_string_lossy().len() < 100)
+        .ok_or_else(|| "cannot find a short temporary directory for the IPC socket".to_owned())?;
+    let address = path.to_string_lossy().into_owned();
+    let listener =
+        UnixListener::bind(&path).map_err(|error| format!("cannot bind the IPC socket `{address}`: {error}"))?;
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    if let Err(error) = listener.set_nonblocking(true) {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("cannot configure the IPC socket: {error}"));
+    }
+    Ok(IpcSetup {
+        listener,
+        token,
+        address,
+    })
+}
+
+#[cfg(not(unix))]
+fn bind_ipc_listener(token: String) -> Result<IpcSetup, String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| format!("cannot bind the IPC channel: {error}"))?;
     let address = listener
         .local_addr()
         .map_err(|error| format!("cannot read the IPC channel address: {error}"))?
         .to_string();
-    let mut random = [0u8; 16];
-    getrandom::getrandom(&mut random).map_err(|error| format!("cannot generate an IPC token: {error}"))?;
-    let token = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
     listener
         .set_nonblocking(true)
         .map_err(|error| format!("cannot configure the IPC channel: {error}"))?;
@@ -1384,7 +1444,22 @@ fn create_ipc_listener() -> Result<IpcSetup, String> {
     })
 }
 
-fn write_ipc_frame(stream: &mut TcpStream, payload: &str) -> std::io::Result<()> {
+fn create_ipc_listener() -> Result<IpcSetup, String> {
+    let token = random_ipc_token()?;
+    bind_ipc_listener(token)
+}
+
+#[cfg(unix)]
+fn connect_ipc_stream(address: &str) -> std::io::Result<IpcStream> {
+    UnixStream::connect(address)
+}
+
+#[cfg(not(unix))]
+fn connect_ipc_stream(address: &str) -> std::io::Result<IpcStream> {
+    TcpStream::connect(address)
+}
+
+fn write_ipc_frame(stream: &mut IpcStream, payload: &str) -> std::io::Result<()> {
     let bytes = payload.as_bytes();
     let length = u32::try_from(bytes.len())
         .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "IPC frame is too large"))?;
@@ -1393,7 +1468,7 @@ fn write_ipc_frame(stream: &mut TcpStream, payload: &str) -> std::io::Result<()>
     stream.flush()
 }
 
-fn read_exact_or_eof(stream: &mut TcpStream, mut buffer: &mut [u8]) -> std::io::Result<bool> {
+fn read_exact_or_eof(stream: &mut IpcStream, mut buffer: &mut [u8]) -> std::io::Result<bool> {
     while !buffer.is_empty() {
         match stream.read(buffer) {
             Ok(0) => return Ok(false),
@@ -1408,7 +1483,7 @@ fn read_exact_or_eof(stream: &mut TcpStream, mut buffer: &mut [u8]) -> std::io::
     Ok(true)
 }
 
-fn read_ipc_frame_blocking(stream: &mut TcpStream) -> std::io::Result<Option<String>> {
+fn read_ipc_frame_blocking(stream: &mut IpcStream) -> std::io::Result<Option<String>> {
     let mut header = [0u8; 4];
     if !read_exact_or_eof(stream, &mut header)? {
         return Ok(None);
@@ -1443,7 +1518,7 @@ fn take_ipc_frame(buffer: &mut Vec<u8>) -> Option<Result<String, String>> {
     Some(String::from_utf8(payload).map_err(|_| "IPC message is not UTF-8".to_owned()))
 }
 
-fn accept_ipc_connection(setup: &IpcSetup, stop: &AtomicBool) -> Result<TcpStream, String> {
+fn accept_ipc_connection(setup: &IpcSetup, stop: &AtomicBool) -> Result<IpcStream, String> {
     loop {
         if stop.load(Ordering::SeqCst) {
             return Err("IPC channel closed".to_owned());
@@ -1463,7 +1538,7 @@ fn accept_ipc_connection(setup: &IpcSetup, stop: &AtomicBool) -> Result<TcpStrea
     }
 }
 
-fn verify_ipc_token(stream: &mut TcpStream, token: &str, stop: &AtomicBool) -> Result<Vec<u8>, String> {
+fn verify_ipc_token(stream: &mut IpcStream, token: &str, stop: &AtomicBool) -> Result<Vec<u8>, String> {
     stream
         .set_read_timeout(Some(Duration::from_millis(100)))
         .map_err(|error| format!("cannot configure the IPC handshake: {error}"))?;
@@ -1586,7 +1661,7 @@ fn run_ipc_parent(
 /// Read whatever the child already wrote before the channel closes, so its
 /// last messages still reach the parent.
 fn drain_ipc_frames(
-    stream: &mut TcpStream,
+    stream: &mut IpcStream,
     buffer: &mut Vec<u8>,
     events: &Arc<Mutex<VecDeque<ProcessEvent>>>,
     id: u64,
@@ -1670,7 +1745,7 @@ fn mark_fork_disconnected(queue: &Arc<ForkQueue>, connected: &Arc<AtomicBool>, s
 
 /// The child side of a `fork` IPC channel.
 pub(crate) struct ForkIpc {
-    writer: Mutex<TcpStream>,
+    writer: Mutex<IpcStream>,
     queue: Arc<ForkQueue>,
     connected: Arc<AtomicBool>,
     refed: Arc<AtomicBool>,
@@ -1679,7 +1754,7 @@ pub(crate) struct ForkIpc {
 
 impl ForkIpc {
     pub(crate) fn connect(address: &str, token: &str) -> Result<Self, String> {
-        let mut stream = TcpStream::connect(address)
+        let mut stream = connect_ipc_stream(address)
             .map_err(|error| format!("cannot connect to the parent IPC channel `{address}`: {error}"))?;
         stream
             .write_all(token.as_bytes())
@@ -1780,5 +1855,28 @@ mod tests {
         assert!(authorize_spawn(&capability, "git").is_err());
         assert!(authorize_spawn(&ProcessCapability::Disabled, "sh").is_err());
         assert!(authorize_spawn(&ProcessCapability::Unrestricted, "git").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_ipc_listener_creates_a_private_socket_and_removes_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let setup = match create_ipc_listener() {
+            Ok(setup) => setup,
+            Err(error) => panic!("create_ipc_listener failed: {error}"),
+        };
+        let path = std::path::PathBuf::from(&setup.address);
+        assert!(path.exists(), "socket path `{}` does not exist", setup.address);
+        let mode = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata.permissions().mode() & 0o777,
+            Err(error) => panic!("socket metadata: {error}"),
+        };
+        assert_eq!(mode, 0o600);
+        drop(setup);
+        assert!(
+            !path.exists(),
+            "socket path `{}` was not removed on drop",
+            path.display()
+        );
     }
 }

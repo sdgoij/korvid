@@ -1081,9 +1081,10 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   name. The fork child loads the project from `KORVID_DISK_CONFIG` in dev,
   stock and test runs, or from the snapshot appended to the executable in a
   packaged build; `options.execPath` runs that executable's own snapshot.
-  IPC uses a loopback TCP listener with a random token handshake in v1 (no
-  Unix inherited fds/Windows named pipes, transfer lists or `sendHandle`; the
-  structured-clone subset preserves shared references and cycles).
+  IPC uses a mode-0600 Unix domain socket in the temp directory on Unix, and a
+  loopback TCP listener on Windows, with a random token handshake (no Windows
+  named pipes, transfer lists or `sendHandle`; the structured-clone subset
+  preserves shared references and cycles).
   `spawnSync`/`execFileSync`/`execSync` are available and block the calling
   realm's thread until the child exits (in the main UI realm that blocks the
   window/event loop; use them from tests, fork children or with care).

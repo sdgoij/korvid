@@ -678,7 +678,8 @@ accepted but not enforced). One shared
 reader thread
 fans `process.stdin` chunks out to realms that started consuming stdin.
 `node:child_process` runs children as OS processes with pipe stdio and, for
-`fork`, an IPC channel (loopback TCP with a random token handshake in v1). A
+`fork`, an IPC channel (a mode-0600 Unix domain socket in the temp directory on
+Unix, a loopback TCP listener on Windows, with a random token handshake). A
 fork child boots a fresh realm from the same bundle, evaluates the requested
 module, and pumps its IPC queue in a headless loop until the channel closes or
 no referenced work remains; its structured clone subset covers primitives,

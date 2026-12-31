@@ -187,7 +187,8 @@ The relevant current capabilities, from the Korvid design documents:
   message ports and no shared heap. `node:child_process` spawns OS processes
   with pipe stdio streams, exit/close events and kill, and `fork` boots a fresh
   realm from the same bundle with an IPC channel (`process.send`/`child.send`,
-  structured-clone subset, loopback TCP transport in v1); spawning and fork are
+  structured-clone subset, Unix domain socket on Unix / loopback TCP on
+  Windows); spawning and fork are
   gated by `[capabilities] process`. Timers/promises run on their realm's
   thread; `fetch` runs its Rust exchange off-thread and settles back on the UI
   thread. Unix signal listeners and process-tree teardown are implemented

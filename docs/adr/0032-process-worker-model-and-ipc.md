@@ -359,7 +359,8 @@ payloads).
 5. **Loopback TCP as the IPC transport.** Works everywhere without OS pipe
    primitives, but opens a local port, needs authentication, and leaks
    endpoints to the network stack. Kept only as a fallback if Windows named
-   pipes prove too costly; the design assumes a small OS-pipe abstraction.
+   pipes prove too costly (Unix builds use a Unix domain socket); the design
+   assumes a small OS-pipe abstraction.
 6. **A single shared worker realm pool rather than isolated workers.** Saves
    memory but aliases globals and module state between extensions. Rejected:
    Node workers are isolated realms by contract.
@@ -384,8 +385,8 @@ payloads).
   transferable `ArrayBuffer`s are covered; `ArrayBuffer` transfer detaches the
   sender through `ArrayBuffer.prototype.transfer` while the bytes cross as
   base64, and `structuredClone` supports the same transfer list. Cycles and
-  shared references are preserved. `SharedArrayBuffer`, `sendHandle` and the
-  Unix fd/named-pipe IPC transport remain for later phases.
+  shared references are preserved. `SharedArrayBuffer`, `sendHandle` and
+  Windows named-pipe IPC remain for later phases.
 - **Windows process and IPC primitives.** Named pipes, handle inheritance and
   process-tree termination need a platform module; job objects and console
   signal behavior (Ctrl-C) need explicit tests. POSIX `signals` map to
@@ -472,9 +473,10 @@ instead of inheriting the parent's disk config. `process.send`/`process.connecte
 `process.channel`/`process.disconnect`, `child.send`/`child.disconnect`, the
 `message`/`disconnect` events, `process.execPath`/`argv0`, and the structured
 clone subset (buffers/typed arrays as base64, shared references and cycles
-preserved) are available. The IPC transport
-is currently a loopback TCP listener on `127.0.0.1:0` with a random token
-handshake rather than Unix inherited fds/Windows named pipes; transfer lists
+preserved) are available. On Unix the IPC transport is a mode-0600 Unix
+domain socket in the temp directory (falling back to `/tmp` when the temp path
+is too long), authenticated with the same random token handshake; Windows keeps
+a loopback TCP listener on `127.0.0.1:0` pending named pipes. Transfer lists
 and `sendHandle` are rejected or ignored.
 
 Phase 4 (sync APIs) has started: `spawnSync`, `execFileSync` and `execSync` run

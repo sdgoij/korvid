@@ -268,7 +268,8 @@ stdio streams and `exit`/`close`/`error` events, `kill`, and the
 executable basenames). `fork` and IPC have landed for source bundles: the
 child reuses the current Korvid executable, loads the same bundle, and exchanges
 cloned values through `child.send`/`process.send` and `message`/`disconnect`
-events (loopback TCP with a token handshake in v1), including children from
+events (Unix domain socket on Unix, loopback TCP on Windows, with a token
+handshake), including children from
 compiled snapshot builds. Synchronous `spawnSync`/`execFileSync`/`execSync` are
 implemented and block the calling realm's thread (documented for the main UI
 realm). `process.kill` terminates tracked children, `process.exit`/
@@ -279,4 +280,4 @@ and Unix `process.on('SIGINT')`-style signal listeners are available.
 Process-tree teardown on Unix is implemented; worker `eval`/data-URL entries
 (including compiled builds) and `resourceLimits.stackSizeMb` are supported.
 Windows job objects, non-stack worker resource limits, `SharedArrayBuffer`/
-`sendHandle` and the Unix fd/named-pipe IPC transport remain open.
+`sendHandle` and Windows named-pipe IPC remain open.
