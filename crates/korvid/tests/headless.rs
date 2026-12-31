@@ -541,6 +541,40 @@ fn node_perf_hooks_exposes_marks_and_measures() -> Result<(), String> {
     Ok(())
 }
 
+const NODE_TTY_APP: &str = r#"
+import { div } from "korvid";
+import { ReadStream, WriteStream, isatty } from "node:tty";
+
+export default async function main(app) {
+  const read = new ReadStream(0);
+  const write = new WriteStream(1);
+  const ok = [
+    isatty(-1) === false,
+    isatty(12345) === false,
+    typeof isatty(1) === "boolean",
+    read.isTTY === isatty(0),
+    write.isTTY === isatty(1),
+    read.setRawMode(true) === read && read.isRaw === true,
+    read.setRawMode(false) === read && read.isRaw === false,
+    write.getWindowSize().join(",") === "80,24",
+    write instanceof WriteStream && read instanceof ReadStream,
+    process.stdout.isTTY === isatty(1),
+    process.stderr.isTTY === isatty(2),
+    process.stdin.isTTY === isatty(0),
+  ];
+  const failed = ok.map((value, index) => (value ? "" : String(index))).filter((value) => value !== "");
+  await app.openWindow({}, () => div().child(failed.length === 0 ? "ok" : "failed:" + failed.join(",")));
+}
+"#;
+
+#[test]
+fn node_tty_detects_terminals_and_wraps_streams() -> Result<(), String> {
+    let app = launch(NODE_TTY_APP).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(texts(&tree), vec!["ok"]);
+    Ok(())
+}
+
 const NODE_CRYPTO_APP: &str = r#"
 import { div } from "korvid";
 import { Buffer } from "node:buffer";

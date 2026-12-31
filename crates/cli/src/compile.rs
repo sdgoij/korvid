@@ -41,6 +41,7 @@ const NODE_MODULE_SOURCES: &[(&str, &str)] = &[
     ("node:stream", include_str!("../../korvid/src/node/stream.js")),
     ("node:timers", include_str!("../../korvid/src/node/timers.js")),
     ("node:tls", include_str!("../../korvid/src/node/tls.js")),
+    ("node:tty", include_str!("../../korvid/src/node/tty.js")),
     ("node:url", include_str!("../../korvid/src/node/url.js")),
     ("node:util", include_str!("../../korvid/src/node/util.js")),
     (
@@ -79,6 +80,7 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     osTmpdir: "node:os",
     osUserInfo: "node:os",
     osConstants: "node:os",
+    ttyIsatty: "node:tty",
     processPlatform: "process.platform",
     processArch: "process.arch",
     processVersion: "process.versions",

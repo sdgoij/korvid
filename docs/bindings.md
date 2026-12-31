@@ -52,7 +52,7 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   `node:crypto`, `node:events`,
   `node:fs`, `node:fs/promises`, `node:http`, `node:https`, `node:net`,
   `node:os`, `node:path`, `node:perf_hooks`, `node:process`, `node:querystring`,
-  `node:stream`, `node:timers`, `node:tls`,
+  `node:stream`, `node:timers`, `node:tls`, `node:tty`,
   `node:url`, `node:util`, `node:worker_threads`, `node:zlib`) as
   ordinary JS modules resolvable only by the explicit built-in specifier;
   `node:os` exposes host facts from `sysinfo` plus `osHomedir`/`osTmpdir`/
@@ -61,7 +61,9 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   Node-style `Timeout`/`Immediate` objects with `ref`/`unref`/`refresh`/
   `destroy`, argument pass-through and `setImmediate`; `node:perf_hooks`
   exposes `performance` with `mark`/`measure`/entry accessors and a minimal
-  `PerformanceObserver`;
+  `PerformanceObserver`; `node:tty` exposes `isatty` (host check on fd 0/1/2)
+  and minimal `ReadStream`/`WriteStream` wrappers, and `process.stdout`/
+  `stderr`/`stdin.isTTY` query the same host check lazily;
 - implements `HostHooks` for the snapshot's module resolution (relative paths,
   dynamic imports, `"korvid"` built-in) and routes console output through
   `HostCallbacks`;
@@ -538,6 +540,7 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `osHomedir()` / `osTmpdir()` | Home and temporary directory paths (`os.homedir()`/`os.tmpdir()`). |
 | `osUserInfo()` | JSON user record `{ uid, gid, username, homedir, shell }` for `os.userInfo()`. |
 | `osConstants()` | JSON `{ signals }` map for `os.constants` (derived from rustix on Unix, fixed libuv-compatible values on Windows). |
+| `ttyIsatty(fd)` | Whether file descriptor 0/1/2 is attached to a terminal (`node:tty` and `process.*.isTTY`). |
 | `processPlatform()` | Node platform name (`win32`, `darwin`, `linux`, ...). |
 | `processArch()` | Node architecture name (`x64`, `arm64`, ...). |
 | `processVersion()` | The runner's package version (`process.version`/`versions`). |

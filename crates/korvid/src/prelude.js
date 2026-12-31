@@ -6189,9 +6189,19 @@ function installProcessBasics() {
     }
     throw new TypeError("process stream write: chunk must be a string, Buffer, TypedArray or ArrayBuffer");
   }
+  function processStreamIsTTY(fd) {
+    try {
+      return bridge().ttyIsatty(fd) === true;
+    } catch (error) {
+      void error;
+      return false;
+    }
+  }
   function createProcessStream(writer, fd) {
     const stream = {
-      isTTY: false,
+      get isTTY() {
+        return processStreamIsTTY(fd);
+      },
       writable: true,
       fd: fd,
       write: function write(chunk, encoding = undefined, callback = undefined) {
@@ -6420,7 +6430,9 @@ function installProcessBasics() {
   const processStdin = {
     readable: true,
     writable: false,
-    isTTY: false,
+    get isTTY() {
+      return processStreamIsTTY(0);
+    },
     fd: 0,
     setEncoding: function (encoding) {
       processStdinEncoding = encoding === undefined || encoding === null ? undefined : String(encoding);

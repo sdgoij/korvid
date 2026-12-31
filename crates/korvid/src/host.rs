@@ -3995,6 +3995,26 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("osConstants", os_constants)?;
 
+    let tty_isatty = context.create_function(
+        "ttyIsatty",
+        1,
+        Box::new(|call| {
+            use std::io::IsTerminal;
+            let fd = call.arg(0).and_then(|value| value.as_number());
+            let is_tty = match fd {
+                Some(value) if value.is_finite() && value.fract() == 0.0 => match value as i64 {
+                    0 => std::io::stdin().is_terminal(),
+                    1 => std::io::stdout().is_terminal(),
+                    2 => std::io::stderr().is_terminal(),
+                    _ => false,
+                },
+                _ => false,
+            };
+            Ok(JsValue::boolean(is_tty))
+        }),
+    )?;
+    bridge.set("ttyIsatty", tty_isatty)?;
+
     let process_exit_shared = shared.clone();
     let process_exit = context.create_function(
         "processExit",

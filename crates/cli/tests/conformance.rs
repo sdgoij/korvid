@@ -277,7 +277,7 @@ fn compiled_node_builtins_round_trip_and_launch() -> Result<(), String> {
     write(
         dir.path(),
         "src/main.js",
-        b"import { div } from \"korvid\";\nimport path from \"node:path\";\nimport { Buffer } from \"node:buffer\";\nimport os from \"node:os\";\nimport { setTimeout as timerSetTimeout } from \"node:timers\";\nimport { performance as perfPerformance } from \"node:perf_hooks\";\nimport process from \"node:process\";\nexport default async function main(app) {\n  const osOk = [os.platform() === process.platform, os.arch() === process.arch, os.EOL.length === (process.platform === \"win32\" ? 2 : 1), typeof timerSetTimeout === \"function\", typeof perfPerformance.now() === \"number\"].join(\",\");\n  await app.openWindow({}, () => div().child(path.posix.join(\"a\", \"b\") + \"|\" + Buffer.from(\"ok\").toString(\"hex\") + \"|\" + process.argv.join(\",\") + \"|\" + osOk));\n}\n",
+        b"import { div } from \"korvid\";\nimport path from \"node:path\";\nimport { Buffer } from \"node:buffer\";\nimport os from \"node:os\";\nimport { setTimeout as timerSetTimeout } from \"node:timers\";\nimport { performance as perfPerformance } from \"node:perf_hooks\";\nimport { isatty as ttyIsatty } from \"node:tty\";\nimport process from \"node:process\";\nexport default async function main(app) {\n  const osOk = [os.platform() === process.platform, os.arch() === process.arch, os.EOL.length === (process.platform === \"win32\" ? 2 : 1), typeof timerSetTimeout === \"function\", typeof perfPerformance.now() === \"number\", ttyIsatty(12345) === false].join(\",\");\n  await app.openWindow({}, () => div().child(path.posix.join(\"a\", \"b\") + \"|\" + Buffer.from(\"ok\").toString(\"hex\") + \"|\" + process.argv.join(\",\") + \"|\" + osOk));\n}\n",
     );
     let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
     let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
@@ -289,7 +289,7 @@ fn compiled_node_builtins_round_trip_and_launch() -> Result<(), String> {
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
     let tree = app.render(1).map_err(|error| error.to_string())?;
     assert!(
-        tree.contains("a/b|6f6b|compiled,--flag|true,true,true,true,true"),
+        tree.contains("a/b|6f6b|compiled,--flag|true,true,true,true,true,true"),
         "unexpected tree: {tree}"
     );
     Ok(())

@@ -30,6 +30,7 @@ pub(crate) fn is_node_builtin(specifier: &str) -> bool {
             | "node:stream"
             | "node:timers"
             | "node:tls"
+            | "node:tty"
             | "node:url"
             | "node:util"
             | "node:worker_threads"
