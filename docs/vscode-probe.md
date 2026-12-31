@@ -160,7 +160,7 @@ The relevant current capabilities, from the Korvid design documents:
   compiled-snapshot workers, `eval`/data-URL entries, port/`ArrayBuffer`
   transfer, `resourceLimits.stackSizeMb`), `zlib`; `process`
   is a subset
-  (`argv`, `execPath`/`argv0`, env, cwd, platform, arch, version, pid,
+  (`argv`, `execPath`/`argv0`, env, cwd, chdir, platform, arch, version, pid,
   nextTick, `exit`/`exitCode`, `kill` for tracked children, exit listeners run
   at realm finish, `stdout`/`stderr` writable streams, `execArgv = []`, and
   fork IPC `send`/`disconnect`/`connected`/`channel`, `ppid`, and a minimal

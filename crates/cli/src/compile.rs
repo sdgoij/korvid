@@ -70,6 +70,7 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     monotonicNow: "performance.now",
     processArgv: "process.argv",
     processCwd: "process.cwd",
+    processChdir: "process.chdir",
     processPlatform: "process.platform",
     processArch: "process.arch",
     processVersion: "process.versions",

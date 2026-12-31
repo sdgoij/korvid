@@ -209,6 +209,8 @@ struct HostState {
     net_listen: NetCapability,
     /// Child-process spawning policy for `node:child_process` (ADR 032).
     process: ProcessCapability,
+    /// Filesystem capability policy; gates `process.chdir`.
+    fs: FsCapability,
     net_transport: Option<Arc<dyn NetTransport>>,
     next_fetch_id: u64,
     fetch_jobs: Vec<FetchJob>,
@@ -536,6 +538,7 @@ impl Shared {
             net: net_capability,
             net_listen: net_listen_capability,
             process: process_capability,
+            fs: bundle.fs().clone(),
             net_transport,
             host_modules: host_modules.clone(),
             worker_bundle: Some(bundle.clone()),
@@ -3890,6 +3893,14 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("processCwd", process_cwd)?;
 
+    let process_chdir_shared = shared.clone();
+    let process_chdir = context.create_function(
+        "processChdir",
+        1,
+        Box::new(move |call| native_process_chdir(call, &process_chdir_shared)),
+    )?;
+    bridge.set("processChdir", process_chdir)?;
+
     let process_platform = context.create_function(
         "processPlatform",
         0,
@@ -5911,6 +5922,62 @@ fn native_process_exit(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVal
     state.quitting = true;
     state.actions.push(Action::App(AppAction::Quit));
     Ok(JsValue::undefined())
+}
+
+fn native_process_chdir(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let directory = call
+        .arg(0)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error("process.chdir: directory must be a string"))?;
+    let capability = shared.state().borrow().fs.clone();
+    let payload = match change_directory(&capability, &directory) {
+        Ok(()) => serde_json::json!({ "ok": true }),
+        Err((code, message)) => serde_json::json!({ "error": code, "message": message }),
+    };
+    Ok(JsValue::string(payload.to_string()))
+}
+
+fn change_directory(capability: &FsCapability, directory: &str) -> Result<(), (String, String)> {
+    if directory.trim().is_empty() {
+        return Err((
+            "EINVAL".to_owned(),
+            "process.chdir: directory must be a non-empty string".to_owned(),
+        ));
+    }
+    let target = std::path::Path::new(directory);
+    match capability {
+        FsCapability::Disabled => Err((
+            "EPERM".to_owned(),
+            "korvid: process.chdir is not available (capabilities.fs is disabled)".to_owned(),
+        )),
+        FsCapability::Full => std::env::set_current_dir(target).map_err(chdir_io_error),
+        FsCapability::Rooted(root) => {
+            let resolved = if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                std::env::current_dir().map_err(chdir_io_error)?.join(target)
+            };
+            let canonical_target = std::fs::canonicalize(&resolved).map_err(chdir_io_error)?;
+            let canonical_root = std::fs::canonicalize(root).map_err(chdir_io_error)?;
+            if !canonical_target.starts_with(&canonical_root) {
+                return Err((
+                    "EACCES".to_owned(),
+                    "process.chdir: directory is outside the fs root".to_owned(),
+                ));
+            }
+            std::env::set_current_dir(&canonical_target).map_err(chdir_io_error)
+        }
+    }
+}
+
+fn chdir_io_error(error: std::io::Error) -> (String, String) {
+    let code = match error.kind() {
+        std::io::ErrorKind::NotFound => "ENOENT",
+        std::io::ErrorKind::PermissionDenied => "EACCES",
+        std::io::ErrorKind::AlreadyExists => "EEXIST",
+        _ => "EINVAL",
+    };
+    (code.to_owned(), error.to_string())
 }
 
 fn native_process_kill_pid(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {

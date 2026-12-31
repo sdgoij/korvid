@@ -277,6 +277,7 @@ realm). `process.kill` terminates tracked children, `process.exit`/
 listeners run when a realm finishes, and `process.stdout`/`stderr` are minimal
 writable streams, a minimal `process.stdin` readable stream, `process.ppid`
 and Unix `process.on('SIGINT')`-style signal listeners are available.
+`process.chdir` is gated by the fs capability and confined to a rooted fs.
 Process-tree teardown on Unix is implemented; worker `eval`/data-URL entries
 (including compiled builds) and `resourceLimits.stackSizeMb` are supported.
 Windows job objects, non-stack worker resource limits, `SharedArrayBuffer`/

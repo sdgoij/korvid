@@ -913,6 +913,20 @@ process.on("message", (message) => {
 "#,
     );
     write_file(
+        &project.join("tests/child-chdir.js"),
+        r#"import path from "node:path";
+
+process.chdir("src");
+let missing = "none";
+try {
+  process.chdir("__missing__");
+} catch (error) {
+  missing = error.code;
+}
+process.send("cwd=" + path.basename(process.cwd()) + "|missing=" + missing);
+"#,
+    );
+    write_file(
         &project.join("tests/fork.test.js"),
         r#"import { expect, test } from "korvid/test";
 import { fork } from "node:child_process";
@@ -1037,6 +1051,20 @@ test("fork child receives OS signals", async () => {
   expect(await closed).toBe(0);
   expect(messages.join("|")).toBe("ready:arm|signal:SIGUSR1");
 });
+
+test("fork child can change its working directory", async () => {
+  const child = fork("tests/child-chdir.js");
+  const reply = await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("message", resolve);
+  });
+  expect(reply).toBe("cwd=src|missing=ENOENT");
+  const code = await new Promise((resolve) => {
+    child.once("close", (exitCode) => resolve(exitCode));
+    child.disconnect();
+  });
+  expect(code).toBe(0);
+});
 "#,
     );
     let run = korvid(&project, &["test"]);
@@ -1060,6 +1088,10 @@ test("fork child receives OS signals", async () => {
     );
     assert!(
         text.contains("PASS tests/fork.test.js > fork child receives OS signals"),
+        "{text}"
+    );
+    assert!(
+        text.contains("PASS tests/fork.test.js > fork child can change its working directory"),
         "{text}"
     );
 }

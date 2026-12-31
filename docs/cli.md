@@ -1099,7 +1099,10 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   finishes, `process.stdout`/`stderr` are minimal writable streams over the
   host console (following the child's stdio pipe/inherit/ignore), and
   `process.stdin` is a minimal readable stream over shared stdin (`data`/`end`
-  events, `setEncoding`, `resume`/`pause`, `pipe`). On Unix
+  events, `setEncoding`, `resume`/`pause`, `pipe`). `process.chdir(directory)`
+  changes the host working directory for the whole process (all realms) and is
+  gated by the fs capability: with `fs = false` it throws `EPERM`, and a rooted
+  fs refuses targets outside its root with `EACCES`. On Unix
   `process.on('SIGINT')`/`SIGTERM`/`SIGHUP`/`SIGQUIT`/`SIGUSR1`/`SIGUSR2`/
   `SIGWINCH`/`SIGCONT`/`SIGCHLD`/`SIGALRM` listeners receive OS signals sent
   to the process (a signal without any listener keeps its default action; a

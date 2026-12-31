@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use korvid::{Bundle, Headless, ProcessCapability, RunnerError};
+use korvid::{Bundle, FsCapability, Headless, ProcessCapability, RunnerError};
 use serde_json::Value;
 
 fn parse(json: &str) -> Value {
@@ -834,4 +834,70 @@ fn process_signal_listeners_receive_os_signals() -> Result<(), String> {
     let target = rustix::process::Pid::from_raw(pid).ok_or_else(|| "invalid process id".to_owned())?;
     rustix::process::kill_process(target, rustix::process::Signal::USR1).map_err(|error| format!("kill: {error}"))?;
     wait_for(&app, "signal=SIGUSR1")
+}
+
+const PROCESS_CHDIR_MAIN: &str = r#"
+import { div } from "korvid";
+
+export default async function main(app) {
+  let invalid = "none";
+  try {
+    process.chdir(5);
+  } catch (error) {
+    invalid = error.name;
+  }
+  let out = "none";
+  try {
+    process.chdir(".");
+  } catch (error) {
+    out = "error=" + error.code + "|" + error.message;
+  }
+  await app.openWindow({}, () => div().child(invalid + "|" + out));
+}
+"#;
+
+#[test]
+fn process_chdir_is_refused_when_fs_capability_is_disabled() -> Result<(), String> {
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", PROCESS_CHDIR_MAIN)
+            .with_fs(FsCapability::Disabled),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(
+        &app,
+        "TypeError|error=EPERM|korvid: process.chdir is not available (capabilities.fs is disabled)",
+    )
+}
+
+#[test]
+fn process_chdir_is_confined_to_the_fs_root() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let root = dir.path().join("root");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&outside).map_err(|error| error.to_string())?;
+    let target = serde_json::to_string(&outside.to_string_lossy().into_owned()).unwrap_or_default();
+    let main = format!(
+        r#"
+import {{ div }} from "korvid";
+
+export default async function main(app) {{
+  let out = "none";
+  try {{
+    process.chdir({target});
+  }} catch (error) {{
+    out = "error=" + error.code + "|" + error.message;
+  }}
+  await app.openWindow({{}}, () => div().child(out));
+}}
+"#
+    );
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", main)
+            .with_fs(FsCapability::Rooted(root)),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "error=EACCES|process.chdir: directory is outside the fs root")
 }

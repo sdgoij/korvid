@@ -525,6 +525,7 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `monotonicNow()` | Milliseconds from the host's monotonic clock (`performance.now`). |
 | `processArgv()` | JSON array of the app's argument vector (`process.argv`). |
 | `processCwd()` | The host's current working directory (`process.cwd()`). |
+| `processChdir(directory)` | Change the host working directory for `process.chdir`; returns `{ ok: true }` or `{ error, message }` JSON, gated by the fs capability (rooted fs confines the target). |
 | `processPlatform()` | Node platform name (`win32`, `darwin`, `linux`, ...). |
 | `processArch()` | Node architecture name (`x64`, `arm64`, ...). |
 | `processVersion()` | The runner's package version (`process.version`/`versions`). |

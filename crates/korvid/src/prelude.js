@@ -5999,6 +5999,22 @@ function installProcessBasics() {
     enumerable: true,
     configurable: true,
   });
+  defineIfAbsent("chdir", {
+    value: function chdir(directory) {
+      if (typeof directory !== "string" || directory.length === 0) {
+        throw new TypeError("process.chdir: directory must be a non-empty string");
+      }
+      const result = JSON.parse(bridge().processChdir(directory));
+      if (result.error !== undefined) {
+        const error = new Error(result.message);
+        error.code = result.error;
+        throw error;
+      }
+    },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
   defineIfAbsent("platform", {
     get() {
       return bridge().processPlatform();

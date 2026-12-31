@@ -282,6 +282,9 @@ Additions to the prelude's `process` object:
 - `process.stdout`/`process.stderr`: writable streams over the host console
   (already emulated for `console`); `process.stdin` remains a later stream
   binding. Existing `processEnv`/`cwd`/`platform`/`arch`/`version` shapes stay.
+- `process.chdir(directory)`: gated by the fs capability (disabled fs throws
+  `EPERM`, a rooted fs refuses directories outside its root with `EACCES`); the
+  change is process-wide, matching Node.
 - Signals/exit hooks (`process.on('exit')`, `SIGINT`/`SIGTERM`) are recorded
   and run by the realm teardown path; the exact Unix signal forwarding model
   is a follow-up.
@@ -337,7 +340,7 @@ payloads).
 |---|---|---|
 | `node:worker_threads` | `Worker`, `parentPort`, `workerData`, `postMessage`/`on('message')`, `terminate`, `ref`/`unref`, `exit`/`error`/`message` events, `MessageChannel`, `MessagePort`, `isMainThread` | nested workers, `receiveMessageOnPort`, `eval`/`data:` entries, worker `resourceLimits` |
 | `node:child_process` | `spawn`, `execFile`, `fork`, `exec`, `ChildProcess` streams/events, `kill` | `spawnSync`/`execFileSync`/`execSync`, `send` handles, shell quoting helpers, detached/process groups |
-| `process` | `pid`/`ppid`/`argv0`/`execPath`, `send`/`disconnect`/`connected`, `exit`/`exitCode`, `kill`, `stdin` stream | OS signal listeners, `chdir` policy |
+| `process` | `pid`/`ppid`/`argv0`/`execPath`, `send`/`disconnect`/`connected`, `exit`/`exitCode`, `kill`, `stdin` stream | `process.env` inheritance policy |
 | bridge | `processSpawn`/`processWrite`/`processEnd`/`processKill`/`processSend`/`pollProcessEvents`, `workerSpawn`/`workerSend`/`workerTerminate`/`pollWorkerEvents`, `portCreate`/`portPost`/`portClose` | handle passing, transferables |
 | capabilities | `[capabilities] process` | worker limits, shell allowlist semantics refinement |
 
@@ -493,7 +496,9 @@ realm finishes (main app quit, fork child exit or normal worker exit),
 `process.stdout`/`stderr` are minimal writable streams over the host's
 stdout/stderr (pipe/inherit/ignore follow the child's stdio), `process.execArgv`
 is an empty array, `process.ppid` reports the OS parent (rustix on Unix,
-sysinfo on Windows), `process.stdin` is a minimal readable EventEmitter stream
+sysinfo on Windows), `process.chdir(directory)` changes the host working
+directory process-wide behind the fs capability (disabled fs throws `EPERM`,
+rooted fs keeps the target inside its root), `process.stdin` is a minimal readable EventEmitter stream
 fed by one shared stdin reader thread (data/end events, `setEncoding` utf8/hex/
 base64, `resume`/`pause`, `pipe`), and worker ids are process-global so nested
 workers relay messages through their parent without colliding in the port hub. `child.kill`
