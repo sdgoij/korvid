@@ -39,6 +39,7 @@ and one JS runtime; only the source of the runner bytes differs.
 ```text
 counter/
   korvid.toml           # manifest (required)
+  .gitignore             # target/, dist/
   src/
     main.js              # entry module (default: src/main.js)
     ...
@@ -57,7 +58,8 @@ counter/
 ```
 
 `korvid init` creates the manifest, `src/main.js` (the counter fixture),
-`assets/.gitkeep` (so the default `assets/**` include matches), `korvid.d.ts`,
+`assets/.gitkeep` (so the default `assets/**` include matches), `.gitignore`
+(`target/`, `dist/`), `korvid.d.ts`,
 and a `tsconfig.json` that includes the declaration file so editors and `tsc`
 can check JS/TS against the API. Korvid accepts TypeScript modules
 (`.ts`, `.tsx`, `.mts`) and erases type syntax in process with OXC before the
@@ -80,6 +82,7 @@ src/main.ts            # typed app entry opening the counter window
 src/counter.ts         # typed Counter component
 tests/counter.test.ts  # headless test suite
 assets/.gitkeep
+.gitignore             # target/, dist/
 korvid.d.ts
 tsconfig.json          # covers src/tests .ts/.tsx plus korvid.d.ts
 ```
@@ -843,7 +846,7 @@ that, not the only way to embed the bindings.
 
 | Command | Purpose |
 |---|---|
-| `korvid init [--template counter\|typescript\|react] [dir]` | Scaffold a project: default counter fixture, the TypeScript counter template (`.ts` sources, `.test.ts` suite, tsconfig), or the React template (JSX sources, pinned npm React dependencies and `korvid.lock`, test and tsconfig), plus `korvid.toml`, `korvid.d.ts`, `tsconfig.json`. |
+| `korvid init [--template counter\|typescript\|react] [dir]` | Scaffold a project: default counter fixture, the TypeScript counter template (`.ts` sources, `.test.ts` suite, tsconfig), or the React template (JSX sources, pinned npm React dependencies and `korvid.lock`, test and tsconfig), plus `korvid.toml`, `.gitignore`, `korvid.d.ts`, `tsconfig.json`. |
 | `korvid check [--target <triple>]` | Validate manifest, entry, static imports and specifiers, JS/TS/JSON syntax, WebAssembly modules, asset globs, capabilities; report snapshot size, native asset count/size and active native packages. `--target` loads the project and selects native assets for that build target. TypeScript syntax is erased in process (ADR 025); optional type check when a `tsconfig.json` is present and `tsc` is available. |
 | `korvid build` | Produce the single executable in `dist/<name>[.exe]`. Flags: `--target <triple>`, `--out <path>`, `--profile dev|release` (host plugins). `--target` also drives package checks and native asset selection for the snapshot; the summary reports native asset size when present. |
 | `korvid run` | Run once from disk (alias for `dev --no-watch`), forwarding app arguments after `--`. Stock projects run in the CLI process; plugin projects use `host-dev` unless `--dynamic-plugin` is given. Flags: `--quiet`, `--dynamic-plugin`. |

@@ -151,6 +151,7 @@ fn init_typescript_template_scaffolds_and_runs_its_tests() {
         "created src/main.ts",
         "created src/counter.ts",
         "created tests/counter.test.ts",
+        "created .gitignore",
         "created tsconfig.json",
     ] {
         assert!(text.contains(created), "{text}");
@@ -232,6 +233,7 @@ fn init_check_doctor_and_stock_build() {
     let created = stdout(&korvid(dir.path(), &["init", "copy"]));
     assert!(created.contains("created korvid.toml"), "{created}");
     assert!(created.contains("created src/main.js"), "{created}");
+    assert!(created.contains("created .gitignore"), "{created}");
     assert!(created.contains("created korvid.d.ts"), "{created}");
     assert!(created.contains("created tsconfig.json"), "{created}");
 

@@ -58,6 +58,7 @@ const REACT_LOCKFILE: &str = include_str!("../templates/react/korvid.lock");
 const REACT_TESTS: &str = include_str!("../templates/react/tests/app.test.js");
 const REACT_TSCONFIG: &str = include_str!("../templates/react/tsconfig.json");
 const REACT_GITIGNORE: &str = include_str!("../templates/react/.gitignore");
+const GITIGNORE: &str = "target/\ndist/\n";
 
 /// The project templates `korvid init` can scaffold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +165,7 @@ pub fn init_with_template(target: &Path, template: InitTemplate) -> Result<Vec<P
             ("korvid.toml", manifest.as_str()),
             ("src/main.js", COUNTER_TEMPLATE),
             ("assets/.gitkeep", ""),
+            (".gitignore", GITIGNORE),
             ("korvid.d.ts", DTS),
             ("tsconfig.json", TSCONFIG),
         ],
@@ -173,6 +175,7 @@ pub fn init_with_template(target: &Path, template: InitTemplate) -> Result<Vec<P
             ("src/counter.ts", TYPESCRIPT_COUNTER),
             ("tests/counter.test.ts", TYPESCRIPT_TESTS),
             ("assets/.gitkeep", ""),
+            (".gitignore", GITIGNORE),
             ("korvid.d.ts", DTS),
             ("tsconfig.json", TYPESCRIPT_TSCONFIG),
         ],
@@ -772,6 +775,7 @@ mod tests {
                 PathBuf::from("korvid.toml"),
                 PathBuf::from("src/main.js"),
                 PathBuf::from("assets/.gitkeep"),
+                PathBuf::from(".gitignore"),
                 PathBuf::from("korvid.d.ts"),
                 PathBuf::from("tsconfig.json")
             ]
@@ -781,6 +785,8 @@ mod tests {
         assert_eq!(manifest.package.entry, "src/main.js");
         let dts = std::fs::read_to_string(target.join("korvid.d.ts")).map_err(|error| error.to_string())?;
         assert_eq!(dts, DTS);
+        let ignore = std::fs::read_to_string(target.join(".gitignore")).map_err(|error| error.to_string())?;
+        assert_eq!(ignore, GITIGNORE);
         let source = std::fs::read_to_string(target.join("src/main.js")).map_err(|error| error.to_string())?;
         assert_eq!(source, COUNTER_TEMPLATE);
 
@@ -810,6 +816,7 @@ mod tests {
                 PathBuf::from("src/counter.ts"),
                 PathBuf::from("tests/counter.test.ts"),
                 PathBuf::from("assets/.gitkeep"),
+                PathBuf::from(".gitignore"),
                 PathBuf::from("korvid.d.ts"),
                 PathBuf::from("tsconfig.json")
             ]
@@ -817,6 +824,8 @@ mod tests {
         let manifest = Manifest::load(&target).map_err(|error| error.to_string())?;
         assert_eq!(manifest.package.name, "ts-app");
         assert_eq!(manifest.package.entry, "src/main.ts");
+        let ignore = std::fs::read_to_string(target.join(".gitignore")).map_err(|error| error.to_string())?;
+        assert_eq!(ignore, GITIGNORE);
         let main = std::fs::read_to_string(target.join("src/main.ts")).map_err(|error| error.to_string())?;
         assert_eq!(main, TYPESCRIPT_MAIN);
         let counter = std::fs::read_to_string(target.join("src/counter.ts")).map_err(|error| error.to_string())?;
