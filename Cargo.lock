@@ -3792,6 +3792,7 @@ dependencies = [
  "libloading",
  "macros",
  "notify 8.2.2",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

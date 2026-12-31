@@ -5033,13 +5033,16 @@ fn native_process_end(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValu
 
 fn native_process_kill(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let id = arg_u64(call, 0, "processKill process")?;
-    let _signal = call.arg(1).and_then(|value| value.as_string());
+    let signal = call
+        .arg(1)
+        .and_then(|value| value.as_string())
+        .unwrap_or_else(|| "SIGTERM".to_owned());
     let (capability, manager) = {
         let state_rc = shared.state();
         let state = state_rc.borrow();
         (state.process.clone(), state.processes.clone())
     };
-    let killed = manager.kill(id, &capability).map_err(type_error)?;
+    let killed = manager.kill(id, &signal, &capability).map_err(type_error)?;
     Ok(JsValue::boolean(killed))
 }
 

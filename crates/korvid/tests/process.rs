@@ -541,7 +541,9 @@ export default async function main(app) {
   let esrch = "none";
   const child = spawn(__PROGRAM__, __ARGS__);
   child.on("spawn", () => {
+    let alive = false;
     try {
+      alive = process.kill(child.pid, 0);
       killed = process.kill(child.pid);
     } catch (error) {
       out = "error=" + error.message;
@@ -551,9 +553,10 @@ export default async function main(app) {
     } catch (error) {
       esrch = error.code;
     }
+    out = "alive=" + alive + "|killed=" + killed + "|esrch=" + esrch;
   });
   child.on("exit", () => {
-    out = "killed=" + killed + "|exited=true|esrch=" + esrch;
+    out = out + "|exited=true";
   });
   await app.openWindow({}, () => div().child(out));
 }
@@ -577,7 +580,38 @@ fn process_kill_terminates_a_tracked_child() -> Result<(), String> {
             .with_process(ProcessCapability::Unrestricted),
     )
     .map_err(|error| error.to_string())?;
-    wait_for(&app, "killed=true|exited=true|esrch=ESRCH")
+    wait_for(&app, "alive=true|killed=true|esrch=ESRCH|exited=true")
+}
+
+#[cfg(unix)]
+const KILL_SIGNAL_MAIN: &str = r#"
+import { div } from "korvid";
+import { spawn } from "node:child_process";
+
+export default async function main(app) {
+  let out = "pending";
+  const child = spawn("sh", ["-c", "sleep 10"]);
+  let killed = false;
+  child.on("spawn", () => {
+    killed = child.kill("SIGTERM");
+  });
+  child.on("exit", (code, signal) => {
+    out = "killed=" + killed + "|code=" + code + "|signal=" + signal;
+  });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[cfg(unix)]
+#[test]
+fn child_kill_forwards_the_requested_unix_signal() -> Result<(), String> {
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", KILL_SIGNAL_MAIN)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "killed=true|code=null|signal=SIGTERM")
 }
 
 const PROCESS_KILL_DISABLED_MAIN: &str = r#"

@@ -702,7 +702,7 @@ impl ProcessManager {
         }
     }
 
-    pub(crate) fn kill(&self, id: u64, capability: &ProcessCapability) -> Result<bool, String> {
+    pub(crate) fn kill(&self, id: u64, signal: &str, capability: &ProcessCapability) -> Result<bool, String> {
         let Ok(registry) = self.inner.lock() else {
             return Ok(false);
         };
@@ -710,11 +710,11 @@ impl ProcessManager {
             return Ok(false);
         };
         authorize_spawn(capability, &handle.program)?;
-        Ok(handle.kill.send(ChildCommand::Kill).is_ok())
+        kill_child_handle(handle, signal)
     }
 
-    /// `process.kill(pid, signal)` for a child tracked by this realm. Signals
-    /// terminate the child directly (`SIG0`/`"0"` only probes existence).
+    /// `process.kill(pid, signal)` for a child tracked by this realm. `0`
+    /// probes whether the child is still alive.
     pub(crate) fn kill_pid(&self, pid: u32, signal: &str, capability: &ProcessCapability) -> Result<String, String> {
         if matches!(capability, ProcessCapability::Disabled) {
             return Err("korvid: process control is disabled: set `[capabilities] process` in korvid.toml".to_owned());
@@ -726,13 +726,9 @@ impl ProcessManager {
         let Some(handle) = registry.processes.values().find(|handle| handle.pid == pid) else {
             return Ok(serde_json::json!({ "error": "ESRCH" }).to_string());
         };
-        if signal == "0" {
-            return Ok(serde_json::json!({ "ok": true }).to_string());
-        }
-        if handle.kill.send(ChildCommand::Kill).is_ok() {
-            Ok(serde_json::json!({ "ok": true }).to_string())
-        } else {
-            Ok(serde_json::json!({ "error": "ESRCH" }).to_string())
+        match kill_child_handle(handle, signal)? {
+            true => Ok(serde_json::json!({ "ok": true }).to_string()),
+            false => Ok(serde_json::json!({ "error": "ESRCH" }).to_string()),
         }
     }
 
@@ -1097,6 +1093,76 @@ fn signal_name(signal: i32) -> String {
         other => return format!("SIG{other}"),
     }
     .to_owned()
+}
+
+fn kill_child_handle(handle: &ProcessHandle, signal: &str) -> Result<bool, String> {
+    #[cfg(unix)]
+    {
+        send_unix_signal(handle.pid, signal)
+    }
+    #[cfg(not(unix))]
+    {
+        if signal == "0" {
+            return Ok(true);
+        }
+        Ok(handle.kill.send(ChildCommand::Kill).is_ok())
+    }
+}
+
+#[cfg(unix)]
+fn send_unix_signal(pid: u32, signal: &str) -> Result<bool, String> {
+    use rustix::process::{Pid, kill_process, test_kill_process};
+    let raw = i32::try_from(pid).map_err(|_| "child_process: pid is out of range".to_owned())?;
+    let target = Pid::from_raw(raw).ok_or_else(|| "child_process: invalid pid".to_owned())?;
+    if signal == "0" {
+        return match test_kill_process(target) {
+            Ok(()) => Ok(true),
+            Err(rustix::io::Errno::SRCH) => Ok(false),
+            Err(error) => Err(format!("child_process: kill: {error}")),
+        };
+    }
+    let parsed = parse_unix_signal(signal)?;
+    match kill_process(target, parsed) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::SRCH) => Ok(false),
+        Err(error) => Err(format!("child_process: kill: {error}")),
+    }
+}
+
+#[cfg(unix)]
+fn parse_unix_signal(signal: &str) -> Result<rustix::process::Signal, String> {
+    use rustix::process::Signal;
+    let trimmed = signal.trim();
+    if let Ok(raw) = trimmed.parse::<i32>() {
+        return Signal::from_named_raw(raw).ok_or_else(|| format!("child_process: unknown signal `{signal}`"));
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let name = upper.strip_prefix("SIG").unwrap_or(&upper);
+    let parsed = match name {
+        "HUP" => Signal::HUP,
+        "INT" => Signal::INT,
+        "QUIT" => Signal::QUIT,
+        "ILL" => Signal::ILL,
+        "TRAP" => Signal::TRAP,
+        "ABRT" | "IOT" => Signal::ABORT,
+        "BUS" => Signal::BUS,
+        "FPE" => Signal::FPE,
+        "KILL" => Signal::KILL,
+        "USR1" => Signal::USR1,
+        "SEGV" => Signal::SEGV,
+        "USR2" => Signal::USR2,
+        "PIPE" => Signal::PIPE,
+        "ALRM" => Signal::ALARM,
+        "TERM" => Signal::TERM,
+        "CHLD" | "CLD" => Signal::CHILD,
+        "CONT" => Signal::CONT,
+        "STOP" => Signal::STOP,
+        "TSTP" => Signal::TSTP,
+        "URG" => Signal::URG,
+        "WINCH" => Signal::WINCH,
+        _ => return Err(format!("child_process: unknown signal `{signal}`")),
+    };
+    Ok(parsed)
 }
 
 /// Check whether the process capability allows spawning `program`.

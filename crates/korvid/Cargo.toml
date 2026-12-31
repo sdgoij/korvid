@@ -87,6 +87,9 @@ gpui_platform_macos.workspace = true
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 gpui_platform_linux.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 # PEM helpers for the TLS server headless test.
 base64.workspace = true
