@@ -530,6 +530,8 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `processVersion()` | The runner's package version (`process.version`/`versions`). |
 | `processPid()` | The runner process id (`process.pid`). |
 | `processExecPath()` | The current executable path (`process.execPath`/`process.argv0`). |
+| `processExit(code)` | Request a realm exit with `code` (`process.exit`); `process.exitCode` itself is kept in JS and read through the `__korvid_process_exit_code` hook when a fork child or worker loop ends. |
+| `processKillPid(pid, signal)` | Terminate a child tracked by the realm for `process.kill` (`0` only probes); gated by `[capabilities] process`. |
 | `processSpawnSync(command, argsJson, optionsJson)` | Run a child to completion on the calling thread (`spawnSync`), returning JSON status/signal/stdout/stderr/error. |
 | `processFork(modulePath, argsJson, optionsJson)` | Resolve and spawn a `fork` child from the current executable, returning `{ id, pid }` JSON or `{ error }`. |
 | `processSend(id, dataJson)` / `processDisconnect(id)` | Queue an IPC frame or close the IPC channel of a child process. |

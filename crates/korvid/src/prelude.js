@@ -5920,6 +5920,76 @@ function installProcessBasics() {
     enumerable: true,
     configurable: true,
   });
+  let processExitCodeValue = undefined;
+  function normalizeExitCode(value, label) {
+    if (value === undefined || value === null) {
+      return undefined;
+    }
+    const code = typeof value === "string" ? Number(value) : value;
+    if (typeof code !== "number" || !Number.isInteger(code)) {
+      throw new TypeError(label + " must be an integer, a numeric string, null or undefined");
+    }
+    return code;
+  }
+  defineIfAbsent("exitCode", {
+    get() {
+      return processExitCodeValue;
+    },
+    set(value) {
+      normalizeExitCode(value, "process.exitCode");
+      processExitCodeValue = value;
+    },
+    enumerable: true,
+    configurable: true,
+  });
+  defineIfAbsent("exit", {
+    value: function exit(code = undefined) {
+      let normalized =
+        code === undefined
+          ? normalizeExitCode(processExitCodeValue, "process.exitCode")
+          : normalizeExitCode(code, "process.exit");
+      if (normalized === undefined) {
+        normalized = 0;
+      }
+      bridge().processExit(normalized);
+    },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "__korvid_process_exit_code", {
+    value: function () {
+      const code = normalizeExitCode(processExitCodeValue, "process.exitCode");
+      return code === undefined ? null : code;
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  defineIfAbsent("kill", {
+    value: function kill(pid, signal = undefined) {
+      const target = typeof pid === "string" ? Number(pid) : pid;
+      if (typeof target !== "number" || !Number.isInteger(target) || target <= 0) {
+        throw new TypeError("process.kill: pid must be a positive integer");
+      }
+      const sig = signal === undefined || signal === null ? "SIGTERM" : String(signal);
+      const result = JSON.parse(bridge().processKillPid(target, sig));
+      if (result.error === "ESRCH") {
+        const error = new Error("kill ESRCH: no such process " + target);
+        error.code = "ESRCH";
+        throw error;
+      }
+      if (result.error !== undefined) {
+        const error = new Error(String(result.error));
+        error.code = String(result.error);
+        throw error;
+      }
+      return result.ok === true;
+    },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
   defineIfAbsent("nextTick", {
     value: function nextTick(callback, ...args) {
       if (typeof callback !== "function") {

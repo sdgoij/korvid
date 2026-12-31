@@ -463,9 +463,13 @@ Phase 4 (sync APIs) has started: `spawnSync`, `execFileSync` and `execSync` run
 a child to completion on the calling realm's thread with the same capability
 gate, `cwd`/`env`/`stdio`/`input`/`timeout`/`maxBuffer` handling, and Node-shaped
 result/error objects. In the main GPUI realm these calls block the UI until the
-child exits (documented; an opt-in/worker-only policy is a follow-up). Signals
-and exit hooks, process-tree termination, Windows job objects, compiled
-snapshot fork and `process.ppid`/`exit` globals remain open.
+child exits (documented; an opt-in/worker-only policy is a follow-up).
+`process.kill(pid, signal)` terminates tracked children (gated by the process
+capability; `0` probes existence) and `process.exit`/`process.exitCode` record
+an exit status: fork children and worker realms honor it when their loop ends,
+and the main realm requests a quit (JS continues the current turn before the
+loop stops). Accurate signal forwarding/hooks, process-tree termination, Windows
+job objects, compiled snapshot fork and `process.ppid` remain open.
 
 ## Files likely touched
 

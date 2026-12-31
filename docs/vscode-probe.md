@@ -159,8 +159,9 @@ The relevant current capabilities, from the Korvid design documents:
   `workerData`, `terminate`, `ref`/`unref`), `zlib`; `process`
   is a subset
   (`argv`, `execPath`/`argv0`, env, cwd, platform, arch, version, pid,
-  nextTick, and fork IPC `send`/`disconnect`/`connected`/`channel`; no `ppid`,
-  `execArgv` or exit hooks yet) and `NODE_ENV` is fixed by mode.
+  nextTick, `exit`/`exitCode`, `kill` for tracked children, and fork IPC
+  `send`/`disconnect`/`connected`/`channel`; no `ppid`, `execArgv` or exit
+  hooks yet) and `NODE_ENV` is fixed by mode.
 - **Native packages:** Node-API 8 bridge (145 functions), async work,
   threadsafe functions, promises, classes, buffers and finalizers; loader
   shims for `node-gyp-build` and `bindings`; package adapters; prebuilt
@@ -684,7 +685,7 @@ full VS Code `out/` build.
    [ADR 032](adr/0032-process-worker-model-and-ipc.md) (`worker_threads`,
    `child_process`/`fork`/IPC, `[capabilities] process`): worker threads,
    child processes, source-bundle fork IPC and sync spawn/exec variants have
-   landed; signals, process-tree teardown, compiled-snapshot fork and richer
-   clone values remain.
+   landed; signal hooks, process-tree teardown, compiled-snapshot fork and
+   richer clone values remain.
 5. Start the P0 Node stdlib work using real package acceptance cases; this work
    is shared by options C and D.

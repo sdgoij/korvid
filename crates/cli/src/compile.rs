@@ -122,6 +122,8 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     processDisconnect: "child_process IPC",
     processFork: "node:child_process",
     processExecPath: "process.execPath",
+    processExit: "process.exit",
+    processKillPid: "process.kill",
     ipcSend: "process.send",
     ipcDisconnect: "process.disconnect",
     ipcConnected: "process.connected",

@@ -303,6 +303,7 @@ struct ProcessHandle {
     kill: Sender<ChildCommand>,
     stdin: Option<Sender<StdinCommand>>,
     ipc: Option<IpcHandle>,
+    pid: u32,
     program: String,
     detached: bool,
     refed: bool,
@@ -651,6 +652,7 @@ impl ProcessManager {
                 kill: kill_sender,
                 stdin: stdin_sender,
                 ipc,
+                pid,
                 program: request.program,
                 detached: request.detached,
                 refed: true,
@@ -709,6 +711,29 @@ impl ProcessManager {
         };
         authorize_spawn(capability, &handle.program)?;
         Ok(handle.kill.send(ChildCommand::Kill).is_ok())
+    }
+
+    /// `process.kill(pid, signal)` for a child tracked by this realm. Signals
+    /// terminate the child directly (`SIG0`/`"0"` only probes existence).
+    pub(crate) fn kill_pid(&self, pid: u32, signal: &str, capability: &ProcessCapability) -> Result<String, String> {
+        if matches!(capability, ProcessCapability::Disabled) {
+            return Err("korvid: process control is disabled: set `[capabilities] process` in korvid.toml".to_owned());
+        }
+        let registry = match self.inner.lock() {
+            Ok(registry) => registry,
+            Err(_) => return Ok(serde_json::json!({ "error": "ESRCH" }).to_string()),
+        };
+        let Some(handle) = registry.processes.values().find(|handle| handle.pid == pid) else {
+            return Ok(serde_json::json!({ "error": "ESRCH" }).to_string());
+        };
+        if signal == "0" {
+            return Ok(serde_json::json!({ "ok": true }).to_string());
+        }
+        if handle.kill.send(ChildCommand::Kill).is_ok() {
+            Ok(serde_json::json!({ "ok": true }).to_string())
+        } else {
+            Ok(serde_json::json!({ "error": "ESRCH" }).to_string())
+        }
     }
 
     pub(crate) fn set_ref(&self, id: u64, refed: bool) -> bool {

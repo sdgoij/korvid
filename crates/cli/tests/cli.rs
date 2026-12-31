@@ -866,6 +866,15 @@ fn fork_runs_a_bundled_module_and_exchanges_ipc_messages() {
     hasChannel: process.channel !== null && typeof process.send === "function",
   });
 });
+process.exitCode = 3;
+"#,
+    );
+    write_file(
+        &project.join("tests/child-exit.js"),
+        r#"process.on("message", (message) => {
+  process.send("exiting:" + message);
+  process.exit(7);
+});
 "#,
     );
     write_file(
@@ -900,7 +909,19 @@ test("fork exchanges messages over IPC", async () => {
   });
   expect(disconnected).toBe(true);
   expect(child.connected).toBe(false);
-  expect(closeCode).toBe(0);
+  expect(closeCode).toBe(3);
+});
+
+test("fork child can exit with a code", async () => {
+  const child = fork("tests/child-exit.js");
+  const closed = new Promise((resolve) => child.once("close", (exitCode) => resolve(exitCode)));
+  const reply = await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("message", resolve);
+    child.once("spawn", () => child.send("now"));
+  });
+  expect(reply).toBe("exiting:now");
+  expect(await closed).toBe(7);
 });
 "#,
     );
@@ -909,6 +930,10 @@ test("fork exchanges messages over IPC", async () => {
     let text = stdout(&run);
     assert!(
         text.contains("PASS tests/fork.test.js > fork exchanges messages over IPC"),
+        "{text}"
+    );
+    assert!(
+        text.contains("PASS tests/fork.test.js > fork child can exit with a code"),
         "{text}"
     );
 }

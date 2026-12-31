@@ -498,7 +498,12 @@ pub fn run_default() -> Result<(), RunnerError> {
 /// app.
 pub fn run_default_with(host: HostBuilder) -> Result<(), RunnerError> {
     if fork_child_requested() {
-        return run_fork_child_with_host(host);
+        let code = run_fork_child_with_host(host)?;
+        return if code == 0 {
+            Ok(())
+        } else {
+            Err(RunnerError::Startup(format!("fork child exited with code {code}")))
+        };
     }
     let (snapshot, base_dir) = load_default_snapshot()?;
     let argv: Vec<String> = std::env::args_os()
@@ -576,7 +581,7 @@ pub fn run_tests_default_with(host: HostBuilder) -> Result<TestReport, RunnerErr
 pub fn run_packaged_with_plugin<P: HostPlugin + 'static>(plugin: P) -> u8 {
     let factory = crate::dev::plugin_factory(plugin);
     match run_packaged_with_factory(&factory) {
-        Ok(()) => 0,
+        Ok(code) => exit_status(code),
         Err(error) => {
             eprintln!("korvid host: {error}");
             1
@@ -623,7 +628,7 @@ pub fn run_host(host: HostBuilder) -> u8 {
         None => Err("this host cannot be recreated for a dev reload".to_owned()),
     });
     match run_packaged_with_factory(&factory) {
-        Ok(()) => 0,
+        Ok(code) => exit_status(code),
         Err(error) => {
             eprintln!("korvid host: {error}");
             1
@@ -631,12 +636,17 @@ pub fn run_host(host: HostBuilder) -> u8 {
     }
 }
 
-fn run_packaged_with_factory(factory: &HostFactory) -> Result<(), RunnerError> {
+fn run_packaged_with_factory(factory: &HostFactory) -> Result<i32, RunnerError> {
     if fork_child_requested() {
         return run_fork_child_with_factory(factory);
     }
     let host = host_for_factory(factory)?;
-    run_default_with(host)
+    run_default_with(host)?;
+    Ok(0)
+}
+
+fn exit_status(code: i32) -> u8 {
+    u8::try_from(code.rem_euclid(256)).unwrap_or(1)
 }
 
 /// How often a fork child wakes up to check timers, sockets and child
@@ -655,7 +665,7 @@ pub fn fork_child_requested() -> bool {
 pub fn run_fork_child_with_plugin<P: HostPlugin + 'static>(plugin: P) -> u8 {
     let factory = crate::dev::plugin_factory(plugin);
     match run_fork_child_with_factory(&factory) {
-        Ok(()) => 0,
+        Ok(code) => exit_status(code),
         Err(error) => {
             eprintln!("korvid fork child: {error}");
             1
@@ -667,7 +677,7 @@ pub fn run_fork_child_with_plugin<P: HostPlugin + 'static>(plugin: P) -> u8 {
 pub fn run_fork_child_default() -> u8 {
     let factory: HostFactory = Rc::new(|| Ok(HostBuilder::new()));
     match run_fork_child_with_factory(&factory) {
-        Ok(()) => 0,
+        Ok(code) => exit_status(code),
         Err(error) => {
             eprintln!("korvid fork child: {error}");
             1
@@ -675,12 +685,12 @@ pub fn run_fork_child_default() -> u8 {
     }
 }
 
-fn run_fork_child_with_factory(factory: &HostFactory) -> Result<(), RunnerError> {
+fn run_fork_child_with_factory(factory: &HostFactory) -> Result<i32, RunnerError> {
     let host = host_for_factory(factory)?;
     run_fork_child_with_host(host)
 }
 
-fn run_fork_child_with_host(host: HostBuilder) -> Result<(), RunnerError> {
+fn run_fork_child_with_host(host: HostBuilder) -> Result<i32, RunnerError> {
     let entry_path = std::env::var(crate::process::FORK_ENTRY_ENV)
         .map_err(|_| RunnerError::Startup("fork: KORVID_FORK_ENTRY is not set".to_owned()))?;
     if entry_path.trim().is_empty() {
@@ -730,12 +740,15 @@ fn run_fork_child_with_host(host: HostBuilder) -> Result<(), RunnerError> {
     outcome
 }
 
-fn run_fork_loop(shared: &Shared) -> Result<(), RunnerError> {
+fn run_fork_loop(shared: &Shared) -> Result<i32, RunnerError> {
     loop {
         shared.pump_fork_realm().map_err(RunnerError::Startup)?;
+        if let Some(code) = shared.requested_exit() {
+            return Ok(code);
+        }
         let (active, delay) = shared.fork_realm_status();
         if !active {
-            return Ok(());
+            return Ok(shared.exit_code().unwrap_or(0));
         }
         shared.wait_fork_inbound(delay.unwrap_or(FORK_POLL_INTERVAL));
     }

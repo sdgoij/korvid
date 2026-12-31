@@ -594,7 +594,7 @@ struct WorkerThread {
 }
 
 enum WorkerOutcome {
-    Exited,
+    Exited(i32),
     Terminated,
     Error(String),
 }
@@ -615,7 +615,7 @@ fn run_worker_thread(thread: WorkerThread) {
         hub.close_owner(RealmId::Worker(thread.id));
     }
     let code = match outcome {
-        WorkerOutcome::Exited => 0,
+        WorkerOutcome::Exited(code) => code,
         WorkerOutcome::Terminated | WorkerOutcome::Error(_) => 1,
     };
     thread.parent_events.push(WorkerEvent::WorkerExit {
@@ -658,6 +658,9 @@ fn run_worker_loop(shared: &Shared, thread: &WorkerThread) -> WorkerOutcome {
         if thread.terminated.load(Ordering::SeqCst) {
             return WorkerOutcome::Terminated;
         }
+        if let Some(code) = shared.requested_exit() {
+            return WorkerOutcome::Exited(code);
+        }
         let (local_work, delay) = shared.worker_realm_status();
         let refed_ports = match thread.hub.lock() {
             Ok(hub) => hub.has_refed_port(RealmId::Worker(thread.id)),
@@ -665,7 +668,7 @@ fn run_worker_loop(shared: &Shared, thread: &WorkerThread) -> WorkerOutcome {
         };
         let queued = !thread.events.is_empty();
         if !local_work && !refed_ports && !queued {
-            return WorkerOutcome::Exited;
+            return WorkerOutcome::Exited(shared.exit_code().unwrap_or(0));
         }
         let wait = if queued {
             Some(Duration::ZERO)

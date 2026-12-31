@@ -190,6 +190,10 @@ struct HostState {
     /// realm keeps running; cleared by the next successful reload.
     reload_error: Option<String>,
     quitting: bool,
+    /// `process.exit` was called in this realm (ADR 032).
+    exit_requested: bool,
+    /// `process.exitCode` / `process.exit` exit status for this realm.
+    exit_code: Option<i32>,
     entry_path: String,
     argv: Vec<String>,
     clipboard: Option<String>,
@@ -1017,6 +1021,28 @@ impl Shared {
     /// Give a worker realm its own manager over the process-wide port hub.
     pub(crate) fn set_worker_manager(&self, manager: WorkerManager) {
         self.state().borrow_mut().workers = manager;
+    }
+
+    /// The code a fork child or worker realm should exit with when
+    /// `process.exit()` was called.
+    pub(crate) fn requested_exit(&self) -> Option<i32> {
+        let state_rc = self.state();
+        let state = state_rc.borrow();
+        state.exit_requested.then_some(state.exit_code.unwrap_or(0))
+    }
+
+    /// The current `process.exitCode` value, if any: a code passed to
+    /// `process.exit` or the value assigned to `process.exitCode` in JS.
+    pub(crate) fn exit_code(&self) -> Option<i32> {
+        let stored = self.state().borrow().exit_code;
+        if stored.is_some() {
+            return stored;
+        }
+        let value = self.call_global("__korvid_process_exit_code", &[]).ok()?;
+        value
+            .as_number()
+            .filter(|number| number.is_finite())
+            .map(|number| number.trunc() as i32)
     }
 
     pub(crate) fn set_fork_ipc(&self, ipc: ForkIpc) {
@@ -3730,6 +3756,22 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("processPid", process_pid)?;
 
+    let process_exit_shared = shared.clone();
+    let process_exit = context.create_function(
+        "processExit",
+        1,
+        Box::new(move |call| native_process_exit(call, &process_exit_shared)),
+    )?;
+    bridge.set("processExit", process_exit)?;
+
+    let process_kill_pid_shared = shared.clone();
+    let process_kill_pid = context.create_function(
+        "processKillPid",
+        2,
+        Box::new(move |call| native_process_kill_pid(call, &process_kill_pid_shared)),
+    )?;
+    bridge.set("processKillPid", process_kill_pid)?;
+
     let list_shared = shared.clone();
     let asset_list = context.create_function(
         "assetList",
@@ -5517,6 +5559,43 @@ fn native_storage_keys(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVal
     let keys = state.storage.keys(area).map_err(storage_failure)?;
     let json = serde_json::to_string(&keys).map_err(|error| type_error(format!("storageKeys: {error}")))?;
     Ok(JsValue::string(json))
+}
+
+fn native_process_exit(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let code = call
+        .arg(0)
+        .and_then(|value| value.as_number())
+        .filter(|value| value.is_finite())
+        .map_or(0, |value| value.trunc() as i32);
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    state.exit_code = Some(code);
+    state.exit_requested = true;
+    state.quitting = true;
+    state.actions.push(Action::App(AppAction::Quit));
+    Ok(JsValue::undefined())
+}
+
+fn native_process_kill_pid(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let number = call
+        .arg(0)
+        .and_then(|value| value.as_number())
+        .ok_or_else(|| type_error("process.kill: pid must be a positive integer"))?;
+    if !number.is_finite() || number < 1.0 || number.fract() != 0.0 || number > f64::from(u32::MAX) {
+        return Err(type_error("process.kill: pid must be a positive integer"));
+    }
+    let pid = number as u32;
+    let signal = call
+        .arg(1)
+        .and_then(|value| value.as_string())
+        .unwrap_or_else(|| "SIGTERM".to_owned());
+    let (capability, manager) = {
+        let state_rc = shared.state();
+        let state = state_rc.borrow();
+        (state.process.clone(), state.processes.clone())
+    };
+    let result = manager.kill_pid(pid, &signal, &capability).map_err(type_error)?;
+    Ok(JsValue::string(result))
 }
 
 fn native_process_argv(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {

@@ -531,6 +531,80 @@ fn spawn_sync_is_refused_when_process_capability_is_disabled() -> Result<(), Str
     )
 }
 
+const PROCESS_KILL_MAIN: &str = r#"
+import { div } from "korvid";
+import { spawn } from "node:child_process";
+
+export default async function main(app) {
+  let out = "pending";
+  let killed = false;
+  let esrch = "none";
+  const child = spawn(__PROGRAM__, __ARGS__);
+  child.on("spawn", () => {
+    try {
+      killed = process.kill(child.pid);
+    } catch (error) {
+      out = "error=" + error.message;
+    }
+    try {
+      process.kill(2147483647);
+    } catch (error) {
+      esrch = error.code;
+    }
+  });
+  child.on("exit", () => {
+    out = "killed=" + killed + "|exited=true|esrch=" + esrch;
+  });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[test]
+fn process_kill_terminates_a_tracked_child() -> Result<(), String> {
+    #[cfg(unix)]
+    let (program, args) = ("sh".to_owned(), vec!["-c".to_owned(), "sleep 10".to_owned()]);
+    #[cfg(windows)]
+    let (program, args) = (
+        "cmd.exe".to_owned(),
+        vec!["/C".to_owned(), "ping -n 10 127.0.0.1 > NUL".to_owned()],
+    );
+    let source = PROCESS_KILL_MAIN
+        .replace("__PROGRAM__", &serde_json::to_string(&program).unwrap_or_default())
+        .replace("__ARGS__", &js_strings(&args));
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", source)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "killed=true|exited=true|esrch=ESRCH")
+}
+
+const PROCESS_KILL_DISABLED_MAIN: &str = r#"
+import { div } from "korvid";
+
+export default async function main(app) {
+  let out = "pending";
+  try {
+    process.kill(1);
+    out = "killed";
+  } catch (error) {
+    out = "error=" + error.message;
+  }
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[test]
+fn process_kill_is_refused_when_process_capability_is_disabled() -> Result<(), String> {
+    let app = Headless::launch(&Bundle::new("src/main.js").add_source("src/main.js", PROCESS_KILL_DISABLED_MAIN))
+        .map_err(|error| error.to_string())?;
+    wait_for(
+        &app,
+        "error=korvid: process control is disabled: set `[capabilities] process` in korvid.toml",
+    )
+}
+
 #[test]
 fn kill_terminates_a_running_child() -> Result<(), String> {
     #[cfg(unix)]
