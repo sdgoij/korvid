@@ -759,17 +759,30 @@ mod tests {
         assert!(error.to_string().contains("assets/addon.node"), "{error}");
 
         let mut other_target = NativeTarget::current();
-        other_target.triple = "aarch64-apple-darwin".to_owned();
-        other_target.os = "darwin".to_owned();
-        other_target.cpu = "arm64".to_owned();
-        other_target.libc = None;
+        if other_target.os == "darwin" {
+            other_target.triple = "x86_64-unknown-linux-gnu".to_owned();
+            other_target.os = "linux".to_owned();
+            other_target.cpu = "x64".to_owned();
+            other_target.libc = Some("glibc".to_owned());
+        } else {
+            other_target.triple = "aarch64-apple-darwin".to_owned();
+            other_target.os = "darwin".to_owned();
+            other_target.cpu = "arm64".to_owned();
+            other_target.libc = None;
+        }
+        assert!(
+            !other_target.matches_current(),
+            "the wrong-target case must differ from the host target"
+        );
+        let other_triple = other_target.triple.clone();
+        let current_triple = NativeTarget::current().triple;
         let mut wrong_target = asset.clone();
         wrong_target.target = Some(other_target);
         let error = invalid(bundle(wrong_target, bytes.clone()).validate());
         let message = error.to_string();
         assert!(message.contains("assets/addon.node"), "{message}");
-        assert!(message.contains("aarch64-apple-darwin"), "{message}");
-        assert!(message.contains(&NativeTarget::current().triple), "{message}");
+        assert!(message.contains(&other_triple), "{message}");
+        assert!(message.contains(&current_triple), "{message}");
 
         let mut malformed_digest = asset.clone();
         malformed_digest.digest = "xyz".to_owned();
