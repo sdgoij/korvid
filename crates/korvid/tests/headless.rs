@@ -362,6 +362,74 @@ fn node_zlib_round_trips_sync_and_raw_streams() -> Result<(), String> {
     Ok(())
 }
 
+const NODE_OS_APP: &str = r#"
+import { div } from "korvid";
+import os, {
+  EOL,
+  arch,
+  availableParallelism,
+  constants,
+  cpus,
+  devNull,
+  endianness,
+  freemem,
+  homedir,
+  hostname,
+  loadavg,
+  machine,
+  networkInterfaces,
+  platform,
+  release,
+  tmpdir,
+  totalmem,
+  type,
+  uptime,
+  userInfo,
+  version,
+} from "node:os";
+
+export default async function main(app) {
+  const user = userInfo();
+  const info = [
+    platform() === os.platform() && platform() === process.platform,
+    arch() === os.arch() && arch() === process.arch,
+    type().length > 0,
+    release().length > 0,
+    version().length > 0,
+    hostname().length > 0,
+    homedir().length > 0,
+    tmpdir().length > 0,
+    totalmem() > 0,
+    freemem() > 0 && freemem() <= totalmem(),
+    uptime() > 0,
+    loadavg().length === 3,
+    cpus().length > 0 &&
+      typeof cpus()[0].model === "string" &&
+      typeof cpus()[0].speed === "number" &&
+      typeof cpus()[0].times.idle === "number",
+    endianness() === "LE" || endianness() === "BE",
+    machine().length > 0,
+    availableParallelism() >= 1,
+    typeof user.username === "string" && typeof user.uid === "number" && typeof user.homedir === "string",
+    Object.keys(networkInterfaces()).length === 0,
+    typeof constants.signals === "object" && typeof constants.signals.SIGTERM === "number",
+    EOL === (process.platform === "win32" ? "\r\n" : "\n"),
+    os.EOL === EOL,
+    os.devNull === devNull && devNull.length > 0,
+  ];
+  const failed = info.map((value, index) => (value ? "" : String(index))).filter((value) => value !== "");
+  await app.openWindow({}, () => div().child(failed.length === 0 ? "ok" : "failed:" + failed.join(",")));
+}
+"#;
+
+#[test]
+fn node_os_reports_host_facts() -> Result<(), String> {
+    let app = launch(NODE_OS_APP).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(texts(&tree), vec!["ok"]);
+    Ok(())
+}
+
 const NODE_CRYPTO_APP: &str = r#"
 import { div } from "korvid";
 import { Buffer } from "node:buffer";

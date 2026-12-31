@@ -1074,6 +1074,7 @@ impl Server {
             "node:http",
             "node:https",
             "node:net",
+            "node:os",
             "node:path",
             "node:process",
             "node:querystring",

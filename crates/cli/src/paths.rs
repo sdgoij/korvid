@@ -22,6 +22,7 @@ pub(crate) fn is_node_builtin(specifier: &str) -> bool {
             | "node:http"
             | "node:https"
             | "node:net"
+            | "node:os"
             | "node:path"
             | "node:process"
             | "node:querystring"

@@ -77,7 +77,7 @@ rustix = { version = "1", features = ["process"] }
 # OS signal listeners for `process.on('SIGINT')` on Unix (MIT OR Apache-2.0).
 # Its async-signal-safe registry keeps `unsafe` out of workspace code.
 signal-hook = "0.3"
-# Safe parent-process lookup on Windows for `process.ppid` (MIT).
+# Safe OS/machine info for `process.ppid` and `node:os` (MIT).
 sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 # TLS client for node:tls (MIT OR Apache-2.0); same provider/root store family
 # as ureq, so the socket stack and fetch share one TLS implementation.

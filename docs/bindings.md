@@ -51,9 +51,12 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   `node:` modules (`node:assert`, `node:buffer`, `node:child_process`,
   `node:crypto`, `node:events`,
   `node:fs`, `node:fs/promises`, `node:http`, `node:https`, `node:net`,
-  `node:path`, `node:process`, `node:querystring`, `node:stream`, `node:tls`,
+  `node:os`, `node:path`, `node:process`, `node:querystring`, `node:stream`, `node:tls`,
   `node:url`, `node:util`, `node:worker_threads`, `node:zlib`) as
   ordinary JS modules resolvable only by the explicit built-in specifier;
+  `node:os` exposes host facts from `sysinfo` plus `osHomedir`/`osTmpdir`/
+  `osUserInfo`/`osConstants` (`networkInterfaces()` currently returns `{}` and
+  `constants` carries `signals` only);
 - implements `HostHooks` for the snapshot's module resolution (relative paths,
   dynamic imports, `"korvid"` built-in) and routes console output through
   `HostCallbacks`;
@@ -526,6 +529,10 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `processArgv()` | JSON array of the app's argument vector (`process.argv`). |
 | `processCwd()` | The host's current working directory (`process.cwd()`). |
 | `processChdir(directory)` | Change the host working directory for `process.chdir`; returns `{ ok: true }` or `{ error, message }` JSON, gated by the fs capability (rooted fs confines the target). |
+| `osSystemInfo()` | JSON host facts for `node:os` (`type`, `release`, `version`, `hostname`, memory, `uptime`, `loadavg`, `cpus`, `endianness`, `machine`, `availableParallelism`). |
+| `osHomedir()` / `osTmpdir()` | Home and temporary directory paths (`os.homedir()`/`os.tmpdir()`). |
+| `osUserInfo()` | JSON user record `{ uid, gid, username, homedir, shell }` for `os.userInfo()`. |
+| `osConstants()` | JSON `{ signals }` map for `os.constants` (derived from rustix on Unix, fixed libuv-compatible values on Windows). |
 | `processPlatform()` | Node platform name (`win32`, `darwin`, `linux`, ...). |
 | `processArch()` | Node architecture name (`x64`, `arm64`, ...). |
 | `processVersion()` | The runner's package version (`process.version`/`versions`). |

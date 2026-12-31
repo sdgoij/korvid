@@ -3968,6 +3968,33 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("processPpid", process_ppid)?;
 
+    let os_system_info = context.create_function(
+        "osSystemInfo",
+        0,
+        Box::new(|_call| Ok(JsValue::string(os_system_info_json()))),
+    )?;
+    bridge.set("osSystemInfo", os_system_info)?;
+
+    let os_homedir = context.create_function("osHomedir", 0, Box::new(|_call| Ok(JsValue::string(os_homedir()))))?;
+    bridge.set("osHomedir", os_homedir)?;
+
+    let os_tmpdir = context.create_function("osTmpdir", 0, Box::new(|_call| Ok(JsValue::string(os_tmpdir()))))?;
+    bridge.set("osTmpdir", os_tmpdir)?;
+
+    let os_user_info = context.create_function(
+        "osUserInfo",
+        0,
+        Box::new(|_call| Ok(JsValue::string(os_user_info_json()))),
+    )?;
+    bridge.set("osUserInfo", os_user_info)?;
+
+    let os_constants = context.create_function(
+        "osConstants",
+        0,
+        Box::new(|_call| Ok(JsValue::string(os_constants_json()))),
+    )?;
+    bridge.set("osConstants", os_constants)?;
+
     let process_exit_shared = shared.clone();
     let process_exit = context.create_function(
         "processExit",
@@ -6024,6 +6051,177 @@ fn node_arch() -> &'static str {
         "x86" => "ia32",
         other => other,
     }
+}
+
+fn env_value(keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| std::env::var(key).ok().filter(|value| !value.is_empty()))
+}
+
+#[cfg(windows)]
+const HOME_KEYS: &[&str] = &["USERPROFILE", "HOME"];
+#[cfg(not(windows))]
+const HOME_KEYS: &[&str] = &["HOME", "USERPROFILE"];
+
+fn os_homedir() -> String {
+    env_value(HOME_KEYS).unwrap_or_default()
+}
+
+fn os_tmpdir() -> String {
+    std::env::temp_dir().to_string_lossy().into_owned()
+}
+
+fn os_type() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "Windows_NT"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "Darwin"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "Linux"
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        "FreeBSD"
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd"
+    )))]
+    {
+        std::env::consts::OS
+    }
+}
+
+fn os_machine() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            other => other,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::consts::ARCH
+    }
+}
+
+fn os_system_info_json() -> String {
+    use serde_json::json;
+    use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
+    let system = System::new_with_specifics(
+        RefreshKind::new()
+            .with_cpu(CpuRefreshKind::everything())
+            .with_memory(MemoryRefreshKind::everything()),
+    );
+    let cpus: Vec<serde_json::Value> = system
+        .cpus()
+        .iter()
+        .map(|cpu| {
+            json!({
+                "model": cpu.brand(),
+                "speed": cpu.frequency(),
+                "times": { "user": 0, "nice": 0, "sys": 0, "idle": 0, "irq": 0 },
+            })
+        })
+        .collect();
+    let load = System::load_average();
+    json!({
+        "type": os_type(),
+        "release": System::kernel_version().unwrap_or_default(),
+        "version": System::os_version().unwrap_or_default(),
+        "hostname": System::host_name().unwrap_or_default(),
+        "totalmem": system.total_memory(),
+        "freemem": system.free_memory(),
+        "uptime": System::uptime(),
+        "loadavg": [load.one, load.five, load.fifteen],
+        "cpus": cpus,
+        "endianness": if cfg!(target_endian = "big") { "BE" } else { "LE" },
+        "machine": os_machine(),
+        "availableParallelism": std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1),
+    })
+    .to_string()
+}
+
+fn os_user_info_json() -> String {
+    let username = env_value(&["USER", "USERNAME", "LOGNAME"]).unwrap_or_default();
+    let shell = env_value(&["SHELL"]).map_or(serde_json::Value::Null, serde_json::Value::from);
+    #[cfg(unix)]
+    let (uid, gid) = {
+        use rustix::process::{getgid, getuid};
+        (i64::from(getuid().as_raw()), i64::from(getgid().as_raw()))
+    };
+    #[cfg(not(unix))]
+    let (uid, gid) = (-1i64, -1i64);
+    serde_json::json!({
+        "uid": uid,
+        "gid": gid,
+        "username": username,
+        "homedir": os_homedir(),
+        "shell": shell,
+    })
+    .to_string()
+}
+
+#[cfg(unix)]
+fn os_constants_json() -> String {
+    use rustix::process::Signal;
+    serde_json::json!({
+        "signals": {
+            "SIGHUP": Signal::HUP.as_raw(),
+            "SIGINT": Signal::INT.as_raw(),
+            "SIGQUIT": Signal::QUIT.as_raw(),
+            "SIGILL": Signal::ILL.as_raw(),
+            "SIGTRAP": Signal::TRAP.as_raw(),
+            "SIGABRT": Signal::ABORT.as_raw(),
+            "SIGBUS": Signal::BUS.as_raw(),
+            "SIGFPE": Signal::FPE.as_raw(),
+            "SIGKILL": Signal::KILL.as_raw(),
+            "SIGUSR1": Signal::USR1.as_raw(),
+            "SIGSEGV": Signal::SEGV.as_raw(),
+            "SIGUSR2": Signal::USR2.as_raw(),
+            "SIGPIPE": Signal::PIPE.as_raw(),
+            "SIGALRM": Signal::ALARM.as_raw(),
+            "SIGTERM": Signal::TERM.as_raw(),
+            "SIGCHLD": Signal::CHILD.as_raw(),
+            "SIGCONT": Signal::CONT.as_raw(),
+            "SIGSTOP": Signal::STOP.as_raw(),
+            "SIGTSTP": Signal::TSTP.as_raw(),
+            "SIGTTIN": Signal::TTIN.as_raw(),
+            "SIGTTOU": Signal::TTOU.as_raw(),
+            "SIGURG": Signal::URG.as_raw(),
+            "SIGWINCH": Signal::WINCH.as_raw(),
+            "SIGSYS": Signal::SYS.as_raw(),
+        }
+    })
+    .to_string()
+}
+
+#[cfg(not(unix))]
+fn os_constants_json() -> String {
+    serde_json::json!({
+        "signals": {
+            "SIGHUP": 1,
+            "SIGINT": 2,
+            "SIGILL": 4,
+            "SIGFPE": 8,
+            "SIGKILL": 9,
+            "SIGSEGV": 11,
+            "SIGTERM": 15,
+            "SIGBREAK": 21,
+            "SIGABRT": 22,
+        }
+    })
+    .to_string()
 }
 
 #[cfg(test)]
