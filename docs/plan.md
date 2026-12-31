@@ -260,7 +260,8 @@ runs a worker script on its own OS thread with a fresh Slag realm and stock
 bridge, `MessageChannel`/`MessagePort` copy messages between realms (with port
 transfer), `parentPort`/`workerData`/`terminate`/`ref`/`unref`, nested workers
 and compiled-snapshot workers are available, and dev reload terminates the old
-realm's workers. Child processes are
+realm's workers. Port messages copy the structured-clone subset and transfer
+ports/`ArrayBuffer`s, and `receiveMessageOnPort` dequeues synchronously. Child processes are
 implemented too: `node:child_process` `spawn`/`execFile`/`exec` with pipe
 stdio streams and `exit`/`close`/`error` events, `kill`, and the
 `[capabilities] process` manifest policy (default disabled, allowlists match
@@ -275,5 +276,5 @@ realm). `process.kill` terminates tracked children, `process.exit`/
 listeners run when a realm finishes, and `process.stdout`/`stderr` are minimal
 writable streams, a minimal `process.stdin` readable stream, `process.ppid`
 and Unix `process.on('SIGINT')`-style signal listeners are available.
-Process-tree teardown on Unix is implemented; Windows job objects and richer
-clone/transferables remain open.
+Process-tree teardown on Unix is implemented; Windows job objects, worker
+`eval`/data-URL entries, `resourceLimits` and richer clone values remain open.

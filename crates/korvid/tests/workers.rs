@@ -383,3 +383,94 @@ fn message_channel_supports_the_onmessage_property() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     wait_for(&app, "out=onmessage")
 }
+
+const RECEIVE_MESSAGE_MAIN: &str = r#"
+import { div } from "korvid";
+import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const channel = new MessageChannel();
+  channel.port1.postMessage({ value: 42, bytes: new Uint8Array([1, 2]) });
+  await app.openWindow({}, () => div().child(out));
+  const first = receiveMessageOnPort(channel.port2);
+  const second = receiveMessageOnPort(channel.port2);
+  out =
+    first === undefined
+      ? "missing"
+      : "value=" +
+        first.message.value +
+        "|bytes=" +
+        Array.from(first.message.bytes).join(",") +
+        "|second=" +
+        (second === undefined);
+  channel.port1.close();
+  channel.port2.close();
+}
+"#;
+
+#[test]
+fn receive_message_on_port_reads_a_queued_message() -> Result<(), String> {
+    let app = Headless::launch(&Bundle::new("src/main.js").add_source("src/main.js", RECEIVE_MESSAGE_MAIN))
+        .map_err(|error| error.to_string())?;
+    wait_for(&app, "value=42|bytes=1,2|second=true")
+}
+
+const TRANSFER_CHANNEL_MAIN: &str = r#"
+import { div } from "korvid";
+import { MessageChannel } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const channel = new MessageChannel();
+  const buffer = new ArrayBuffer(4);
+  new Uint8Array(buffer).set([1, 2, 3, 4]);
+  channel.port2.on("message", (message) => {
+    out = "detached=" + (buffer.byteLength === 0) + "|bytes=" + Array.from(new Uint8Array(message.buffer)).join(",");
+  });
+  channel.port1.postMessage({ buffer: buffer }, [buffer]);
+  await app.openWindow({}, () => div().child(out));
+  channel.port1.close();
+  channel.port2.close();
+}
+"#;
+
+#[test]
+fn message_port_transfers_an_array_buffer_and_detaches_the_source() -> Result<(), String> {
+    let app = Headless::launch(&Bundle::new("src/main.js").add_source("src/main.js", TRANSFER_CHANNEL_MAIN))
+        .map_err(|error| error.to_string())?;
+    wait_for(&app, "detached=true|bytes=1,2,3,4")
+}
+
+const TRANSFER_WORKER_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const worker = new Worker("src/worker.js");
+  worker.on("message", (message) => {
+    out = String(message);
+  });
+  const buffer = new ArrayBuffer(4);
+  new Uint8Array(buffer).set([9, 8, 7, 6]);
+  worker.postMessage({ buffer: buffer, note: "x" }, [buffer]);
+  const detached = buffer.byteLength === 0;
+  await app.openWindow({}, () => div().child(out + "|detached=" + detached));
+}
+"#;
+
+const TRANSFER_WORKER: &str = r#"
+import { parentPort } from "node:worker_threads";
+
+parentPort.on("message", (message) => {
+  const bytes = Array.from(new Uint8Array(message.buffer)).join(",");
+  parentPort.postMessage("note=" + message.note + "|bytes=" + bytes + "|len=" + message.buffer.byteLength);
+});
+"#;
+
+#[test]
+fn worker_receives_a_transferred_array_buffer() -> Result<(), String> {
+    let app = launch(TRANSFER_WORKER_MAIN, TRANSFER_WORKER).map_err(|error| error.to_string())?;
+    wait_for(&app, "note=x|bytes=9,8,7,6|len=4|detached=true")
+}

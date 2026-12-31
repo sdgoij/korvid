@@ -156,8 +156,8 @@ The relevant current capabilities, from the Korvid design documents:
   `fs/promises`, `http`, `https`, `net` (outbound), `path`, `process`,
   `querystring`, `stream`, `tls` (outbound), `url`, `util`, `worker_threads`
   (worker core: `Worker`, `MessageChannel`/`MessagePort`, `parentPort`,
-  `workerData`, `terminate`, `ref`/`unref`, nested and compiled-snapshot
-  workers), `zlib`; `process`
+  `workerData`, `terminate`, `ref`/`unref`, `receiveMessageOnPort`, nested and
+  compiled-snapshot workers, port/`ArrayBuffer` transfer), `zlib`; `process`
   is a subset
   (`argv`, `execPath`/`argv0`, env, cwd, platform, arch, version, pid,
   nextTick, `exit`/`exitCode`, `kill` for tracked children, exit listeners run
@@ -687,7 +687,7 @@ full VS Code `out/` build.
    [ADR 032](adr/0032-process-worker-model-and-ipc.md) (`worker_threads`,
    `child_process`/`fork`/IPC, `[capabilities] process`): worker threads,
    child processes, source-bundle fork IPC, sync spawn/exec variants, Unix
-   signal listeners and process-tree teardown have landed; Windows job objects
-   and richer clone values remain.
+   signal listeners and process-tree teardown have landed; Windows job objects,
+   worker `eval`/`resourceLimits` and richer clone values remain.
 5. Start the P0 Node stdlib work using real package acceptance cases; this work
    is shared by options C and D.

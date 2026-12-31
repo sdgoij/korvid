@@ -1,9 +1,10 @@
 // node:worker_threads — Worker, MessageChannel/MessagePort, parentPort and
 // workerData over the host's worker-thread bridge (ADR 032). Messages cross
 // realms as the JSON structured-clone subset: primitives, arrays, plain
-// objects, Date/RegExp/Error, Map/Set and binary views as base64. Ports are
-// the only transferable value; ArrayBuffer transfer is rejected until the
-// engine exposes transfer-safe memory.
+// objects, Date/RegExp/Error, Map/Set and binary views as base64. MessagePorts
+// and ArrayBuffers can be transferred: ports move their endpoint id, and
+// ArrayBuffers detach the sender's buffer after the bytes are copied into the
+// message.
 
 import { EventEmitter } from "node:events";
 import { Buffer } from "node:buffer";
@@ -94,13 +95,19 @@ function encodeClone(value, transfers, seen) {
     }
     return ["p", value._portId];
   }
-  if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
-    return ["b", encodeBytes(value)];
-  }
   if (value instanceof ArrayBuffer) {
+    if (value.detached === true) {
+      throw dataCloneError("ArrayBuffer is detached and could not be cloned");
+    }
     return ["y", encodeBytes(new Uint8Array(value))];
   }
   if (ArrayBuffer.isView(value)) {
+    if (value.buffer !== null && value.buffer !== undefined && value.buffer.detached === true) {
+      throw dataCloneError("ArrayBuffer is detached and could not be cloned");
+    }
+    if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
+      return ["b", encodeBytes(value)];
+    }
     const name = value.constructor !== undefined && typeof value.constructor.name === "string"
       ? value.constructor.name
       : "Uint8Array";
@@ -262,6 +269,7 @@ export class MessagePort extends EventEmitter {
     this._onmessage = null;
     this._onmessageWrapper = null;
     this._eventListeners = new Map();
+    this._messages = [];
     portWrappers.set(portId, this);
   }
 
@@ -273,6 +281,34 @@ export class MessagePort extends EventEmitter {
     if (!this._manualUnref) {
       bridge().portRef(this._portId, true);
     }
+    this._flushMessages();
+  }
+
+  _deliver(value) {
+    if (this._closed || this._detached) {
+      return;
+    }
+    this._messages.push(value);
+    this._flushMessages();
+  }
+
+  _flushMessages() {
+    if (!this._started || this._closed || this._detached) {
+      return;
+    }
+    while (this._messages.length > 0 && this.listenerCount("message") > 0) {
+      this.emit("message", this._messages.shift());
+    }
+  }
+
+  _takeMessage() {
+    if (this._closed || this._detached) {
+      return undefined;
+    }
+    if (this._messages.length === 0) {
+      return undefined;
+    }
+    return { message: this._messages.shift() };
   }
 
   ref() {
@@ -336,6 +372,7 @@ export class MessagePort extends EventEmitter {
       throw new Error("MessagePort is closed");
     }
     const transfers = [];
+    const buffers = [];
     if (transferList !== undefined && transferList !== null) {
       if (!Array.isArray(transferList)) {
         throw new TypeError("MessagePort.postMessage: transferList must be an array");
@@ -352,16 +389,25 @@ export class MessagePort extends EventEmitter {
             throw dataCloneError("cannot transfer the MessagePort being posted to");
           }
           transfers.push(item);
-        } else if (item instanceof ArrayBuffer || ArrayBuffer.isView(item)) {
-          throw dataCloneError("transferring ArrayBuffer or typed arrays is not supported");
+        } else if (item instanceof ArrayBuffer) {
+          if (item.detached === true) {
+            throw dataCloneError("ArrayBuffer is detached and could not be transferred");
+          }
+          if (buffers.includes(item)) {
+            throw dataCloneError("duplicate ArrayBuffer in transfer list");
+          }
+          buffers.push(item);
         } else {
-          throw new TypeError("MessagePort.postMessage: transferList entries must be MessagePort values");
+          throw new TypeError("MessagePort.postMessage: transferList entries must be ArrayBuffer or MessagePort values");
         }
       }
     }
     const data = JSON.stringify(encodeClone(value, transfers, new Set()));
     const transferIds = transfers.map((port) => port._portId);
     bridge().portPost(this._portId, data, JSON.stringify(transferIds));
+    for (const buffer of buffers) {
+      buffer.transfer();
+    }
     for (const port of transfers) {
       port._detached = true;
       port._started = false;
@@ -442,6 +488,13 @@ export class MessageChannel {
     this.port1 = new MessagePort(ids[0], true);
     this.port2 = new MessagePort(ids[1], true);
   }
+}
+
+export function receiveMessageOnPort(port) {
+  if (!isPort(port)) {
+    throw new TypeError("receiveMessageOnPort: port must be a MessagePort");
+  }
+  return port._takeMessage();
 }
 
 export class Worker extends EventEmitter {
@@ -597,7 +650,7 @@ globalThis.__korvid_worker_event = function (eventsJson) {
         void error;
         continue;
       }
-      port.emit("message", value);
+      port._deliver(value);
     } else if (event.type === "workerError") {
       const worker = workerHandles.get(event.workerId);
       if (worker !== undefined) {
@@ -645,6 +698,7 @@ export default {
   Worker,
   MessageChannel,
   MessagePort,
+  receiveMessageOnPort,
   isMainThread,
   parentPort,
   workerData,

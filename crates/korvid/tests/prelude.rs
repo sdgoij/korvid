@@ -3900,6 +3900,23 @@ const mapCopy = structuredClone(map);
 const setCopy = structuredClone(set);
 const bytes = new Uint8Array([1, 2, 3]);
 const bytesCopy = structuredClone(bytes);
+const transferBuffer = new ArrayBuffer(4);
+new Uint8Array(transferBuffer).set([5, 6, 7, 8]);
+const transferredCopy = structuredClone(transferBuffer, { transfer: [transferBuffer] });
+const duplicateBuffer = new ArrayBuffer(1);
+const transferErrors = [];
+for (const options of [
+  { transfer: [transferBuffer] },
+  { transfer: [1] },
+  { transfer: [duplicateBuffer, duplicateBuffer] },
+]) {
+  try {
+    structuredClone(new ArrayBuffer(1), options);
+    transferErrors.push("none");
+  } catch (error) {
+    transferErrors.push(error.name);
+  }
+}
 const cloneErrors = [];
 for (const value of [() => {}, Symbol("x")]) {
   try {
@@ -4032,6 +4049,13 @@ globalThis.__core_probe = {
     structuredClone(10n) === 10n,
   ],
   cloneErrors: cloneErrors,
+  cloneTransfer: [
+    transferBuffer.byteLength,
+    transferBuffer.detached,
+    transferredCopy.byteLength,
+    new Uint8Array(transferredCopy).join(","),
+    transferErrors.join(","),
+  ],
   event: [
     order.join("|"),
     firstDispatch,
@@ -4117,6 +4141,10 @@ globalThis.__core_probe = {
     assert_eq!(
         probe["cloneErrors"],
         serde_json::json!(["DataCloneError", "DataCloneError"])
+    );
+    assert_eq!(
+        probe["cloneTransfer"],
+        serde_json::json!([0, true, 4, "5,6,7,8", "DataCloneError,DataCloneError,DataCloneError"])
     );
     assert_eq!(
         probe["event"],

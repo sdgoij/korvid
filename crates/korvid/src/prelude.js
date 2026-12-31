@@ -1527,7 +1527,8 @@ class URL {
 }
 
 // ---------------------------------------------------------------------------
-// structuredClone (structured data subset; transfer lists are deferred)
+// structuredClone (structured data subset; ArrayBuffer transfer lists detach
+// the source buffer and copy its bytes into the clone)
 // ---------------------------------------------------------------------------
 
 function cloneStructuredValue(value, seen) {
@@ -1560,12 +1561,18 @@ function cloneStructuredValue(value, seen) {
     return out;
   }
   if (value instanceof ArrayBuffer) {
+    if (value.detached === true) {
+      throw webApiError("DataCloneError", "structuredClone: ArrayBuffer is detached and could not be cloned");
+    }
     const out = new ArrayBuffer(value.byteLength);
     new Uint8Array(out).set(new Uint8Array(value));
     seen.set(value, out);
     return out;
   }
   if (ArrayBuffer.isView(value)) {
+    if (value.buffer !== null && value.buffer !== undefined && value.buffer.detached === true) {
+      throw webApiError("DataCloneError", "structuredClone: ArrayBuffer is detached and could not be cloned");
+    }
     const buffer = cloneStructuredValue(value.buffer, seen);
     let out;
     if (value instanceof DataView) {
@@ -1624,6 +1631,7 @@ function cloneStructuredValue(value, seen) {
 }
 
 function structuredClone(value, options = undefined) {
+  let transferred = null;
   if (options !== undefined && options !== null) {
     if (typeof options !== "object" && typeof options !== "function") {
       throw new TypeError("structuredClone: options must be an object");
@@ -1633,14 +1641,29 @@ function structuredClone(value, options = undefined) {
       if (transfer === null || typeof transfer[Symbol.iterator] !== "function") {
         throw new TypeError("structuredClone: transfer must be iterable");
       }
+      transferred = [];
       for (const item of transfer) {
-        if (item !== undefined && item !== null) {
-          throw webApiError("DataCloneError", "structuredClone: transfer lists are not supported yet");
+        if (item instanceof ArrayBuffer) {
+          if (item.detached === true) {
+            throw webApiError("DataCloneError", "structuredClone: ArrayBuffer is detached and could not be transferred");
+          }
+          if (transferred.includes(item)) {
+            throw webApiError("DataCloneError", "structuredClone: duplicate ArrayBuffer in transfer list");
+          }
+          transferred.push(item);
+          continue;
         }
+        throw webApiError("DataCloneError", "structuredClone: value is not transferable");
       }
     }
   }
-  return cloneStructuredValue(value, new Map());
+  const result = cloneStructuredValue(value, new Map());
+  if (transferred !== null) {
+    for (const buffer of transferred) {
+      buffer.transfer();
+    }
+  }
+  return result;
 }
 
 // Structured-clone subset for process/worker IPC frames (tagged JSON).

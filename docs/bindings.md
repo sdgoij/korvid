@@ -667,7 +667,11 @@ the frame, so expensive work must be chunked (or moved to a worker thread).
 a fresh Slag realm, stock bridge and 8 MiB stack, exchanging copied messages
 through the host pump; workers are realm-scoped, run from source or compiled
 snapshot bundles, may spawn nested workers (worker ids are process-global in
-the shared port hub) and are terminated on dev reload. One shared reader thread
+the shared port hub) and are terminated on dev reload. Port messages copy the
+structured-clone subset, can transfer `MessagePort`s and `ArrayBuffer`s (the
+sender's buffer is detached via `ArrayBuffer.prototype.transfer`), and
+`receiveMessageOnPort` dequeues a pending message synchronously. One shared
+reader thread
 fans `process.stdin` chunks out to realms that started consuming stdin.
 `node:child_process` runs children as OS processes with pipe stdio and, for
 `fork`, an IPC channel (loopback TCP with a random token handshake in v1). A
