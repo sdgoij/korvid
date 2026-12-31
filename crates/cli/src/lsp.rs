@@ -1068,6 +1068,7 @@ impl Server {
             "node:buffer",
             "node:child_process",
             "node:crypto",
+            "node:dns",
             "node:events",
             "node:fs",
             "node:fs/promises",
@@ -1086,6 +1087,7 @@ impl Server {
             "node:tty",
             "node:url",
             "node:util",
+            "node:vm",
             "node:worker_threads",
             "node:zlib",
         ];

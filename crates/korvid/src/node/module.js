@@ -10,6 +10,7 @@ const BUILTIN_MODULES = [
   "buffer",
   "child_process",
   "crypto",
+  "dns",
   "events",
   "fs",
   "fs/promises",
@@ -28,6 +29,7 @@ const BUILTIN_MODULES = [
   "tty",
   "url",
   "util",
+  "vm",
   "worker_threads",
   "zlib",
 ];

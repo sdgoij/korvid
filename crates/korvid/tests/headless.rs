@@ -643,6 +643,261 @@ fn node_module_creates_require_for_json_modules() -> Result<(), String> {
     Ok(())
 }
 
+const NODE_DNS_APP: &str = r#"
+import { div } from "korvid";
+import dns, {
+  ADDRCONFIG,
+  ALL,
+  Resolver,
+  V4MAPPED,
+  getDefaultResultOrder,
+  getServers,
+  lookup,
+  lookupService,
+  promises as dnsPromises,
+  resolve,
+  resolve4,
+  resolve6,
+  resolveCname,
+  setDefaultResultOrder,
+  setServers,
+} from "node:dns";
+
+function runLookup(hostname, options) {
+  return new Promise((resolvePromise) => {
+    lookup(hostname, options, (error, address, family) => {
+      resolvePromise({ error, address, family });
+    });
+  });
+}
+
+function settle(invoke) {
+  return new Promise((resolvePromise) => {
+    invoke((error, addresses) => resolvePromise({ error, addresses }));
+  });
+}
+
+export default async function main(app) {
+  const ok = [];
+  const literal = await runLookup("127.0.0.1");
+  ok.push(literal.error === null && literal.address === "127.0.0.1" && literal.family === 4);
+  const mismatch = await runLookup("127.0.0.1", { family: 6 });
+  ok.push(mismatch.error !== null && mismatch.error.code === "ENOTFOUND" && mismatch.address === undefined);
+  const local = await runLookup("localhost", { family: 4 });
+  ok.push(local.error === null && local.family === 4 && typeof local.address === "string");
+  const all = await runLookup("localhost", { family: 4, all: true });
+  ok.push(
+    all.error === null &&
+      Array.isArray(all.address) &&
+      all.address.length > 0 &&
+      all.address.every((entry) => entry.family === 4 && typeof entry.address === "string"),
+  );
+  const promised = await dnsPromises.lookup("localhost", { family: 4 });
+  ok.push(promised.family === 4 && typeof promised.address === "string");
+  const promisedAll = await dnsPromises.lookup("localhost", { family: 4, all: true });
+  ok.push(Array.isArray(promisedAll) && promisedAll.length > 0);
+  const ipv4 = await settle((done) => resolve4("127.0.0.1", done));
+  ok.push(!ipv4.error && ipv4.addresses.length === 1 && ipv4.addresses[0] === "127.0.0.1");
+  const ipv6 = await settle((done) => resolve6("::1", done));
+  ok.push(!ipv6.error && ipv6.addresses.length === 1 && ipv6.addresses[0] === "::1");
+  const resolvedA = await settle((done) => resolve("127.0.0.1", "A", done));
+  ok.push(!resolvedA.error && resolvedA.addresses[0] === "127.0.0.1");
+  const promisedResolve = await dnsPromises.resolve("::1", "AAAA");
+  ok.push(Array.isArray(promisedResolve) && promisedResolve[0] === "::1");
+  const mx = await settle((done) => resolve("localhost", "MX", done));
+  ok.push(mx.error !== null && mx.error.code === "ERR_KORVID_UNSUPPORTED_DNS_RRTYPE");
+  const cname = await settle((done) => resolveCname("localhost", done));
+  ok.push(cname.error !== null && cname.error.code === "ERR_KORVID_UNSUPPORTED_DNS_RRTYPE");
+  const unsupportedPromise = await dnsPromises.resolveMx("localhost").then(
+    () => null,
+    (error) => error,
+  );
+  ok.push(unsupportedPromise !== null && unsupportedPromise.code === "ERR_KORVID_UNSUPPORTED_DNS_RRTYPE");
+  let rrtypeCode = "";
+  try {
+    resolve("localhost", "BOGUS", () => {});
+  } catch (error) {
+    rrtypeCode = error.code;
+  }
+  ok.push(rrtypeCode === "ERR_INVALID_ARG_VALUE");
+  let serversCode = "";
+  try {
+    setServers(["1.1.1.1"]);
+  } catch (error) {
+    serversCode = error.code;
+  }
+  ok.push(serversCode === "ERR_KORVID_UNSUPPORTED_DNS");
+  const servers = getServers();
+  ok.push(Array.isArray(servers) && servers.every((server) => typeof server === "string"));
+  ok.push(getDefaultResultOrder() === "verbatim");
+  setDefaultResultOrder("ipv4first");
+  ok.push(getDefaultResultOrder() === "ipv4first");
+  setDefaultResultOrder("verbatim");
+  const serviceError = await settle((done) => lookupService("127.0.0.1", 80, done));
+  ok.push(serviceError.error !== null && serviceError.error.code === "ERR_KORVID_UNSUPPORTED_DNS");
+  const resolverResult = await new Promise((resolvePromise) => {
+    const resolver = new Resolver();
+    resolver.resolve4("127.0.0.1", (error, addresses) => resolvePromise({ error, addresses }));
+  });
+  ok.push(!resolverResult.error && resolverResult.addresses[0] === "127.0.0.1");
+  const ttlError = await settle((done) => resolve4("127.0.0.1", { ttl: true }, done));
+  ok.push(ttlError.error !== null && ttlError.error.code === "ERR_KORVID_UNSUPPORTED_DNS_OPTION");
+  ok.push(ADDRCONFIG === 32 && V4MAPPED === 8 && ALL === 16 && typeof dns.lookup === "function");
+  const failed = ok.map((value, index) => (value ? "" : String(index))).filter((value) => value !== "");
+  await app.openWindow({}, () => div().child(failed.length === 0 ? "ok" : "failed:" + failed.join(",")));
+}
+"#;
+
+#[test]
+fn node_dns_resolves_hostnames_through_the_system_resolver() -> Result<(), String> {
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", NODE_DNS_APP)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "ok" {
+            return Ok(());
+        }
+        if current.starts_with("failed:") {
+            return Err(format!("dns checks failed: {current}"));
+        }
+        if Instant::now() > deadline {
+            return Err(format!("dns test did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+const NODE_DNS_DENIED_APP: &str = r#"
+import { div } from "korvid";
+import { lookup } from "node:dns";
+
+export default async function main(app) {
+  let message = "";
+  let code = "";
+  await new Promise((resolvePromise) => {
+    lookup("localhost", (error) => {
+      if (error) {
+        message = error.message;
+        code = error.code || "";
+      }
+      resolvePromise();
+    });
+  });
+  await app.openWindow({}, () =>
+    div().child("disabled=" + message.includes("network access is disabled") + "|code=" + code),
+  );
+}
+"#;
+
+#[test]
+fn node_dns_respects_the_network_capability() -> Result<(), String> {
+    let app = launch(NODE_DNS_DENIED_APP).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "disabled=true|code=" {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("dns capability did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+const NODE_VM_APP: &str = r#"
+import { div } from "korvid";
+import vm, {
+  Script,
+  compileFunction,
+  createContext,
+  isContext,
+  runInContext,
+  runInNewContext,
+  runInThisContext,
+} from "node:vm";
+
+export default async function main(app) {
+  const ok = [];
+  const moduleLocal = 5;
+  ok.push(runInThisContext("1 + 2") === 3);
+  ok.push(runInThisContext("typeof moduleLocal") === "undefined");
+  ok.push(runInThisContext("globalThis.__korvid_vm_global = 7; __korvid_vm_global") === 7);
+  delete globalThis.__korvid_vm_global;
+  let thrown = "";
+  try {
+    runInThisContext("throw new Error('boom')");
+  } catch (error) {
+    thrown = error.message;
+  }
+  ok.push(thrown === "boom");
+  let syntax = "";
+  try {
+    runInThisContext("(");
+  } catch (error) {
+    syntax = error.name;
+  }
+  ok.push(syntax === "SyntaxError");
+  const sandbox = createContext({ a: 2, b: 3 });
+  ok.push(isContext(sandbox) === true && isContext({}) === false && isContext(null) === false);
+  ok.push(runInContext("a + b", sandbox) === 5);
+  ok.push(runInContext("c = a * b", sandbox) === 6 && sandbox.c === 6);
+  ok.push(runInContext("this.d = a + 1", sandbox) === 3 && sandbox.d === 3);
+  ok.push(runInContext("Math.max(a, b)", sandbox) === 3);
+  const fresh = { x: 4 };
+  ok.push(runInNewContext("x + 1", fresh) === 5 && isContext(fresh));
+  ok.push(runInNewContext("y = x * 2; y", fresh) === 8 && fresh.y === 8);
+  ok.push(runInNewContext("Math.max(1, 9)") === 9);
+  const script = new Script("answer = a * 10; answer", { filename: "answer.js" });
+  ok.push(script.runInContext(sandbox) === 20 && sandbox.answer === 20);
+  ok.push(new Script("1 + 42").runInThisContext() === 43);
+  ok.push(new Script("a + b").runInNewContext({ a: 1, b: 2 }) === 3);
+  const cached = script.createCachedData();
+  ok.push(cached instanceof Uint8Array && cached.length === 0);
+  ok.push(compileFunction("return a + b", ["a", "b"])(1, 2) === 3);
+  sandbox.x = 21;
+  const compiled = compileFunction("return x + 1", [], { parsingContext: sandbox });
+  ok.push(compiled() === 22 && compiled.length === 0);
+  let timeoutCode = "";
+  try {
+    runInThisContext("1", { timeout: 10 });
+  } catch (error) {
+    timeoutCode = error.code;
+  }
+  ok.push(timeoutCode === "ERR_KORVID_UNSUPPORTED_VM_OPTION");
+  let contextCode = "";
+  try {
+    runInContext("1", {});
+  } catch (error) {
+    contextCode = error.code;
+  }
+  ok.push(contextCode === "ERR_INVALID_ARG_TYPE");
+  let codeType = "";
+  try {
+    runInThisContext(42);
+  } catch (error) {
+    codeType = error.code;
+  }
+  ok.push(codeType === "ERR_INVALID_ARG_TYPE");
+  ok.push(typeof vm.createContext === "function" && vm.Script === Script);
+  const failed = ok.map((value, index) => (value ? "" : String(index))).filter((value) => value !== "");
+  await app.openWindow({}, () => div().child(failed.length === 0 ? "ok" : "failed:" + failed.join(",")));
+}
+"#;
+
+#[test]
+fn node_vm_runs_scripts_in_sandbox_contexts() -> Result<(), String> {
+    let app = launch(NODE_VM_APP).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(texts(&tree), vec!["ok"]);
+    Ok(())
+}
+
 const NODE_CRYPTO_APP: &str = r#"
 import { div } from "korvid";
 import { Buffer } from "node:buffer";

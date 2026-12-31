@@ -268,19 +268,26 @@ const SUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
     "buffer",
     "child_process",
     "crypto",
+    "dns",
     "events",
     "fs",
     "fs/promises",
     "http",
     "https",
+    "module",
     "net",
+    "os",
     "path",
+    "perf_hooks",
     "process",
     "querystring",
     "stream",
+    "timers",
     "tls",
+    "tty",
     "url",
     "util",
+    "vm",
     "worker_threads",
     "zlib",
 ];
@@ -293,23 +300,16 @@ const UNSUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
     "constants",
     "dgram",
     "diagnostics_channel",
-    "dns",
     "domain",
     "inspector",
-    "module",
-    "os",
-    "perf_hooks",
     "punycode",
     "readline",
     "repl",
     "string_decoder",
     "sys",
     "test",
-    "timers",
     "trace_events",
-    "tty",
     "v8",
-    "vm",
     "wasi",
 ];
 
@@ -1930,7 +1930,7 @@ builtin-pkg = "^1.0.0"
 
     #[test]
     fn rejects_unsupported_node_builtins_naming_package_and_builtin() {
-        for (specifier, expected_builtin) in [("vm", "vm"), ("node:unknown", "node:unknown")] {
+        for (specifier, expected_builtin) in [("readline", "readline"), ("node:unknown", "node:unknown")] {
             let (_dir, root, store, manifest) = root_with_manifest(
                 r#"[package]
 name = "demo"
@@ -2678,7 +2678,7 @@ cjs-builtin = "^1.0.0"
 
     #[test]
     fn commonjs_require_rejects_unsupported_node_builtins() {
-        for (specifier, expected_builtin) in [("vm", "vm"), ("node:unknown", "node:unknown")] {
+        for (specifier, expected_builtin) in [("readline", "readline"), ("node:unknown", "node:unknown")] {
             let (_dir, root, store, manifest) = root_with_manifest(
                 r#"[package]
 name = "demo"

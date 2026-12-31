@@ -4034,6 +4034,21 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("ttyIsatty", tty_isatty)?;
 
+    let dns_lookup_shared = shared.clone();
+    let dns_lookup = context.create_function(
+        "dnsLookup",
+        1,
+        Box::new(move |call| native_dns_lookup(call, &dns_lookup_shared)),
+    )?;
+    bridge.set("dnsLookup", dns_lookup)?;
+
+    let dns_get_servers = context.create_function(
+        "dnsGetServers",
+        0,
+        Box::new(|_call| Ok(JsValue::string(dns_servers_json()))),
+    )?;
+    bridge.set("dnsGetServers", dns_get_servers)?;
+
     let process_exit_shared = shared.clone();
     let process_exit = context.create_function(
         "processExit",
@@ -4966,6 +4981,78 @@ fn authorize_net_listen_host(shared: &Shared, host: &str) -> Result<(), JsError>
         )));
     }
     Ok(())
+}
+
+fn native_dns_lookup(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    use std::net::{IpAddr, ToSocketAddrs};
+
+    let host = call
+        .arg(0)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error("dnsLookup: expected a hostname string"))?;
+    if host.is_empty() {
+        return Err(type_error("dnsLookup: hostname must not be empty"));
+    }
+    authorize_net_host(shared, &host)?;
+    let mut addresses: Vec<(String, u8)> = Vec::new();
+    let mut failure: Option<String> = None;
+    match (host.as_str(), 0u16).to_socket_addrs() {
+        Ok(resolved) => {
+            for address in resolved {
+                let ip = address.ip();
+                let family = match ip {
+                    IpAddr::V4(_) => 4,
+                    IpAddr::V6(_) => 6,
+                };
+                let text = ip.to_string();
+                if addresses.iter().any(|(existing, _)| existing == &text) {
+                    continue;
+                }
+                addresses.push((text, family));
+            }
+        }
+        Err(error) => failure = Some(error.to_string()),
+    }
+    let payload = serde_json::json!({
+        "addresses": addresses
+            .iter()
+            .map(|(address, family)| serde_json::json!({ "address": address, "family": family }))
+            .collect::<Vec<_>>(),
+        "error": failure,
+    });
+    Ok(JsValue::string(payload.to_string()))
+}
+
+/// The host's configured nameserver list, parsed from `/etc/resolv.conf` on
+/// Unix. Platforms without that file report an empty list.
+fn dns_servers() -> Vec<String> {
+    #[cfg(unix)]
+    {
+        let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") else {
+            return Vec::new();
+        };
+        text.lines()
+            .filter_map(|line| {
+                let line = match line.split_once('#') {
+                    Some((before, _)) => before,
+                    None => line,
+                };
+                let mut parts = line.split_whitespace();
+                match (parts.next(), parts.next()) {
+                    (Some("nameserver"), Some(server)) => Some(server.to_owned()),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+    #[cfg(not(unix))]
+    {
+        Vec::new()
+    }
+}
+
+fn dns_servers_json() -> String {
+    serde_json::to_string(&dns_servers()).unwrap_or_else(|_| "[]".to_owned())
 }
 
 fn native_net_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
