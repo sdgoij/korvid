@@ -16,8 +16,8 @@ use gpui::{
 };
 use slag::api::ModuleStatus;
 use slag::{
-    Context as JsContext, ErrorKind, FunctionCall, HostCallbacks, HostHooks, JsError, JsModule, JsString, JsValue,
-    JsxConfig, ModuleNamespacePhase, ModuleReplaceError, ModuleSourceKind, ModuleUpdate,
+    Context as JsContext, ErrorKind, FunctionCall, HostCallbacks, HostHooks, JsError, JsModule, JsObject, JsString,
+    JsValue, JsxConfig, ModuleNamespacePhase, ModuleReplaceError, ModuleSourceKind, ModuleUpdate,
 };
 
 use crate::assets::Assets;
@@ -411,6 +411,25 @@ impl HostHooks for ModuleResolver {
             self.files.contains(candidate)
         })?;
         Some(JsString::from_utf8(&resolved))
+    }
+
+    fn initialize_import_meta_object(&self, module: &JsModule, meta: &JsObject) -> Result<(), JsError> {
+        let Some(name) = module.name() else {
+            return Ok(());
+        };
+        if name.starts_with("node:") || name == "korvid" {
+            meta.set("url", JsValue::string(name))?;
+            return Ok(());
+        }
+        let url = std::env::current_dir()
+            .ok()
+            .and_then(|dir| url::Url::from_file_path(dir.join(name.as_str())).ok())
+            .map_or_else(
+                || format!("file:///{}", name.trim_start_matches('/')),
+                |url| url.to_string(),
+            );
+        meta.set("url", JsValue::string(url))?;
+        Ok(())
     }
 }
 

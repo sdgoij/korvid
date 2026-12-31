@@ -50,9 +50,9 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   modules, and the built-in
   `node:` modules (`node:assert`, `node:buffer`, `node:child_process`,
   `node:crypto`, `node:events`,
-  `node:fs`, `node:fs/promises`, `node:http`, `node:https`, `node:net`,
-  `node:os`, `node:path`, `node:perf_hooks`, `node:process`, `node:querystring`,
-  `node:stream`, `node:timers`, `node:tls`, `node:tty`,
+  `node:fs`, `node:fs/promises`, `node:http`, `node:https`, `node:module`,
+  `node:net`, `node:os`, `node:path`, `node:perf_hooks`, `node:process`,
+  `node:querystring`, `node:stream`, `node:timers`, `node:tls`, `node:tty`,
   `node:url`, `node:util`, `node:worker_threads`, `node:zlib`) as
   ordinary JS modules resolvable only by the explicit built-in specifier;
   `node:os` exposes host facts from `sysinfo` plus `osHomedir`/`osTmpdir`/
@@ -62,11 +62,15 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   `destroy`, argument pass-through and `setImmediate`; `node:perf_hooks`
   exposes `performance` with `mark`/`measure`/entry accessors and a minimal
   `PerformanceObserver`; `node:tty` exposes `isatty` (host check on fd 0/1/2)
-  and minimal `ReadStream`/`WriteStream` wrappers, and `process.stdout`/
-  `stderr`/`stdin.isTTY` query the same host check lazily;
+  `ReadStream`/`WriteStream` wrappers, and `process.stdout`/
+  `stderr`/`stdin.isTTY` query the same host check lazily; `node:module`
+  exposes `builtinModules`/`isBuiltin` and a `createRequire` that loads JSON
+  files synchronously (requiring JavaScript or a built-in throws
+  `ERR_KORVID_SYNC_REQUIRE`);
 - implements `HostHooks` for the snapshot's module resolution (relative paths,
-  dynamic imports, `"korvid"` built-in) and routes console output through
-  `HostCallbacks`;
+  dynamic imports, `"korvid"` built-in), sets `import.meta.url` (the specifier
+  for built-ins, a `file://` URL for app modules) and routes console output
+  through `HostCallbacks`;
 - creates one GPUI entity per window whose `Render` implementation asks JS for
   the current element tree and converts it;
 - bridges GPUI callbacks/tasks to JS (callbacks via a handler table, promises

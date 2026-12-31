@@ -575,6 +575,74 @@ fn node_tty_detects_terminals_and_wraps_streams() -> Result<(), String> {
     Ok(())
 }
 
+const NODE_MODULE_APP: &str = r#"
+import { div } from "korvid";
+import Module, {
+  builtinModules,
+  createRequire,
+  isBuiltin,
+  syncBuiltinESMExports,
+} from "node:module";
+
+export default async function main(app) {
+  const require = createRequire(__FILE__);
+  const first = require("./data.json");
+  const second = require("./data");
+  const cached = require.cache[require.resolve("./data.json")];
+  let builtinCode = "";
+  try {
+    require("node:path");
+  } catch (error) {
+    builtinCode = error.code;
+  }
+  let missingCode = "";
+  try {
+    require("./missing.json");
+  } catch (error) {
+    missingCode = error.code;
+  }
+  let relativeTypeError = false;
+  try {
+    createRequire("relative.js");
+  } catch (error) {
+    relativeTypeError = error instanceof TypeError;
+  }
+  const ok = [
+    first.answer === 42,
+    first === second,
+    cached === first,
+    Object.keys(require.cache).length === 1,
+    require.resolve("./data.json") === require.resolve("./data"),
+    isBuiltin("node:path") && isBuiltin("path") && !isBuiltin("nope"),
+    Module.isBuiltin("node:module") && Module.builtinModules === builtinModules,
+    builtinModules.includes("fs") && !builtinModules.includes("node:fs"),
+    builtinCode === "ERR_KORVID_SYNC_REQUIRE",
+    missingCode === "MODULE_NOT_FOUND",
+    relativeTypeError,
+    require.main === undefined,
+    typeof syncBuiltinESMExports === "function",
+    typeof import.meta.url === "string" && import.meta.url.startsWith("file://"),
+  ];
+  const failed = ok.map((value, index) => (value ? "" : String(index))).filter((value) => value !== "");
+  await app.openWindow({}, () => div().child(failed.length === 0 ? "ok" : "failed:" + failed.join(",")));
+}
+"#;
+
+#[test]
+fn node_module_creates_require_for_json_modules() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let data = dir.path().join("data.json");
+    std::fs::write(&data, b"{\"answer\":42}").map_err(|error| format!("write data.json: {error}"))?;
+    let filename = dir.path().join("entry.js");
+    let filename = filename.to_str().ok_or("non-UTF-8 temp path")?;
+    let literal = serde_json::to_string(filename).map_err(|error| error.to_string())?;
+    let source = NODE_MODULE_APP.replace("__FILE__", &literal);
+    let app = launch(&source).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(texts(&tree), vec!["ok"]);
+    Ok(())
+}
+
 const NODE_CRYPTO_APP: &str = r#"
 import { div } from "korvid";
 import { Buffer } from "node:buffer";

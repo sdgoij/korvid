@@ -1073,6 +1073,7 @@ impl Server {
             "node:fs/promises",
             "node:http",
             "node:https",
+            "node:module",
             "node:net",
             "node:os",
             "node:path",

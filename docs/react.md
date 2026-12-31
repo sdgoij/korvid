@@ -1044,8 +1044,8 @@ run the app test suites headlessly; the example conformance tests load
   `AbortController`/`AbortSignal`/`AbortSignal.timeout`.
 - Milestone 3 adds the built-in `node:` modules `node:assert`,
   `node:buffer`, `node:crypto`, `node:events`, `node:fs`, `node:fs/promises`,
-  `node:http`, `node:https`, `node:net`, `node:os`, `node:path`, `node:perf_hooks`,
-  `node:process`,
+  `node:http`, `node:https`, `node:module`, `node:net`, `node:os`, `node:path`,
+  `node:perf_hooks`, `node:process`,
   `node:querystring`, `node:stream`, `node:tls`, `node:tty`, `node:url`, `node:util` and
   `node:zlib`, resolved only as explicit `node:`
   specifiers, plus a prelude-installed `process` object (`argv`, `env`, `cwd`,
@@ -1091,16 +1091,17 @@ run the app test suites headlessly; the example conformance tests load
    `timingSafeEqual`), `node:querystring`, `node:os` (host facts via
    `sysinfo`, `networkInterfaces()` returns `{}`), `node:timers` (Node-style
    `Timeout`/`Immediate` wrappers), `node:perf_hooks` (`performance`
-   marks/measures), `node:tty` (`isatty` and minimal stream wrappers), an outbound `node:net` socket
+   `marks`/`measures`), `node:tty` (`isatty` and minimal stream wrappers),
+   `node:module` (`builtinModules`/`isBuiltin` and JSON-only `createRequire`;
+   JS/builtin `require` throws), an outbound `node:net` socket
    (`Socket.connect`/`write`/`end`/`destroy`, data/end/error/close events,
    capability-gated), an outbound `node:tls` client over rustls
    (`tls.connect`, `secureConnect`, SNI, bundled roots and
    `rejectUnauthorized: false`), and the `node:http`/`node:https` HTTP/1.1
    client (`request`/`get`, `IncomingMessage` bodies, `upgrade` with head bytes;
    servers/listen are next).
-   Deferred: `async_hooks`, `worker_threads`, `vm`,
-   `child_process` and the socket stack. Each accepted module gets Deno/Node-derived conformance
-   cases and named unsupported-surface diagnostics.
+   Deferred: `async_hooks`, `dns`, `vm`. Each accepted module gets
+   Deno/Node-derived conformance cases and named unsupported-surface diagnostics.
 4. **Host-backed web APIs (done, network deferred).**
    `requestAnimationFrame`/`cancelAnimationFrame` map to the host frame loop
    (GPUI window `on_next_frame` plus a 16 ms timer fallback; headless renders
