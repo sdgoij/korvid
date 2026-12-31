@@ -32,8 +32,9 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
   streaming `IncomingMessage`), `upgrade` with trailing head bytes, and basic
   timeout/abort handling. Headless tests cover a GET response and a 101
   upgrade with a live socket round-trip.
-- Next: the server/listen slice (`net.Server`, `http.createServer`), plus the
-  optional-peer graph gap reported by the `ws` probe (`utf-8-validate`).
+- Missing optional peers now resolve to matching built-in adapters (`utf-8-validate`,
+  `bufferutil`) in the package graph, so `ws@8.23.1` passes `korvid check`.
+- Next: the server/listen slice (`net.Server`, `http.createServer`).
 
 ## Goals
 

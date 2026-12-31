@@ -107,10 +107,12 @@ run lifecycle scripts (ADR 026).
 Phase 2 is also implemented: `[native.packages]` (`adapter`, `node_api`,
 `addons`, `include`) is parsed and validated in `crates/cli/src/manifest.rs`;
 `builtin:`/`module:` adapter resolution, built-in version-range checks and
-`.node` require diagnostics live in `crates/cli/src/packages.rs`; the first
-built-in adapter is `builtin:utf8-validate` for `utf-8-validate` `^6.0.0`
-(`crates/korvid/src/adapters.rs`, `korvid/adapter/utf-8-validate`), proven in
-disk and compiled conformance tests. `crates/cli/src/native.rs` selects
+`.node` require diagnostics live in `crates/cli/src/packages.rs`; built-in
+adapters are `builtin:utf8-validate` for `utf-8-validate` `^6.0.0`
+(`korvid/adapter/utf-8-validate`) and `builtin:bufferutil` for `bufferutil`
+`^4.0.1` (`korvid/adapter/bufferutil`). When a package declares a peer as
+optional and it is absent from the lockfile, a `require` of that peer resolves
+to the matching built-in adapter instead of failing graph resolution. `crates/cli/src/native.rs` selects
 assets, validates native binary headers (PE/ELF/Mach-O/WebAssembly) against
 the target and computes SHA-256 digests; descriptors travel in `DiskConfig`
 and snapshot payload format v2 (`NativeAsset`/`NativeAssetKind`/`NativeTarget`

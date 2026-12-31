@@ -1048,11 +1048,22 @@ impl<'a> GraphBuilder<'a> {
             }
             return Ok(target);
         }
-        let (dependency_version, peer_range) = match self.instances.get(key) {
-            Some(instance) => (
-                instance.dependencies.get(&name).cloned(),
-                instance.package_json.peer_dependencies.get(&name).cloned(),
-            ),
+        let (dependency_version, peer_range, peer_optional) = match self.instances.get(key) {
+            Some(instance) => {
+                let optional = instance
+                    .package_json
+                    .peer_dependencies_meta
+                    .as_ref()
+                    .and_then(|meta| meta.get(&name))
+                    .and_then(|entry| entry.get("optional"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                (
+                    instance.dependencies.get(&name).cloned(),
+                    instance.package_json.peer_dependencies.get(&name).cloned(),
+                    optional,
+                )
+            }
             None => {
                 return Err(PackageError::MissingLockedPackage {
                     package: key.to_owned(),
@@ -1071,7 +1082,15 @@ impl<'a> GraphBuilder<'a> {
                 }
             }
         } else if let Some(range) = peer_range {
-            self.select_peer_key(&name, &range, key, specifier)?
+            match self.select_peer_key(&name, &range, key, specifier) {
+                Ok(target) => target,
+                Err(error) => {
+                    if peer_optional && let Some(adapter) = korvid::adapters::builtin_for_package(&name) {
+                        return Ok(adapter.module_specifier.to_owned());
+                    }
+                    return Err(error);
+                }
+            }
         } else {
             return Err(PackageError::Resolution {
                 package: key.to_owned(),
@@ -2993,6 +3012,62 @@ parent-pkg = "^1.0.0"
         let paths: Vec<&str> = graph.files.iter().map(|file| file.path.as_str()).collect();
         assert!(paths.contains(&virtual_path("peer-pkg@2.0.0", "peer-pkg", "index.js").as_str()));
         assert!(!paths.iter().any(|path| path.contains("peer-pkg@1.0.0")), "{paths:?}");
+    }
+
+    #[test]
+    fn missing_optional_peer_resolves_to_a_builtin_adapter() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+optional-peer-pkg = "^1.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("optional-peer-pkg", "^1.0.0")],
+            &[],
+            vec![locked_package("optional-peer-pkg", "1.0.0", &[])],
+        );
+        write_package(
+            &store,
+            "optional-peer-pkg",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{
+                        "name":"optional-peer-pkg",
+                        "version":"1.0.0",
+                        "peerDependencies":{"utf-8-validate":">=5.0.2","bufferutil":"^4.0.1"},
+                        "peerDependenciesMeta":{
+                            "utf-8-validate":{"optional":true},
+                            "bufferutil":{"optional":true}
+                        }
+                    }"#,
+                ),
+                (
+                    "index.js",
+                    b"const validate = require('utf-8-validate');\nconst bufferutil = require('bufferutil');\nmodule.exports = { validate, bufferutil };\n",
+                ),
+            ],
+        );
+        let app_files = vec![file_entry("src/main.js", "import 'optional-peer-pkg';\n")];
+        let graph = must(
+            build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development),
+            "build graph",
+        );
+        assert_eq!(
+            graph.resolved_imports.packages,
+            vec![korvid::ResolvedPackageImports {
+                prefix: package_prefix("optional-peer-pkg@1.0.0", "optional-peer-pkg"),
+                imports: BTreeMap::from([
+                    ("bufferutil".to_owned(), "korvid/adapter/bufferutil".to_owned(),),
+                    ("utf-8-validate".to_owned(), "korvid/adapter/utf-8-validate".to_owned(),),
+                ]),
+            }]
+        );
     }
 
     #[test]

@@ -23,19 +23,31 @@ pub struct BuiltinAdapter {
 }
 
 /// The adapters compiled into the stock runner.
-pub const BUILTIN_ADAPTERS: &[BuiltinAdapter] = &[BuiltinAdapter {
-    id: "utf8-validate",
-    package: "utf-8-validate",
-    version_range: "^6.0.0",
-    module_specifier: "korvid/adapter/utf-8-validate",
-    asset_patterns: &[],
-}];
+pub const BUILTIN_ADAPTERS: &[BuiltinAdapter] = &[
+    BuiltinAdapter {
+        id: "utf8-validate",
+        package: "utf-8-validate",
+        version_range: "^6.0.0",
+        module_specifier: "korvid/adapter/utf-8-validate",
+        asset_patterns: &[],
+    },
+    BuiltinAdapter {
+        id: "bufferutil",
+        package: "bufferutil",
+        version_range: "^4.0.1",
+        module_specifier: "korvid/adapter/bufferutil",
+        asset_patterns: &[],
+    },
+];
 
 /// The built-in adapter module sources keyed by module specifier.
-pub const ADAPTER_MODULE_SOURCES: &[(&str, &str)] = &[(
-    "korvid/adapter/utf-8-validate",
-    include_str!("adapters/utf8_validate.js"),
-)];
+pub const ADAPTER_MODULE_SOURCES: &[(&str, &str)] = &[
+    (
+        "korvid/adapter/utf-8-validate",
+        include_str!("adapters/utf8_validate.js"),
+    ),
+    ("korvid/adapter/bufferutil", include_str!("adapters/bufferutil.js")),
+];
 
 /// Built-in loader shims (ADR 027) keyed by module specifier.
 pub const LOADER_MODULE_SOURCES: &[(&str, &str)] = &[("korvid/napi-loader", include_str!("napi_loader.js"))];
@@ -106,6 +118,12 @@ pub fn bindings_shim_sources(resolved_imports: &crate::ResolvedImports) -> Vec<(
 /// Look up a built-in adapter by its ID.
 pub fn builtin(id: &str) -> Option<&'static BuiltinAdapter> {
     BUILTIN_ADAPTERS.iter().find(|adapter| adapter.id == id)
+}
+
+/// Look up the built-in adapter for a package name (used when an optional
+/// peer dependency is absent from the lockfile).
+pub fn builtin_for_package(package: &str) -> Option<&'static BuiltinAdapter> {
+    BUILTIN_ADAPTERS.iter().find(|adapter| adapter.package == package)
 }
 
 /// Whether `specifier` names a built-in adapter module.
