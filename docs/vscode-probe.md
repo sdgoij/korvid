@@ -668,6 +668,8 @@ full VS Code `out/` build.
 3. Wire the host-owned DOM tree into `crates/korvid` behind the ADR 030 opt-in
    boundary, then add Slag/GPUI text measure, events and readback tests.
 4. Run the still-open native-package and process/worker spikes, and write the
-   process/worker and extension-permission ADRs.
+   process/worker and extension-permission ADRs. The process/worker design is
+   proposed in [ADR 032](adr/0032-process-worker-model-and-ipc.md)
+   (`worker_threads` + `child_process`/`fork`/IPC, `[capabilities] process`).
 5. Start the P0 Node stdlib work using real package acceptance cases; this work
    is shared by options C and D.
