@@ -54,6 +54,8 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
   client certificates). The separate `net_listen` capability is implemented
   (optional, inherits `net` when unset) and covered by headless tests for
   disablement, allowlist bind checks, and bind-without-outbound separation.
+  `net.Server.close()` now waits for active connections before emitting
+  `close`.
 
 ## Goals
 
@@ -209,7 +211,8 @@ idiomatic Node shapes:
   `net.isIPv4`, `net.isIPv6`.
 - `net.createServer([options][, connectionListener])` / `net.Server`:
   `listen(port[, host][, backlog][, callback])` (and options-object form),
-  `address()`, `close([callback])`, `listening`, `connection` with an accepted
+  `address()`, `close([callback])` (emits `close` after the listener stops and
+  active connections have closed), `listening`, `connection` with an accepted
   `Socket` (echo/read/write/destroy work through the same bridge), and
   `error`/`close` events. Unix domain socket paths are refused clearly.
 - Socket events: `connect`, `data`, `end`, `close`, `error`, `timeout`,

@@ -691,6 +691,96 @@ fn net_listen_works_without_outbound_network_access() -> Result<(), String> {
     }
 }
 
+const NET_SERVER_CLOSE_APP: &str = r#"
+import { div } from "korvid";
+import net from "node:net";
+
+export default async function main(app) {
+  let port = 0;
+  let connections = 0;
+  let closed = false;
+  let failure = "";
+  const server = net.createServer((socket) => {
+    connections += 1;
+    server.close();
+    socket.on("error", (error) => {
+      failure += "socket:" + error.message;
+    });
+  });
+  server.on("error", (error) => {
+    failure += "server:" + error.message;
+  });
+  server.on("close", () => {
+    closed = true;
+  });
+  server.on("listening", () => {
+    port = server.address().port;
+  });
+  server.listen(0, "127.0.0.1");
+  await app.openWindow({}, () =>
+    div().child(
+      "port=" + port + "|connections=" + connections + "|closed=" + closed + "|error=" + failure,
+    ),
+  );
+}
+"#;
+
+#[test]
+fn net_server_close_waits_for_open_connections() -> Result<(), String> {
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", NET_SERVER_CLOSE_APP)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut client: Option<std::net::TcpStream> = None;
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if client.is_none() {
+            if let Some(port) = current
+                .split("port=")
+                .nth(1)
+                .and_then(|rest| rest.split('|').next())
+                .and_then(|value| value.parse::<u16>().ok())
+                && port > 0
+            {
+                client = Some(
+                    std::net::TcpStream::connect(("127.0.0.1", port))
+                        .map_err(|error| format!("connect 127.0.0.1:{port}: {error}"))?,
+                );
+            }
+        } else if current.contains("connections=1") {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("net server close did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let held_deadline = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < held_deadline {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current.contains("closed=true") {
+            return Err(format!("server close fired before the connection closed: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(client.take());
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current.contains("closed=true") && current.ends_with("error=") {
+            break;
+        }
+        if Instant::now() > deadline + Duration::from_secs(2) {
+            return Err(format!("net server close never fired: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
 const TLS_CERT: &[u8] = include_bytes!("fixtures/tls-cert.der");
 const TLS_KEY: &[u8] = include_bytes!("fixtures/tls-key.der");
 

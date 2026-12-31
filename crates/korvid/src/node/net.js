@@ -545,19 +545,25 @@ export class Server extends EventEmitter {
   }
 
   close(callback = undefined) {
-    if (typeof callback === "function") {
-      if (this._serverId === null) {
+    if (this._closing) {
+      if (typeof callback === "function") {
+        this.once("close", callback);
+      }
+      return this;
+    }
+    if (this._serverId === null) {
+      if (typeof callback === "function") {
         const error = new Error("Server is not running");
         error.code = "ERR_SERVER_NOT_RUNNING";
         defer(() => callback(error));
-        return this;
       }
-      this.once("close", callback);
-    }
-    if (this._serverId === null || this._closing) {
       return this;
     }
+    if (typeof callback === "function") {
+      this.once("close", callback);
+    }
     this._closing = true;
+    this._closePending = true;
     const id = this._serverId;
     try {
       bridge().netServerClose(id);
@@ -565,11 +571,21 @@ export class Server extends EventEmitter {
       serverListeners.delete(id);
       this._serverId = null;
       this._closing = false;
+      this._closePending = false;
       this._listening = false;
       this._emitServerError(asError(error));
       this.emit("close", false);
     }
     return this;
+  }
+
+  _maybeEmitClose() {
+    if (!this._closePending || this._connections.size > 0) {
+      return;
+    }
+    this._closePending = false;
+    this._closing = false;
+    this.emit("close");
   }
 
   getConnections(callback = undefined) {
@@ -618,6 +634,7 @@ export class Server extends EventEmitter {
         this._connections.add(socket);
         socket.once("close", () => {
           this._connections.delete(socket);
+          this._maybeEmitClose();
         });
         this.emit("connection", socket);
         break;
@@ -639,9 +656,9 @@ export class Server extends EventEmitter {
         }
         this._serverId = null;
         this._listening = false;
-        this._closing = false;
         this._address = null;
-        this.emit("close");
+        this._closePending = true;
+        this._maybeEmitClose();
         break;
       }
       default:
