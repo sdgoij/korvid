@@ -1088,9 +1088,9 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   window/event loop; use them from tests, fork children or with care).
   `process.kill(pid, signal)` is gated by the same capability and signals
   children tracked by the current realm (it does not signal arbitrary PIDs);
-  on Unix named/numeric signals are forwarded to the child (a negative pid
-  targets the process group of a `detached` child), while Windows terminates
-  directly;
+  on Unix named/numeric signals are forwarded to the child and a negative pid
+  targets the child's process group (every child leads its own group), while
+  Windows terminates directly;
   `process.exit`/`process.exitCode` record the exit status used by fork
   children and worker realms (the main realm quits after the current turn).
   `process.on('exit')` listeners run once with the exit code when a realm
@@ -1103,11 +1103,13 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   to the process (a signal without any listener keeps its default action; a
   realm with a signal listener stays alive); other names, and all names on
   Windows, remain ordinary process events.
-  On realm teardown non-detached children receive `SIGTERM` first, then
-  `SIGKILL` after a short grace period on Unix (Windows terminates directly).
-  Automatic process-tree termination remains a later phase. Spawned processes
-  are ordinary OS processes under the user's account, so the allowlist is a
-  guardrail, not a sandbox.
+  On realm teardown non-detached children receive `SIGTERM` for their whole
+  process group first, then `SIGKILL` after a short grace period on Unix
+  (Windows terminates directly); terminal termination signals received by the
+  parent (`SIGHUP`/`SIGINT`/`SIGQUIT`/`SIGTERM`) are forwarded to those groups
+  so descendants are torn down too. Windows job objects remain a later phase.
+  Spawned processes are ordinary OS processes under the user's account, so the
+  allowlist is a guardrail, not a sandbox.
 
 `fetch` is buffered (no streaming; request and response bodies are capped at
 64 MiB), has no cookie jar, origin/CORS or proxy model, requires absolute

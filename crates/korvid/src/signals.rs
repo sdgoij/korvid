@@ -116,6 +116,16 @@ fn start_listener(hub: &Arc<SignalHub>) -> bool {
     false
 }
 
+/// Install the process-wide signal thread for a realm that spawned
+/// non-detached children, so terminal termination signals are forwarded to
+/// the children's process groups before the default action runs.
+pub(crate) fn ensure_process_guard() {
+    #[cfg(unix)]
+    {
+        let _ = start_listener(hub());
+    }
+}
+
 /// Queue `name` for every realm subscribed to it; returns whether at least
 /// one realm received it.
 #[cfg(any(unix, test))]
@@ -148,6 +158,9 @@ fn deliver_raw_signal(hub: &SignalHub, raw: i32) {
     let Some(name) = signal_name(raw) else {
         return;
     };
+    if matches!(name, "SIGHUP" | "SIGINT" | "SIGQUIT" | "SIGTERM") {
+        crate::process::forward_signal_to_child_groups(raw);
+    }
     if !dispatch_signal(hub, name) {
         let _ = signal_hook::low_level::emulate_default_handler(raw);
     }

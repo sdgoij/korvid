@@ -275,4 +275,5 @@ realm). `process.kill` terminates tracked children, `process.exit`/
 listeners run when a realm finishes, and `process.stdout`/`stderr` are minimal
 writable streams, a minimal `process.stdin` readable stream, `process.ppid`
 and Unix `process.on('SIGINT')`-style signal listeners are available.
-Process-tree termination and richer clone/transferables remain open.
+Process-tree teardown on Unix is implemented; Windows job objects and richer
+clone/transferables remain open.

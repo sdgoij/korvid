@@ -484,18 +484,20 @@ fed by one shared stdin reader thread (data/end events, `setEncoding` utf8/hex/
 base64, `resume`/`pause`, `pipe`), and worker ids are process-global so nested
 workers relay messages through their parent without colliding in the port hub. `child.kill`
 and `process.kill` forward named/numeric signals on Unix (`SIGTERM`, `SIGKILL`,
-`SIGINT`, ...), `process.kill(-pid, ...)` signals the process group of a
-`detached` child, while Windows terminates directly and unknown signals error.
-Realm teardown (`teardown_native`) explicitly releases the process, worker and
-socket registries: non-detached children receive `SIGTERM` first and `SIGKILL`
-after a short grace period on Unix (Windows terminates directly), and workers
-are terminated and joined. On Unix `process.on('SIGINT')`/`SIGTERM`/`SIGHUP`/
+`SIGINT`, ...), every child leads its own process group so `process.kill(-pid, ...)`
+signals the child's group, while Windows terminates directly and unknown signals
+error. Realm teardown (`teardown_native`) explicitly releases the process, worker
+and socket registries: non-detached children receive `SIGTERM` for their whole
+process group first and `SIGKILL` after a short grace period on Unix (Windows
+terminates directly), and workers are terminated and joined. Termination signals
+received by the parent (`SIGHUP`/`SIGINT`/`SIGQUIT`/`SIGTERM`) are forwarded to
+the tracked non-detached child groups, so descendants are torn down too. On Unix `process.on('SIGINT')`/`SIGTERM`/`SIGHUP`/
 `SIGQUIT`/`SIGUSR1`/`SIGUSR2`/`SIGWINCH`/`SIGCONT`/`SIGCHLD`/`SIGALRM`
 listeners subscribe through one process-wide signal thread (`signals.rs`) that
 queues events per realm and emulates the default action when no realm listens;
 unknown names (and all names on Windows) stay ordinary process events, and a
-realm with a signal listener counts as active work. Automatic process-tree
-termination and Windows job objects remain open.
+realm with a signal listener counts as active work. Windows job objects remain
+open.
 
 ## Files likely touched
 

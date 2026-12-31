@@ -692,6 +692,62 @@ export default async function main(app) {{
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn realm_teardown_kills_the_whole_process_tree() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let marker = dir.path().join("pids.txt");
+    let script = format!("trap '' TERM; sleep 60 & echo $$ $! > {}; wait", marker.display());
+    let main = format!(
+        r#"
+import {{ div }} from "korvid";
+import {{ spawn }} from "node:child_process";
+
+export default async function main(app) {{
+  let out = "pending";
+  const child = spawn("sh", ["-c", {}]);
+  child.on("spawn", () => {{
+    out = "spawned";
+  }});
+  await app.openWindow({{}}, () => div().child(out));
+}}
+"#,
+        serde_json::to_string(&script).unwrap_or_default()
+    );
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", main)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "spawned")?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let pids = loop {
+        if let Ok(text) = std::fs::read_to_string(&marker) {
+            let pids: Vec<i32> = text.split_whitespace().filter_map(|part| part.parse().ok()).collect();
+            if pids.len() == 2 {
+                break pids;
+            }
+        }
+        if Instant::now() > deadline {
+            return Err("the child did not record its process ids".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    drop(app);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for pid in pids {
+        let target = rustix::process::Pid::from_raw(pid).ok_or_else(|| "invalid child pid".to_owned())?;
+        while rustix::process::test_kill_process(target).is_ok() {
+            if Instant::now() > deadline {
+                return Err(format!("process {pid} survived realm teardown"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Ok(())
+}
+
 const PROCESS_KILL_DISABLED_MAIN: &str = r#"
 import { div } from "korvid";
 

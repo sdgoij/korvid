@@ -189,8 +189,9 @@ The relevant current capabilities, from the Korvid design documents:
   structured-clone subset, loopback TCP transport in v1); spawning and fork are
   gated by `[capabilities] process`. Timers/promises run on their realm's
   thread; `fetch` runs its Rust exchange off-thread and settles back on the UI
-  thread. Signal/process-tree hooks are not implemented yet, and the sync
-  child-process variants block the calling realm's thread.
+  thread. Unix signal listeners and process-tree teardown are implemented
+  (Windows job objects remain open), and the sync child-process variants block
+  the calling realm's thread.
 - **Development:** in-process disk loading and reload driven by Korvid's own
   watcher; the watcher is an internal dev mechanism, not an API for apps.
 
@@ -685,8 +686,8 @@ full VS Code `out/` build.
 4. Continue the process/worker work from
    [ADR 032](adr/0032-process-worker-model-and-ipc.md) (`worker_threads`,
    `child_process`/`fork`/IPC, `[capabilities] process`): worker threads,
-   child processes, source-bundle fork IPC, sync spawn/exec variants and Unix
-   signal listeners have landed; process-tree teardown and richer clone values
-   remain.
+   child processes, source-bundle fork IPC, sync spawn/exec variants, Unix
+   signal listeners and process-tree teardown have landed; Windows job objects
+   and richer clone values remain.
 5. Start the P0 Node stdlib work using real package acceptance cases; this work
    is shared by options C and D.

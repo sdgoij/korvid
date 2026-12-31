@@ -311,6 +311,15 @@ struct ProcessHandle {
     join: Option<JoinHandle<()>>,
 }
 
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if !self.detached {
+            unregister_child_group(self.pid);
+        }
+    }
+}
+
 impl Drop for ProcessRegistry {
     fn drop(&mut self) {
         drop_processes(&mut self.processes);
@@ -320,11 +329,73 @@ impl Drop for ProcessRegistry {
 fn terminate_child(handle: &ProcessHandle) {
     #[cfg(unix)]
     {
-        let _ = send_unix_signal(handle.pid, "SIGTERM", false);
+        signal_child_tree(handle.pid, "SIGTERM");
     }
     #[cfg(not(unix))]
     {
         let _ = handle.kill.send(ChildCommand::Kill);
+    }
+}
+
+fn force_kill_child(handle: &ProcessHandle) {
+    #[cfg(unix)]
+    {
+        signal_child_tree(handle.pid, "SIGKILL");
+    }
+    let _ = handle.kill.send(ChildCommand::Kill);
+}
+
+#[cfg(unix)]
+fn signal_child_tree(pid: u32, signal: &str) {
+    // Every child leads its own process group, so signalling the group
+    // reaches its descendants too; fall back to the child itself when the
+    // group is already gone (the child changed its own process group).
+    match send_unix_signal(pid, signal, true) {
+        Ok(true) => {}
+        _ => {
+            let _ = send_unix_signal(pid, signal, false);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn child_groups() -> &'static Mutex<std::collections::HashSet<u32>> {
+    static GROUPS: std::sync::OnceLock<Mutex<std::collections::HashSet<u32>>> = std::sync::OnceLock::new();
+    GROUPS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+#[cfg(unix)]
+fn register_child_group(pid: u32) {
+    if let Ok(mut groups) = child_groups().lock() {
+        groups.insert(pid);
+    }
+}
+
+#[cfg(unix)]
+fn unregister_child_group(pid: u32) {
+    if let Ok(mut groups) = child_groups().lock() {
+        groups.remove(&pid);
+    }
+}
+
+/// Forward a termination signal received by the parent to every tracked
+/// non-detached child process group (Unix). Children lead their own process
+/// groups for tree teardown, so this keeps terminal `Ctrl-C`/`Ctrl-\` and
+/// `SIGTERM` reaching them like children in the parent's own group.
+#[cfg(unix)]
+pub(crate) fn forward_signal_to_child_groups(raw: i32) {
+    use rustix::process::{Pid, Signal, kill_process_group};
+    let Some(signal) = Signal::from_named_raw(raw) else {
+        return;
+    };
+    let Ok(groups) = child_groups().lock() else {
+        return;
+    };
+    for pid in groups.iter() {
+        let Some(target) = i32::try_from(*pid).ok().and_then(Pid::from_raw) else {
+            continue;
+        };
+        let _ = kill_process_group(target, signal);
     }
 }
 
@@ -369,7 +440,7 @@ fn drop_processes(handles: &mut HashMap<u64, ProcessHandle>) {
             thread::sleep(Duration::from_millis(1));
         }
         if !join.is_finished() {
-            let _ = handle.kill.send(ChildCommand::Kill);
+            force_kill_child(&handle);
         }
         while !join.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
@@ -551,14 +622,21 @@ impl ProcessManager {
             .stdout(stdio_for(modes[1]))
             .stderr(stdio_for(modes[2]));
         #[cfg(unix)]
-        if request.detached {
+        {
             use std::os::unix::process::CommandExt;
+            // Every child leads its own process group so realm teardown and
+            // `process.kill(-pid)` can signal its whole tree; `detached` only
+            // exempts the child from realm teardown.
             command.process_group(0);
         }
         let mut child = command
             .spawn()
             .map_err(|error| format!("child_process: cannot spawn `{}`: {error}", request.program))?;
         let pid = child.id();
+        #[cfg(unix)]
+        if !request.detached {
+            crate::signals::ensure_process_guard();
+        }
         let stdin_pipe = child.stdin.take();
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -665,6 +743,10 @@ impl ProcessManager {
                 return Err("child_process: process registry is unavailable".to_owned());
             }
         };
+        #[cfg(unix)]
+        if !request.detached {
+            register_child_group(pid);
+        }
         registry.processes.insert(
             id,
             ProcessHandle {
@@ -733,8 +815,8 @@ impl ProcessManager {
     }
 
     /// `process.kill(pid, signal)` for a child tracked by this realm. `0`
-    /// probes whether the child is still alive; a negative pid targets the
-    /// process group of a `detached` child.
+    /// probes whether the child is still alive; on Unix a negative pid targets
+    /// the child's process group (every child leads its own group).
     pub(crate) fn kill_pid(&self, pid: i32, signal: &str, capability: &ProcessCapability) -> Result<String, String> {
         if matches!(capability, ProcessCapability::Disabled) {
             return Err("korvid: process control is disabled: set `[capabilities] process` in korvid.toml".to_owned());
@@ -745,10 +827,7 @@ impl ProcessManager {
         };
         let group = pid < 0;
         let target = pid.unsigned_abs();
-        let found = registry
-            .processes
-            .values()
-            .find(|handle| handle.pid == target && (!group || handle.detached));
+        let found = registry.processes.values().find(|handle| handle.pid == target);
         let Some(handle) = found else {
             return Ok(serde_json::json!({ "error": "ESRCH" }).to_string());
         };
