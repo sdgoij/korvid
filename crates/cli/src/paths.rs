@@ -31,6 +31,8 @@ pub(crate) fn is_node_builtin(specifier: &str) -> bool {
             | "node:perf_hooks"
             | "node:process"
             | "node:querystring"
+            | "node:readline"
+            | "node:readline/promises"
             | "node:stream"
             | "node:string_decoder"
             | "node:timers"

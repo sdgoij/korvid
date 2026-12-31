@@ -45,6 +45,11 @@ const NODE_MODULE_SOURCES: &[(&str, &str)] = &[
     ("node:perf_hooks", include_str!("../../korvid/src/node/perf_hooks.js")),
     ("node:process", include_str!("../../korvid/src/node/process.js")),
     ("node:querystring", include_str!("../../korvid/src/node/querystring.js")),
+    ("node:readline", include_str!("../../korvid/src/node/readline.js")),
+    (
+        "node:readline/promises",
+        include_str!("../../korvid/src/node/readline_promises.js"),
+    ),
     ("node:stream", include_str!("../../korvid/src/node/stream.js")),
     (
         "node:string_decoder",

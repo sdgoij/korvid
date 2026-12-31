@@ -2984,6 +2984,146 @@ fn node_fs_supports_binary_writes_and_mutations() -> Result<(), String> {
     Ok(())
 }
 
+const NODE_READLINE_APP: &str = r#"
+import { div } from "korvid";
+import { PassThrough } from "node:stream";
+import {
+  Interface,
+  clearLine,
+  clearScreenDown,
+  createInterface,
+  cursorTo,
+  moveCursor,
+} from "node:readline";
+import readlinePromises from "node:readline/promises";
+
+function pipe() {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let text = "";
+  output.on("data", (chunk) => {
+    text += chunk.toString();
+  });
+  return { input, output, text: () => text };
+}
+
+export default async function main(app) {
+  const ok = [];
+  let out = "pending";
+  await app.openWindow({}, () => div().child(out));
+  const first = pipe();
+  const rl = createInterface({ input: first.input, output: first.output, prompt: "$ " });
+  ok.push(rl instanceof Interface);
+  const lines = [];
+  rl.on("line", (line) => lines.push(line));
+  let closed = false;
+  rl.once("close", () => {
+    closed = true;
+  });
+  first.input.write("alpha\r");
+  first.input.write("\nbeta\n");
+  first.input.write("gamma");
+  first.input.end();
+  await new Promise((resolve) => {
+    if (closed) {
+      resolve();
+      return;
+    }
+    rl.once("close", resolve);
+  });
+  ok.push(lines.join(",") === "alpha,beta,gamma" && closed);
+  const second = pipe();
+  const rl2 = createInterface({ input: second.input, output: second.output, prompt: "> " });
+  const answerPromise = rl2.question("name? ");
+  second.input.write("zed\n");
+  const answer = await answerPromise;
+  ok.push(answer === "zed" && second.text().includes("name? "));
+  const third = pipe();
+  const rl3 = createInterface({ input: third.input, output: third.output });
+  const callbackAnswer = await new Promise((resolve) => {
+    rl3.question("cb? ", (value) => resolve(value));
+    third.input.write("cb-answer\n");
+  });
+  ok.push(callbackAnswer === "cb-answer" && third.text().includes("cb? "));
+  rl3.setPrompt("$ ");
+  ok.push(rl3.getPrompt() === "$ ");
+  rl3.prompt();
+  rl3.write("typed\n");
+  ok.push(third.text().endsWith("$ typed\n"));
+  rl2.close();
+  rl3.close();
+  let closeCode = "";
+  try {
+    await rl2.question("late? ");
+  } catch (error) {
+    closeCode = error.code;
+  }
+  ok.push(closeCode === "ERR_USE_AFTER_CLOSE");
+  const fourth = pipe();
+  const rl4 = createInterface({ input: fourth.input });
+  const iterator = rl4[Symbol.asyncIterator]();
+  fourth.input.write("one\ntwo\n");
+  fourth.input.end();
+  const firstLine = await iterator.next();
+  const secondLine = await iterator.next();
+  const finished = await iterator.next();
+  ok.push(firstLine.value === "one" && secondLine.value === "two" && finished.done === true);
+  const fifth = pipe();
+  const rl5 = readlinePromises.createInterface({ input: fifth.input, output: fifth.output });
+  const promised = rl5.question("p? ");
+  fifth.input.write("promised\n");
+  ok.push((await promised) === "promised" && rl5 instanceof readlinePromises.Interface);
+  rl5.close();
+  const sixth = pipe();
+  clearLine(sixth.output, 0);
+  clearScreenDown(sixth.output);
+  cursorTo(sixth.output, 2, 3);
+  moveCursor(sixth.output, 2, -1);
+  ok.push(
+    sixth.text().includes("\x1b[2K") &&
+      sixth.text().includes("\x1b[0J") &&
+      sixth.text().includes("\x1b[4;3H") &&
+      sixth.text().includes("\x1b[2C") &&
+      sixth.text().includes("\x1b[1A"),
+  );
+  const seventh = pipe();
+  const rl7 = createInterface({ input: seventh.input });
+  const controller = new AbortController();
+  const aborted = rl7.question("abort? ", { signal: controller.signal });
+  controller.abort();
+  let abortCode = "";
+  try {
+    await aborted;
+  } catch (error) {
+    abortCode = error.code;
+  }
+  ok.push(abortCode === "ABORT_ERR");
+  rl7.close();
+  const failed = ok.map((value, index) => (value ? "" : String(index))).filter((value) => value !== "");
+  out = failed.length === 0 ? "ok" : "failed:" + failed.join(",");
+}
+"#;
+
+#[test]
+fn node_readline_reads_lines_and_answers_questions() -> Result<(), String> {
+    let app = launch(NODE_READLINE_APP).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "ok" {
+            return Ok(());
+        }
+        if current.starts_with("failed:") {
+            return Err(format!("readline checks failed: {current}"));
+        }
+        if Instant::now() > deadline {
+            return Err(format!("readline test did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 const ASSETS_APP: &str = include_str!("../../../examples/assets/src/main.js");
 
 fn assets_bundle() -> Bundle {

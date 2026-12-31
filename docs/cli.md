@@ -446,7 +446,8 @@ through the same path namespace.
   `node:events`,
   `node:fs`, `node:fs/promises`, `node:http`, `node:https`, `node:module`,
   `node:net`, `node:os`, `node:path`, `node:perf_hooks`, `node:process`,
-  `node:querystring`, `node:stream`, `node:string_decoder`, `node:timers`,
+  `node:querystring`, `node:readline`, `node:readline/promises`,
+  `node:stream`, `node:string_decoder`, `node:timers`,
   `node:tls`, `node:tty`, `node:url`, `node:util`, `node:vm`,
   `node:worker_threads`, `node:zlib`) are
   errors. Because the

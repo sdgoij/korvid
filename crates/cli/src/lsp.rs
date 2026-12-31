@@ -1083,6 +1083,8 @@ impl Server {
             "node:perf_hooks",
             "node:process",
             "node:querystring",
+            "node:readline",
+            "node:readline/promises",
             "node:stream",
             "node:string_decoder",
             "node:timers",

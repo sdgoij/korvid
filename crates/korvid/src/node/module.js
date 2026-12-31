@@ -25,6 +25,8 @@ const BUILTIN_MODULES = [
   "perf_hooks",
   "process",
   "querystring",
+  "readline",
+  "readline/promises",
   "stream",
   "string_decoder",
   "timers",

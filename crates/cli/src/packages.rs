@@ -283,6 +283,8 @@ const SUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
     "perf_hooks",
     "process",
     "querystring",
+    "readline",
+    "readline/promises",
     "stream",
     "string_decoder",
     "timers",
@@ -304,7 +306,6 @@ const UNSUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
     "domain",
     "inspector",
     "punycode",
-    "readline",
     "repl",
     "sys",
     "test",
@@ -1930,7 +1931,7 @@ builtin-pkg = "^1.0.0"
 
     #[test]
     fn rejects_unsupported_node_builtins_naming_package_and_builtin() {
-        for (specifier, expected_builtin) in [("readline", "readline"), ("node:unknown", "node:unknown")] {
+        for (specifier, expected_builtin) in [("punycode", "punycode"), ("node:unknown", "node:unknown")] {
             let (_dir, root, store, manifest) = root_with_manifest(
                 r#"[package]
 name = "demo"
@@ -2678,7 +2679,7 @@ cjs-builtin = "^1.0.0"
 
     #[test]
     fn commonjs_require_rejects_unsupported_node_builtins() {
-        for (specifier, expected_builtin) in [("readline", "readline"), ("node:unknown", "node:unknown")] {
+        for (specifier, expected_builtin) in [("punycode", "punycode"), ("node:unknown", "node:unknown")] {
             let (_dir, root, store, manifest) = root_with_manifest(
                 r#"[package]
 name = "demo"

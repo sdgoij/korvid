@@ -53,7 +53,8 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   `node:events`,
   `node:fs`, `node:fs/promises`, `node:http`, `node:https`, `node:module`,
   `node:net`, `node:os`, `node:path`, `node:perf_hooks`, `node:process`,
-  `node:querystring`, `node:stream`, `node:string_decoder`, `node:timers`,
+  `node:querystring`, `node:readline`, `node:readline/promises`,
+  `node:stream`, `node:string_decoder`, `node:timers`,
   `node:tls`, `node:tty`, `node:url`, `node:util`, `node:vm`,
   `node:worker_threads`, `node:zlib`) as
   ordinary JS modules resolvable only by the explicit built-in specifier;
@@ -90,6 +91,10 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   Node-style `code` errors, confined by the `fs` capability (including
   `Rooted` escapes reporting `EACCES`); `readFileSync`/`readdirSync` still use
   the Slag `fs` global, and file watchers/open handles are not implemented;
+  `node:readline`/`node:readline/promises` split input stream lines (including
+  split `\r\n`), answer `question` callbacks/promises (with abort signals),
+  expose an async line iterator and cursor-helpers, but do not implement
+  terminal raw-mode editing, keypress handling or completion;
 - implements `HostHooks` for the snapshot's module resolution (relative paths,
   dynamic imports, `"korvid"` built-in), sets `import.meta.url` (the specifier
   for built-ins, a `file://` URL for app modules) and routes console output
