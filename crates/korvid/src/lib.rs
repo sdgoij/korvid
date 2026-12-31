@@ -28,6 +28,7 @@ mod paths;
 mod plugin_bridge;
 mod refresh;
 pub mod resolved;
+mod sockets;
 mod storage;
 mod view;
 

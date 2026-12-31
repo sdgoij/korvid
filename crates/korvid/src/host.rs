@@ -35,6 +35,7 @@ use crate::options::{
 use crate::paths;
 use crate::resolved::ResolvedImports;
 use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, RunnerError};
+use crate::sockets::SocketManager;
 use crate::storage::{StorageArea, StorageState};
 use crate::view::JsView;
 
@@ -230,6 +231,9 @@ struct HostState {
     /// across writes); realm-scoped, so a reload drops them.
     zlib_streams: HashMap<u64, ZlibState>,
     next_zlib_id: u64,
+    /// Outbound TCP sockets for `node:net`; realm-scoped like the zlib
+    /// streams, so dropping a reload closes every worker.
+    sockets: SocketManager,
 }
 
 struct WindowSlot {
@@ -1493,7 +1497,30 @@ impl Shared {
             || !state.actions.is_empty()
             || !state.dirty.is_empty()
             || !state.fetch_jobs.is_empty()
+            || state.sockets.has_active()
             || (state.frame_requested && !state.frame_scheduled)
+    }
+
+    /// Deliver queued socket worker events to JS. Returns `Ok(false)` when
+    /// there was nothing to deliver.
+    fn deliver_socket_events(&self) -> Result<bool, String> {
+        let payload = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            state.sockets.take_events_json()
+        };
+        if payload.is_empty() {
+            return Ok(false);
+        }
+        self.call_global("__korvid_socket_event", &[JsValue::string(payload)])
+            .map_err(|error| format!("socket event: {error}"))?;
+        Ok(true)
+    }
+
+    fn deliver_socket_events_logged(&self) {
+        if let Err(error) = self.deliver_socket_events() {
+            eprintln!("korvid: {error}");
+        }
     }
 
     fn drain_fetch_jobs(&self) -> Vec<FetchJob> {
@@ -1512,6 +1539,7 @@ impl Shared {
 
     fn process_effects_app(&self, cx: &mut App) {
         self.sync_app_state(cx);
+        self.deliver_socket_events_logged();
         let (actions, opens, dirty) = {
             let state_rc = self.state();
             let mut state = state_rc.borrow_mut();
@@ -2733,15 +2761,26 @@ impl Shared {
     }
 
     fn next_pump_delay(&self) -> Option<Duration> {
+        let socket_delay = if self.state().borrow().sockets.has_active() {
+            Some(Duration::from_millis(16))
+        } else {
+            None
+        };
         let engine_rc = self.engine();
         let engine = engine_rc.borrow();
-        let milliseconds = engine.next_timeout_ms()?;
-        let milliseconds = if milliseconds.is_finite() {
-            milliseconds.clamp(0.0, 86_400_000.0)
-        } else {
-            0.0
-        };
-        Some(Duration::from_secs_f64(milliseconds / 1000.0))
+        let engine_delay = engine.next_timeout_ms().map(|milliseconds| {
+            let milliseconds = if milliseconds.is_finite() {
+                milliseconds.clamp(0.0, 86_400_000.0)
+            } else {
+                0.0
+            };
+            Duration::from_secs_f64(milliseconds / 1000.0)
+        });
+        match (engine_delay, socket_delay) {
+            (Some(engine), Some(socket)) => Some(engine.min(socket)),
+            (Some(delay), None) | (None, Some(delay)) => Some(delay),
+            (None, None) => None,
+        }
     }
 
     fn next_ticket(&self) -> u64 {
@@ -2869,6 +2908,7 @@ impl Shared {
     /// Render a window's element description, then run the effects that render
     /// queued and pump jobs, matching the order of a GPUI frame.
     pub(crate) fn render_headless(&self, window_id: u64) -> Result<String, String> {
+        self.deliver_socket_events()?;
         self.run_animation_frame_headless()?;
         let tree = self.render_json(window_id)?;
         self.flush_effects(window_id)?;
@@ -2893,6 +2933,7 @@ impl Shared {
 
     fn process_effects_headless(&self) -> Result<(), String> {
         for _ in 0..MAX_HEADLESS_SETTLE_ROUNDS {
+            self.deliver_socket_events()?;
             let (actions, opens) = {
                 let state_rc = self.state();
                 let mut state = state_rc.borrow_mut();
@@ -3450,6 +3491,42 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     let crypto_hash_fn = context.create_function("cryptoHash", 2, Box::new(native_crypto_hash))?;
     bridge.set("cryptoHash", crypto_hash_fn)?;
 
+    let net_connect_shared = shared.clone();
+    let net_connect = context.create_function(
+        "netConnect",
+        3,
+        Box::new(move |call| native_net_connect(call, &net_connect_shared)),
+    )?;
+    bridge.set("netConnect", net_connect)?;
+
+    let net_write_shared = shared.clone();
+    let net_write = context.create_function(
+        "netWrite",
+        2,
+        Box::new(move |call| native_net_write(call, &net_write_shared)),
+    )?;
+    bridge.set("netWrite", net_write)?;
+
+    let net_end_shared = shared.clone();
+    let net_end = context.create_function("netEnd", 1, Box::new(move |call| native_net_end(call, &net_end_shared)))?;
+    bridge.set("netEnd", net_end)?;
+
+    let net_destroy_shared = shared.clone();
+    let net_destroy = context.create_function(
+        "netDestroy",
+        1,
+        Box::new(move |call| native_net_destroy(call, &net_destroy_shared)),
+    )?;
+    bridge.set("netDestroy", net_destroy)?;
+
+    let poll_sockets_shared = shared.clone();
+    let poll_sockets = context.create_function(
+        "pollSocketEvents",
+        0,
+        Box::new(move |call| native_poll_socket_events(call, &poll_sockets_shared)),
+    )?;
+    bridge.set("pollSocketEvents", poll_sockets)?;
+
     #[cfg(feature = "kit")]
     {
         let kit_get_shared = shared.clone();
@@ -3922,6 +3999,60 @@ fn sha1_digest(data: &[u8]) -> Vec<u8> {
         output.extend_from_slice(&word.to_be_bytes());
     }
     output
+}
+
+fn native_net_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let host = call
+        .arg(0)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error("netConnect: expected a host string"))?;
+    let port = arg_u64(call, 1, "netConnect port")?;
+    if port == 0 || port > 65535 {
+        return Err(type_error("netConnect: port must be between 1 and 65535"));
+    }
+    let capability = shared.state().borrow().net.clone();
+    if matches!(capability, NetCapability::Disabled) {
+        return Err(type_error(
+            "korvid: network access is disabled: set `[capabilities] net` in korvid.toml",
+        ));
+    }
+    if !net::host_allowed(&capability, &host) {
+        return Err(type_error(format!(
+            "korvid: network access to `{host}` is not allowed by [capabilities] net"
+        )));
+    }
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    let id = state.sockets.connect(&host, port as u16);
+    Ok(JsValue::number(id as f64))
+}
+
+fn native_net_write(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "netWrite handle")?;
+    let bytes = arg_base64(call, 1, "netWrite input")?;
+    let state_rc = shared.state();
+    let accepted = state_rc.borrow_mut().sockets.write(id, bytes);
+    Ok(JsValue::boolean(accepted))
+}
+
+fn native_net_end(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "netEnd handle")?;
+    let state_rc = shared.state();
+    let accepted = state_rc.borrow_mut().sockets.end(id);
+    Ok(JsValue::boolean(accepted))
+}
+
+fn native_net_destroy(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "netDestroy handle")?;
+    let state_rc = shared.state();
+    state_rc.borrow_mut().sockets.destroy(id);
+    Ok(JsValue::undefined())
+}
+
+fn native_poll_socket_events(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let state_rc = shared.state();
+    let payload = state_rc.borrow_mut().sockets.take_events_json();
+    Ok(JsValue::string(payload))
 }
 
 fn arg_u64(call: &FunctionCall<'_>, index: usize, what: &str) -> Result<u64, JsError> {

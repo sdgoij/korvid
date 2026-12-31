@@ -15,6 +15,17 @@ long-lived bidirectional socket or a server-side upgrade. This proposal adds a
 native socket subsystem beside the transport, with JS `net`/`tls`/`http`/`https`
 modules layered on it and the same `[capabilities] net` gate at connect time.
 
+## Status
+
+- `node:querystring` and outbound `node:net` sockets are implemented
+  (`netConnect`/`netWrite`/`netEnd`/`netDestroy`/`pollSocketEvents`, worker
+  threads in `crates/korvid/src/sockets.rs`, JS `Socket` over `Duplex`). The
+  host pump currently polls every 16 ms while a socket is active; the
+  event-driven wake-up described below can replace that without changing the
+  bridge contract.
+- Next: `node:tls`, `node:http`/`node:https` client with `upgrade`, then the
+  server/listen slice.
+
 ## Goals
 
 - `node:net` outbound `Socket` (Duplex) with `connect`/`createConnection`,

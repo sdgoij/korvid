@@ -1070,6 +1070,7 @@ impl Server {
             "node:events",
             "node:fs",
             "node:fs/promises",
+            "node:net",
             "node:path",
             "node:process",
             "node:querystring",

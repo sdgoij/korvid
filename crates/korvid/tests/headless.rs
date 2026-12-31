@@ -2,7 +2,10 @@
 //! without a GPUI window, driven through the public `korvid::Headless` API.
 
 use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use korvid::{
     Bundle, FileKind, FsCapability, Headless, HostBuilder, NetCapability, NetError, NetRequest, NetResponse,
@@ -424,6 +427,108 @@ fn node_querystring_parses_and_serializes() -> Result<(), String> {
     let app = launch(NODE_QUERYSTRING_APP).map_err(|error| error.to_string())?;
     let tree = parse(&app.render(1)?);
     assert_eq!(texts(&tree), vec!["querystring=true"]);
+    Ok(())
+}
+
+const NODE_NET_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import net from "node:net";
+
+export default async function main(app) {
+  const socket = net.connect({ host: "127.0.0.1", port: __PORT__ });
+  let out = "";
+  let closed = false;
+  let failure = "";
+  socket.on("connect", () => {
+    socket.write("ping");
+  });
+  socket.on("data", (chunk) => {
+    out += Buffer.from(chunk).toString();
+  });
+  socket.on("error", (error) => {
+    failure = error.message;
+  });
+  socket.on("close", () => {
+    closed = true;
+  });
+  await app.openWindow({}, () =>
+    div().child("net=" + out + "|closed=" + closed + "|error=" + failure),
+  );
+}
+"#;
+
+#[test]
+fn node_net_connects_writes_and_reads_through_the_socket_workers() -> Result<(), String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+    let port = listener.local_addr().map_err(|error| error.to_string())?.port();
+    let server = std::thread::spawn(move || -> Result<(), std::io::Error> {
+        let (mut stream, _) = listener.accept()?;
+        let mut buffer = [0u8; 16];
+        let length = stream.read(&mut buffer)?;
+        let mut reply = b"echo:".to_vec();
+        reply.extend_from_slice(&buffer[..length]);
+        stream.write_all(&reply)?;
+        stream.flush()?;
+        Ok(())
+    });
+    let source = NODE_NET_APP.replace("__PORT__", &port.to_string());
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", &source)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "net=echo:ping|closed=true|error=" {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("socket did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    server
+        .join()
+        .map_err(|error| format!("echo server panicked: {error:?}"))?
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+const NODE_NET_DENIED_APP: &str = r#"
+import { div } from "korvid";
+import net from "node:net";
+
+export default async function main(app) {
+  const socket = net.connect({ host: "127.0.0.1", port: 9 });
+  let failure = "";
+  let closed = false;
+  socket.on("error", (error) => {
+    failure = error.message;
+  });
+  socket.on("close", () => {
+    closed = true;
+  });
+  await app.openWindow({}, () => div().child("error=" + failure + "|closed=" + closed));
+}
+"#;
+
+#[test]
+fn node_net_respects_the_disabled_network_capability() -> Result<(), String> {
+    let app = launch(NODE_NET_DENIED_APP).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current.contains("network access is disabled") && current.ends_with("closed=true") {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("capability error did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     Ok(())
 }
 

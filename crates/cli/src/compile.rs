@@ -25,6 +25,7 @@ const NODE_MODULE_SOURCES: &[(&str, &str)] = &[
     ("node:crypto", include_str!("../../korvid/src/node/crypto.js")),
     ("node:events", include_str!("../../korvid/src/node/events.js")),
     ("node:fs", include_str!("../../korvid/src/node/fs.js")),
+    ("node:net", include_str!("../../korvid/src/node/net.js")),
     ("node:fs/promises", include_str!("../../korvid/src/node/fs_promises.js")),
     ("node:path", include_str!("../../korvid/src/node/path.js")),
     ("node:process", include_str!("../../korvid/src/node/process.js")),
@@ -85,6 +86,11 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     zlibClose: "zlib",
     cryptoRandomBytes: "crypto randomness",
     cryptoHash: "crypto hashing",
+    netConnect: "node:net sockets",
+    netWrite: "node:net sockets",
+    netEnd: "node:net sockets",
+    netDestroy: "node:net sockets",
+    pollSocketEvents: "node:net sockets",
   };
   const stub = {};
   for (const name of Object.keys(labels)) {
