@@ -74,6 +74,19 @@ pub enum NetCapability {
     AllowList(Vec<String>),
 }
 
+/// The capability policy for child-process spawning (ADR 032). Disabled by
+/// default; `AllowList` matches the basename of the resolved executable.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ProcessCapability {
+    /// No child process may be spawned.
+    #[default]
+    Disabled,
+    /// Any executable may be spawned.
+    Unrestricted,
+    /// Only executables whose basename matches one of these patterns.
+    AllowList(Vec<String>),
+}
+
 /// The in-memory files an app is made of plus the capability policy and argv
 /// the host installs. The snapshot loader and the tests both build one of
 /// these and hand it to [`run`].
@@ -87,6 +100,8 @@ pub struct Bundle {
     net: NetCapability,
     /// Optional listen policy; when absent, listening follows `net`.
     net_listen: Option<NetCapability>,
+    /// Child-process spawning policy (ADR 032).
+    process: ProcessCapability,
     argv: Vec<String>,
     modules: BTreeMap<String, String>,
     program: Option<Vec<u8>>,
@@ -111,6 +126,7 @@ impl Bundle {
             storage: StorageCapability::Disabled,
             net: NetCapability::Disabled,
             net_listen: None,
+            process: ProcessCapability::Disabled,
             argv: Vec::new(),
             modules: BTreeMap::new(),
             program: None,
@@ -211,6 +227,12 @@ impl Bundle {
         self
     }
 
+    /// Set the child-process capability policy.
+    pub fn with_process(mut self, process: ProcessCapability) -> Self {
+        self.process = process;
+        self
+    }
+
     /// Set the `process.argv` array installed in the JS realm (empty omits the
     /// `process` global).
     pub fn with_argv(mut self, argv: Vec<String>) -> Self {
@@ -238,6 +260,10 @@ impl Bundle {
 
     pub(crate) fn net_listen(&self) -> Option<&NetCapability> {
         self.net_listen.as_ref()
+    }
+
+    pub(crate) fn process(&self) -> &ProcessCapability {
+        &self.process
     }
 
     pub(crate) fn argv(&self) -> &[String] {

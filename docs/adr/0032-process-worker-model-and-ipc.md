@@ -434,8 +434,18 @@ the `message`/`error`/`exit`/`online` events. Messages use a JSON clone subset
 views as base64); ports can be transferred, while ArrayBuffer transfer is
 rejected with `DataCloneError`. Dev reload drops the old realm's workers and
 closes their ports. Compiled snapshots, `eval`/data-URL entries, nested
-workers, `receiveMessageOnPort`, `resourceLimits` and child processes remain
-for the later phases.
+workers, `receiveMessageOnPort` and `resourceLimits` remain for later phases.
+
+Phase 2 (child processes and stdio) has landed: `crates/korvid/src/process.rs`
+owns the `ProcessManager`, per-child stdin writer/stdout/stderr reader/watcher
+threads and a realm-scoped registry torn down with the realm (non-detached
+children receive `Kill`). `node:child_process` provides `spawn`, `execFile`,
+`exec`, `ChildProcess` stdio streams with `written` acknowledgements,
+`exit`/`close`/`error` events, `kill`, `ref`/`unref`, and `[capabilities]
+process` (default `false`, true/false/executable-basename patterns) flows from
+manifest to disk config, snapshot manifest and `Bundle`/`HostState`. `fork`
+IPC, `process.send`, sync variants and signal-accurate termination remain for
+phases 3–4; `child.kill()` currently terminates the child directly.
 
 ## Files likely touched
 

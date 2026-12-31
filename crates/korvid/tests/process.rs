@@ -1,0 +1,360 @@
+//! Headless child-process tests: the real host bridge drives
+//! `node:child_process` with platform shells and checks events and gating.
+
+use std::time::{Duration, Instant};
+
+use korvid::{Bundle, Headless, ProcessCapability, RunnerError};
+use serde_json::Value;
+
+fn parse(json: &str) -> Value {
+    match serde_json::from_str(json) {
+        Ok(value) => value,
+        Err(error) => panic!("tree is not valid JSON: {error}: {json}"),
+    }
+}
+
+fn texts(tree: &Value) -> Vec<String> {
+    match tree["children"].as_array() {
+        Some(children) => children.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+        None => Vec::new(),
+    }
+}
+
+fn wait_for(app: &Headless, expected: &str) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == expected {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "process test did not settle: got `{current}`, expected `{expected}`"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(unix)]
+fn shell(script: &str) -> (String, Vec<String>) {
+    ("sh".to_owned(), vec!["-c".to_owned(), script.to_owned()])
+}
+
+#[cfg(windows)]
+fn shell(script: &str) -> (String, Vec<String>) {
+    ("cmd.exe".to_owned(), vec!["/C".to_owned(), script.to_owned()])
+}
+
+fn js_strings(values: &[String]) -> String {
+    let encoded = values
+        .iter()
+        .map(|value| serde_json::to_string(value).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("[{encoded}]")
+}
+
+fn spawn_app(program: &str, args: &[String], capability: ProcessCapability) -> Result<Headless, RunnerError> {
+    let main = format!(
+        r#"
+import {{ div }} from "korvid";
+import {{ spawn }} from "node:child_process";
+
+export default async function main(app) {{
+  let out = "pending";
+  const child = spawn({program}, {args});
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk) => {{
+    stdout += chunk.toString();
+  }});
+  child.stderr.on("data", (chunk) => {{
+    stderr += chunk.toString();
+  }});
+  child.on("error", (error) => {{
+    out = "error=" + error.message;
+  }});
+  child.on("exit", (code, signal) => {{
+    out = "exit=" + code + "," + signal;
+  }});
+  child.on("close", (code) => {{
+    out += "|close=" + code + "|out=" + stdout.trim() + "|err=" + stderr.trim();
+  }});
+  await app.openWindow({{}}, () => div().child(out));
+}}
+"#,
+        program = serde_json::to_string(program).unwrap_or_default(),
+        args = js_strings(args),
+    );
+    Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", main)
+            .with_process(capability),
+    )
+}
+
+#[test]
+fn spawn_streams_stdout_stderr_and_emits_exit_then_close() -> Result<(), String> {
+    #[cfg(unix)]
+    let script = "printf hello; printf oops >&2; exit 3";
+    #[cfg(windows)]
+    let script = "echo hello& echo oops 1>&2& exit /b 3";
+    let (program, args) = shell(script);
+    let app = spawn_app(&program, &args, ProcessCapability::Unrestricted).map_err(|error| error.to_string())?;
+    wait_for(&app, "exit=3,null|close=3|out=hello|err=oops")
+}
+
+const STDIN_MAIN: &str = r#"
+import { div } from "korvid";
+import { spawn } from "node:child_process";
+
+export default async function main(app) {
+  let out = "pending";
+  const child = spawn(__PROGRAM__, __ARGS__);
+  let stdout = "";
+  child.stdout.on("data", (chunk) => {
+    stdout += chunk.toString();
+  });
+  child.on("error", (error) => {
+    out = "error=" + error.message;
+  });
+  child.on("close", (code) => {
+    out = "close=" + code + "|out=" + stdout.trim();
+  });
+  child.stdin.write("ping\n");
+  child.stdin.end();
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[test]
+fn stdin_writes_reach_the_child_and_close_on_end() -> Result<(), String> {
+    #[cfg(unix)]
+    let script = "cat";
+    #[cfg(windows)]
+    let script = "more";
+    let (program, args) = shell(script);
+    let source = STDIN_MAIN
+        .replace("__PROGRAM__", &serde_json::to_string(&program).unwrap_or_default())
+        .replace("__ARGS__", &js_strings(&args));
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", source)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "close=0|out=ping")
+}
+
+const CALLBACKS_MAIN: &str = r#"
+import { div } from "korvid";
+import { exec, execFile } from "node:child_process";
+
+export default async function main(app) {
+  let out = "pending";
+  let execResult = "";
+  let fileResult = "";
+  exec(__EXEC_COMMAND__, (error, stdout, stderr) => {
+    execResult = (error === null ? "ok" : "err=" + error.code) + "|" + stdout.trim() + "|" + stderr.trim();
+    check();
+  });
+  execFile(__PROGRAM__, __ARGS__, (error, stdout, stderr) => {
+    fileResult = (error === null ? "ok" : "err=" + error.code) + "|" + stdout.trim() + "|" + stderr.trim();
+    check();
+  });
+  function check() {
+    if (execResult !== "" && fileResult !== "") {
+      out = execResult + ";" + fileResult;
+    }
+  }
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[test]
+fn exec_and_exec_file_callbacks_receive_output() -> Result<(), String> {
+    #[cfg(unix)]
+    let (exec_command, program, script) = ("printf exec-out", "sh", "printf file-out");
+    #[cfg(windows)]
+    let (exec_command, program, script) = ("echo exec-out", "cmd.exe", "echo file-out");
+    let (_, args) = shell(script);
+    let source = CALLBACKS_MAIN
+        .replace(
+            "__EXEC_COMMAND__",
+            &serde_json::to_string(exec_command).unwrap_or_default(),
+        )
+        .replace("__PROGRAM__", &serde_json::to_string(program).unwrap_or_default())
+        .replace("__ARGS__", &js_strings(&args));
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", source)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "ok|exec-out|;ok|file-out|")
+}
+
+const DISABLED_MAIN: &str = r#"
+import { div } from "korvid";
+import { spawn } from "node:child_process";
+
+export default async function main(app) {
+  let out = "pending";
+  try {
+    spawn(__PROGRAM__, __ARGS__);
+    out = "spawned";
+  } catch (error) {
+    out = "error=" + error.message;
+  }
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+const MISSING_MAIN: &str = r#"
+import { div } from "korvid";
+import { spawn } from "node:child_process";
+
+export default async function main(app) {
+  let out = "pending";
+  const child = spawn("definitely-not-a-real-command-xyz", []);
+  let errored = false;
+  child.on("error", (error) => {
+    errored = error.message.indexOf("cannot spawn") !== -1;
+  });
+  child.on("close", () => {
+    out = "errored=" + errored;
+  });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[test]
+fn spawn_failures_emit_the_error_event() -> Result<(), String> {
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", MISSING_MAIN)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "errored=true")
+}
+
+#[test]
+fn spawn_is_refused_when_process_capability_is_disabled() -> Result<(), String> {
+    let (program, args) = shell("echo no");
+    let source = DISABLED_MAIN
+        .replace("__PROGRAM__", &serde_json::to_string(&program).unwrap_or_default())
+        .replace("__ARGS__", &js_strings(&args));
+    let app = Headless::launch(&Bundle::new("src/main.js").add_source("src/main.js", source))
+        .map_err(|error| error.to_string())?;
+    wait_for(
+        &app,
+        "error=korvid: process spawning is disabled: set `[capabilities] process` in korvid.toml",
+    )
+}
+
+const ALLOWLIST_MAIN: &str = r#"
+import { div } from "korvid";
+import { spawn } from "node:child_process";
+
+export default async function main(app) {
+  let out = "pending";
+  let allowed = "pending";
+  let denied = "pending";
+  const child = spawn(__PROGRAM__, __ARGS__);
+  child.on("error", (error) => {
+    allowed = "error=" + error.message;
+    check();
+  });
+  child.on("close", (code) => {
+    allowed = "exit=" + code;
+    check();
+  });
+  try {
+    spawn("__DENIED__", []);
+    denied = "spawned";
+  } catch (error) {
+    denied = "error=" + error.message;
+  }
+  function check() {
+    if (allowed !== "pending") {
+      out = allowed + "|" + denied;
+    }
+  }
+  await app.openWindow({}, () => div().child(out));
+  check();
+}
+"#;
+
+#[test]
+fn process_allowlist_matches_executable_basenames() -> Result<(), String> {
+    #[cfg(unix)]
+    let (program, args, allowed_name, denied) = (
+        "sh".to_owned(),
+        vec!["-c".to_owned(), "exit 0".to_owned()],
+        "sh",
+        "definitely-not-allowed",
+    );
+    #[cfg(windows)]
+    let (program, args, allowed_name, denied) = (
+        "cmd.exe".to_owned(),
+        vec!["/C".to_owned(), "exit 0".to_owned()],
+        "cmd.exe",
+        "definitely-not-allowed",
+    );
+    let source = ALLOWLIST_MAIN
+        .replace("__PROGRAM__", &serde_json::to_string(&program).unwrap_or_default())
+        .replace("__ARGS__", &js_strings(&args))
+        .replace("__DENIED__", denied);
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", source)
+            .with_process(ProcessCapability::AllowList(vec![allowed_name.to_owned()])),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(
+        &app,
+        "exit=0|error=korvid: spawning `definitely-not-allowed` is not allowed by [capabilities] process",
+    )
+}
+
+const KILL_MAIN: &str = r#"
+import { div } from "korvid";
+import { spawn } from "node:child_process";
+
+export default async function main(app) {
+  let out = "pending";
+  const child = spawn(__PROGRAM__, __ARGS__);
+  let killed = false;
+  child.on("spawn", () => {
+    killed = child.kill();
+  });
+  child.on("exit", (code, signal) => {
+    out = "killed=" + killed + "|exited=" + (code !== null || signal !== null);
+  });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[test]
+fn kill_terminates_a_running_child() -> Result<(), String> {
+    #[cfg(unix)]
+    let (program, args) = ("sh".to_owned(), vec!["-c".to_owned(), "sleep 10".to_owned()]);
+    #[cfg(windows)]
+    let (program, args) = (
+        "cmd.exe".to_owned(),
+        vec!["/C".to_owned(), "ping -n 10 127.0.0.1 > NUL".to_owned()],
+    );
+    let source = KILL_MAIN
+        .replace("__PROGRAM__", &serde_json::to_string(&program).unwrap_or_default())
+        .replace("__ARGS__", &js_strings(&args));
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", source)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "killed=true|exited=true")
+}

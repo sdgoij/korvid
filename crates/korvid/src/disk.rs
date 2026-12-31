@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::native::NativeAssetFile;
 use crate::net;
 use crate::resolved::ResolvedImports;
-use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, RunnerError, StorageCapability};
+use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, ProcessCapability, RunnerError, StorageCapability};
 use crate::storage::default_storage_dir;
 
 pub const DISK_CONFIG_ENV: &str = "KORVID_DISK_CONFIG";
@@ -98,6 +98,26 @@ fn parse_disk_net(setting: &Option<DiskNet>, label: &str) -> Result<NetCapabilit
     Ok(NetCapability::AllowList(patterns))
 }
 
+fn parse_disk_process(setting: &Option<DiskNet>, label: &str) -> Result<ProcessCapability, String> {
+    let patterns = match setting {
+        None | Some(DiskNet::Toggle(false)) => return Ok(ProcessCapability::Disabled),
+        Some(DiskNet::Toggle(true)) => return Ok(ProcessCapability::Unrestricted),
+        Some(DiskNet::Single(pattern)) => vec![pattern.clone()],
+        Some(DiskNet::List(patterns)) => patterns.clone(),
+    };
+    if patterns.is_empty() {
+        return Err(format!("{label} must allow at least one executable"));
+    }
+    for pattern in &patterns {
+        if !net::is_valid_pattern(pattern) {
+            return Err(format!(
+                "{label} pattern `{pattern}` must be an executable name or `*.pattern`"
+            ));
+        }
+    }
+    Ok(ProcessCapability::AllowList(patterns))
+}
+
 /// One reached npm package instance and its selected files (ADR 026).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskPackageRoot {
@@ -130,6 +150,9 @@ pub struct DiskConfig {
     /// Optional separate listen policy; `None` inherits `net`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net_listen: Option<DiskNet>,
+    /// Child-process spawning policy (ADR 032).
+    #[serde(default)]
+    pub process: Option<DiskNet>,
     #[serde(default)]
     pub modules: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "ResolvedImports::is_empty")]
@@ -202,6 +225,10 @@ impl DiskConfig {
         }
     }
 
+    fn process_capability(&self) -> Result<ProcessCapability, String> {
+        parse_disk_process(&self.process, "capabilities.process")
+    }
+
     /// Read the project's included files from disk into a source bundle.
     pub fn load_bundle(&self, argv: Vec<String>) -> Result<Bundle, RunnerError> {
         let paths = self
@@ -209,12 +236,14 @@ impl DiskConfig {
             .map_err(|message| RunnerError::Startup(format!("cannot read project from disk: {message}")))?;
         let net = self.net_capability().map_err(RunnerError::Capability)?;
         let net_listen = self.net_listen_capability().map_err(RunnerError::Capability)?;
+        let process = self.process_capability().map_err(RunnerError::Capability)?;
         let env: ts::NodeEnv = self.node_env.into();
         let mut bundle = Bundle::new(self.entry.clone())
             .with_name(self.name.clone())
             .with_fs(self.capability())
             .with_storage(self.storage_capability())
             .with_net(net)
+            .with_process(process)
             .with_modules(self.modules.clone())
             .with_resolved_imports(self.resolved_imports.clone())
             .with_argv(argv)
@@ -638,6 +667,7 @@ mod tests {
             storage: None,
             net: None,
             net_listen: None,
+            process: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
             package_roots: Vec::new(),
@@ -806,6 +836,18 @@ mod tests {
         listen.net_listen = Some(DiskNet::List(vec!["https://bad.example".to_owned()]));
         assert!(listen.net_listen_capability().is_err());
 
+        let mut process = config(dir.path());
+        assert_eq!(process.process_capability(), Ok(ProcessCapability::Disabled));
+        process.process = Some(DiskNet::Toggle(true));
+        assert_eq!(process.process_capability(), Ok(ProcessCapability::Unrestricted));
+        process.process = Some(DiskNet::Single("git".to_owned()));
+        assert_eq!(
+            process.process_capability(),
+            Ok(ProcessCapability::AllowList(vec!["git".to_owned()]))
+        );
+        process.process = Some(DiskNet::List(vec![String::new()]));
+        assert!(process.process_capability().is_err());
+
         let json = serde_json::to_string(&rooted).map_err(|error| error.to_string())?;
         let parsed: DiskConfig = serde_json::from_str(&json).map_err(|error| error.to_string())?;
         assert_eq!(parsed, rooted);
@@ -869,6 +911,7 @@ mod tests {
             storage: None,
             net: None,
             net_listen: None,
+            process: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
             package_roots: Vec::new(),
@@ -912,6 +955,7 @@ mod tests {
             storage: None,
             net: None,
             net_listen: None,
+            process: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
             package_roots: Vec::new(),

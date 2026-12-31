@@ -266,6 +266,7 @@ fn lockfile_error_message(error: deps::DepError) -> String {
 const SUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
     "assert",
     "buffer",
+    "child_process",
     "crypto",
     "events",
     "fs",
@@ -288,7 +289,6 @@ const SUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
 // through to package lookup. `node:*` specifiers are rejected separately.
 const UNSUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
     "async_hooks",
-    "child_process",
     "cluster",
     "constants",
     "dgram",

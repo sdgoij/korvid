@@ -569,6 +569,7 @@ fn disk_config(root: &Path, project: &Project) -> korvid::DiskConfig {
         storage: None,
         net: None,
         net_listen: None,
+        process: None,
         modules: project.manifest.module_aliases(true),
         resolved_imports: project.resolved_imports.clone(),
         package_roots: project

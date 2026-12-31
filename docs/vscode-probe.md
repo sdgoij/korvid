@@ -150,7 +150,9 @@ The relevant current capabilities, from the Korvid design documents:
   `korvid.lock`, a global store and an explicit one-way `package.json` import.
 - **CommonJS:** static literal `require` analysis and an OXC transform to ESM;
   no general runtime `require`, no dynamic `require(expr)`, no `require.resolve`.
-- **Node modules:** `node:assert`, `buffer`, `crypto`, `events`, `fs`,
+- **Node modules:** `node:assert`, `buffer`, `child_process` (spawn,
+  execFile, exec, pipe stdio streams, exit/close/error events, kill), `crypto`,
+  `events`, `fs`,
   `fs/promises`, `http`, `https`, `net` (outbound), `path`, `process`,
   `querystring`, `stream`, `tls` (outbound), `url`, `util`, `worker_threads`
   (worker core: `Worker`, `MessageChannel`/`MessagePort`, `parentPort`,
@@ -177,9 +179,11 @@ The relevant current capabilities, from the Korvid design documents:
   process supervisor in the public JS surface.
 - **Concurrency:** one Slag realm on the GPUI UI thread for the app, plus
   realm-scoped JS worker threads (`node:worker_threads`, ADR 032) with copied
-  message ports and no shared heap. Timers/promises run on their realm's
-  thread; `fetch` runs its Rust exchange off-thread and settles back on the UI
-  thread. There are no JS child processes yet.
+  message ports and no shared heap. `node:child_process` spawns OS processes
+  with pipe stdio streams, exit/close events and kill; spawning is gated by
+  `[capabilities] process`. Timers/promises run on their realm's thread;
+  `fetch` runs its Rust exchange off-thread and settles back on the UI thread.
+  `fork` IPC and sync child-process variants are not implemented yet.
 - **Development:** in-process disk loading and reload driven by Korvid's own
   watcher; the watcher is an internal dev mechanism, not an API for apps.
 
@@ -192,9 +196,9 @@ cannot start or run without it).
 | Subsystem | VS Code requirement | Korvid today | Gap / impact |
 |---|---|---|---|
 | **Module/runtime** | ESM and CJS packages; VS Code's own AMD/dynamic module loader; `vm`, `module`, `createRequire`; large module graph | ESM; static literal CJS; TypeScript erasure; no runtime `require`; no `vm`/`module` | **Blocker for unmodified VS Code / extensions.** VS Code's renderer and extension host load modules dynamically and through `amdX`; Korvid's module graph is deliberately static and snapshot-oriented. |
-| **Node stdlib** | `stream`, `crypto`, `zlib`, `http`/`https`/`net`/`tls`, `os`, `child_process`, `worker_threads`, `timers`, `dns`, `tty`, `module`, `vm`, `perf_hooks`, ... | 9 modules listed above | **Blocker.** Extensions and VS Code services import these directly. Deno's `ext/node` is the natural semantics reference for incremental additions. |
-| **Process model** | Electron main process; separate extension-host process; utility processes; child processes for LSP/DAP/tasks; IPC | One Slag realm on the UI thread; no child process spawn or IPC | **Blocker.** A separate host process is required for an extension host and for keeping long-running work off the UI thread. |
-| **Workers/threads** | Web Workers in browser code; `worker_threads` in Node; background language services | No JS worker; only Rust-side off-thread `fetch` | **Blocker for responsiveness and extension host.** Long JS work blocks the GPUI frame. |
+| **Node stdlib** | `stream`, `crypto`, `zlib`, `http`/`https`/`net`/`tls`, `os`, `child_process`, `worker_threads`, `timers`, `dns`, `tty`, `module`, `vm`, `perf_hooks`, ... | Node modules listed above, including `worker_threads` and `child_process`; no `os`, `dns`, `tty`, `module`, `vm`, `timers`, `perf_hooks` | **Blocker.** Extensions and VS Code services import these directly. Deno's `ext/node` is the natural semantics reference for incremental additions. |
+| **Process model** | Electron main process; separate extension-host process; utility processes; child processes for LSP/DAP/tasks; IPC | One Slag realm on the UI thread; `child_process` spawn/exec/execFile with pipe stdio and kill; no `fork` IPC or child-process sync variants | **Blocker.** A separate host process is required for an extension host and for keeping long-running work off the UI thread. |
+| **Workers/threads** | Web Workers in browser code; `worker_threads` in Node; background language services | `node:worker_threads` worker realms on OS threads with copied MessagePorts; no DOM/Web Workers | **Partial.** Long JS work can move off the UI thread, but extension-host integration and worker limits remain. |
 | **Native addons** | Many N-API/native packages, some built or selected per platform; libuv event loop for some addons | N-API 8 bridge; prebuilt assets; adapters; no uv loop; no install scripts | **Partial / blocker depending on package.** Some packages can load today (see compatibility matrix); `node-pty`, storage, watcher and OS integration need either prebuilt assets/adapters or runtime work. |
 | **Filesystem** | Full Node `fs`, binary reads/writes, permissions, recursive operations, watching, atomic patterns, rename/link | Text-oriented `fs` subset; binary writes rejected; no watch API exposed | **Major gap.** VS Code file editing, extension installs, backups, SCM and watchers all need a fuller filesystem contract. |
 | **Networking** | Streaming HTTP, WebSockets, TLS/SSH, proxies, cookies, certificate stores, downloads, tunnel/marketplace clients | Buffered `fetch`, capability-gated, absolute HTTP/HTTPS, no cookies/proxy/CORS | **Major gap.** Remote development, extension marketplace, GitHub/Copilot and many extensions depend on these. |

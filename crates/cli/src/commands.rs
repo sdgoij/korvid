@@ -12,7 +12,7 @@ use thiserror::Error;
 use crate::build::{self, BuildError};
 use crate::check::{self, CheckError};
 
-use crate::manifest::{self, FsSetting, ManifestError, NetSetting, StorageSetting};
+use crate::manifest::{self, FsSetting, ManifestError, NetSetting, ProcessSetting, StorageSetting};
 use crate::project::{Project, ProjectError};
 use crate::runners;
 use crate::snapshot;
@@ -367,6 +367,11 @@ pub(crate) fn disk_config_value(
             NetSetting::Unrestricted => korvid::disk::DiskNet::Toggle(true),
             NetSetting::AllowList(patterns) => korvid::disk::DiskNet::List(patterns.clone()),
         });
+    let process = match &project.manifest.capabilities.process {
+        ProcessSetting::Disabled => korvid::disk::DiskNet::Toggle(false),
+        ProcessSetting::Unrestricted => korvid::disk::DiskNet::Toggle(true),
+        ProcessSetting::AllowList(patterns) => korvid::disk::DiskNet::List(patterns.clone()),
+    };
     korvid::DiskConfig {
         root,
         name: project.manifest.package.name.clone(),
@@ -376,6 +381,7 @@ pub(crate) fn disk_config_value(
         storage: Some(storage),
         net: Some(net),
         net_listen,
+        process: Some(process),
         modules: project.manifest.module_aliases(dev),
         resolved_imports: project.resolved_imports.clone(),
         package_roots: project

@@ -33,8 +33,9 @@ use crate::options::{
     WindowOptionsSpec,
 };
 use crate::paths;
+use crate::process::{ProcessManager, SpawnRequest, authorize_spawn};
 use crate::resolved::ResolvedImports;
-use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, RunnerError};
+use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, ProcessCapability, RunnerError};
 use crate::sockets::{SocketManager, TlsClientOptions};
 use crate::storage::{StorageArea, StorageState};
 use crate::view::JsView;
@@ -194,6 +195,8 @@ struct HostState {
     net: NetCapability,
     /// The effective listen policy; inherits `net` unless set explicitly.
     net_listen: NetCapability,
+    /// Child-process spawning policy for `node:child_process` (ADR 032).
+    process: ProcessCapability,
     net_transport: Option<Arc<dyn NetTransport>>,
     next_fetch_id: u64,
     fetch_jobs: Vec<FetchJob>,
@@ -249,6 +252,9 @@ struct HostState {
     workers: WorkerManager,
     /// The files and capabilities worker realms are built from.
     worker_bundle: Option<Bundle>,
+    /// Child processes for `node:child_process`; realm-scoped like sockets,
+    /// so dropping a reload terminates non-detached children.
+    processes: ProcessManager,
 }
 
 struct WindowSlot {
@@ -488,6 +494,7 @@ impl Shared {
         let engine = Rc::new(RefCell::new(context));
         let net_capability = bundle.net().clone();
         let net_listen_capability = bundle.net_listen().cloned().unwrap_or_else(|| net_capability.clone());
+        let process_capability = bundle.process().clone();
         let net_transport = match (&injected_transport, &net_capability) {
             (Some(transport), _) => Some(transport.clone()),
             (None, NetCapability::Disabled) => None,
@@ -499,6 +506,7 @@ impl Shared {
             storage: StorageState::load(bundle.storage().clone()),
             net: net_capability,
             net_listen: net_listen_capability,
+            process: process_capability,
             net_transport,
             host_modules: host_modules.clone(),
             worker_bundle: Some(bundle.clone()),
@@ -1092,6 +1100,10 @@ impl Shared {
                 active = true;
                 merge_pump_delay(&mut delay, Duration::from_millis(10));
             }
+            if state.processes.has_active() {
+                active = true;
+                merge_pump_delay(&mut delay, Duration::from_millis(10));
+            }
             if state.workers.has_active() {
                 active = true;
             }
@@ -1617,8 +1629,31 @@ impl Shared {
             || !state.dirty.is_empty()
             || !state.fetch_jobs.is_empty()
             || state.sockets.has_active()
+            || state.processes.has_active()
             || state.workers.has_active()
             || (state.frame_requested && !state.frame_scheduled)
+    }
+
+    /// Deliver queued child-process events to JS. Returns `Ok(false)` when
+    /// there was nothing to deliver.
+    fn deliver_process_events(&self) -> Result<bool, String> {
+        let payload = {
+            let state_rc = self.state();
+            let state = state_rc.borrow();
+            state.processes.take_events_json()
+        };
+        if payload.is_empty() {
+            return Ok(false);
+        }
+        self.call_global("__korvid_process_event", &[JsValue::string(payload)])
+            .map_err(|error| format!("process event: {error}"))?;
+        Ok(true)
+    }
+
+    fn deliver_process_events_logged(&self) {
+        if let Err(error) = self.deliver_process_events() {
+            eprintln!("korvid: {error}");
+        }
     }
 
     /// Deliver queued worker-thread events to JS. Returns `Ok(false)` when
@@ -1681,6 +1716,7 @@ impl Shared {
 
     fn process_effects_app(&self, cx: &mut App) {
         self.sync_app_state(cx);
+        self.deliver_process_events_logged();
         self.deliver_worker_events_logged();
         self.deliver_socket_events_logged();
         let (actions, opens, dirty) = {
@@ -2909,6 +2945,11 @@ impl Shared {
         } else {
             None
         };
+        let process_delay = if self.state().borrow().processes.has_active() {
+            Some(Duration::from_millis(16))
+        } else {
+            None
+        };
         let socket_delay = if self.state().borrow().sockets.has_active() {
             Some(Duration::from_millis(16))
         } else {
@@ -2925,7 +2966,10 @@ impl Shared {
             Duration::from_secs_f64(milliseconds / 1000.0)
         });
         let mut delay: Option<Duration> = None;
-        for candidate in [engine_delay, socket_delay, worker_delay].into_iter().flatten() {
+        for candidate in [engine_delay, socket_delay, worker_delay, process_delay]
+            .into_iter()
+            .flatten()
+        {
             merge_pump_delay(&mut delay, candidate);
         }
         delay
@@ -3056,6 +3100,7 @@ impl Shared {
     /// Render a window's element description, then run the effects that render
     /// queued and pump jobs, matching the order of a GPUI frame.
     pub(crate) fn render_headless(&self, window_id: u64) -> Result<String, String> {
+        self.deliver_process_events()?;
         self.deliver_worker_events()?;
         self.deliver_socket_events()?;
         self.run_animation_frame_headless()?;
@@ -3082,6 +3127,7 @@ impl Shared {
 
     fn process_effects_headless(&self) -> Result<(), String> {
         for _ in 0..MAX_HEADLESS_SETTLE_ROUNDS {
+            self.deliver_process_events()?;
             self.deliver_worker_events()?;
             self.deliver_socket_events()?;
             let (actions, opens) = {
@@ -3748,6 +3794,54 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
         Box::new(move |call| native_port_ref(call, &port_ref_shared)),
     )?;
     bridge.set("portRef", port_ref)?;
+
+    let process_spawn_shared = shared.clone();
+    let process_spawn = context.create_function(
+        "processSpawn",
+        3,
+        Box::new(move |call| native_process_spawn(call, &process_spawn_shared)),
+    )?;
+    bridge.set("processSpawn", process_spawn)?;
+
+    let process_write_shared = shared.clone();
+    let process_write = context.create_function(
+        "processWrite",
+        2,
+        Box::new(move |call| native_process_write(call, &process_write_shared)),
+    )?;
+    bridge.set("processWrite", process_write)?;
+
+    let process_end_shared = shared.clone();
+    let process_end = context.create_function(
+        "processEnd",
+        1,
+        Box::new(move |call| native_process_end(call, &process_end_shared)),
+    )?;
+    bridge.set("processEnd", process_end)?;
+
+    let process_kill_shared = shared.clone();
+    let process_kill = context.create_function(
+        "processKill",
+        2,
+        Box::new(move |call| native_process_kill(call, &process_kill_shared)),
+    )?;
+    bridge.set("processKill", process_kill)?;
+
+    let process_ref_shared = shared.clone();
+    let process_ref = context.create_function(
+        "processRef",
+        2,
+        Box::new(move |call| native_process_ref(call, &process_ref_shared)),
+    )?;
+    bridge.set("processRef", process_ref)?;
+
+    let poll_processes_shared = shared.clone();
+    let poll_processes = context.create_function(
+        "pollProcessEvents",
+        0,
+        Box::new(move |call| native_poll_process_events(call, &poll_processes_shared)),
+    )?;
+    bridge.set("pollProcessEvents", poll_processes)?;
 
     #[cfg(feature = "kit")]
     {
@@ -4545,6 +4639,75 @@ fn native_port_ref(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, 
     let state_rc = shared.state();
     let found = state_rc.borrow().workers.set_port_ref(id, refed);
     Ok(JsValue::boolean(found))
+}
+
+fn native_process_spawn(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let program = call
+        .arg(0)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error("processSpawn: command must be a string"))?;
+    let args_json = call.arg(1).and_then(|value| value.as_string()).unwrap_or_default();
+    let options_json = call.arg(2).and_then(|value| value.as_string()).unwrap_or_default();
+    let request = SpawnRequest::parse(program, &args_json, &options_json).map_err(type_error)?;
+    let (capability, manager) = {
+        let state_rc = shared.state();
+        let state = state_rc.borrow();
+        (state.process.clone(), state.processes.clone())
+    };
+    authorize_spawn(&capability, &request.program).map_err(type_error)?;
+    let spawned = match manager.spawn(request) {
+        Ok(spawned) => spawned,
+        Err(message) => {
+            return Ok(JsValue::string(serde_json::json!({ "error": message }).to_string()));
+        }
+    };
+    Ok(JsValue::string(
+        serde_json::json!({ "id": spawned.id, "pid": spawned.pid }).to_string(),
+    ))
+}
+
+fn native_process_write(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "processWrite process")?;
+    let bytes = arg_base64(call, 1, "processWrite input")?;
+    let state_rc = shared.state();
+    let accepted = state_rc.borrow().processes.write(id, bytes);
+    Ok(JsValue::boolean(accepted))
+}
+
+fn native_process_end(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "processEnd process")?;
+    let state_rc = shared.state();
+    let accepted = state_rc.borrow().processes.end(id);
+    Ok(JsValue::boolean(accepted))
+}
+
+fn native_process_kill(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "processKill process")?;
+    let _signal = call.arg(1).and_then(|value| value.as_string());
+    let (capability, manager) = {
+        let state_rc = shared.state();
+        let state = state_rc.borrow();
+        (state.process.clone(), state.processes.clone())
+    };
+    let killed = manager.kill(id, &capability).map_err(type_error)?;
+    Ok(JsValue::boolean(killed))
+}
+
+fn native_process_ref(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "processRef process")?;
+    let refed = call
+        .arg(1)
+        .and_then(|value| value.as_boolean())
+        .ok_or_else(|| type_error("processRef: expected a boolean"))?;
+    let state_rc = shared.state();
+    let found = state_rc.borrow().processes.set_ref(id, refed);
+    Ok(JsValue::boolean(found))
+}
+
+fn native_poll_process_events(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let state_rc = shared.state();
+    let payload = state_rc.borrow().processes.take_events_json();
+    Ok(JsValue::string(payload))
 }
 
 fn arg_u64(call: &FunctionCall<'_>, index: usize, what: &str) -> Result<u64, JsError> {
@@ -5495,6 +5658,7 @@ mod tests {
             storage: None,
             net: None,
             net_listen: None,
+            process: None,
             modules: Default::default(),
             resolved_imports: Default::default(),
             package_roots: Vec::new(),

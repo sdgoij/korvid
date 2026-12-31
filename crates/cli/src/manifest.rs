@@ -225,6 +225,9 @@ pub struct CapabilitiesSection {
     /// Optional separate listener policy; absent inherits `net`.
     #[serde(default)]
     pub net_listen: Option<NetSetting>,
+    /// Child-process spawning policy (ADR 032).
+    #[serde(default)]
+    pub process: ProcessSetting,
 }
 
 /// `fs = true`, `fs = false` or `fs = "dir"`.
@@ -351,6 +354,55 @@ impl<'de> Deserialize<'de> for NetSetting {
         }
 
         deserializer.deserialize_any(NetVisitor)
+    }
+}
+
+/// `process = false` (default), `process = true`, an executable name pattern,
+/// or a list of them (the same grammar as `net`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ProcessSetting {
+    /// No child process may be spawned.
+    #[default]
+    Disabled,
+    /// Any executable may be spawned.
+    Unrestricted,
+    /// Only executables matching these patterns.
+    AllowList(Vec<String>),
+}
+
+impl<'de> Deserialize<'de> for ProcessSetting {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ProcessVisitor;
+
+        impl<'de> Visitor<'de> for ProcessVisitor {
+            type Value = ProcessSetting;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("true, false, an executable name or an array of executable names")
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    ProcessSetting::Unrestricted
+                } else {
+                    ProcessSetting::Disabled
+                })
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(ProcessSetting::AllowList(vec![value.to_owned()]))
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut patterns = Vec::new();
+                while let Some(pattern) = seq.next_element::<String>()? {
+                    patterns.push(pattern);
+                }
+                Ok(ProcessSetting::AllowList(patterns))
+            }
+        }
+
+        deserializer.deserialize_any(ProcessVisitor)
     }
 }
 
@@ -566,6 +618,20 @@ impl Manifest {
                 if !is_valid_net_pattern(pattern) {
                     return Err(ManifestError::Invalid(format!(
                         "capabilities.net_listen pattern `{pattern}` must be a hostname or `*.hostname`"
+                    )));
+                }
+            }
+        }
+        if let ProcessSetting::AllowList(patterns) = &self.capabilities.process {
+            if patterns.is_empty() {
+                return Err(ManifestError::Invalid(
+                    "capabilities.process must allow at least one executable".to_owned(),
+                ));
+            }
+            for pattern in patterns {
+                if !is_valid_net_pattern(pattern) {
+                    return Err(ManifestError::Invalid(format!(
+                        "capabilities.process pattern `{pattern}` must be an executable name or `*.pattern`"
                     )));
                 }
             }
@@ -824,7 +890,39 @@ net = ["api.example.com", "*.cdn.example.com"]
         assert_eq!(manifest.capabilities.fs, FsSetting::Full);
         assert_eq!(manifest.capabilities.storage, StorageSetting::Disabled);
         assert_eq!(manifest.capabilities.net, NetSetting::Disabled);
+        assert_eq!(manifest.capabilities.process, ProcessSetting::Disabled);
         assert!(manifest.validate().is_ok());
+    }
+
+    #[test]
+    fn process_capability_accepts_the_net_forms_and_validates_patterns() {
+        for (source, expected) in [
+            ("process = true", ProcessSetting::Unrestricted),
+            ("process = false", ProcessSetting::Disabled),
+            ("process = \"git\"", ProcessSetting::AllowList(vec!["git".to_owned()])),
+            (
+                "process = [\"git\", \"node\"]",
+                ProcessSetting::AllowList(vec!["git".to_owned(), "node".to_owned()]),
+            ),
+        ] {
+            let manifest = match Manifest::parse(&format!("[package]\nname = \"demo\"\n[capabilities]\n{source}\n")) {
+                Ok(manifest) => manifest,
+                Err(error) => panic!("parse {source}: {error}"),
+            };
+            assert_eq!(manifest.capabilities.process, expected);
+            assert!(manifest.validate().is_ok(), "{source}");
+        }
+        for bad in ["process = []", "process = [\"bad/command\"]"] {
+            let manifest = match Manifest::parse(&format!("[package]\nname = \"demo\"\n[capabilities]\n{bad}\n")) {
+                Ok(manifest) => manifest,
+                Err(error) => panic!("parse {bad}: {error}"),
+            };
+            let error = match manifest.validate() {
+                Ok(()) => panic!("{bad} must fail validation"),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains("capabilities.process"), "{error}");
+        }
     }
 
     #[test]

@@ -259,5 +259,9 @@ Worker-thread support has started per
 runs a worker script on its own OS thread with a fresh Slag realm and stock
 bridge, `MessageChannel`/`MessagePort` copy messages between realms (with port
 transfer), `parentPort`/`workerData`/`terminate`/`ref`/`unref` are available,
-and dev reload terminates the old realm's workers. Child processes, `fork`
-IPC and the `[capabilities] process` manifest setting remain open.
+and dev reload terminates the old realm's workers. Child processes are
+implemented too: `node:child_process` `spawn`/`execFile`/`exec` with pipe
+stdio streams and `exit`/`close`/`error` events, `kill`, and the
+`[capabilities] process` manifest policy (default disabled, allowlists match
+executable basenames). `fork` IPC, `process.send`, sync variants and signal
+hardening remain open.

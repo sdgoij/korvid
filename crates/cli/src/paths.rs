@@ -14,6 +14,7 @@ pub(crate) fn is_node_builtin(specifier: &str) -> bool {
         specifier,
         "node:assert"
             | "node:buffer"
+            | "node:child_process"
             | "node:crypto"
             | "node:events"
             | "node:fs"
@@ -82,6 +83,7 @@ mod tests {
         assert!(is_node_builtin("node:stream"));
         assert!(is_node_builtin("node:zlib"));
         assert!(is_node_builtin("node:crypto"));
+        assert!(is_node_builtin("node:child_process"));
         assert!(is_node_builtin("node:querystring"));
         assert!(is_node_builtin("node:net"));
         assert!(is_node_builtin("node:tls"));

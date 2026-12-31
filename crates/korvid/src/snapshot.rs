@@ -13,7 +13,7 @@ use thiserror::Error;
 use crate::native::{NativeAsset, NativeAssetFile, NativeAssetKind, NativeTarget};
 use crate::net;
 use crate::paths;
-use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, SourceFile, StorageCapability};
+use crate::runner::{Bundle, FileKind, FsCapability, NetCapability, ProcessCapability, SourceFile, StorageCapability};
 
 /// The snapshot footer is the last 64 bytes of the artifact.
 pub const FOOTER_LEN: usize = 64;
@@ -225,6 +225,18 @@ fn snapshot_net_to_capability(net: SnapshotNet) -> NetCapability {
     }
 }
 
+/// The manifest's `process` capability (ADR 032); the serialized grammar is
+/// the same as `net` (true/false/pattern/list).
+pub type SnapshotProcess = SnapshotNet;
+
+fn snapshot_process_to_capability(process: SnapshotProcess) -> ProcessCapability {
+    match process {
+        SnapshotNet::Disabled => ProcessCapability::Disabled,
+        SnapshotNet::Unrestricted => ProcessCapability::Unrestricted,
+        SnapshotNet::AllowList(patterns) => ProcessCapability::AllowList(patterns),
+    }
+}
+
 /// A validated snapshot payload: the manifest fields the runtime needs, the
 /// file table in sorted path order, and the compiled Slag program snapshot a
 /// compiled build carries (ADR 017).
@@ -237,6 +249,7 @@ pub struct Snapshot {
     pub storage: SnapshotStorage,
     pub net: SnapshotNet,
     pub net_listen: Option<SnapshotNet>,
+    pub process: SnapshotProcess,
     pub files: Vec<SourceFile>,
     pub program: Option<Vec<u8>>,
     pub native_assets: Vec<NativeAssetFile>,
@@ -291,6 +304,7 @@ impl Snapshot {
             None | Some(Value::Null) => None,
             Some(value) => Some(parse_snapshot_net(&value, "capabilities.net_listen")?),
         };
+        let process = parse_snapshot_net(&manifest.capabilities.process, "capabilities.process")?;
         if !paths::is_canonical_bundle_path(&manifest.entry) {
             return Err(SnapshotError::InvalidManifest(format!(
                 "entry `{}` is not a project-relative canonical path",
@@ -554,6 +568,7 @@ impl Snapshot {
             storage,
             net,
             net_listen,
+            process,
             files,
             program,
             native_assets,
@@ -634,11 +649,13 @@ impl Snapshot {
         };
         let net = snapshot_net_to_capability(self.net);
         let net_listen = self.net_listen.map(snapshot_net_to_capability);
+        let process = snapshot_process_to_capability(self.process);
         let mut bundle = Bundle::new(self.entry)
             .with_name(self.name)
             .with_fs(fs)
             .with_storage(storage)
             .with_net(net)
+            .with_process(process)
             .with_argv(argv)
             .with_node_env(ts::NodeEnv::Production);
         if let Some(net_listen) = net_listen {
@@ -678,6 +695,8 @@ struct CapabilitiesJson {
     net: Value,
     #[serde(default)]
     net_listen: Option<Value>,
+    #[serde(default = "default_capability")]
+    process: Value,
 }
 
 fn default_capability() -> Value {
@@ -1058,6 +1077,47 @@ mod tests {
                 Err(error) => error,
             };
             assert!(error.to_string().contains("capabilities.net"), "{error}");
+        }
+    }
+
+    #[test]
+    fn decodes_the_process_capability_forms() {
+        let with_process = |process: &str| {
+            format!(
+                r#"{{"name":"demo","version":"0.1.0","entry":"src/main.js","capabilities":{{"fs":true,"storage":false,"net":false,"process":{process}}},"build":{{"cli":"0.1.0","slag_rev":"rev","target":"triple"}}}}"#
+            )
+        };
+        let missing = payload(MANIFEST, &[("src/main.js", 1, b"x")]);
+        assert_eq!(
+            match Snapshot::parse(&missing) {
+                Ok(snapshot) => snapshot.process,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            SnapshotProcess::Disabled
+        );
+        let enabled = payload(&with_process("true"), &[("src/main.js", 1, b"x")]);
+        assert_eq!(
+            match Snapshot::parse(&enabled) {
+                Ok(snapshot) => snapshot.process,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            SnapshotProcess::Unrestricted
+        );
+        let list = payload(&with_process(r#"["git","node"]"#), &[("src/main.js", 1, b"x")]);
+        assert_eq!(
+            match Snapshot::parse(&list) {
+                Ok(snapshot) => snapshot.process,
+                Err(error) => panic!("parse failed: {error}"),
+            },
+            SnapshotProcess::AllowList(vec!["git".to_owned(), "node".to_owned()])
+        );
+        for bad in ["3", "[]", r#"["bad/command"]"#] {
+            let data = payload(&with_process(bad), &[("src/main.js", 1, b"x")]);
+            let error = match Snapshot::parse(&data) {
+                Ok(_) => panic!("{bad} must be rejected"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains("capabilities.process"), "{error}");
         }
     }
 

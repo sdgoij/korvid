@@ -48,7 +48,8 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   the `"korvid/react"` adapter, `"korvid/kit"` theme and component module and
   `"korvid/test"`
   modules, and the built-in
-  `node:` modules (`node:assert`, `node:buffer`, `node:crypto`, `node:events`,
+  `node:` modules (`node:assert`, `node:buffer`, `node:child_process`,
+  `node:crypto`, `node:events`,
   `node:fs`, `node:fs/promises`, `node:http`, `node:https`, `node:net`,
   `node:path`, `node:process`, `node:querystring`, `node:stream`, `node:tls`,
   `node:url`, `node:util`, `node:worker_threads`, `node:zlib`) as

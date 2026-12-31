@@ -1,0 +1,550 @@
+// node:child_process — spawn/execFile/exec over the native process bridge
+// (ADR 032). Children get pipe-backed stdin/stdout/stderr streams with
+// Writable backpressure acknowledgements and exit/close/error events.
+
+import { EventEmitter } from "node:events";
+import { Readable, Writable } from "node:stream";
+import { Buffer } from "node:buffer";
+
+const children = new Map();
+
+function bridge() {
+  const native = globalThis.__korvid;
+  if (
+    native === undefined ||
+    native === null ||
+    typeof native.processSpawn !== "function" ||
+    typeof native.processWrite !== "function"
+  ) {
+    throw new Error("korvid: node:child_process is not available in this host");
+  }
+  return native;
+}
+
+function defer(task) {
+  if (typeof globalThis.queueMicrotask === "function") {
+    globalThis.queueMicrotask(task);
+  } else {
+    Promise.resolve().then(task);
+  }
+}
+
+function toBuffer(chunk, encoding) {
+  if (Buffer.isBuffer(chunk)) {
+    return chunk;
+  }
+  if (chunk instanceof Uint8Array) {
+    return Buffer.from(chunk);
+  }
+  if (typeof chunk === "string") {
+    return Buffer.from(chunk, encoding === undefined || encoding === null ? "utf8" : encoding);
+  }
+  throw new TypeError("child_process: stdin chunk must be a string, Buffer or Uint8Array");
+}
+
+function normalizeStdio(stdio) {
+  if (stdio === undefined || stdio === null) {
+    return ["pipe", "pipe", "pipe"];
+  }
+  let entries;
+  if (typeof stdio === "string") {
+    entries = [stdio, stdio, stdio];
+  } else if (Array.isArray(stdio)) {
+    entries = stdio.slice();
+  } else {
+    throw new TypeError("child_process: stdio must be a string or an array");
+  }
+  if (entries.length > 3) {
+    throw new Error("child_process: stdio supports at most 3 entries");
+  }
+  while (entries.length < 3) {
+    entries.push("pipe");
+  }
+  return entries.map(function (entry) {
+    if (entry === undefined || entry === null) {
+      return "pipe";
+    }
+    if (entry === "pipe" || entry === "inherit" || entry === "ignore") {
+      return entry;
+    }
+    if (typeof entry === "number") {
+      throw new Error("child_process: numeric stdio descriptors are not supported");
+    }
+    throw new TypeError("child_process: unsupported stdio entry `" + String(entry) + "`");
+  });
+}
+
+function isWindows() {
+  return typeof process !== "undefined" && process !== null && process.platform === "win32";
+}
+
+function shellSpec(shell) {
+  const windows = isWindows();
+  let program;
+  if (windows) {
+    program = typeof shell === "string" && shell.length > 0 ? shell : "cmd.exe";
+    return {
+      program: program,
+      args: function (line) {
+        return ["/d", "/s", "/c", line];
+      },
+    };
+  }
+  program = typeof shell === "string" && shell.length > 0 ? shell : "/bin/sh";
+  return {
+    program: program,
+    args: function (line) {
+      return ["-c", line];
+    },
+  };
+}
+
+function shellLine(command, args) {
+  return [command].concat(args).join(" ");
+}
+
+function nativeOptions(options) {
+  const result = { stdio: normalizeStdio(options.stdio) };
+  if (typeof options.cwd === "string" && options.cwd.length > 0) {
+    result.cwd = options.cwd;
+  }
+  if (options.env !== undefined && options.env !== null) {
+    if (typeof options.env !== "object" || Array.isArray(options.env)) {
+      throw new TypeError("child_process: options.env must be an object");
+    }
+    const env = {};
+    for (const key of Object.keys(options.env)) {
+      const value = options.env[key];
+      if (value === undefined || value === null) {
+        continue;
+      }
+      env[key] = String(value);
+    }
+    result.env = env;
+  }
+  if (options.detached === true) {
+    result.detached = true;
+  }
+  return result;
+}
+
+function startProcess(program, args, options, spawnfile, spawnargs) {
+  const modes = normalizeStdio(options.stdio);
+  const payload = nativeOptions(options);
+  payload.stdio = modes;
+  const info = JSON.parse(bridge().processSpawn(program, JSON.stringify(args), JSON.stringify(payload)));
+  if (info.error !== undefined) {
+    const child = new ChildProcess(0, undefined, modes, spawnfile, spawnargs);
+    child._exited = true;
+    const error = new Error(String(info.error));
+    defer(function () {
+      child.emit("error", error);
+      child._onEvent({ type: "close", code: null, signal: null });
+    });
+    return child;
+  }
+  return new ChildProcess(info.id, info.pid, modes, spawnfile, spawnargs);
+}
+
+function scheduleSpawn(child) {
+  defer(function () {
+    if (!child._exited && !child._closed) {
+      child.emit("spawn");
+    }
+  });
+}
+
+export class ChildProcess extends EventEmitter {
+  constructor(id, pid, modes, spawnfile, spawnargs) {
+    super();
+    this._id = id;
+    this.pid = pid;
+    this.spawnfile = spawnfile;
+    this.spawnargs = spawnargs;
+    this.killed = false;
+    this.exitCode = null;
+    this.signalCode = null;
+    this.connected = false;
+    this._exited = false;
+    this._closed = false;
+    this._pendingWrite = null;
+    this.stdin = null;
+    this.stdout = null;
+    this.stderr = null;
+    if (id > 0) {
+      children.set(id, this);
+    }
+
+    if (modes[0] === "pipe") {
+      const self = this;
+      this.stdin = new Writable({
+        write: function (chunk, encoding, callback) {
+          self._writeStdin(chunk, encoding, callback);
+        },
+        final: function (callback) {
+          if (self._exited || self._closed) {
+            callback(new Error("child process stdin is closed"));
+            return;
+          }
+          try {
+            bridge().processEnd(self._id);
+          } catch (error) {
+            callback(error);
+            return;
+          }
+          callback();
+        },
+      });
+    }
+    if (modes[1] === "pipe") {
+      this.stdout = new Readable({ read: function () {} });
+    }
+    if (modes[2] === "pipe") {
+      this.stderr = new Readable({ read: function () {} });
+    }
+  }
+
+  _writeStdin(chunk, encoding, callback) {
+    if (this._exited || this._closed) {
+      callback(new Error("child process stdin is closed"));
+      return;
+    }
+    let encoded;
+    try {
+      encoded = toBuffer(chunk, encoding).toString("base64");
+    } catch (error) {
+      callback(error);
+      return;
+    }
+    this._pendingWrite = callback;
+    let accepted;
+    try {
+      accepted = bridge().processWrite(this._id, encoded);
+    } catch (error) {
+      this._pendingWrite = null;
+      callback(error);
+      return;
+    }
+    if (!accepted) {
+      this._pendingWrite = null;
+      callback(new Error("child process stdin is closed"));
+    }
+  }
+
+  _onEvent(event) {
+    if (event.type === "data") {
+      const stream = event.stream === 0 ? this.stdout : this.stderr;
+      if (stream !== null) {
+        stream.push(Buffer.from(event.data, "base64"));
+      }
+      return;
+    }
+    if (event.type === "end") {
+      const stream = event.stream === 0 ? this.stdout : this.stderr;
+      if (stream !== null) {
+        stream.push(null);
+      }
+      return;
+    }
+    if (event.type === "written") {
+      const callback = this._pendingWrite;
+      this._pendingWrite = null;
+      if (callback !== null) {
+        if (event.error !== null && event.error !== undefined) {
+          callback(new Error(String(event.error)));
+        } else {
+          callback();
+        }
+      }
+      return;
+    }
+    if (event.type === "error") {
+      this.emit("error", new Error(String(event.message)));
+      return;
+    }
+    if (event.type === "exit") {
+      if (this._exited) {
+        return;
+      }
+      this._exited = true;
+      this.exitCode = event.code === undefined ? null : event.code;
+      this.signalCode = event.signal === undefined ? null : event.signal;
+      if (this._pendingWrite !== null) {
+        const callback = this._pendingWrite;
+        this._pendingWrite = null;
+        callback(new Error("child process exited"));
+      }
+      this.emit("exit", this.exitCode, this.signalCode);
+      return;
+    }
+    if (event.type === "close") {
+      if (this._closed) {
+        return;
+      }
+      this._closed = true;
+      if (!this._exited) {
+        this._exited = true;
+        this.exitCode = event.code === undefined ? null : event.code;
+        this.signalCode = event.signal === undefined ? null : event.signal;
+      }
+      if (this._id > 0) {
+        children.delete(this._id);
+      }
+      this.emit("close", this.exitCode, this.signalCode);
+    }
+  }
+
+  kill(signal = undefined) {
+    if (this._exited || this._closed) {
+      return false;
+    }
+    const killed = bridge().processKill(this._id, signal === undefined ? "SIGTERM" : String(signal));
+    if (killed) {
+      this.killed = true;
+    }
+    return killed;
+  }
+
+  ref() {
+    try {
+      bridge().processRef(this._id, true);
+    } catch (error) {
+      void error;
+    }
+    return this;
+  }
+
+  unref() {
+    try {
+      bridge().processRef(this._id, false);
+    } catch (error) {
+      void error;
+    }
+    return this;
+  }
+}
+
+function parseCommandArgs(command, args, options) {
+  if (typeof command !== "string" || command.length === 0) {
+    throw new TypeError("child_process: command must be a non-empty string");
+  }
+  let normalizedArgs = args;
+  let normalizedOptions = options;
+  if (normalizedArgs === undefined || normalizedArgs === null) {
+    normalizedArgs = [];
+    normalizedOptions = normalizedOptions === undefined || normalizedOptions === null ? {} : normalizedOptions;
+  } else if (!Array.isArray(normalizedArgs)) {
+    if (typeof normalizedArgs === "object") {
+      normalizedOptions = normalizedArgs;
+      normalizedArgs = [];
+    } else {
+      throw new TypeError("child_process: args must be an array");
+    }
+  } else if (normalizedOptions === undefined || normalizedOptions === null) {
+    normalizedOptions = {};
+  }
+  if (
+    normalizedOptions === null ||
+    typeof normalizedOptions !== "object" ||
+    Array.isArray(normalizedOptions)
+  ) {
+    throw new TypeError("child_process: options must be an object");
+  }
+  return {
+    args: normalizedArgs.map(String),
+    options: normalizedOptions,
+  };
+}
+
+export function spawn(command, args = undefined, options = undefined) {
+  const normalized = parseCommandArgs(command, args, options);
+  const callOptions = normalized.options;
+  let program = command;
+  let commandArgs = normalized.args;
+  let spawnfile = command;
+  let spawnargs = normalized.args;
+  if (callOptions.shell !== undefined && callOptions.shell !== false) {
+    const shell = shellSpec(callOptions.shell);
+    const line = shellLine(command, normalized.args);
+    program = shell.program;
+    commandArgs = shell.args(line);
+    spawnfile = shell.program;
+    spawnargs = commandArgs;
+  }
+  const child = startProcess(program, commandArgs, callOptions, spawnfile, spawnargs);
+  scheduleSpawn(child);
+  return child;
+}
+
+function parseExecArgs(args, options, callback) {
+  let normalizedArgs = args;
+  let normalizedOptions = options;
+  let normalizedCallback = callback;
+  if (typeof normalizedArgs === "function") {
+    normalizedCallback = normalizedArgs;
+    normalizedArgs = [];
+    normalizedOptions = undefined;
+  } else if (typeof normalizedOptions === "function") {
+    normalizedCallback = normalizedOptions;
+    normalizedOptions = undefined;
+  }
+  if (normalizedArgs === undefined || normalizedArgs === null) {
+    normalizedArgs = [];
+  }
+  if (!Array.isArray(normalizedArgs)) {
+    throw new TypeError("child_process: args must be an array");
+  }
+  if (normalizedOptions === undefined || normalizedOptions === null) {
+    normalizedOptions = {};
+  }
+  if (typeof normalizedOptions !== "object" || Array.isArray(normalizedOptions)) {
+    throw new TypeError("child_process: options must be an object");
+  }
+  return {
+    args: normalizedArgs.map(String),
+    options: normalizedOptions,
+    callback: typeof normalizedCallback === "function" ? normalizedCallback : null,
+  };
+}
+
+function collectOutput(child, options, callback, commandLine) {
+  if (callback === null || callback === undefined) {
+    return;
+  }
+  const maxBuffer =
+    typeof options.maxBuffer === "number" && options.maxBuffer > 0 ? options.maxBuffer : 1024 * 1024;
+  const stdoutChunks = [];
+  const stderrChunks = [];
+  let total = 0;
+  let finished = false;
+  const decode = function (chunks) {
+    return Buffer.concat(chunks).toString("utf8");
+  };
+  const finish = function (error) {
+    if (finished) {
+      return;
+    }
+    finished = true;
+    const stdout = decode(stdoutChunks);
+    const stderr = decode(stderrChunks);
+    if (error !== null && error !== undefined) {
+      error.stdout = stdout;
+      error.stderr = stderr;
+    }
+    callback(error, stdout, stderr);
+  };
+  const onChunk = function (bucket) {
+    return function (chunk) {
+      if (finished) {
+        return;
+      }
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += bytes.length;
+      if (total > maxBuffer) {
+        const error = new Error("maxBuffer length exceeded");
+        error.code = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+        finish(error);
+        child.kill();
+        return;
+      }
+      bucket.push(bytes);
+    };
+  };
+  if (child.stdout !== null) {
+    child.stdout.on("data", onChunk(stdoutChunks));
+  }
+  if (child.stderr !== null) {
+    child.stderr.on("data", onChunk(stderrChunks));
+  }
+  child.on("error", function (error) {
+    finish(error);
+  });
+  child.on("close", function (code, signal) {
+    if (finished) {
+      return;
+    }
+    if (code !== 0) {
+      const error = new Error("Command failed: " + commandLine);
+      error.code = code;
+      error.signal = signal;
+      error.killed = child.killed;
+      finish(error);
+      return;
+    }
+    finish(null);
+  });
+}
+
+export function execFile(file, args = undefined, options = undefined, callback = undefined) {
+  if (typeof file !== "string" || file.length === 0) {
+    throw new TypeError("child_process.execFile: file must be a non-empty string");
+  }
+  const parsed = parseExecArgs(args, options, callback);
+  const child = spawn(file, parsed.args, parsed.options);
+  const commandLine = [file].concat(parsed.args).join(" ");
+  collectOutput(child, parsed.options, parsed.callback, commandLine);
+  return child;
+}
+
+export function exec(command, options = undefined, callback = undefined) {
+  if (typeof command !== "string" || command.length === 0) {
+    throw new TypeError("child_process.exec: command must be a non-empty string");
+  }
+  let normalizedOptions = options;
+  let normalizedCallback = callback;
+  if (typeof normalizedOptions === "function") {
+    normalizedCallback = normalizedOptions;
+    normalizedOptions = undefined;
+  }
+  if (normalizedOptions === undefined || normalizedOptions === null) {
+    normalizedOptions = {};
+  }
+  if (typeof normalizedOptions !== "object" || Array.isArray(normalizedOptions)) {
+    throw new TypeError("child_process.exec: options must be an object");
+  }
+  const shellOption =
+    normalizedOptions.shell === true ||
+    (typeof normalizedOptions.shell === "string" && normalizedOptions.shell.length > 0)
+      ? normalizedOptions.shell
+      : true;
+  const shell = shellSpec(shellOption);
+  const shellArgs = shell.args(command);
+  const child = startProcess(shell.program, shellArgs, normalizedOptions, shell.program, shellArgs);
+  scheduleSpawn(child);
+  collectOutput(
+    child,
+    normalizedOptions,
+    typeof normalizedCallback === "function" ? normalizedCallback : null,
+    command,
+  );
+  return child;
+}
+
+globalThis.__korvid_process_event = function (eventsJson) {
+  let events;
+  try {
+    events = JSON.parse(eventsJson);
+  } catch (error) {
+    void error;
+    return;
+  }
+  if (!Array.isArray(events)) {
+    return;
+  }
+  for (const event of events) {
+    if (event === null || typeof event !== "object") {
+      continue;
+    }
+    const child = children.get(event.id);
+    if (child !== undefined) {
+      child._onEvent(event);
+    }
+  }
+};
+
+export default {
+  ChildProcess,
+  spawn,
+  execFile,
+  exec,
+};

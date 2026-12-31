@@ -22,6 +22,10 @@ const LOADER_MODULE_SOURCES: &[(&str, &str)] =
 const NODE_MODULE_SOURCES: &[(&str, &str)] = &[
     ("node:assert", include_str!("../../korvid/src/node/assert.js")),
     ("node:buffer", include_str!("../../korvid/src/node/buffer.js")),
+    (
+        "node:child_process",
+        include_str!("../../korvid/src/node/child_process.js"),
+    ),
     ("node:crypto", include_str!("../../korvid/src/node/crypto.js")),
     ("node:events", include_str!("../../korvid/src/node/events.js")),
     ("node:fs", include_str!("../../korvid/src/node/fs.js")),
@@ -107,6 +111,12 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     portPost: "MessagePort",
     portClose: "MessagePort",
     portRef: "MessagePort",
+    processSpawn: "node:child_process",
+    processWrite: "node:child_process",
+    processEnd: "node:child_process",
+    processKill: "node:child_process",
+    processRef: "node:child_process",
+    pollProcessEvents: "node:child_process",
   };
   const stub = {};
   for (const name of Object.keys(labels)) {

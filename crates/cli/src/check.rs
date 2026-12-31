@@ -377,7 +377,7 @@ mod tests {
         let dir = match project(
             &[(
                 "src/main.js",
-                b"import path from \"node:path\";\nimport { Buffer } from \"node:buffer\";\nimport { Worker } from \"node:worker_threads\";\nexport default function main() {}\n",
+                b"import path from \"node:path\";\nimport { Buffer } from \"node:buffer\";\nimport { Worker } from \"node:worker_threads\";\nimport { spawn } from \"node:child_process\";\nexport default function main() {}\n",
             )],
             MANIFEST,
         ) {

@@ -8,7 +8,7 @@
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::manifest::{FsSetting, NetSetting, StorageSetting};
+use crate::manifest::{FsSetting, NetSetting, ProcessSetting, StorageSetting};
 use crate::project::{FileEntry, FileKind, Project};
 
 pub const FOOTER_LEN: usize = 64;
@@ -62,6 +62,7 @@ struct CapabilitiesJson<'a> {
     net: NetJson<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     net_listen: Option<NetJson<'a>>,
+    process: NetJson<'a>,
 }
 
 #[derive(Serialize)]
@@ -177,6 +178,11 @@ pub fn encode_payload(project: &Project, target: &str, program: Option<&[u8]>) -
                     NetSetting::Unrestricted => NetJson::Bool(true),
                     NetSetting::AllowList(patterns) => NetJson::Patterns(patterns),
                 }),
+            process: match &project.manifest.capabilities.process {
+                ProcessSetting::Disabled => NetJson::Bool(false),
+                ProcessSetting::Unrestricted => NetJson::Bool(true),
+                ProcessSetting::AllowList(patterns) => NetJson::Patterns(patterns),
+            },
         },
         build: BuildJson {
             cli: CLI_VERSION,
@@ -760,6 +766,30 @@ mod tests {
             assert!(
                 String::from_utf8_lossy(&payload[32..32 + manifest_len]).contains(expected),
                 "net capability is serialized as {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn encodes_process_capabilities() {
+        for (setting, expected) in [
+            (ProcessSetting::Disabled, "\"process\":false"),
+            (ProcessSetting::Unrestricted, "\"process\":true"),
+            (
+                ProcessSetting::AllowList(vec!["git".to_owned(), "node".to_owned()]),
+                "\"process\":[\"git\",\"node\"]",
+            ),
+        ] {
+            let mut project = project();
+            project.manifest.capabilities.process = setting;
+            let payload = match encode_payload(&project, "t", None) {
+                Ok(payload) => payload,
+                Err(error) => panic!("encode failed: {error}"),
+            };
+            let manifest_len = u32_at(&payload, 24) as usize;
+            assert!(
+                String::from_utf8_lossy(&payload[32..32 + manifest_len]).contains(expected),
+                "process capability is serialized as {expected}"
             );
         }
     }

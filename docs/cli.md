@@ -179,6 +179,10 @@ net = false
 # Optional separate listener policy for `node:net`/`node:http(s)` servers;
 # absent inherits `net`, accepting the same true/false/host-pattern forms.
 # net_listen = "127.0.0.1"
+# `false` (default) disables child-process spawning; `true` allows any
+# executable; a string or array matches executable basenames (same pattern
+# grammar as `net`). Worker threads are not gated by this capability.
+process = false
 
 # npm dependencies (ADR 026; `korvid import package.json` merges these and
 # `korvid install` resolves and installs them — see the rules below).
@@ -437,7 +441,8 @@ through the same path namespace.
 - Static imports are validated at build time (see `check`): each relative
   specifier must resolve to a bundled file, and bare specifiers other than the
   built-ins (`korvid`, `korvid/react`, `korvid/test` and the supported `node:`
-  modules: `node:assert`, `node:buffer`, `node:crypto`, `node:events`,
+  modules: `node:assert`, `node:buffer`, `node:child_process`,
+  `node:crypto`, `node:events`,
   `node:fs`, `node:fs/promises`, `node:http`, `node:https`, `node:net`,
   `node:path`, `node:process`, `node:querystring`, `node:stream`, `node:tls`,
   `node:url`, `node:util`, `node:worker_threads`, `node:zlib`) are
@@ -1060,6 +1065,19 @@ Network access is its own capability ([ADR 021](adr/0021-network-capability-and-
   `net_listen = "127.0.0.1"` allows local servers without outbound access, and
   `net_listen = false` blocks binds even when `net` allows outbound access. The
   listen allowlist checks the bind host the same way.
+
+Child processes are gated by `[capabilities] process` (ADR 032):
+
+- `process = false` (default) makes `child_process.spawn`/`execFile`/`exec`
+  throw a capability error before any process starts; `child.kill` is gated
+  the same way;
+- `process = true` allows spawning any executable;
+- `process = "git"` or `process = ["git", "node"]` matches the basename of the
+  resolved executable using the same `host`/`*.suffix` grammar as `net`;
+- worker threads are not gated by `process` (they share the realm's
+  privileges); `fork` IPC and sync variants are later phases. Spawned
+  processes are ordinary OS processes under the user's account, so the
+  allowlist is a guardrail, not a sandbox.
 
 `fetch` is buffered (no streaming; request and response bodies are capped at
 64 MiB), has no cookie jar, origin/CORS or proxy model, requires absolute
