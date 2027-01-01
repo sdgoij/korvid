@@ -909,7 +909,7 @@ import { exec } from "node:child_process";
 
 export default async function main(app) {
   let out = "pending";
-  exec("sleep 10", { timeout: 100, killSignal: "SIGTERM" }, (error, stdout, stderr) => {
+  exec("sleep 30", { timeout: 100, killSignal: "SIGTERM" }, (error, stdout, stderr) => {
     out =
       error === null
         ? "none"
@@ -941,6 +941,35 @@ fn exec_timeout_kills_the_child_with_the_requested_signal() -> Result<(), String
 }
 
 #[cfg(unix)]
+const EXEC_TIMEOUT_FORKED_MAIN: &str = r#"
+import { div } from "korvid";
+import { exec } from "node:child_process";
+
+export default async function main(app) {
+  let out = "pending";
+  exec("sleep 30 & wait", { timeout: 100, killSignal: "SIGTERM" }, (error, stdout, stderr) => {
+    out =
+      error === null
+        ? "none"
+        : "killed=" + error.killed + "|signal=" + error.signal + "|stdout=" + String(stdout) + "|stderr=" + String(stderr);
+  });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[cfg(unix)]
+#[test]
+fn exec_timeout_kills_a_command_the_shell_forked() -> Result<(), String> {
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", EXEC_TIMEOUT_FORKED_MAIN)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "killed=true|signal=SIGTERM|stdout=|stderr=")
+}
+
+#[cfg(unix)]
 const EXEC_ABORT_MAIN: &str = r#"
 import { div } from "korvid";
 import { execFile } from "node:child_process";
@@ -950,7 +979,7 @@ export default async function main(app) {
   const controller = new AbortController();
   execFile(
     "sh",
-    ["-c", "sleep 10"],
+    ["-c", "sleep 30"],
     { signal: controller.signal, killSignal: "SIGKILL" },
     (error, stdout, stderr) => {
       let cause = "none";

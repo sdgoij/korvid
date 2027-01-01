@@ -351,14 +351,18 @@ fn force_kill_child(handle: &ProcessHandle) {
 
 #[cfg(unix)]
 fn signal_child_tree(pid: u32, signal: &str) {
-    // Every child leads its own process group, so signalling the group
-    // reaches its descendants too; fall back to the child itself when the
-    // group is already gone (the child changed its own process group).
-    match send_unix_signal(pid, signal, true) {
-        Ok(true) => {}
-        _ => {
-            let _ = send_unix_signal(pid, signal, false);
-        }
+    let _ = send_signal_tree(pid, signal);
+}
+
+/// Signal the child's process group, falling back to the child itself when
+/// the group is already gone (the child changed its own process group). Every
+/// child leads its own process group, so signalling the group reaches its
+/// descendants too.
+#[cfg(unix)]
+fn send_signal_tree(pid: u32, signal: &str) -> Result<bool, String> {
+    match send_unix_signal(pid, signal, true)? {
+        true => Ok(true),
+        false => send_unix_signal(pid, signal, false),
     }
 }
 
@@ -807,7 +811,16 @@ impl ProcessManager {
         }
     }
 
-    pub(crate) fn kill(&self, id: u64, signal: &str, capability: &ProcessCapability) -> Result<bool, String> {
+    /// Signal a tracked child. With `tree` the child's whole process group is
+    /// signalled on Unix, so a command the shell forked instead of exec'ing
+    /// (`sh -c` does not always exec) dies too and its stdio pipes close.
+    pub(crate) fn kill(
+        &self,
+        id: u64,
+        signal: &str,
+        capability: &ProcessCapability,
+        tree: bool,
+    ) -> Result<bool, String> {
         let Ok(registry) = self.inner.lock() else {
             return Ok(false);
         };
@@ -815,6 +828,12 @@ impl ProcessManager {
             return Ok(false);
         };
         authorize_spawn(capability, &handle.program)?;
+        #[cfg(unix)]
+        if tree {
+            return send_signal_tree(handle.pid, signal);
+        }
+        #[cfg(not(unix))]
+        let _ = tree;
         kill_child_handle(handle, signal, false)
     }
 

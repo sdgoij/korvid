@@ -4615,7 +4615,7 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     let process_kill_shared = shared.clone();
     let process_kill = context.create_function(
         "processKill",
-        2,
+        3,
         Box::new(move |call| native_process_kill(call, &process_kill_shared)),
     )?;
     bridge.set("processKill", process_kill)?;
@@ -6579,12 +6579,13 @@ fn native_process_kill(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVal
         .arg(1)
         .and_then(|value| value.as_string())
         .unwrap_or_else(|| "SIGTERM".to_owned());
+    let tree = call.arg(2).and_then(|value| value.as_boolean()).unwrap_or(false);
     let (capability, manager) = {
         let state_rc = shared.state();
         let state = state_rc.borrow();
         (state.process.clone(), state.processes.clone())
     };
-    let killed = manager.kill(id, &signal, &capability).map_err(type_error)?;
+    let killed = manager.kill(id, &signal, &capability, tree).map_err(type_error)?;
     Ok(JsValue::boolean(killed))
 }
 

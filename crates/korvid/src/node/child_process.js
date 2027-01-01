@@ -397,10 +397,24 @@ export class ChildProcess extends EventEmitter {
   }
 
   kill(signal = undefined) {
+    return this._signal(signal, false);
+  }
+
+  // Signal the child's whole process group so a command the shell forked
+  // instead of exec'ing dies too and closes its stdio pipes.
+  _killTree(signal = undefined) {
+    return this._signal(signal, true);
+  }
+
+  _signal(signal, tree) {
     if (this._exited || this._closed) {
       return false;
     }
-    const killed = bridge().processKill(this._id, signal === undefined ? "SIGTERM" : String(signal));
+    const killed = bridge().processKill(
+      this._id,
+      signal === undefined ? "SIGTERM" : String(signal),
+      tree,
+    );
     if (killed) {
       this.killed = true;
     }
@@ -610,7 +624,7 @@ function collectOutput(child, options, callback, commandLine) {
         const error = new Error("maxBuffer length exceeded");
         error.code = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
         finish(error);
-        child.kill(killSignal);
+        child._killTree(killSignal);
         return;
       }
       bucket.push(bytes);
@@ -649,7 +663,7 @@ function collectOutput(child, options, callback, commandLine) {
     timer = setTimeout(function () {
       timer = null;
       if (!finished) {
-        child.kill(killSignal);
+        child._killTree(killSignal);
       }
     }, options.timeout);
   }
@@ -659,7 +673,7 @@ function collectOutput(child, options, callback, commandLine) {
         return;
       }
       aborted = makeAbortError(options.signal);
-      child.kill(killSignal);
+      child._killTree(killSignal);
     };
     options.signal.addEventListener("abort", abortListener, { once: true });
     if (options.signal.aborted) {

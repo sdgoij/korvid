@@ -747,7 +747,9 @@ arrays, plain objects, Date/RegExp/Error with `cause`, Map/Set and binary
 views (including `DataView`) as base64, preserving shared references and
 cycles; `SharedArrayBuffer` is rejected with `DataCloneError` (no
 transferables for fork IPC). Async `exec`/`execFile`
-honor `maxBuffer`, `timeout`, `killSignal`, `encoding` and an `AbortSignal`.
+honor `maxBuffer`, `timeout`, `killSignal`, `encoding` and an `AbortSignal`;
+a timeout, `maxBuffer` overflow or abort signals the child's process group on
+Unix, so a command the shell forked instead of exec'ing dies too.
 `spawnSync`/`execFileSync`/`execSync` run inline on the
 calling realm's thread and block it until the child exits; use them from tests,
 worker threads or fork children rather than the main UI realm. Spawning, fork
