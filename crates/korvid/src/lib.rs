@@ -13,6 +13,7 @@ mod dgram;
 pub mod disk;
 #[cfg(feature = "dynamic-plugin")]
 pub mod dynamic;
+mod fs_watch;
 mod host;
 mod hot;
 mod input;

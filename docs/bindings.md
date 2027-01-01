@@ -90,7 +90,10 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   rename, copy, realpath, symlink/link, chmod and stat/lstat metadata with
   Node-style `code` errors, confined by the `fs` capability (including
   `Rooted` escapes reporting `EACCES`); `readFileSync`/`readdirSync` still use
-  the Slag `fs` global, and file watchers/open handles are not implemented;
+  the Slag `fs` global; `fs.watch` (`fsWatchStart`/`fsWatchClose` bridge
+  functions) runs a polling `notify` watcher per watch and delivers
+  `change` (`change`/`rename` event type and relative filename) events, while
+  open file handles and fs streams are not implemented;
   `node:readline`/`node:readline/promises` split input stream lines (including
   split `\r\n`), answer `question` callbacks/promises (with abort signals),
   expose an async line iterator and cursor-helpers, but do not implement

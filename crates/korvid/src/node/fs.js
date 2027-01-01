@@ -4,6 +4,28 @@
 // present. Callback and promise APIs wrap the synchronous operations.
 
 import { Buffer } from "node:buffer";
+import { EventEmitter } from "node:events";
+
+const watchers = new Map();
+
+globalThis.__korvid_fs_watch_event = function (eventsJson) {
+  let events;
+  try {
+    events = JSON.parse(eventsJson);
+  } catch (error) {
+    void error;
+    return;
+  }
+  if (!Array.isArray(events)) {
+    return;
+  }
+  for (const event of events) {
+    const watcher = watchers.get(event.id);
+    if (watcher !== undefined) {
+      watcher._onEvent(event);
+    }
+  }
+};
 
 function hostFs() {
   const fs = globalThis.fs;
@@ -221,6 +243,62 @@ export function chmodSync(path, mode) {
     throw new TypeError("fs.chmodSync: mode must be a number or octal string");
   }
   fsCall("fsChmod", target, "chmod", target, value);
+}
+
+export class FSWatcher extends EventEmitter {
+  constructor(target) {
+    super();
+    this._id = -1;
+    this._closed = false;
+    this._target = target;
+  }
+
+  _onEvent(event) {
+    if (this._closed) {
+      return;
+    }
+    this.emit(
+      "change",
+      typeof event.eventType === "string" ? event.eventType : "change",
+      typeof event.filename === "string" ? event.filename : null,
+    );
+  }
+
+  close() {
+    if (this._closed) {
+      return;
+    }
+    this._closed = true;
+    if (this._id >= 0) {
+      watchers.delete(this._id);
+      try {
+        fsCall("fsWatchClose", this._target, "close", this._id);
+      } catch (error) {
+        void error;
+      }
+    }
+    this.emit("close");
+  }
+}
+
+export function watch(filename, options = undefined, listener = undefined) {
+  let opts = options;
+  let done = listener;
+  if (typeof opts === "function") {
+    done = opts;
+    opts = undefined;
+  }
+  const recursive =
+    opts !== undefined && opts !== null && typeof opts === "object" && opts.recursive === true;
+  const target = String(filename);
+  const result = fsCall("fsWatchStart", target, "watch", target, recursive);
+  const watcher = new FSWatcher(target);
+  watcher._id = Number(result.id);
+  watchers.set(watcher._id, watcher);
+  if (typeof done === "function") {
+    watcher.on("change", done);
+  }
+  return watcher;
 }
 
 function dirent(name, path) {
@@ -492,6 +570,8 @@ export default {
   symlinkSync: symlinkSync,
   linkSync: linkSync,
   chmodSync: chmodSync,
+  watch: watch,
+  FSWatcher: FSWatcher,
   readdirSync: readdirSync,
   statSync: statSync,
   lstatSync: lstatSync,

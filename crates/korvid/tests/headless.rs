@@ -3124,6 +3124,56 @@ fn node_readline_reads_lines_and_answers_questions() -> Result<(), String> {
     }
 }
 
+const NODE_FS_WATCH_APP: &str = r#"
+import { div } from "korvid";
+import fs from "node:fs";
+
+export default async function main(app) {
+  let out = "pending";
+  let watcher = null;
+  const events = [];
+  watcher = fs.watch(".", (eventType, filename) => {
+    events.push(eventType + ":" + filename);
+    if (typeof filename === "string" && filename.endsWith("watched.txt")) {
+      watcher.close();
+      out = "ok:" + events.join(",");
+    }
+  });
+  let missingCode = "";
+  try {
+    fs.watch("missing.txt");
+  } catch (error) {
+    missingCode = error.code;
+  }
+  await app.openWindow({}, () => div().child(missingCode === "ENOENT" ? out : "failed:" + missingCode));
+  fs.writeFileSync("watched.txt", "one");
+}
+"#;
+
+#[test]
+fn node_fs_watch_delivers_change_events() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", NODE_FS_WATCH_APP)
+        .with_fs(FsCapability::Rooted(dir.path().to_path_buf()));
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current.starts_with("ok:") && current.contains("watched.txt") {
+            return Ok(());
+        }
+        if current.starts_with("failed:") {
+            return Err(format!("fs.watch failed: {current}"));
+        }
+        if Instant::now() > deadline {
+            return Err(format!("fs.watch did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 const ASSETS_APP: &str = include_str!("../../../examples/assets/src/main.js");
 
 fn assets_bundle() -> Bundle {

@@ -193,7 +193,8 @@ The relevant current capabilities, from the Korvid design documents:
 - **Filesystem:** `fs`/`fs/promises` capability-gated; text/binary reads,
   binary writes and append, recursive mkdir, rm, rename, copy, realpath,
   symlink/readlink, hard link, chmod, rich stat/lstat metadata and directory
-  listing; no JS-visible file watcher, open file handles or streaming fs APIs.
+  listing, plus `fs.watch` (a polling watcher emitting `change`/`rename`); no
+  open file handles or streaming fs APIs.
 - **OS shell:** app/window handles, window title/close/focus/refresh, clipboard,
   assets and the GPUI renderer. There is no native menu, file dialog, tray,
   single-instance lock, deep-link handler, auto-update, global shortcut or
@@ -226,7 +227,7 @@ cannot start or run without it).
 | **Process model** | Electron main process; separate extension-host process; utility processes; child processes for LSP/DAP/tasks; IPC | One Slag realm on the UI thread; `child_process` spawn/exec/execFile and sync variants with pipe stdio and kill, plus `fork` IPC from source bundles and compiled snapshots | **Blocker.** A separate host process is required for an extension host and for keeping long-running work off the UI thread. |
 | **Workers/threads** | Web Workers in browser code; `worker_threads` in Node; background language services | `node:worker_threads` worker realms on OS threads with copied MessagePorts; no DOM/Web Workers | **Partial.** Long JS work can move off the UI thread, but extension-host integration and worker limits remain. |
 | **Native addons** | Many N-API/native packages, some built or selected per platform; libuv event loop for some addons | N-API 8 bridge; prebuilt assets; adapters; no uv loop; no install scripts | **Partial / blocker depending on package.** Some packages can load today (see compatibility matrix); `node-pty`, storage, watcher and OS integration need either prebuilt assets/adapters or runtime work. |
-| **Filesystem** | Full Node `fs`, binary reads/writes, permissions, recursive operations, watching, atomic patterns, rename/link | Text/binary reads and binary writes, append, recursive mkdir/rm, rename/copy, realpath, symlink/link, chmod, stat metadata; no watch API, open handles or fs streams | **Major gap.** VS Code file editing, extension installs, backups, SCM and watchers all need a fuller filesystem contract. |
+| **Filesystem** | Full Node `fs`, binary reads/writes, permissions, recursive operations, watching, atomic patterns, rename/link | Text/binary reads and binary writes, append, recursive mkdir/rm, rename/copy, realpath, symlink/link, chmod, stat metadata, and a polling `fs.watch`; no open handles or fs streams | **Major gap.** VS Code file editing, extension installs, backups, SCM and watchers all need a fuller filesystem contract. |
 | **Networking** | Streaming HTTP, WebSockets, TLS/SSH, proxies, cookies, certificate stores, downloads, tunnel/marketplace clients | Buffered `fetch`, capability-gated, absolute HTTP/HTTPS, no cookies/proxy/CORS | **Major gap.** Remote development, extension marketplace, GitHub/Copilot and many extensions depend on these. |
 | **Web platform** | DOM, CSSOM, HTML, forms, IndexedDB, Web Workers, WebSockets, Web File System Access, browser history | No DOM/CSSOM; capability-backed storage, RAF, clipboard, ResizeObserver; buffered fetch | **Blocker for unmodified UI.** The workbench and Monaco are DOM/CSS applications. |
 | **Canvas/WebGL** | Monaco/xterm rendering and optional WebGL terminal addon; HTMLCanvasElement/2D/WebGL | Korvid `canvas` paint callback only; no HTMLCanvasElement/2D/WebGL | **Blocker for xterm/Monaco as-is.** A native terminal/editor would be required, or a web engine. |

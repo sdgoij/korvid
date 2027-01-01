@@ -145,6 +145,8 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     fsSymlink: "node:fs",
     fsReadlink: "node:fs",
     fsLink: "node:fs",
+    fsWatchStart: "node:fs",
+    fsWatchClose: "node:fs",
     dgramCreate: "node:dgram",
     dgramBind: "node:dgram",
     dgramConnect: "node:dgram",

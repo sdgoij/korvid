@@ -23,6 +23,7 @@ use slag::{
 use crate::assets::Assets;
 use crate::dgram::DgramManager;
 use crate::disk::{self, DiskConfig};
+use crate::fs_watch::WatchManager;
 use crate::host_builder::{HostBuilder, HostFactory, LaunchHook, NativeAssetsHook};
 use crate::hot;
 use crate::input::{InputSpec, TextInputState};
@@ -264,6 +265,8 @@ struct HostState {
     sockets: SocketManager,
     /// UDP sockets for `node:dgram`; realm-scoped like TCP sockets.
     dgram: DgramManager,
+    /// Filesystem watchers for `node:fs` `watch`; realm-scoped like sockets.
+    fs_watch: WatchManager,
     /// Worker threads for `node:worker_threads`; realm-scoped like sockets, so
     /// dropping a reload terminates every worker of the old realm.
     workers: WorkerManager,
@@ -1114,7 +1117,7 @@ impl Shared {
         let _ = pointer;
         // The bridge closures hold `Shared` inside the engine, so the realm is
         // not reclaimed by refcounting; release realm-scoped resources here.
-        let (fork_ipc, processes, workers, sockets, dgram, stdin, signals) = {
+        let (fork_ipc, processes, workers, sockets, dgram, fs_watch, stdin, signals) = {
             let mut state = state_rc.borrow_mut();
             (
                 state.fork_ipc.take(),
@@ -1122,6 +1125,7 @@ impl Shared {
                 std::mem::take(&mut state.workers),
                 std::mem::take(&mut state.sockets),
                 std::mem::take(&mut state.dgram),
+                std::mem::take(&mut state.fs_watch),
                 std::mem::take(&mut state.stdin),
                 std::mem::take(&mut state.signals),
             )
@@ -1133,6 +1137,7 @@ impl Shared {
         drop(workers);
         drop(sockets);
         drop(dgram);
+        drop(fs_watch);
     }
 
     /// Give a worker realm its own manager over the process-wide port hub.
@@ -1297,6 +1302,10 @@ impl Shared {
                 active = true;
                 merge_pump_delay(&mut delay, Duration::from_millis(10));
             }
+            if state.fs_watch.has_active() {
+                active = true;
+                merge_pump_delay(&mut delay, Duration::from_millis(10));
+            }
             if state.processes.has_active() {
                 active = true;
                 merge_pump_delay(&mut delay, Duration::from_millis(10));
@@ -1448,6 +1457,10 @@ impl Shared {
                 merge_pump_delay(&mut delay, Duration::from_millis(10));
             }
             if state.dgram.has_active() {
+                active = true;
+                merge_pump_delay(&mut delay, Duration::from_millis(10));
+            }
+            if state.fs_watch.has_active() {
                 active = true;
                 merge_pump_delay(&mut delay, Duration::from_millis(10));
             }
@@ -1989,6 +2002,7 @@ impl Shared {
             || !state.fetch_jobs.is_empty()
             || state.sockets.has_active()
             || state.dgram.has_active()
+            || state.fs_watch.has_active()
             || state.processes.has_active()
             || state.workers.has_active()
             || state.stdin.has_pending()
@@ -2087,10 +2101,14 @@ impl Shared {
     /// Deliver queued socket worker events to JS. Returns `Ok(false)` when
     /// there was nothing to deliver.
     fn deliver_socket_events(&self) -> Result<bool, String> {
-        let (socket_payload, dgram_payload) = {
+        let (socket_payload, dgram_payload, watch_payload) = {
             let state_rc = self.state();
             let mut state = state_rc.borrow_mut();
-            (state.sockets.take_events_json(), state.dgram.take_events_json())
+            (
+                state.sockets.take_events_json(),
+                state.dgram.take_events_json(),
+                state.fs_watch.take_events_json(),
+            )
         };
         let mut delivered = false;
         if !socket_payload.is_empty() {
@@ -2101,6 +2119,11 @@ impl Shared {
         if !dgram_payload.is_empty() {
             self.call_global("__korvid_dgram_event", &[JsValue::string(dgram_payload)])
                 .map_err(|error| format!("dgram event: {error}"))?;
+            delivered = true;
+        }
+        if !watch_payload.is_empty() {
+            self.call_global("__korvid_fs_watch_event", &[JsValue::string(watch_payload)])
+                .map_err(|error| format!("fs watch event: {error}"))?;
             delivered = true;
         }
         Ok(delivered)
@@ -3374,6 +3397,11 @@ impl Shared {
         } else {
             None
         };
+        let watch_delay = if self.state().borrow().fs_watch.has_active() {
+            Some(Duration::from_millis(16))
+        } else {
+            None
+        };
         let engine_rc = self.engine();
         let engine = engine_rc.borrow();
         let engine_delay = engine.next_timeout_ms().map(|milliseconds| {
@@ -3394,6 +3422,7 @@ impl Shared {
             engine_delay,
             socket_delay,
             dgram_delay,
+            watch_delay,
             worker_delay,
             process_delay,
             signal_delay,
@@ -4357,6 +4386,22 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     let fs_link_shared = shared.clone();
     let fs_link = context.create_function("fsLink", 2, Box::new(move |call| native_fs_link(call, &fs_link_shared)))?;
     bridge.set("fsLink", fs_link)?;
+
+    let fs_watch_start_shared = shared.clone();
+    let fs_watch_start = context.create_function(
+        "fsWatchStart",
+        2,
+        Box::new(move |call| native_fs_watch_start(call, &fs_watch_start_shared)),
+    )?;
+    bridge.set("fsWatchStart", fs_watch_start)?;
+
+    let fs_watch_close_shared = shared.clone();
+    let fs_watch_close = context.create_function(
+        "fsWatchClose",
+        1,
+        Box::new(move |call| native_fs_watch_close(call, &fs_watch_close_shared)),
+    )?;
+    bridge.set("fsWatchClose", fs_watch_close)?;
 
     let dgram_create_shared = shared.clone();
     let dgram_create = context.create_function(
@@ -5696,6 +5741,29 @@ fn native_fs_link(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, J
         Err(failure) => return Ok(fs_failure_value(failure)),
     };
     Ok(fs_io_result(std::fs::hard_link(existing_path, link_path)))
+}
+
+fn native_fs_watch_start(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let raw = fs_string_arg(call, 0, "watch")?;
+    let recursive = call.arg(1).and_then(|value| value.as_boolean()).unwrap_or(false);
+    let root = fs_root(shared)?;
+    let path = match fs_resolve_read(root.as_deref(), &raw) {
+        Ok(path) => path,
+        Err(failure) => return Ok(fs_failure_value(failure)),
+    };
+    let state_rc = shared.state();
+    let result = state_rc.borrow_mut().fs_watch.watch(&path, recursive);
+    match result {
+        Ok(id) => Ok(JsValue::string(serde_json::json!({ "ok": true, "id": id }).to_string())),
+        Err(message) => Ok(fs_failure_value(FsFailure { code: "EIO", message })),
+    }
+}
+
+fn native_fs_watch_close(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "fsWatchClose handle")?;
+    let state_rc = shared.state();
+    state_rc.borrow_mut().fs_watch.close(id);
+    Ok(fs_ok_value())
 }
 
 fn native_net_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
