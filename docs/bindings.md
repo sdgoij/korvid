@@ -55,7 +55,7 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   `node:net`, `node:os`, `node:path`, `node:perf_hooks`, `node:process`,
   `node:querystring`, `node:readline`, `node:readline/promises`,
   `node:stream`, `node:string_decoder`, `node:timers`,
-  `node:tls`, `node:tty`, `node:url`, `node:util`, `node:vm`,
+  `node:tls`, `node:tty`, `node:url`, `node:util`, `node:v8`, `node:vm`,
   `node:worker_threads`, `node:zlib`) as
   ordinary JS modules resolvable only by the explicit built-in specifier;
   `node:os` exposes host facts from `sysinfo` plus `osHomedir`/`osTmpdir`/
@@ -97,6 +97,10 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   `ftruncateSync`/`closeSync`, `fs.promises.open` → `FileHandle`, and
   `createReadStream`/`createWriteStream`) run over `fsOpen`/`fsReadFd`/
   `fsWriteFd`/`fsCloseFd`/`fsStatFd`/`fsFtruncate` bridge functions;
+  `node:v8` provides `serialize`/`deserialize` over the runtime's
+  structured-clone encoding (UTF-8 JSON in a Buffer, not V8's binary format)
+  and `getHeapStatistics` from the `v8HeapStatistics` bridge (space/code
+  statistics and `cachedDataVersionTag` are minimal);
   `node:readline`/`node:readline/promises` split input stream lines (including
   split `\r\n`), answer `question` callbacks/promises (with abort signals),
   expose an async line iterator and cursor-helpers, but do not implement

@@ -1049,8 +1049,8 @@ run the app test suites headlessly; the example conformance tests load
   `node:module`, `node:net`, `node:os`, `node:path`, `node:perf_hooks`,
   `node:process`, `node:querystring`, `node:readline`, `node:readline/promises`,
   `node:stream`, `node:string_decoder`, `node:timers`, `node:tls`, `node:tty`,
-  `node:url`, `node:util`, `node:vm` and `node:zlib`, resolved only as
-  explicit `node:`
+  `node:url`, `node:util`, `node:v8`, `node:vm` and `node:zlib`, resolved only
+  as explicit `node:`
   specifiers, plus a prelude-installed `process` object (`argv`, `env`, `cwd`,
   `platform`, `arch`, `version`, `versions`, `pid`, `nextTick`) backed by host
   bridge functions.
@@ -1101,7 +1101,9 @@ run the app test suites headlessly; the example conformance tests load
    `node:module` (`builtinModules`/`isBuiltin` and JSON-only `createRequire`;
    JS/builtin `require` throws), `node:dns` (host-resolver `lookup`, `resolve4`/
    `resolve6` filtered from the same lookup, `promises`, net-capability gated;
-   other record types report a named error), `node:vm` (`Script`, sandbox
+   other record types report a named error), `node:v8` (`serialize`/`deserialize`
+   over the structured-clone encoding and host heap statistics), `node:vm`
+   (`Script`, sandbox
    contexts and `compileFunction` over global `eval`/`Function`; not separate
    realms, no timeout), `node:string_decoder` (incremental UTF-8/UTF-16LE/
    base64 decoding), `node:diagnostics_channel` (named channels and a basic

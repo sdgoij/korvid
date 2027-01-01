@@ -1230,6 +1230,90 @@ fn node_dgram_respects_the_network_capabilities() -> Result<(), String> {
     }
 }
 
+const NODE_V8_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import v8, {
+  cachedDataVersionTag,
+  deserialize,
+  getHeapCodeStatistics,
+  getHeapSpaceStatistics,
+  getHeapStatistics,
+  serialize,
+  setFlagsFromString,
+} from "node:v8";
+
+export default async function main(app) {
+  const ok = [];
+  const original = {
+    a: 1,
+    list: [1, "two", null],
+    map: new Map([["k", 42]]),
+    date: new Date(123),
+    bytes: new Uint8Array([1, 2, 3]),
+  };
+  original.self = original;
+  const encoded = serialize(original);
+  const decoded = deserialize(encoded);
+  ok.push(encoded instanceof Uint8Array && encoded.length > 0);
+  ok.push(
+    decoded !== original &&
+      decoded.self === decoded &&
+      decoded.a === 1 &&
+      decoded.list[1] === "two" &&
+      decoded.map.get("k") === 42 &&
+      decoded.date instanceof Date &&
+      decoded.date.getTime() === 123 &&
+      decoded.bytes[2] === 3,
+  );
+  ok.push(deserialize(serialize(undefined)) === undefined);
+  let cloneName = "";
+  try {
+    serialize(() => {});
+  } catch (error) {
+    cloneName = error.name;
+  }
+  ok.push(cloneName === "DataCloneError");
+  let invalidCode = "";
+  try {
+    deserialize(Buffer.from("not json"));
+  } catch (error) {
+    invalidCode = error.code;
+  }
+  ok.push(invalidCode === "ERR_INVALID_ARG_VALUE");
+  let typeName = "";
+  try {
+    deserialize("text");
+  } catch (error) {
+    typeName = error.name;
+  }
+  ok.push(typeName === "TypeError");
+  const stats = getHeapStatistics();
+  ok.push(
+    stats.total_heap_size > 0 &&
+      stats.used_heap_size > 0 &&
+      stats.does_zap_garbage === false &&
+      stats.number_of_native_contexts >= 1,
+  );
+  ok.push(Array.isArray(getHeapSpaceStatistics()));
+  const codeStats = getHeapCodeStatistics();
+  ok.push(codeStats.bytecode_and_metadata_size === 0 && codeStats.code_and_metadata_size === 0);
+  ok.push(typeof cachedDataVersionTag() === "number");
+  setFlagsFromString("--no-op");
+  ok.push(typeof v8.serialize === "function" && v8.getHeapStatistics === getHeapStatistics);
+  const failed = ok.map((value, index) => (value ? "" : String(index))).filter((value) => value !== "");
+  await app.openWindow({}, () => div().child(failed.length === 0 ? "ok" : "failed:" + failed.join(",")));
+}
+"#;
+
+#[test]
+fn node_v8_serializes_and_reads_heap_statistics() -> Result<(), String> {
+    let app = launch(NODE_V8_APP).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    assert_eq!(texts(&tree), vec!["ok"]);
+    Ok(())
+}
+
 const NODE_CRYPTO_APP: &str = r#"
 import { div } from "korvid";
 import { Buffer } from "node:buffer";

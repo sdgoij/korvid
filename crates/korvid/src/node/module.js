@@ -34,6 +34,7 @@ const BUILTIN_MODULES = [
   "tty",
   "url",
   "util",
+  "v8",
   "vm",
   "worker_threads",
   "zlib",

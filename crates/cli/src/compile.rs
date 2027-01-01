@@ -60,6 +60,7 @@ const NODE_MODULE_SOURCES: &[(&str, &str)] = &[
     ("node:tty", include_str!("../../korvid/src/node/tty.js")),
     ("node:url", include_str!("../../korvid/src/node/url.js")),
     ("node:util", include_str!("../../korvid/src/node/util.js")),
+    ("node:v8", include_str!("../../korvid/src/node/v8.js")),
     ("node:vm", include_str!("../../korvid/src/node/vm.js")),
     (
         "node:worker_threads",
@@ -151,6 +152,7 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     fsCloseFd: "node:fs",
     fsStatFd: "node:fs",
     fsFtruncate: "node:fs",
+    v8HeapStatistics: "node:v8",
     fsWatchStart: "node:fs",
     fsWatchClose: "node:fs",
     dgramCreate: "node:dgram",

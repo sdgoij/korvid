@@ -270,6 +270,9 @@ struct HostState {
     /// Open file handles for `node:fs` descriptors and streams.
     fs_files: HashMap<u64, std::fs::File>,
     next_fs_fd: u64,
+    /// The latest heap-statistics JSON snapshot for `node:v8`, refreshed
+    /// outside JS callbacks because the engine is borrowed while JS runs.
+    heap_stats_json: Option<String>,
     /// Worker threads for `node:worker_threads`; realm-scoped like sockets, so
     /// dropping a reload terminates every worker of the old realm.
     workers: WorkerManager,
@@ -1385,6 +1388,7 @@ impl Shared {
     pub(crate) fn evaluate_prepared(&self, entry: PreparedEntry) -> Result<(), String> {
         let engine_rc = self.engine();
         let mut engine = engine_rc.borrow_mut();
+        self.state().borrow_mut().heap_stats_json = Some(v8_heap_statistics_json(&engine));
         match entry {
             PreparedEntry::Source(module) => {
                 if let Err(error) = engine.evaluate_module(&module) {
@@ -1740,7 +1744,15 @@ impl Shared {
         cx.quit();
     }
 
+    fn refresh_heap_statistics(&self) {
+        let engine_rc = self.engine();
+        let engine = engine_rc.borrow();
+        let json = v8_heap_statistics_json(&engine);
+        self.state().borrow_mut().heap_stats_json = Some(json);
+    }
+
     fn entry_main(&self, entry: PreparedEntry) -> Result<JsValue, String> {
+        self.refresh_heap_statistics();
         match entry {
             PreparedEntry::Source(module) => self.evaluate_entry(&module),
             PreparedEntry::Compiled(module) => self.compiled_entry(&module),
@@ -3469,10 +3481,12 @@ impl Shared {
         let error = {
             let engine_rc = self.engine();
             let mut engine = engine_rc.borrow_mut();
-            match engine.run_jobs() {
+            let outcome = match engine.run_jobs() {
                 Ok(()) => None,
                 Err(error) => Some(describe_js_error(&mut engine, &error)),
-            }
+            };
+            self.state().borrow_mut().heap_stats_json = Some(v8_heap_statistics_json(&engine));
+            outcome
         };
         if let Some(error) = error {
             eprintln!("korvid: unhandled error in a job: {error}");
@@ -3759,10 +3773,12 @@ impl Shared {
         let error = {
             let engine_rc = self.engine();
             let mut engine = engine_rc.borrow_mut();
-            match engine.run_jobs() {
+            let outcome = match engine.run_jobs() {
                 Ok(()) => None,
                 Err(error) => Some(describe_js_error(&mut engine, &error)),
-            }
+            };
+            self.state().borrow_mut().heap_stats_json = Some(v8_heap_statistics_json(&engine));
+            outcome
         };
         match error {
             None => Ok(()),
@@ -4399,6 +4415,14 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     let fs_link_shared = shared.clone();
     let fs_link = context.create_function("fsLink", 2, Box::new(move |call| native_fs_link(call, &fs_link_shared)))?;
     bridge.set("fsLink", fs_link)?;
+
+    let v8_heap_statistics_shared = shared.clone();
+    let v8_heap_statistics = context.create_function(
+        "v8HeapStatistics",
+        0,
+        Box::new(move |call| native_v8_heap_statistics(call, &v8_heap_statistics_shared)),
+    )?;
+    bridge.set("v8HeapStatistics", v8_heap_statistics)?;
 
     let fs_open_shared = shared.clone();
     let fs_open = context.create_function("fsOpen", 2, Box::new(move |call| native_fs_open(call, &fs_open_shared)))?;
@@ -5891,6 +5915,35 @@ fn fs_open_options(flags: &str) -> Result<std::fs::OpenOptions, &'static str> {
         _ => return Err("EINVAL"),
     }
     Ok(options)
+}
+
+fn v8_heap_statistics_json(engine: &JsContext) -> String {
+    let stats = engine.heap_statistics(0);
+    serde_json::json!({
+        "total_heap_size": stats.total_heap_size,
+        "total_heap_size_executable": stats.total_heap_size_executable,
+        "total_physical_size": stats.total_physical_size,
+        "total_available_size": stats.total_available_size,
+        "used_heap_size": stats.used_heap_size,
+        "heap_size_limit": stats.heap_size_limit,
+        "malloced_memory": stats.malloced_memory,
+        "peak_malloced_memory": stats.peak_malloced_memory,
+        "does_zap_garbage": stats.does_zap_garbage,
+        "number_of_native_contexts": stats.number_of_native_contexts,
+        "number_of_detached_contexts": stats.number_of_detached_contexts,
+        "total_global_handles_size": stats.total_global_handles_size,
+        "used_global_handles_size": stats.used_global_handles_size,
+        "external_memory": stats.external_memory,
+    })
+    .to_string()
+}
+
+fn native_v8_heap_statistics(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let payload = shared.state().borrow().heap_stats_json.clone();
+    match payload {
+        Some(json) => Ok(JsValue::string(json)),
+        None => Err(type_error("v8HeapStatistics: heap statistics are not available yet")),
+    }
 }
 
 fn native_fs_open(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {

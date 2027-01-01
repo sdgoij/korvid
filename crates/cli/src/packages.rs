@@ -292,6 +292,7 @@ const SUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
     "tty",
     "url",
     "util",
+    "v8",
     "vm",
     "worker_threads",
     "zlib",
@@ -310,7 +311,6 @@ const UNSUPPORTED_BARE_NODE_BUILTINS: &[&str] = &[
     "sys",
     "test",
     "trace_events",
-    "v8",
     "wasi",
 ];
 

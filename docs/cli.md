@@ -448,7 +448,7 @@ through the same path namespace.
   `node:net`, `node:os`, `node:path`, `node:perf_hooks`, `node:process`,
   `node:querystring`, `node:readline`, `node:readline/promises`,
   `node:stream`, `node:string_decoder`, `node:timers`,
-  `node:tls`, `node:tty`, `node:url`, `node:util`, `node:vm`,
+  `node:tls`, `node:tty`, `node:url`, `node:util`, `node:v8`, `node:vm`,
   `node:worker_threads`, `node:zlib`) are
   errors. Because the
   whole `src/**` tree is bundled by default, dynamic `import("./lazy.js")` also

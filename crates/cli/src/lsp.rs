@@ -1092,6 +1092,7 @@ impl Server {
             "node:tty",
             "node:url",
             "node:util",
+            "node:v8",
             "node:vm",
             "node:worker_threads",
             "node:zlib",
