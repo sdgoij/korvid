@@ -1354,9 +1354,7 @@ fn pattern_matches(patterns: &[String], name: &str) -> bool {
     patterns.iter().any(|pattern| {
         let pattern = pattern.to_ascii_lowercase();
         if let Some(suffix) = pattern.strip_prefix("*.") {
-            candidates
-                .iter()
-                .any(|candidate| candidate == suffix || candidate.ends_with(&format!(".{suffix}")))
+            name == suffix || name.ends_with(&format!(".{suffix}"))
         } else {
             candidates.iter().any(|candidate| candidate == &pattern)
         }
