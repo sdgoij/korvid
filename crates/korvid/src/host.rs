@@ -267,6 +267,9 @@ struct HostState {
     dgram: DgramManager,
     /// Filesystem watchers for `node:fs` `watch`; realm-scoped like sockets.
     fs_watch: WatchManager,
+    /// Open file handles for `node:fs` descriptors and streams.
+    fs_files: HashMap<u64, std::fs::File>,
+    next_fs_fd: u64,
     /// Worker threads for `node:worker_threads`; realm-scoped like sockets, so
     /// dropping a reload terminates every worker of the old realm.
     workers: WorkerManager,
@@ -1117,7 +1120,7 @@ impl Shared {
         let _ = pointer;
         // The bridge closures hold `Shared` inside the engine, so the realm is
         // not reclaimed by refcounting; release realm-scoped resources here.
-        let (fork_ipc, processes, workers, sockets, dgram, fs_watch, stdin, signals) = {
+        let (fork_ipc, processes, workers, sockets, dgram, fs_watch, fs_files, stdin, signals) = {
             let mut state = state_rc.borrow_mut();
             (
                 state.fork_ipc.take(),
@@ -1126,6 +1129,7 @@ impl Shared {
                 std::mem::take(&mut state.sockets),
                 std::mem::take(&mut state.dgram),
                 std::mem::take(&mut state.fs_watch),
+                std::mem::take(&mut state.fs_files),
                 std::mem::take(&mut state.stdin),
                 std::mem::take(&mut state.signals),
             )
@@ -1138,6 +1142,7 @@ impl Shared {
         drop(sockets);
         drop(dgram);
         drop(fs_watch);
+        drop(fs_files);
     }
 
     /// Give a worker realm its own manager over the process-wide port hub.
@@ -4387,6 +4392,50 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     let fs_link = context.create_function("fsLink", 2, Box::new(move |call| native_fs_link(call, &fs_link_shared)))?;
     bridge.set("fsLink", fs_link)?;
 
+    let fs_open_shared = shared.clone();
+    let fs_open = context.create_function("fsOpen", 2, Box::new(move |call| native_fs_open(call, &fs_open_shared)))?;
+    bridge.set("fsOpen", fs_open)?;
+
+    let fs_read_fd_shared = shared.clone();
+    let fs_read_fd = context.create_function(
+        "fsReadFd",
+        3,
+        Box::new(move |call| native_fs_read_fd(call, &fs_read_fd_shared)),
+    )?;
+    bridge.set("fsReadFd", fs_read_fd)?;
+
+    let fs_write_fd_shared = shared.clone();
+    let fs_write_fd = context.create_function(
+        "fsWriteFd",
+        3,
+        Box::new(move |call| native_fs_write_fd(call, &fs_write_fd_shared)),
+    )?;
+    bridge.set("fsWriteFd", fs_write_fd)?;
+
+    let fs_close_fd_shared = shared.clone();
+    let fs_close_fd = context.create_function(
+        "fsCloseFd",
+        1,
+        Box::new(move |call| native_fs_close_fd(call, &fs_close_fd_shared)),
+    )?;
+    bridge.set("fsCloseFd", fs_close_fd)?;
+
+    let fs_stat_fd_shared = shared.clone();
+    let fs_stat_fd = context.create_function(
+        "fsStatFd",
+        1,
+        Box::new(move |call| native_fs_stat_fd(call, &fs_stat_fd_shared)),
+    )?;
+    bridge.set("fsStatFd", fs_stat_fd)?;
+
+    let fs_ftruncate_shared = shared.clone();
+    let fs_ftruncate = context.create_function(
+        "fsFtruncate",
+        2,
+        Box::new(move |call| native_fs_ftruncate(call, &fs_ftruncate_shared)),
+    )?;
+    bridge.set("fsFtruncate", fs_ftruncate)?;
+
     let fs_watch_start_shared = shared.clone();
     let fs_watch_start = context.create_function(
         "fsWatchStart",
@@ -5741,6 +5790,231 @@ fn native_fs_link(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, J
         Err(failure) => return Ok(fs_failure_value(failure)),
     };
     Ok(fs_io_result(std::fs::hard_link(existing_path, link_path)))
+}
+
+fn fs_bad_fd(message: &str) -> JsValue {
+    fs_failure_value(FsFailure {
+        code: "EBADF",
+        message: message.to_owned(),
+    })
+}
+
+fn fs_position_arg(call: &FunctionCall<'_>, index: usize) -> Result<Option<u64>, JsError> {
+    let value = call.arg(index).and_then(|arg| arg.as_number()).unwrap_or(-1.0);
+    if !value.is_finite() || value.fract() != 0.0 {
+        return Err(type_error("fs: position must be an integer"));
+    }
+    if value < 0.0 { Ok(None) } else { Ok(Some(value as u64)) }
+}
+
+#[cfg(unix)]
+fn fs_read_at(file: &std::fs::File, buffer: &mut [u8], position: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buffer, position)
+}
+
+#[cfg(windows)]
+fn fs_read_at(file: &std::fs::File, buffer: &mut [u8], position: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buffer, position)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn fs_read_at(_file: &std::fs::File, _buffer: &mut [u8], _position: u64) -> std::io::Result<usize> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "positioned reads are not supported on this platform",
+    ))
+}
+
+#[cfg(unix)]
+fn fs_write_at(file: &std::fs::File, data: &[u8], position: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.write_at(data, position)
+}
+
+#[cfg(windows)]
+fn fs_write_at(file: &std::fs::File, data: &[u8], position: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_write(data, position)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn fs_write_at(_file: &std::fs::File, _data: &[u8], _position: u64) -> std::io::Result<usize> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "positioned writes are not supported on this platform",
+    ))
+}
+
+fn fs_open_options(flags: &str) -> Result<std::fs::OpenOptions, &'static str> {
+    let mut options = std::fs::OpenOptions::new();
+    match flags {
+        "r" | "rs" | "sr" => {
+            options.read(true);
+        }
+        "r+" | "rs+" | "sr+" => {
+            options.read(true).write(true);
+        }
+        "w" => {
+            options.write(true).create(true).truncate(true);
+        }
+        "wx" | "xw" => {
+            options.write(true).create_new(true);
+        }
+        "w+" => {
+            options.read(true).write(true).create(true).truncate(true);
+        }
+        "wx+" | "xw+" => {
+            options.read(true).write(true).create_new(true);
+        }
+        "a" => {
+            options.write(true).create(true).append(true);
+        }
+        "ax" | "xa" => {
+            options.write(true).create_new(true).append(true);
+        }
+        "a+" => {
+            options.read(true).write(true).create(true).append(true);
+        }
+        "ax+" | "xa+" => {
+            options.read(true).write(true).create_new(true).append(true);
+        }
+        _ => return Err("EINVAL"),
+    }
+    Ok(options)
+}
+
+fn native_fs_open(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let raw = fs_string_arg(call, 0, "open")?;
+    let flags = call
+        .arg(1)
+        .and_then(|value| value.as_string())
+        .unwrap_or_else(|| "r".to_owned());
+    let options = match fs_open_options(&flags) {
+        Ok(options) => options,
+        Err(code) => {
+            return Ok(fs_failure_value(FsFailure {
+                code,
+                message: format!("invalid open flags `{flags}`"),
+            }));
+        }
+    };
+    let root = fs_root(shared)?;
+    let writing = flags.starts_with('w') || flags.starts_with('a') || flags.contains('+') || flags.contains('x');
+    let resolved = if writing {
+        fs_resolve_write(root.as_deref(), &raw)
+    } else {
+        fs_resolve_read(root.as_deref(), &raw)
+    };
+    let path = match resolved {
+        Ok(path) => path,
+        Err(failure) => return Ok(fs_failure_value(failure)),
+    };
+    match options.open(&path) {
+        Ok(file) => {
+            let state_rc = shared.state();
+            let mut state = state_rc.borrow_mut();
+            let id = state.next_fs_fd;
+            state.next_fs_fd += 1;
+            state.fs_files.insert(id, file);
+            Ok(JsValue::string(serde_json::json!({ "ok": true, "fd": id }).to_string()))
+        }
+        Err(error) => Ok(fs_failure_value(fs_failure(&error))),
+    }
+}
+
+fn native_fs_read_fd(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    use std::io::Read;
+    let fd = arg_u64(call, 0, "fsReadFd handle")?;
+    let length = arg_u64(call, 1, "fsReadFd length")? as usize;
+    let length = length.min(64 * 1024 * 1024);
+    let position = fs_position_arg(call, 2)?;
+    if length == 0 {
+        return Ok(JsValue::string(
+            serde_json::json!({ "ok": true, "bytesRead": 0, "data": "" }).to_string(),
+        ));
+    }
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    let Some(file) = state.fs_files.get_mut(&fd) else {
+        return Ok(fs_bad_fd("bad file descriptor"));
+    };
+    let mut buffer = vec![0u8; length];
+    let result = match position {
+        Some(position) => fs_read_at(file, &mut buffer, position),
+        None => file.read(&mut buffer),
+    };
+    match result {
+        Ok(bytes_read) => {
+            buffer.truncate(bytes_read);
+            Ok(JsValue::string(
+                serde_json::json!({
+                    "ok": true,
+                    "bytesRead": bytes_read,
+                    "data": crate::base64::encode(&buffer),
+                })
+                .to_string(),
+            ))
+        }
+        Err(error) => Ok(fs_failure_value(fs_failure(&error))),
+    }
+}
+
+fn native_fs_write_fd(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    use std::io::Write;
+    let fd = arg_u64(call, 0, "fsWriteFd handle")?;
+    let data = arg_base64(call, 1, "fsWriteFd data")?;
+    let position = fs_position_arg(call, 2)?;
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    let Some(file) = state.fs_files.get_mut(&fd) else {
+        return Ok(fs_bad_fd("bad file descriptor"));
+    };
+    let result = match position {
+        Some(position) => fs_write_at(file, &data, position),
+        None => file.write(&data),
+    };
+    match result {
+        Ok(bytes_written) => Ok(JsValue::string(
+            serde_json::json!({ "ok": true, "bytesWritten": bytes_written }).to_string(),
+        )),
+        Err(error) => Ok(fs_failure_value(fs_failure(&error))),
+    }
+}
+
+fn native_fs_close_fd(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let fd = arg_u64(call, 0, "fsCloseFd handle")?;
+    let state_rc = shared.state();
+    let removed = state_rc.borrow_mut().fs_files.remove(&fd);
+    if removed.is_none() {
+        return Ok(fs_bad_fd("bad file descriptor"));
+    }
+    Ok(fs_ok_value())
+}
+
+fn native_fs_stat_fd(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let fd = arg_u64(call, 0, "fsStatFd handle")?;
+    let state_rc = shared.state();
+    let state = state_rc.borrow();
+    let Some(file) = state.fs_files.get(&fd) else {
+        return Ok(fs_bad_fd("bad file descriptor"));
+    };
+    match file.metadata() {
+        Ok(metadata) => Ok(fs_metadata_value(&metadata)),
+        Err(error) => Ok(fs_failure_value(fs_failure(&error))),
+    }
+}
+
+fn native_fs_ftruncate(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let fd = arg_u64(call, 0, "fsFtruncate handle")?;
+    let length = arg_u64(call, 1, "fsFtruncate length")?;
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    let Some(file) = state.fs_files.get_mut(&fd) else {
+        return Ok(fs_bad_fd("bad file descriptor"));
+    };
+    Ok(fs_io_result(file.set_len(length)))
 }
 
 fn native_fs_watch_start(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {

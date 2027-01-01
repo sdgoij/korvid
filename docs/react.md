@@ -1086,8 +1086,9 @@ run the app test suites headlessly; the example conformance tests load
    `cwd`, `platform`, `arch`, `version`, `versions`, `pid`, `nextTick`),
    `node:fs` and `node:fs/promises` (capability-gated; Slag `fs` reads plus a
    host bridge for binary writes, append, mkdir/rm/rename/copy, realpath,
-   symlink/link, chmod and stat metadata, and a polling `watch`; no open
-   handles or fs streams), `node:assert`, and a
+   symlink/link, chmod and stat metadata, a polling `watch`, file descriptors
+   (`openSync`/`readSync`/`writeSync`), `FileHandle` and read/write streams),
+   `node:assert`, and a
    core `node:stream` subset (`Readable`/`Writable`/`Duplex`/`Transform`/
    `PassThrough`, `pipeline`, `finished`), `node:zlib` (deflate/inflate/gzip
    sync helpers plus streaming raw deflate/inflate with sync flush), and a

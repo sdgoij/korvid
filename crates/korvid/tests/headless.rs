@@ -3174,6 +3174,138 @@ fn node_fs_watch_delivers_change_events() -> Result<(), String> {
     }
 }
 
+const NODE_FS_HANDLES_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import fs, { promises } from "node:fs";
+
+export default async function main(app) {
+  const ok = [];
+  let out = "pending";
+  await app.openWindow({}, () => div().child(out));
+  try {
+  const fd = fs.openSync("handles.txt", "w+");
+  ok.push(typeof fd === "number");
+  ok.push(fs.writeSync(fd, Buffer.from([1, 2, 3, 255])) === 4);
+  ok.push(fs.fstatSync(fd).size === 4);
+  const readBuffer = Buffer.alloc(4);
+  const bytesRead = fs.readSync(fd, readBuffer, 0, 4, 0);
+  ok.push(bytesRead === 4 && readBuffer[0] === 1 && readBuffer[3] === 255);
+  fs.ftruncateSync(fd, 2);
+  ok.push(fs.fstatSync(fd).size === 2);
+  fs.closeSync(fd);
+  let badCode = "";
+  try {
+    fs.closeSync(fd);
+  } catch (error) {
+    badCode = error.code;
+  }
+  ok.push(badCode === "EBADF");
+  const appendFd = fs.openSync("handles.txt", "a");
+  fs.writeSync(appendFd, "AB");
+  fs.closeSync(appendFd);
+  const raw = fs.readFileSync("handles.txt");
+  ok.push(raw.length === 4 && raw[0] === 1 && raw[1] === 2 && raw[2] === 65 && raw[3] === 66);
+  const handle = await promises.open("handle.txt", "w+");
+  await handle.writeFile("payload");
+  ok.push((await handle.stat()).size === 7);
+  await handle.write(Buffer.from("XY"));
+  await handle.close();
+  const reader = await promises.open("handle.txt", "r");
+  ok.push((await reader.readFile("utf8")) === "payloadXY");
+  const buffer = Buffer.alloc(7);
+  const result = await reader.read(buffer, 0, 7, 0);
+  ok.push(result.bytesRead === 7 && buffer.toString() === "payload");
+  await reader.close();
+  let closedError = "";
+  try {
+    await reader.close();
+  } catch (error) {
+    closedError = error.code;
+  }
+  ok.push(closedError === "EBADF");
+  const whole = await new Promise((resolve, reject) => {
+    const stream = fs.createReadStream("handle.txt");
+    let text = "";
+    stream.on("error", reject);
+    stream.on("data", (chunk) => {
+      text += chunk.toString();
+    });
+    stream.on("end", () => resolve(text));
+  });
+  ok.push(whole === "payloadXY");
+  fs.writeFileSync("range.txt", "abcdef");
+  const ranged = await new Promise((resolve, reject) => {
+    const stream = fs.createReadStream("range.txt", {
+      start: 1,
+      end: 3,
+      highWaterMark: 2,
+      encoding: "utf8",
+    });
+    let text = "";
+    stream.on("error", reject);
+    stream.on("data", (chunk) => {
+      text += chunk;
+    });
+    stream.on("end", () => resolve(text));
+  });
+  ok.push(ranged === "bcd");
+  const finishInfo = await new Promise((resolve, reject) => {
+    const stream = fs.createWriteStream("stream.txt");
+    let opened = false;
+    stream.on("error", reject);
+    stream.on("open", () => {
+      opened = true;
+    });
+    stream.on("finish", () => resolve({ opened, bytes: stream.bytesWritten }));
+    stream.write("hello ");
+    stream.end("world");
+  });
+  ok.push(
+    finishInfo.opened &&
+      finishInfo.bytes === 11 &&
+      fs.readFileSync("stream.txt", "utf8") === "hello world",
+  );
+  fs.writeFileSync("positioned.txt", "0123456789");
+  await new Promise((resolve, reject) => {
+    const stream = fs.createWriteStream("positioned.txt", { flags: "r+", start: 2 });
+    stream.on("error", reject);
+    stream.on("finish", resolve);
+    stream.end("XX");
+  });
+  ok.push(fs.readFileSync("positioned.txt", "utf8") === "01XX456789");
+  const failed = ok.map((value, index) => (value ? "" : String(index))).filter((value) => value !== "");
+  out = failed.length === 0 ? "ok" : "failed:" + failed.join(",");
+  } catch (error) {
+    out = "failed:threw:" + (error && error.message ? error.message : String(error));
+  }
+}
+"#;
+
+#[test]
+fn node_fs_handles_and_streams() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", NODE_FS_HANDLES_APP)
+        .with_fs(FsCapability::Rooted(dir.path().to_path_buf()));
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "ok" {
+            return Ok(());
+        }
+        if current.starts_with("failed:") {
+            return Err(format!("fs handle checks failed: {current}"));
+        }
+        if Instant::now() > deadline {
+            return Err(format!("fs handle test did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 const ASSETS_APP: &str = include_str!("../../../examples/assets/src/main.js");
 
 fn assets_bundle() -> Bundle {

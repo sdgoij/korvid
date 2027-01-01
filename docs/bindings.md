@@ -93,7 +93,10 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   the Slag `fs` global; `fs.watch` (`fsWatchStart`/`fsWatchClose` bridge
   functions) runs a polling `notify` watcher per watch and delivers
   `change` (`change`/`rename` event type and relative filename) events, while
-  open file handles and fs streams are not implemented;
+  open file handles (`openSync`/`readSync`/`writeSync`/`fstatSync`/
+  `ftruncateSync`/`closeSync`, `fs.promises.open` → `FileHandle`, and
+  `createReadStream`/`createWriteStream`) run over `fsOpen`/`fsReadFd`/
+  `fsWriteFd`/`fsCloseFd`/`fsStatFd`/`fsFtruncate` bridge functions;
   `node:readline`/`node:readline/promises` split input stream lines (including
   split `\r\n`), answer `question` callbacks/promises (with abort signals),
   expose an async line iterator and cursor-helpers, but do not implement
