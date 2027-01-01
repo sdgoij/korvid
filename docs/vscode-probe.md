@@ -823,41 +823,48 @@ causes, both now fixed:
 
 Current numbers with both changes, plus the runner's Cranelift JIT (Slag
 `jit` feature, installed by the runner since commit `d1b22f5`) and shadowing
-lexicals resolved in certified bodies (Slag `64d4d035`, plus the forward-reference
-bail in `e416d9cb`, pinned in this commit):
+lexicals resolved in certified bodies (Slag `64d4d035`, the forward-reference
+bail in `e416d9cb` and env-name shadowing in `0a54e130`, pinned in this
+commit):
 
-| Measurement (release `korvid test` on Windows) | Korvid (Slag `e416d9cb` + JIT) | Node 24 | Ratio |
+| Measurement (release `korvid test` on Windows) | Korvid (Slag `0a54e130` + JIT) | Node 24 | Ratio |
 |---|---:|---:|---:|
-| `OnigScanner.findNextMatchSync` × 2000 (one pattern) | 11–22 ms | 2.46 ms | ~5–9× |
-| TextMate `tokenizeLine` × 2000 (4-rule grammar) | 560–860 ms | 20.2 ms | ~28–42× |
-| `new OnigString(line)` × 2000 (scratch probe) | 350–375 ms | — | — |
-| the `OnigString` UTF-8 encoder class alone × 2000 | 42–47 ms | 1–2 ms | ~25× |
+| `OnigScanner.findNextMatchSync` × 2000 (probe scan rows) | 6–46 ms | 2.46 ms | ~3–19× |
+| TextMate `tokenizeLine` × 2000 (4-rule grammar) | 203–210 ms | 20.2 ms | ~10× |
+| `new OnigString(line)` × 2000 (scratch probe) | 56–72 ms | 2–3 ms | ~25× |
+| the `OnigString` UTF-8 encoder class alone × 2000 | 45–75 ms | 1–2 ms | ~30× |
 
-The remaining TextMate cost was concentrated in `new OnigString(line)` because
-the minified `vscode-oniguruma` constructor declares `const e =
-_utf8ByteLength(t)` and then iterates with `for (let e = 0; …)` — a live
-lexical binding shadowed by the loop head. Slag's certified-body scope
-analysis cannot hold two live bindings of one name in its flat slot map, so it
-left the shadowing binding unbound and bailed the whole body to the
-environment path. Slag `64d4d035` resolves shadowing lexicals in certified
-bodies: the scope's shadowing declaration gets its own scratch frame slot, the
-compiler mirrors the scan's scope frames so references inside the scope
-resolve to it, and a reference before the declaration (or a write to a
-shadowing `const`) still bails. That exposed a pre-existing flat-map hazard —
-a reference read through the environment (a global or outer binding) started
-resolving to a slot a *later* nested lexical declaration claimed, which is
-exactly what `vscode-textmate` does (`(0, s.isValidHexColor)` reads the
-module-scope `s`, `for (let t = 0, s = i.length; …)` declares `s` later), so
-`e416d9cb` records such references and bails the body when a later lexical
-claims the slot. The UTF-8 encoder class alone now runs at 42–47 ms per 2000
-calls (was ~730–800 ms in the same probe shape).
+The remaining TextMate cost was concentrated in `new OnigString(line)` for two
+reasons, both in the minified `vscode-oniguruma` classes:
 
-The rest of `new OnigString`'s ~350 ms is still unexplained: a JS replica of
-the same wrapper constructor (same shape, a plain `Uint8Array` heap) costs
-51 ms, so the difference is either a construct in the real bundle's class that
-still keeps its constructor off the certified path or the wasm-exports/heap
-interaction (`HEAPU8.set` on the grown memory view, `_omalloc`). That is the
-next target on this path.
+1. *A live lexical binding shadowed by a loop head.* The UTF-8 encoder
+   constructor declares `const e = _utf8ByteLength(t)` and then iterates with
+   `for (let e = 0; …)`. Slag's certified-body scope analysis cannot hold two
+   live bindings of one name in its flat slot map, so it left the shadowing
+   binding unbound and bailed the whole body to the environment path. Slag
+   `64d4d035` gives the shadowing declaration its own scratch frame slot and
+   has the compiler mirror the scan's scope frames so references inside the
+   scope resolve to it (a reference before the declaration, or a write to a
+   shadowing `const`, still bails).
+2. *A lexical that shadows an environment read.* The same constructor calls
+   `s._utf8ByteLength(t)` — the class binding `s`, a global lexical — and then
+   declares `const s = e.charCodeAt(n)` inside the loop. The flat map is
+   function-wide, so a fresh slot for that `const s` captured the earlier
+   read; `e416d9cb` first made that bail, and `0a54e130` turns it into the same
+   shadow-slot treatment: the declaration takes a scratch slot, references
+   inside its scope resolve to it, and the earlier env read keeps reading the
+   environment. `e416d9cb`'s bail stays for the shapes that cannot shadow
+   (destructuring patterns, a captured name, catch parameters, for-in/of
+   heads) — it is what `vscode-textmate`'s theme parser needs
+   (`(0, s.isValidHexColor)` reads the module-scope `s`, a nested
+   `for (let t = 0, s = i.length; …)` declares `s` later).
+
+The `OnigString` wrapper constructor (class `f`) was never itself the cost:
+with class `s` certified, `new OnigString` and `new s` run at the same rate
+(56–72 ms vs 45–75 ms per 2000 calls). What remains is the certified
+constructor's own work — three `new Uint8Array`/`Uint32Array` allocations per
+string — where Slag is ~25–30× Node rather than ~2×, the next target on this
+path.
 
 **Size observation.** Payload growth from a bytes module is small: in a minimal
 project the snapshot payload is 1,972,493 bytes with no packages and 2,470,417
@@ -898,14 +905,15 @@ builds, not snapshot size, and is the lowest-priority item below.
    `HEAPU8.copyWithin`); ~~resolve live lexical shadowing in certified bodies~~
    (Slag `64d4d035`: a shadowing declaration gets its own scratch frame slot
    and references inside its scope resolve to it; Slag `e416d9cb` adds the
-   forward-reference bail that certifying those bodies exposed); decode and
+   forward-reference bail that certifying those bodies exposed; Slag
+   `0a54e130` gives a lexical that shadows an environment read the same
+   shadow-slot treatment); decode and
    validate legacy exception handling (`try`/`catch`/`rethrow`) in Slag's wasm
    crate to unblock `vscode-textmate/wasm` and other Rust-emscripten builds;
    compact the generated bytes-module source (debug parse time only — snapshot
-   overhead is already ~7%); next performance target: the rest of
-   `new OnigString` — its UTF-8 encoder class is at 42–47 ms per 2000 calls
-   while the wrapper constructor still costs 350–375 ms and a JS replica of the
-   same shape costs 51 ms.
+   overhead is already ~7%); next performance target: the certified
+   `OnigString` constructor's own `Uint8Array`/`Uint32Array` allocation work,
+   where it is ~25–30× Node (45–75 ms vs 1–2 ms per 2000 calls).
 9. Decide the package rule for a `module` field that resolves to the same file
    as `main` (keep it CommonJS) and let a non-literal `require` in a package
    fail at runtime rather than at compile time; then revisit
