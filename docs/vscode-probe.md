@@ -833,7 +833,9 @@ commit):
 | Measurement (release `korvid test` on Windows) | Korvid (Slag `b52a45d8` + JIT) | Node 24 | Ratio |
 |---|---:|---:|---:|
 | `OnigScanner.findNextMatchSync` × 2000 (probe scan rows) | 6–35 ms | 2.46 ms | ~3–14× |
-| TextMate `tokenizeLine` × 2000 (4-rule grammar) | 171–211 ms | 20.2 ms | ~9–10× |
+| TextMate `tokenizeLine` × 2000 (see the single-wasm benchmark below: this
+row's grammar had dead `\b` patterns — only the strings rule scanned; the
+live four-rule grammar is 438–450 ms) | 171–211 ms | 20.2 ms | ~9–10× |
 | `new OnigString(line)` × 2000 (scratch probe) | 30–37 ms | 2–3 ms | ~12–15× |
 | the `OnigString` UTF-8 encoder class alone × 2000 | 15 ms (2nd call; 72 ms first) | 1–2 ms | ~8–15× |
 
@@ -884,6 +886,50 @@ move `new OnigString` × 2000 from 56–72 ms to 30–37 ms and the encoder clas
 alone from 45–75 ms to 15 ms warm (2nd call, after the compile); the first
 call still pays the ~60 ms Cranelift compile. A derived class constructor
 uses an environment body with no scope and stays interpreted.
+
+**TextMate single-wasm benchmark (2027-01-01).** With `vscode-textmate/wasm`
+loading (Slag `654c8f94`, prelude `crypto` global, Korvid `512b1e3`), both
+language-stack variants were measured on one workload: the four-rule demo
+grammar (`keywords`/`strings`/`numbers` with live `\b` boundaries), 2000
+`tokenizeLine` calls on the 70-character
+`  const value = someObject.property + 42; // a typical source line` and on
+the 21-character match-heavy line `if (x) return "hi" + 42`, in
+`scratch/wasm-eh-probe` (`vscode-textmate/wasm`) and `scratch/wasm-probe`
+(JS `vscode-textmate` + `vscode-oniguruma`), release
+`korvid test --filter bench` on Windows; Node 24 on the same two packages and
+scripts (`scratch/wasm-eh-probe/tests/bench.test.js`,
+`scratch/wasm-probe/tests/bench.test.js`):
+
+| Measurement (2000 calls, ms) | `vscode-textmate/wasm` | JS `vscode-textmate` + `vscode-oniguruma` | Node 24 (wasm / JS) |
+|---|---:|---:|---:|
+| module load (`loadWASM`) | 44–46 | 51–59 | 2 / 16 |
+| grammar load (`loadGrammarWithConfiguration`) | 276–314 | 1–42 | 4 / 1 |
+| typical line, state to state (2nd pass) | 965–978 | 438–450 | 11 / 8 |
+| match-heavy line, fresh `INITIAL` | 650–658 | 946–992 | 14 / 13 |
+| floor: one never-matching rule, typical line | 734–767 | 241–279 | — |
+| fixed per-call cost (empty line, floor grammar) | 348 | 221 | — |
+
+Both stacks return the same seven scopes on the check line. Observations:
+
+- The wasm entry is ~2× slower than the JS + oniguruma path on the typical
+  line, ~1.5× faster on the match-heavy line, and its grammar load is
+  ~7–300× slower (276–314 ms vs 1–42 ms; the wasm entry compiles the
+  grammar's rules inside the module). `tokenizeLine2` (packed token ids
+  without the per-call JSON the wrapper parses) is no faster (wasm 948–962
+  ms, JS 482–502 ms), so the wrapper's JSON parse is not the cost.
+- Subtracting the fixed per-call cost (empty line) from the floor line shows
+  the per-line regex scan is ~15× slower in the wasm entry (~0.19 ms vs
+  ~0.012–0.03 ms for one 70-character scan), which accounts for the whole gap
+  on the typical line: the wasm entry carries its own Oniguruma inside the
+  module (`vscode-textmate`'s Rust build), and Slag executes that module's
+  scanning slower than `onig.wasm`'s. Next investigation if the wasm entry is
+  to be preferred for tokenization: why its scan loop is ~15× slower than
+  `onig.wasm`'s under the same wasm engine.
+- The earlier recorded `tokenizeLine` × 2000 figure (171–211 ms) was measured
+  with the `timing.test.js` grammar whose `\b` patterns had become literal
+  backspace characters in the JS string (keywords and numbers never matched;
+  only the strings rule scanned). The table above uses the live four-rule
+  grammar and supersedes it.
 
 **Related Slag fix (`a14bc73b`).** While measuring this, a certified-body
 divergence turned up: a block-scoped `let`/`const` read before its declaration
