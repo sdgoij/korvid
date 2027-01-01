@@ -725,7 +725,11 @@ full VS Code `out/` build.
   `maximum` exceeds the host ArrayBuffer limit: a declared maximum is judged by
   the wasm32 JS-API bound (2^16 pages), so emscripten's 2 GiB ceiling is
   accepted while `initial` and a shared memory's up-front maximum still must
-  fit the host. The network-free conformance test
+  fit the host. Slag `df84125c` lets bodies with `call_indirect` compile beside
+  an external host when the table entries their declared type can call do not
+  reach a host (with JS-API table writes and module table writes staying
+  conservative and demoting compiled bodies when they taint a cell). The
+  network-free conformance test
   `wasm_language_packages_from_npm_load_and_run` covers oniguruma/textmate,
   tree-sitter and the compiled snapshot's bytes modules with checked-in
   tarballs under `crates/cli/fixtures/wasm-npm/`.
@@ -733,7 +737,8 @@ full VS Code `out/` build.
 ### WASM verification spike (2027-01-01)
 
 Environment: Windows 11, `x86_64-pc-windows-msvc`, debug and release `korvid`
-at the revision pinned with Slag `4c410233`; Node v24.12.0. Scratch projects
+at the revision pinned with Slag `4c410233` (re-measured unchanged at
+`df84125c`); Node v24.12.0. Scratch projects
 live in `scratch/wasm-probe`, `scratch/ts-probe` and `scratch/ld-probe`
 (ignored); the checked-in fixture lives in `crates/cli/fixtures/wasm-npm/`.
 The package `.wasm` files are imported directly (`import wasm from
@@ -749,33 +754,59 @@ wrapper per package.
 | **Language detection** | `@vscode/vscode-languagedetection@1.0.23` (webpack UMD bundle with TensorFlow.js CPU backend + guesslang model, 706 KB JS + 856 KB model) | `korvid install` and `check` succeed, but importing the package fails to link: its `module` field names the same UMD file as `main`, so `module`-field ESM classification made the UMD wrapper run as ESM (no exports, and top-level `this` is undefined). Re-classified as CommonJS, it fails to compile on webpack's non-literal `require("./" + r.u(e))` chunk loader; TensorFlow.js would then need browser-environment shims plus a model-asset loader (`ModelOperationsOptions.modelJsonLoaderFunc`/`weightsLoaderFunc` exist for that). | Two separate gaps: (a) a package whose `module` field resolves to the same file as `main` should stay CommonJS, and non-literal `require` in a package should fail at runtime rather than at compile time; (b) TensorFlow.js environment shims and model-asset loading. Not pursued further; ranked below the two working language stacks. |
 
 **Performance observation (release build).** WASM correctness came cheap; speed
-is the real gap for a reusable language stack. Compiled wasm bodies are fast
-when they loop internally (a 50,000-iteration `i32.add` loop takes under 1 ms),
-but every function call from compiled wasm — including `call_indirect` through
-a table — re-enters the interpreter through Slag's call helper, and a JS→wasm
-export call costs about 1.3 µs:
+is the real gap for a reusable language stack. Compiled wasm bodies themselves
+are at V8 parity on compute: a 20-million-iteration loop takes 0.44 ns/iter in
+Slag against 0.65 ns/iter in V8, and a call inlined by the direct-call fast path
+costs 2.6 ns/iter against 1.9 ns/iter. A JS→wasm export call costs about 0.5 µs,
+and a call that goes through the call helper costs ~14 ns (direct) or ~62 ns
+(`call_indirect`) against ~1.4 ns in V8.
 
-| Measurement (release `korvid test`, 2000 lines / 2000 scans) | Korvid | Node 24 | Ratio |
+Those call costs are real but small compared with the actual cliff: **a store
+that holds any JS-imported function (an external host) forces every body
+containing a `call_indirect` or `call_ref` — plus every body that calls one — to
+stay interpreted**, because a compiled frame cannot suspend at an external host
+call. Oniguruma imports four emscripten/wasi helper functions from its JS glue;
+with those registered as external hosts, 116 of its 209 bodies (62 with
+indirect calls, including the regex VM) ran in the interpreter, which is about
+340× slower per operation than compiled code (148.7 ns vs 0.44 ns per loop
+iteration).
+
+| Measurement (release `korvid test` on Windows) | Korvid (Slag `4c410233`) | Node 24 | Ratio |
 |---|---:|---:|---:|
-| Oniguruma load (`loadWASM({ data })`) | 8 ms | 23 ms | — |
-| Scanner creation (4 patterns) | 9 ms | — | — |
-| `OnigScanner.findNextMatchSync` × 2000 | 1,905 ms | < 1 ms | — |
-| TextMate `tokenizeLine` × 2000 (4-rule grammar) | 11,183 ms | 9 ms | ~1200× |
-| Plain JS loop × 2000 (baseline) | 2 ms | — | — |
-| Exported wasm `add` × 20,000 | 26 ms | — | ~1.3 µs/call |
+| Oniguruma load (`loadWASM({ data })`) | 8–10 ms | 14 ms | — |
+| Scanner creation (4 patterns) | 13 ms | 2.5 ms | ~5× |
+| `OnigScanner.findNextMatchSync` × 2000 (one pattern) | 1,851 ms | 2.46 ms | ~750× |
+| TextMate `tokenizeLine` × 2000 (4-rule grammar) | 11,183 ms | 20.2 ms | ~550× |
+| Plain JS object/loop baseline | < 1 ms | — | — |
+| JS→wasm export call × 100,000 | 49–53 ms | — | ~0.5 µs/call |
 
-The slowdown tracks Oniguruma's call-heavy regex VM (indirect calls into
-interpreted callees) rather than JS execution or wasm memory access. A
-workbench-scale port needs compiled-to-compiled calls (or an interpreter fast
-path for `call_indirect`) before reusing TextMate for large files; the earlier
-spike's "measure per-edit latency" goal is now the top WASM follow-up.
+The large `findNextMatchSync` cost is inside the Oniguruma call: a non-matching
+scan over 47 characters costs ~70 µs, a matching one ~900 µs (timing is not
+dominated by JS result building).
 
-**Size observation.** A `.wasm` file is stored twice: once as the snapshot
-asset and once compiled into a bytes module (the compiled form is a
-`Uint8Array.from([…])` literal). `scratch/wasm-probe` (onig.wasm, 466 KB)
-reports a 2,598,627-byte debug payload; `scratch/ts-probe` (three tree-sitter
-wasms plus the glue) reports 4,347,531 bytes. Shrinking or deduplicating the
-compiled bytes representation is a follow-up.
+Slag `df84125c` refines the analysis: a `call_indirect` is now judged from the
+table entries its declared type can actually call (the runtime type check),
+judging cells whose contents the element segments fix against those contents,
+and keeping only cells a module's code can write or a JS-API write tainted
+conservative (tainting demotes compiled bodies, safe because JS never runs
+while a compiled frame is on the stack). Oniguruma with JS imports compiles
+126 of 209 bodies instead of 93, but the regex VM body (9,724 instructions)
+has a `call_indirect` of the same type as a `memcpy`-like table entry that
+reaches `emscripten_memcpy_big`, so it still runs interpreted and TextMate
+tokenization time is unchanged. Moving the needle needs compiled frames to be
+able to call an external host synchronously (a re-entrancy/engine-callback
+change to the JS-API driver), or the interpreter to get dramatically faster;
+the earlier spike's "measure per-edit latency" goal remains the top WASM
+follow-up.
+
+**Size observation.** Payload growth from a bytes module is small: in a minimal
+project the snapshot payload is 1,972,493 bytes with no packages and 2,470,417
+bytes with `onig.wasm` (466,610 bytes) — about 6.6% overhead over the raw wasm,
+so the compiled bytes module is already stored compactly (the bulk of a payload
+is the compiled prelude, not the module). Debug `korvid check` of that project
+takes ~1.7 s (release 0.16 s). Compacting the generated
+`Uint8Array.from([...])` source would therefore save source-parse time in debug
+builds, not snapshot size, and is the lowest-priority item below.
 
 **Actionable follow-ups from the spikes:**
 
@@ -798,12 +829,17 @@ compiled bytes representation is a follow-up.
    revision and the UMD build passes without a wrapper.
 7. Wire the host-owned DOM/layout spike into `crates/korvid` behind an opt-in
    boundary and add Slag/GPUI text measurement, events and readback tests.
-8. WASM follow-ups from the verification spike: decode and validate legacy
-   exception handling (`try`/`catch`/`rethrow`) in Slag's wasm crate to unblock
-   `vscode-textmate/wasm` and other Rust-emscripten builds; compile
-   compiled-to-compiled wasm calls (or give `call_indirect` a fast path) so
-   call-heavy modules like Oniguruma's regex VM do not run ~1000× slower than
-   V8; shrink or deduplicate the compiled bytes-module payload.
+8. WASM follow-ups from the verification spike: ~~compile indirect-call bodies
+   whose declared type cannot reach a host~~ (Slag `df84125c`, partial —
+   Oniguruma's regex VM still shares a `call_indirect` type with `memcpy`-like
+   table entries that reach `emscripten_memcpy_big`); let compiled frames call
+   an external host synchronously (re-entrancy/engine-callback change to the
+   JS-API driver) so bodies that can reach a JS import still compile — this is
+   the only known way to close the ~550× TextMate gap; decode and validate
+   legacy exception handling (`try`/`catch`/`rethrow`) in Slag's wasm crate to
+   unblock `vscode-textmate/wasm` and other Rust-emscripten builds; compact the
+   generated bytes-module source (debug parse time only — snapshot overhead is
+   already ~7%).
 9. Decide the package rule for a `module` field that resolves to the same file
    as `main` (keep it CommonJS) and let a non-literal `require` in a package
    fail at runtime rather than at compile time; then revisit

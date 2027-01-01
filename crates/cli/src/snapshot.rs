@@ -22,7 +22,7 @@ pub const API_VERSION: (u16, u16) = (0, 1);
 /// The CLI and `korvid` crate version recorded in the manifest.
 pub const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The pinned Slag revision recorded in the manifest for diagnostics (ADR 009).
-pub const SLAG_REV: &str = "4c410233b7f67c96d21750d3bf399eb82911b79a";
+pub const SLAG_REV: &str = "df84125ce461bd938f102b1382683001532e9d14";
 
 const HEADER_LEN: usize = 16 + 4 + 4 + 4 + 4 + 4;
 
