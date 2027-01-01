@@ -537,6 +537,13 @@ impl Shared {
         let file_paths = resolver_paths(bundle);
         let mut context = JsContext::new()
             .map_err(|error| RunnerError::Engine(format!("Slag context creation failed: {}", error.message)))?;
+        // The Cranelift JIT hook: docs/cli.md's runner enables Slag's compiled
+        // JS path, so hot certified bodies run as machine code instead of on
+        // the bytecode interpreter (the JIT is a no-op for bodies it does not
+        // certify).
+        if let Err(error) = slag::install_jit(&mut context) {
+            return Err(RunnerError::Engine(format!("Slag JIT install failed: {error}")));
+        }
         context.set_host_callbacks(host_callbacks());
         context.set_host_hooks(Box::new(ModuleResolver {
             host_modules: host_modules.clone(),

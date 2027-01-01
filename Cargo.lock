@@ -3800,6 +3800,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "jit"
+version = "0.2.0"
+source = "git+https://github.com/sdgoij/slag?rev=3c5adbaf1d89a69767729a7dbe8313d27b05cc20#3c5adbaf1d89a69767729a7dbe8313d27b05cc20"
+dependencies = [
+ "cranelift-codegen",
+ "cranelift-control",
+ "cranelift-frontend",
+ "cranelift-native",
+ "crux",
+ "region",
+ "runtime",
+ "syntax",
+ "target-lexicon",
+]
+
+[[package]]
 name = "jni-sys"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7106,6 +7122,7 @@ version = "0.2.0"
 source = "git+https://github.com/sdgoij/slag?rev=3c5adbaf1d89a69767729a7dbe8313d27b05cc20#3c5adbaf1d89a69767729a7dbe8313d27b05cc20"
 dependencies = [
  "crux",
+ "jit",
  "runtime",
 ]
 
