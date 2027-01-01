@@ -166,7 +166,9 @@ documented form.
 
 The prelude also installs web-standard basics on `globalThis` when absent
 (`TextEncoder`/`TextDecoder`, `atob`/`btoa`, `performance`, `crypto` with
-`getRandomValues`/`randomUUID`, `URL`/`URLSearchParams`, `structuredClone`,
+`getRandomValues`/`randomUUID`/`subtle` (SHA-1/256/384/512 `digest` and HMAC
+`generateKey`/`importKey`/`exportKey`/`sign`/`verify`) and `CryptoKey`,
+`URL`/`URLSearchParams`, `structuredClone`,
 `EventTarget`/`Event`/`CustomEvent`,
 `AbortController`/`AbortSignal`, `requestAnimationFrame`/`cancelAnimationFrame`,
 `navigator` with a clipboard, `MessageEvent`/`CloseEvent`, a `WebSocket`

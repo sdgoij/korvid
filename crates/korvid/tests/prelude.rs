@@ -143,6 +143,47 @@ globalThis.__korvid = {
     }
     return out;
   },
+  cryptoHash(algorithm, inputBase64) {
+    // A deterministic stand-in for the real host hash: not cryptographic, but
+    // sensitive to the algorithm name and the input, with each algorithm's
+    // real digest length. The real vectors (SHA-256 of "abc", RFC 4231 HMAC)
+    // are asserted against the real bridge in tests/headless.rs.
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const name = String(algorithm).toUpperCase();
+    const length = name === "SHA-1" ? 20 : name === "SHA-256" ? 32 : name === "SHA-384" ? 48 : 64;
+    const input = [];
+    for (let i = 0; i < inputBase64.length; i += 4) {
+      const a = alphabet.indexOf(inputBase64[i]);
+      const b = alphabet.indexOf(inputBase64[i + 1]);
+      const c = inputBase64[i + 2] === "=" ? -1 : alphabet.indexOf(inputBase64[i + 2]);
+      const d = inputBase64[i + 3] === "=" ? -1 : alphabet.indexOf(inputBase64[i + 3]);
+      input.push((a << 2) | (b >> 4));
+      if (c >= 0) input.push(((b & 15) << 4) | (c >> 2));
+      if (d >= 0) input.push(((c & 3) << 6) | d);
+    }
+    let state = 0x811c9dc5;
+    for (let i = 0; i < name.length; i++) {
+      state = Math.imul(state ^ name.charCodeAt(i), 0x01000193) >>> 0;
+    }
+    for (let i = 0; i < input.length; i++) {
+      state = Math.imul(state ^ input[i], 0x01000193) >>> 0;
+    }
+    const out = [];
+    for (let i = 0; i < length; i++) {
+      state = Math.imul(state ^ i, 0x01000193) >>> 0;
+      out.push((state >>> 24) & 0xff);
+    }
+    let text = "";
+    for (let i = 0; i < out.length; i += 3) {
+      const b0 = out[i];
+      const b1 = i + 1 < out.length ? out[i + 1] : 0;
+      const b2 = i + 2 < out.length ? out[i + 2] : 0;
+      text += alphabet[b0 >> 2] + alphabet[((b0 & 3) << 4) | (b1 >> 4)];
+      text += i + 1 < out.length ? alphabet[((b1 & 15) << 2) | (b2 >> 6)] : "=";
+      text += i + 2 < out.length ? alphabet[b2 & 63] : "=";
+    }
+    return text;
+  },
   processArgv() {
     return JSON.stringify(globalThis.__process_argv === undefined ? ["korvid", "test"] : globalThis.__process_argv);
   },
@@ -3477,6 +3518,232 @@ globalThis.__crypto_probe = {
     assert_eq!(probe["uuid"], "030a1118-1f26-4d34-bb42-4950575e656c");
     assert_eq!(probe["uuidShape"], serde_json::json!([36, "4", "b"]));
     assert_eq!(probe["unboundBytes"], serde_json::json!([3, 10, 17, 24]));
+    Ok(())
+}
+
+#[test]
+fn web_crypto_subtle_digests_and_hmac_keys() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let probe = r#"
+import "korvid";
+
+const encoder = new TextEncoder();
+const map = (bytes) => Array.from(new Uint8Array(bytes));
+
+const digestA = await crypto.subtle.digest("SHA-256", encoder.encode("abc"));
+const digestB = await crypto.subtle.digest({ name: "sha-256" }, encoder.encode("abc"));
+const digestOther = await crypto.subtle.digest("SHA-256", encoder.encode("abd"));
+const digestLengths = {};
+for (const name of ["SHA-1", "SHA-256", "SHA-384", "SHA-512"]) {
+  digestLengths[name] = (await crypto.subtle.digest(name, new Uint8Array(0))).byteLength;
+}
+
+const usages = ["sign", "verify"];
+const key = await crypto.subtle.importKey(
+  "raw",
+  encoder.encode("secret"),
+  { name: "HMAC", hash: "SHA-256" },
+  true,
+  usages,
+);
+const keyShape = [
+  key.type,
+  key.extractable,
+  key.algorithm.name,
+  key.algorithm.length,
+  key.algorithm.hash.name,
+  key.usages.join(","),
+  key instanceof CryptoKey,
+  typeof CryptoKey,
+];
+const exportedBytes = new Uint8Array(await crypto.subtle.exportKey("raw", key));
+const jwk = await crypto.subtle.exportKey("jwk", key);
+const importedJwk = await crypto.subtle.importKey(
+  "jwk",
+  jwk,
+  { name: "HMAC", hash: "SHA-256" },
+  false,
+  ["verify"],
+);
+
+const signature = await crypto.subtle.sign({ name: "HMAC" }, key, encoder.encode("message"));
+const signatureAgain = await crypto.subtle.sign("HMAC", key, encoder.encode("message"));
+const signatureOther = await crypto.subtle.sign(
+  { name: "HMAC", hash: "SHA-1" },
+  key,
+  encoder.encode("messagf"),
+);
+const signatureViaJwk = await crypto.subtle.verify(
+  { name: "HMAC" },
+  importedJwk,
+  signature,
+  encoder.encode("message"),
+);
+const verifyOther = await crypto.subtle.verify(
+  { name: "HMAC" },
+  importedJwk,
+  signature,
+  encoder.encode("messagf"),
+);
+const verifyShort = await crypto.subtle.verify(
+  { name: "HMAC" },
+  importedJwk,
+  new Uint8Array(3),
+  encoder.encode("message"),
+);
+const verifyTampered = await crypto.subtle.verify(
+  { name: "HMAC" },
+  importedJwk,
+  new Uint8Array(signature).map((byte, index) => (index === 0 ? byte ^ 1 : byte)),
+  encoder.encode("message"),
+);
+
+const generated = await crypto.subtle.generateKey(
+  { name: "HMAC", hash: "SHA-384" },
+  false,
+  ["sign"],
+);
+const generatedShort = await crypto.subtle.generateKey(
+  { name: "HMAC", hash: "SHA-256", length: 64 },
+  true,
+  ["verify"],
+);
+
+const signOnly = await crypto.subtle.importKey(
+  "raw",
+  encoder.encode("k"),
+  { name: "HMAC", hash: "SHA-256" },
+  false,
+  ["sign"],
+);
+const verifyOnly = await crypto.subtle.importKey(
+  "raw",
+  encoder.encode("k"),
+  { name: "HMAC", hash: "SHA-256" },
+  false,
+  ["verify"],
+);
+
+const errors = [];
+for (const attempt of [
+  () => crypto.subtle.digest("MD5", new Uint8Array(1)),
+  () => crypto.subtle.digest({ name: "SHA-999" }, new Uint8Array(1)),
+  () => crypto.subtle.digest(42, new Uint8Array(1)),
+  () => crypto.subtle.digest("SHA-256", "abc"),
+  () => crypto.subtle.importKey("raw", new Uint8Array(0), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
+  () => crypto.subtle.importKey("raw", new Uint8Array(4), { name: "HMAC", hash: "SHA-256" }, false, ["encrypt"]),
+  () => crypto.subtle.importKey("raw", new Uint8Array(4), { name: "HMAC", hash: "SHA-256" }, false, []),
+  () => crypto.subtle.importKey("raw", new Uint8Array(4), { name: "HMAC" }, false, ["sign"]),
+  () => crypto.subtle.importKey("spki", new Uint8Array(4), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
+  () => crypto.subtle.importKey("jwk", { kty: "RSA", k: "AQIDBA" }, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
+  () => crypto.subtle.importKey("jwk", { kty: "oct", k: "!!!" }, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
+  () => crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256", length: 63 }, true, ["sign"]),
+  () => crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, true, []),
+  () => crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, true, ["encrypt"]),
+  () => crypto.subtle.sign({ name: "HMAC" }, verifyOnly, new Uint8Array(1)),
+  () => crypto.subtle.verify({ name: "HMAC" }, signOnly, new Uint8Array(32), new Uint8Array(1)),
+  () => crypto.subtle.sign({ name: "AES-GCM" }, signOnly, new Uint8Array(1)),
+  () => crypto.subtle.exportKey("raw", generated),
+  () => crypto.subtle.exportKey("pkcs8", key),
+  () => crypto.subtle.exportKey("raw", {}),
+  () => Promise.resolve(new CryptoKey()),
+]) {
+  try {
+    await attempt();
+    errors.push("none");
+  } catch (error) {
+    errors.push(error.name);
+  }
+}
+
+globalThis.__subtle_probe = {
+  digest: map(digestA),
+  digestRepeat: map(digestB),
+  digestLENGTHS: digestLengths,
+  digestDiffers: map(digestA).join(",") !== map(digestOther).join(","),
+  digestArrayBuffer: digestA instanceof ArrayBuffer,
+  keyShape,
+  exported: map(exportedBytes),
+  jwk: [jwk.kty, jwk.alg, jwk.ext, jwk.key_ops.join(","), jwk.k],
+  signatureLength: signature.byteLength,
+  signatureRepeat: map(signature).join(",") === map(signatureAgain).join(","),
+  signatureDiffers: map(signature).join(",") !== map(signatureOther).join(","),
+  verify: [signatureViaJwk, verifyOther, verifyShort, verifyTampered],
+  generated: [generated.algorithm.length, generated.algorithm.hash.name, generated.usages.join(","), generated.extractable, generated instanceof CryptoKey],
+  generatedShort: [generatedShort.algorithm.length, generatedShort.extractable],
+  errors,
+};
+"#;
+    evaluate(&mut context, "probe.js", probe)?;
+    let probe = global_json(&mut context, "globalThis.__subtle_probe")?;
+    let digest = probe["digest"].as_array().ok_or("digest bytes")?;
+    assert_eq!(digest.len(), 32, "SHA-256 is 32 bytes");
+    assert_eq!(
+        probe["digestRepeat"], probe["digest"],
+        "the algorithm name/object forms agree"
+    );
+    assert_eq!(probe["digestDiffers"], true);
+    assert_eq!(probe["digestArrayBuffer"], true);
+    assert_eq!(
+        probe["digestLENGTHS"],
+        serde_json::json!({"SHA-1": 20, "SHA-256": 32, "SHA-384": 48, "SHA-512": 64}),
+        "each digest has its algorithm's length"
+    );
+    assert_eq!(
+        probe["keyShape"],
+        serde_json::json!(["secret", true, "HMAC", 48, "SHA-256", "sign,verify", true, "function"])
+    );
+    let secret: Vec<u8> = b"secret".to_vec();
+    assert_eq!(probe["exported"], serde_json::json!(secret));
+    let jwk = probe["jwk"].as_array().ok_or("jwk")?;
+    let expected_head = serde_json::json!(["oct", "HS256", true, "sign,verify"]);
+    let expected_head = expected_head.as_array().ok_or("jwk head")?;
+    assert_eq!(&jwk[..4], &expected_head[..]);
+    assert_eq!(
+        jwk[4].as_str(),
+        Some("c2VjcmV0"),
+        "base64url of `secret` without padding"
+    );
+    assert_eq!(probe["signatureLength"], 32);
+    assert_eq!(probe["signatureRepeat"], true);
+    assert_eq!(probe["signatureDiffers"], true);
+    assert_eq!(
+        probe["verify"],
+        serde_json::json!([true, false, false, false]),
+        "verify accepts the MAC and rejects a wrong message, a short signature and a tampered byte"
+    );
+    assert_eq!(
+        probe["generated"],
+        serde_json::json!([1024, "SHA-384", "sign", false, true]),
+        "generateKey defaults to the hash block size in bits"
+    );
+    assert_eq!(probe["generatedShort"], serde_json::json!([64, true]));
+    assert_eq!(
+        probe["errors"],
+        serde_json::json!([
+            "NotSupportedError",
+            "NotSupportedError",
+            "TypeError",
+            "TypeError",
+            "DataError",
+            "SyntaxError",
+            "SyntaxError",
+            "TypeError",
+            "NotSupportedError",
+            "DataError",
+            "DataError",
+            "NotSupportedError",
+            "SyntaxError",
+            "SyntaxError",
+            "InvalidAccessError",
+            "InvalidAccessError",
+            "NotSupportedError",
+            "InvalidAccessError",
+            "NotSupportedError",
+            "TypeError",
+            "TypeError",
+        ])
+    );
     Ok(())
 }
 

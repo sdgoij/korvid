@@ -4256,10 +4256,32 @@ EventSource.prototype.OPEN = 1;
 EventSource.prototype.CLOSED = 2;
 
 // ---------------------------------------------------------------------------
-// Web Crypto (the subset ordinary packages use: getRandomValues, randomUUID)
+// Web Crypto (getRandomValues, randomUUID, and the subtle subset packages use:
+// digest plus HMAC generate/import/export/sign/verify)
 // ---------------------------------------------------------------------------
 
 const CRYPTO_RANDOM_MAX_BYTES = 65536;
+
+// The Web Crypto hashes this host can compute, with their HMAC block size in
+// bytes (the bridge's `cryptoHash` serves the same four).
+const SUBTLE_HASH_BLOCKS = {
+  "SHA-1": 64,
+  "SHA-256": 64,
+  "SHA-384": 128,
+  "SHA-512": 128,
+};
+
+const SUBTLE_KEY_USAGES = [
+  "encrypt",
+  "decrypt",
+  "sign",
+  "verify",
+  "deriveKey",
+  "deriveBits",
+  "wrapKey",
+  "unwrapKey",
+];
+const SUBTLE_HMAC_USAGES = ["sign", "verify"];
 
 function cryptoIsIntegerTypedArray(value) {
   if (!ArrayBuffer.isView(value) || value instanceof DataView) {
@@ -4320,9 +4342,335 @@ function cryptoRandomUUID() {
   );
 }
 
+function subtleAlgorithmName(algorithm, what) {
+  if (typeof algorithm === "string") {
+    return algorithm.toUpperCase();
+  }
+  if (
+    algorithm !== null &&
+    typeof algorithm === "object" &&
+    typeof algorithm.name === "string"
+  ) {
+    return algorithm.name.toUpperCase();
+  }
+  throw new TypeError(what + ": algorithm must be a string or an object with a name");
+}
+
+function subtleHashName(algorithm, what) {
+  const name = subtleAlgorithmName(algorithm, what);
+  if (!Object.prototype.hasOwnProperty.call(SUBTLE_HASH_BLOCKS, name)) {
+    throw webApiError("NotSupportedError", what + ": unsupported hash `" + name + "`");
+  }
+  return name;
+}
+
+// Normalize an HMAC algorithm `{ name: "HMAC", hash }`. `requireHash` is false
+// for sign/verify (the hash comes from the key), true for key generation and
+// import. Returns the normalized hash name, or null when not required.
+function subtleHmacHash(algorithm, what, requireHash) {
+  let hashAlgorithm = null;
+  if (typeof algorithm === "string") {
+    if (algorithm.toUpperCase() !== "HMAC") {
+      throw webApiError("NotSupportedError", what + ": unsupported algorithm `" + algorithm + "`");
+    }
+  } else if (
+    algorithm !== null &&
+    typeof algorithm === "object" &&
+    typeof algorithm.name === "string"
+  ) {
+    const name = algorithm.name.toUpperCase();
+    if (name !== "HMAC") {
+      throw webApiError("NotSupportedError", what + ": unsupported algorithm `" + name + "`");
+    }
+    if (algorithm.hash !== undefined && algorithm.hash !== null) {
+      hashAlgorithm = algorithm.hash;
+    }
+  } else {
+    throw new TypeError(what + ": algorithm must be a string or an object with a name");
+  }
+  if (hashAlgorithm !== null) {
+    return subtleHashName(hashAlgorithm, what);
+  }
+  if (requireHash) {
+    throw new TypeError(what + ": HMAC requires a hash algorithm");
+  }
+  return null;
+}
+
+function subtleUsages(usages, allowed, what) {
+  if (!Array.isArray(usages)) {
+    throw new TypeError(what + ": keyUsages must be an array");
+  }
+  const out = [];
+  for (const usage of usages) {
+    if (typeof usage !== "string" || SUBTLE_KEY_USAGES.indexOf(usage) < 0) {
+      throw new TypeError(what + ": `" + String(usage) + "` is not a key usage");
+    }
+    if (allowed.indexOf(usage) < 0) {
+      throw webApiError("SyntaxError", what + ": the key does not support the `" + usage + "` usage");
+    }
+    if (out.indexOf(usage) >= 0) {
+      throw webApiError("SyntaxError", what + ": duplicate key usage `" + usage + "`");
+    }
+    out.push(usage);
+  }
+  if (out.length === 0) {
+    throw webApiError("SyntaxError", what + ": usages cannot be empty");
+  }
+  return out;
+}
+
+function subtleHashBytes(hashName, bytes) {
+  return decodeBase64(bridge().cryptoHash(hashName, encodeBase64(bytes)));
+}
+
+function subtleArrayBuffer(bytes) {
+  const copy = new Uint8Array(bytes.length);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
+// A BufferSource argument as a byte view (the caller must not mutate it
+// through this view; the copying entry points use `subtleCopyBytes`).
+function subtleInputBytes(value, what) {
+  if (value instanceof ArrayBuffer) {
+    return new Uint8Array(value);
+  }
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  throw new TypeError(what + ": data must be an ArrayBuffer or an ArrayBufferView");
+}
+
+function subtleCopyBytes(value, what) {
+  const bytes = subtleInputBytes(value, what);
+  const copy = new Uint8Array(bytes.length);
+  copy.set(bytes);
+  return copy;
+}
+
+function subtleEncodeBase64Url(bytes) {
+  return encodeBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function subtleDecodeBase64Url(text, what) {
+  if (typeof text !== "string" || !/^[A-Za-z0-9\-_]*$/.test(text)) {
+    throw webApiError("DataError", what + ": invalid base64url data");
+  }
+  let base64 = text.replace(/-/g, "+").replace(/_/g, "/");
+  while (base64.length % 4 !== 0) {
+    base64 += "=";
+  }
+  try {
+    return decodeBase64(base64);
+  } catch (error) {
+    throw webApiError("DataError", what + ": invalid base64url data");
+  }
+}
+
+const CRYPTO_KEY_SLOTS = new WeakMap();
+
+class CryptoKey {
+  constructor() {
+    throw new TypeError("CryptoKey cannot be constructed directly");
+  }
+
+  get type() {
+    return cryptoKeySlots(this).type;
+  }
+
+  get extractable() {
+    return cryptoKeySlots(this).extractable;
+  }
+
+  get algorithm() {
+    return cryptoKeySlots(this).algorithm;
+  }
+
+  get usages() {
+    return cryptoKeySlots(this).usages;
+  }
+}
+
+function cryptoKeySlots(key) {
+  const slots = CRYPTO_KEY_SLOTS.get(key);
+  if (slots === undefined) {
+    throw new TypeError("Illegal invocation");
+  }
+  return slots;
+}
+
+function subtleSecretKey(bytes, hashName, extractable, usages) {
+  const key = Object.create(CryptoKey.prototype);
+  CRYPTO_KEY_SLOTS.set(key, {
+    type: "secret",
+    extractable: extractable === true,
+    algorithm: Object.freeze({
+      name: "HMAC",
+      length: bytes.length * 8,
+      hash: Object.freeze({ name: hashName }),
+    }),
+    usages: Object.freeze(usages.slice()),
+    bytes,
+  });
+  return key;
+}
+
+// HMAC as RFC 2104: H((K' xor opad) || H((K' xor ipad) || m)), with the key
+// hashed down when it exceeds the hash's block size and zero-padded otherwise.
+function subtleHmacBytes(hashName, keyBytes, dataBytes) {
+  const blockSize = SUBTLE_HASH_BLOCKS[hashName];
+  let key = keyBytes;
+  if (key.length > blockSize) {
+    key = subtleHashBytes(hashName, key);
+  }
+  const padded = new Uint8Array(blockSize);
+  padded.set(key);
+  const inner = new Uint8Array(blockSize + dataBytes.length);
+  for (let index = 0; index < blockSize; index++) {
+    inner[index] = padded[index] ^ 0x36;
+  }
+  inner.set(dataBytes, blockSize);
+  const innerDigest = subtleHashBytes(hashName, inner);
+  const outer = new Uint8Array(blockSize + innerDigest.length);
+  for (let index = 0; index < blockSize; index++) {
+    outer[index] = padded[index] ^ 0x5c;
+  }
+  outer.set(innerDigest, blockSize);
+  return subtleHashBytes(hashName, outer);
+}
+
+async function subtleDigest(algorithm, data) {
+  const what = "crypto.subtle.digest";
+  const hashName = subtleHashName(algorithm, what);
+  const bytes = subtleInputBytes(data, what);
+  return subtleArrayBuffer(subtleHashBytes(hashName, bytes));
+}
+
+async function subtleGenerateKey(algorithm, extractable, usages) {
+  const what = "crypto.subtle.generateKey";
+  const hashName = subtleHmacHash(algorithm, what, true);
+  const allowed = subtleUsages(usages, SUBTLE_HMAC_USAGES, what);
+  let lengthBits = SUBTLE_HASH_BLOCKS[hashName] * 8;
+  if (typeof algorithm === "object" && algorithm.length !== undefined) {
+    lengthBits = Number(algorithm.length);
+    if (!Number.isInteger(lengthBits) || lengthBits <= 0 || lengthBits % 8 !== 0) {
+      throw webApiError(
+        "NotSupportedError",
+        what + ": the HMAC key length must be a positive multiple of 8 bits",
+      );
+    }
+  }
+  return subtleSecretKey(randomBytes(lengthBits / 8), hashName, extractable, allowed);
+}
+
+async function subtleImportKey(format, keyData, algorithm, extractable, usages) {
+  const what = "crypto.subtle.importKey";
+  const hashName = subtleHmacHash(algorithm, what, true);
+  const allowed = subtleUsages(usages, SUBTLE_HMAC_USAGES, what);
+  const normalizedFormat = typeof format === "string" ? format.toLowerCase() : "";
+  let bytes;
+  if (normalizedFormat === "raw") {
+    bytes = subtleCopyBytes(keyData, what);
+  } else if (normalizedFormat === "jwk") {
+    if (keyData === null || typeof keyData !== "object") {
+      throw new TypeError(what + ": a jwk key must be an object");
+    }
+    if (keyData.kty !== "oct") {
+      throw webApiError("DataError", what + ": the jwk key type must be oct");
+    }
+    if (typeof keyData.k !== "string") {
+      throw webApiError("DataError", what + ": the jwk key is missing k");
+    }
+    bytes = subtleDecodeBase64Url(keyData.k, what);
+  } else {
+    throw webApiError(
+      "NotSupportedError",
+      what + ": unsupported key format `" + String(format) + "`",
+    );
+  }
+  if (bytes.length === 0) {
+    throw webApiError("DataError", what + ": a zero-length key is not supported");
+  }
+  return subtleSecretKey(bytes, hashName, extractable, allowed);
+}
+
+async function subtleExportKey(format, key) {
+  const what = "crypto.subtle.exportKey";
+  const slots = cryptoKeySlots(key);
+  const normalizedFormat = typeof format === "string" ? format.toLowerCase() : "";
+  if (normalizedFormat === "raw" || normalizedFormat === "jwk") {
+    if (!slots.extractable) {
+      throw webApiError("InvalidAccessError", what + ": the key is not extractable");
+    }
+    if (normalizedFormat === "raw") {
+      return subtleArrayBuffer(slots.bytes);
+    }
+    const jwk = {
+      key_ops: Array.from(slots.usages),
+      ext: true,
+      alg: "HS" + slots.algorithm.hash.name.slice(4),
+      kty: "oct",
+      k: subtleEncodeBase64Url(slots.bytes),
+    };
+    return jwk;
+  }
+  throw webApiError(
+    "NotSupportedError",
+    what + ": unsupported key format `" + String(format) + "`",
+  );
+}
+
+async function subtleSign(algorithm, key, data) {
+  const what = "crypto.subtle.sign";
+  subtleHmacHash(algorithm, what, false);
+  const slots = cryptoKeySlots(key);
+  if (slots.usages.indexOf("sign") < 0) {
+    throw webApiError("InvalidAccessError", what + ": the key cannot sign");
+  }
+  const bytes = subtleInputBytes(data, what);
+  return subtleArrayBuffer(subtleHmacBytes(slots.algorithm.hash.name, slots.bytes, bytes));
+}
+
+async function subtleVerify(algorithm, key, signature, data) {
+  const what = "crypto.subtle.verify";
+  subtleHmacHash(algorithm, what, false);
+  const slots = cryptoKeySlots(key);
+  if (slots.usages.indexOf("verify") < 0) {
+    throw webApiError("InvalidAccessError", what + ": the key cannot verify");
+  }
+  const expected = subtleHmacBytes(
+    slots.algorithm.hash.name,
+    slots.bytes,
+    subtleInputBytes(data, what),
+  );
+  const actual = subtleInputBytes(signature, what);
+  if (actual.length !== expected.length) {
+    return false;
+  }
+  // Constant-time comparison of the MACs.
+  let mismatch = 0;
+  for (let index = 0; index < expected.length; index++) {
+    mismatch |= expected[index] ^ actual[index];
+  }
+  return mismatch === 0;
+}
+
+const subtleObject = {
+  digest: subtleDigest,
+  generateKey: subtleGenerateKey,
+  importKey: subtleImportKey,
+  exportKey: subtleExportKey,
+  sign: subtleSign,
+  verify: subtleVerify,
+};
+
 const cryptoObject = {
   getRandomValues: cryptoGetRandomValues,
   randomUUID: cryptoRandomUUID,
+  get subtle() {
+    return subtleObject;
+  },
 };
 
 function installConsoleBasics() {
@@ -4369,6 +4717,9 @@ function installWebBasics() {
   }
   if (typeof globalThis.crypto === "undefined") {
     defineGlobal("crypto", cryptoObject);
+  }
+  if (typeof globalThis.CryptoKey === "undefined") {
+    defineGlobal("CryptoKey", CryptoKey);
   }
   if (typeof globalThis.URL === "undefined") {
     defineGlobal("URL", URL);
