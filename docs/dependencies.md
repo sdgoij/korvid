@@ -133,6 +133,21 @@ This proposal adds a **first-class dependency installer and package resolver**:
   missing module to a catchable runtime `MODULE_NOT_FOUND` throw instead of a
   build error (`debug`'s optional `supports-color`). The packages expose their
   names through the ADR 031 wrapper pattern (`src/adapters/*.js`).
+- **WASM language package acceptance (implemented).** Checked-in tarballs
+  under `crates/cli/fixtures/wasm-npm/` (`vscode-oniguruma@1.7.0`,
+  `vscode-textmate@9.4.1`, `@vscode/tree-sitter-wasm@0.3.1`) back a
+  network-free conformance test that loads each package's `.wasm` through a
+  package subpath import (`import wasm from
+  "vscode-oniguruma/release/onig.wasm"`, a `FileKind::Bytes` module), runs
+  `loadWASM({ data })` and `OnigScanner`, tokenizes a small JSON grammar with
+  TextMate's `Registry`, and parses/queries JavaScript and TypeScript with
+  Tree-sitter (`Parser.init({ wasmBinary })`, `Language.load`, `Query`). The
+  same test asserts the compiled snapshot keeps the wasm files as `Bytes`
+  modules and launches headlessly with the entry module validating them. The
+  only project code is the ADR 031 default-import wrapper per package. It
+  also pinned a Slag fix (`4c410233`): a `WebAssembly.Memory` descriptor's
+  declared `maximum` is judged by the wasm32 JS-API bound (2^16 pages), not
+  the host ArrayBuffer limit, so emscripten's 2 GiB ceiling is accepted.
 
 ## Current model
 

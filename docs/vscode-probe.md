@@ -126,7 +126,7 @@ categories below are the ones that matter for Korvid, not an exhaustive list.
 | Category | Examples from `package.json` | Why VS Code needs it | Korvid fit today |
 |---|---|---|---|
 | **Native addons** | `node-pty`, `@vscode/sqlite3`, `@vscode/spdlog`, `@parcel/watcher`, `native-keymap`, `native-is-elevated`, `@vscode/windows-mutex`, `@vscode/windows-process-tree`, `@vscode/windows-registry`, `@vscode/native-watchdog`, `@vscode/policy-watcher`, `@vscode/deviceid`, `@vscode/sudo-prompt`, `@vscode/os-proxy-resolver`, `kerberos`, `@vscode/sandbox-runtime` | PTYs, SQLite storage, logging, file watching, keyboard layouts, Windows integration, policy and OS services | **Partial.** The N-API 8 bridge exists, but there is no libuv event loop, no install scripts, and only prebuilt target-matching assets or package-specific adapters are supported. |
-| **WASM/language** | `vscode-oniguruma`, `@vscode/tree-sitter-wasm`, `@vscode/vscode-languagedetection` | Syntax highlighting, Tree-sitter parsing, language detection | **Promising.** Korvid imports `.wasm` and exposes `WebAssembly`; package loaders and any browser assumptions need spikes. |
+| **WASM/language** | `vscode-oniguruma`, `@vscode/tree-sitter-wasm`, `@vscode/vscode-languagedetection` | Syntax highlighting, Tree-sitter parsing, language detection | **Working core (spiked).** `vscode-oniguruma@1.7.0` + `vscode-textmate@9.4.1` tokenize and `@vscode/tree-sitter-wasm@0.3.1` parses/queries under Korvid, with an ADR 031 default-import wrapper as the only shim; package `.wasm` subpath imports deliver the bytes. Native wasm performance (call-heavy modules) and legacy-EH wasm (`vscode-textmate/wasm`) remain gaps; `@vscode/vscode-languagedetection` (webpack UMD + TensorFlow.js) does not load yet. |
 | **Browser UI/terminal** | `@xterm/xterm` and addons, `@xterm/headless`, `vscode-textmate`, `vscode-regexpp` | Terminal rendering, tokenization, regex handling | **Mostly blocked for UI packages.** xterm expects DOM/Canvas/WebGL; TextMate/oniguruma may be reusable separately. |
 | **Network/remote** | `ws`, `undici`, `ssh2`, `tar`, `yauzl`, `yazl`, `http-proxy-agent`, `https-proxy-agent`, Microsoft dev-tunnel packages, `libsodium-wrappers`, `@hpke/core` | Extension marketplace, remote SSH/tunnels, authentication, downloads, sync | **Partial.** `fetch` is buffered HTTP, the `ws` package compiles and runs over the socket stack, and the global `WebSocket` client covers handshakes; there are no SSH, proxy/cookie or streaming-`fetch` APIs. |
 | **Build/dev/test** | `typescript`, `playwright`, `playwright-core`, `chrome-remote-interface`, gulp/pnpm scripts | Building, testing and smoke-testing VS Code | Not a runtime requirement for a port, but shows the existing pipeline is not a Korvid project. |
@@ -188,8 +188,10 @@ The relevant current capabilities, from the Korvid design documents:
   threadsafe functions, promises, classes, buffers and finalizers; loader
   shims for `node-gyp-build` and `bindings`; package adapters; prebuilt
   target-matching `.node` assets. `napi_get_uv_event_loop` returns failure.
-- **WebAssembly:** `.wasm` module imports and `WebAssembly` APIs; assets
-  available by logical path.
+- **WebAssembly:** `.wasm` module imports — project files and npm package
+  subpaths (for example `vscode-oniguruma/release/onig.wasm`) both import as
+  a bytes module — and `WebAssembly` APIs; emscripten modules instantiate
+  from those bytes (`loadWASM({ data })`); assets available by logical path.
 - **Web APIs:** pure-JS `TextEncoder`/`TextDecoder`, `URL`, `structuredClone`,
   `EventTarget`, `AbortController`, `MessageEvent`/`CloseEvent`, a `WebSocket`
   client (ws/wss over the socket stack, capability-gated by `net`) and an
@@ -715,6 +717,65 @@ full VS Code `out/` build.
   (outer binding shadowed by a loop variable in a closure) is fixed upstream in
   Slag `d9104e9`; Korvid pins that revision and the UMD build now constructs a
   terminal and writes a line without shims or a wrapper.
+- WASM language packages now run with thin wrappers: `vscode-oniguruma`'s
+  `onig.wasm` is imported as a package subpath (a bytes module),
+  `vscode-textmate` tokenizes a grammar on top of it, and
+  `@vscode/tree-sitter-wasm` parses JavaScript/TypeScript and runs queries.
+  Slag `4c410233` fixes `new WebAssembly.Memory` rejecting a descriptor whose
+  `maximum` exceeds the host ArrayBuffer limit: a declared maximum is judged by
+  the wasm32 JS-API bound (2^16 pages), so emscripten's 2 GiB ceiling is
+  accepted while `initial` and a shared memory's up-front maximum still must
+  fit the host. The network-free conformance test
+  `wasm_language_packages_from_npm_load_and_run` covers oniguruma/textmate,
+  tree-sitter and the compiled snapshot's bytes modules with checked-in
+  tarballs under `crates/cli/fixtures/wasm-npm/`.
+
+### WASM verification spike (2027-01-01)
+
+Environment: Windows 11, `x86_64-pc-windows-msvc`, debug and release `korvid`
+at the revision pinned with Slag `4c410233`; Node v24.12.0. Scratch projects
+live in `scratch/wasm-probe`, `scratch/ts-probe` and `scratch/ld-probe`
+(ignored); the checked-in fixture lives in `crates/cli/fixtures/wasm-npm/`.
+The package `.wasm` files are imported directly (`import wasm from
+"pkg/release/file.wasm"`) and fed to the packages' own loaders, which is the
+"thin shim" goal: the only project-side code is an ADR 031 default-import
+wrapper per package.
+
+| Probe | Setup | Result | Gaps found |
+|---|---|---|---|
+| **Oniguruma + TextMate** | `vscode-oniguruma@1.7.0` + `vscode-textmate@9.4.1` (VS Code's pinned versions); `onig.wasm` imported as the package subpath `vscode-oniguruma/release/onig.wasm`; a small inline JSON grammar | `korvid install`, `check` and `test` pass with no shims beyond the default-import wrapper: `loadWASM({ data })` instantiates the emscripten module and `OnigScanner.findNextMatchSync` matches; `Registry` + `parseRawGrammar` tokenize keyword/string/number scopes with `INITIAL`. | No correctness gap. Earlier blockers (`console.*.bind`, `TextDecoder("utf-16le")`) were fixed before this spike and are no longer needed for 1.7.0. |
+| **Tree-sitter** | `@vscode/tree-sitter-wasm@0.3.1` web build (`wasm/tree-sitter.js` + grammar wasms); `Parser.init({ wasmBinary })` fed the package's `tree-sitter.wasm` | `korvid install`, `check` and `test` pass: parses JavaScript to a `function_declaration` tree and runs a `Query` over a TypeScript parse (`lexical_declaration` / `variable_declarator` / `call_expression` captures). | `new WebAssembly.Memory({ maximum: 2 GiB })` (emscripten's declared ceiling) was rejected against the host 1 GiB ArrayBuffer limit; fixed in Slag `4c410233`. All 17 wasm modules in the package decode and validate in Slag. |
+| **TextMate single-wasm entry** | `vscode-textmate/wasm` (`release/wasm/main.js` + `vscode-textmate.wasm`, 770,354 bytes) | Did **not** run: `korvid check` / `korvid test` reject the module with `wasm module bytes did not decode` because it contains a legacy exception-handling `try` instruction (offset `0x4635`). V8 accepts and runs it. | Slag's decoder treats legacy EH (`try`/`catch`/`rethrow`, opcodes `0x06`/`0x07`/`0x09`) as malformed (`crates/wasm/src/binary.rs`), so any Rust-emscripten build using legacy EH is rejected. VS Code's pinned usage is the JS `vscode-textmate` + `vscode-oniguruma` path above, so this is a follow-up rather than a blocker. |
+| **Language detection** | `@vscode/vscode-languagedetection@1.0.23` (webpack UMD bundle with TensorFlow.js CPU backend + guesslang model, 706 KB JS + 856 KB model) | `korvid install` and `check` succeed, but importing the package fails to link: its `module` field names the same UMD file as `main`, so `module`-field ESM classification made the UMD wrapper run as ESM (no exports, and top-level `this` is undefined). Re-classified as CommonJS, it fails to compile on webpack's non-literal `require("./" + r.u(e))` chunk loader; TensorFlow.js would then need browser-environment shims plus a model-asset loader (`ModelOperationsOptions.modelJsonLoaderFunc`/`weightsLoaderFunc` exist for that). | Two separate gaps: (a) a package whose `module` field resolves to the same file as `main` should stay CommonJS, and non-literal `require` in a package should fail at runtime rather than at compile time; (b) TensorFlow.js environment shims and model-asset loading. Not pursued further; ranked below the two working language stacks. |
+
+**Performance observation (release build).** WASM correctness came cheap; speed
+is the real gap for a reusable language stack. Compiled wasm bodies are fast
+when they loop internally (a 50,000-iteration `i32.add` loop takes under 1 ms),
+but every function call from compiled wasm — including `call_indirect` through
+a table — re-enters the interpreter through Slag's call helper, and a JS→wasm
+export call costs about 1.3 µs:
+
+| Measurement (release `korvid test`, 2000 lines / 2000 scans) | Korvid | Node 24 | Ratio |
+|---|---:|---:|---:|
+| Oniguruma load (`loadWASM({ data })`) | 8 ms | 23 ms | — |
+| Scanner creation (4 patterns) | 9 ms | — | — |
+| `OnigScanner.findNextMatchSync` × 2000 | 1,905 ms | < 1 ms | — |
+| TextMate `tokenizeLine` × 2000 (4-rule grammar) | 11,183 ms | 9 ms | ~1200× |
+| Plain JS loop × 2000 (baseline) | 2 ms | — | — |
+| Exported wasm `add` × 20,000 | 26 ms | — | ~1.3 µs/call |
+
+The slowdown tracks Oniguruma's call-heavy regex VM (indirect calls into
+interpreted callees) rather than JS execution or wasm memory access. A
+workbench-scale port needs compiled-to-compiled calls (or an interpreter fast
+path for `call_indirect`) before reusing TextMate for large files; the earlier
+spike's "measure per-edit latency" goal is now the top WASM follow-up.
+
+**Size observation.** A `.wasm` file is stored twice: once as the snapshot
+asset and once compiled into a bytes module (the compiled form is a
+`Uint8Array.from([…])` literal). `scratch/wasm-probe` (onig.wasm, 466 KB)
+reports a 2,598,627-byte debug payload; `scratch/ts-probe` (three tree-sitter
+wasms plus the glue) reports 4,347,531 bytes. Shrinking or deduplicating the
+compiled bytes representation is a follow-up.
 
 **Actionable follow-ups from the spikes:**
 
@@ -737,6 +798,17 @@ full VS Code `out/` build.
    revision and the UMD build passes without a wrapper.
 7. Wire the host-owned DOM/layout spike into `crates/korvid` behind an opt-in
    boundary and add Slag/GPUI text measurement, events and readback tests.
+8. WASM follow-ups from the verification spike: decode and validate legacy
+   exception handling (`try`/`catch`/`rethrow`) in Slag's wasm crate to unblock
+   `vscode-textmate/wasm` and other Rust-emscripten builds; compile
+   compiled-to-compiled wasm calls (or give `call_indirect` a fast path) so
+   call-heavy modules like Oniguruma's regex VM do not run ~1000× slower than
+   V8; shrink or deduplicate the compiled bytes-module payload.
+9. Decide the package rule for a `module` field that resolves to the same file
+   as `main` (keep it CommonJS) and let a non-literal `require` in a package
+   fail at runtime rather than at compile time; then revisit
+   `@vscode/vscode-languagedetection` (TensorFlow.js environment shims and a
+   model-asset loader).
 
 ## Risks and open questions
 
@@ -781,7 +853,9 @@ full VS Code `out/` build.
    `@xterm/headless` UMD build, `node:zlib`, `node:crypto`, and the Node
    socket stack (`net`/`tls`/`http`/`https`, WebSocket/EventSource, keep-alive
    agents, `async_hooks` context propagation, proxy/cookie package
-   acceptance). Next: native-addon libuv event loop work or WASM verification.
+   acceptance, WASM language packages — Oniguruma/TextMate tokenization and
+   Tree-sitter parsing). Next: native-addon libuv event loop work, or the WASM
+   performance/EH follow-ups above if a language stack is on the critical path.
 3. Wire the host-owned DOM tree into `crates/korvid` behind the ADR 030 opt-in
    boundary, then add Slag/GPUI text measure, events and readback tests.
 4. Continue the process/worker work from

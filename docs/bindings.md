@@ -876,7 +876,8 @@ handles as its third argument.
   (`data`, for example `assets.read("icons/check.svg")` or a downloaded image).
   Remote image URLs are not fetched by `img()` itself.
 - `.wasm` files are registered as `ModuleSourceKind::Bytes` modules and can be
-  imported directly:
+  imported directly (npm package `.wasm` subpaths too, for example
+  `import onig from "vscode-oniguruma/release/onig.wasm"`):
   ```js
   import addBytes from "./add.wasm";
   const { instance } = await WebAssembly.instantiate(addBytes);
@@ -884,7 +885,9 @@ handles as its third argument.
   Slag's WebAssembly engine and JS API (`WebAssembly.*`) are compiled into the
   native runner (compiled wasm bodies enabled by default on native targets).
   `assets.read("add.wasm")` returns the same bytes for code that prefers not to
-  import them as a module.
+  import them as a module. A `new WebAssembly.Memory` descriptor's `maximum` is
+  checked against the wasm32 2^16-page bound while `initial` (and a shared
+  memory's up-front maximum) must fit the host's ArrayBuffer limit.
 - JSON and text files can be imported with Slag's module kinds (`Json`, `Text`),
   and are also readable as assets.
 

@@ -4634,3 +4634,198 @@ fn proxy_and_cookie_packages_from_npm_work_against_local_servers() -> Result<(),
     );
     Ok(())
 }
+
+const WASM_NPM_MANIFEST: &str = r#"[package]
+name = "wasm-npm-fixture"
+entry = "src/main.js"
+
+[build]
+include = ["src/**", "tests/**"]
+
+[capabilities]
+fs = false
+
+[dependencies]
+vscode-oniguruma = "1.7.0"
+vscode-textmate = "9.4.1"
+"@vscode/tree-sitter-wasm" = "0.3.1"
+"#;
+
+/// Package metadata for the checked-in WASM language fixture tarballs.
+const WASM_NPM_PACKAGES: &[(&str, &str)] = &[
+    ("vscode-oniguruma", "1.7.0"),
+    ("vscode-textmate", "9.4.1"),
+    ("@vscode/tree-sitter-wasm", "0.3.1"),
+];
+
+const WASM_ONIGURUMA_WRAPPER: &str = r#"import pkg from "vscode-oniguruma";
+
+export const loadWASM = pkg.loadWASM;
+export const OnigScanner = pkg.OnigScanner;
+export const OnigString = pkg.OnigString;
+export const createOnigScanner = pkg.createOnigScanner;
+export const createOnigString = pkg.createOnigString;
+export default pkg;
+"#;
+
+const WASM_TEXTMATE_WRAPPER: &str = r#"import pkg from "vscode-textmate";
+
+export const Registry = pkg.Registry;
+export const INITIAL = pkg.INITIAL;
+export const parseRawGrammar = pkg.parseRawGrammar;
+export default pkg;
+"#;
+
+const WASM_TREE_SITTER_WRAPPER: &str = r#"import pkg from "@vscode/tree-sitter-wasm";
+
+export const Parser = pkg.Parser;
+export const Language = pkg.Language;
+export const Query = pkg.Query;
+export default pkg;
+"#;
+
+const WASM_MAIN: &str = r#"import { div } from "korvid";
+import onigWasm from "vscode-oniguruma/release/onig.wasm";
+import treeSitterWasm from "@vscode/tree-sitter-wasm/wasm/tree-sitter.wasm";
+
+if (!WebAssembly.validate(onigWasm)) {
+  throw new Error("onig.wasm bytes did not survive compilation");
+}
+if (!WebAssembly.validate(treeSitterWasm)) {
+  throw new Error("tree-sitter.wasm bytes did not survive compilation");
+}
+
+export default function main(app) {
+  return div();
+}
+"#;
+
+fn wasm_package_tarball(name: &str, version: &str) -> String {
+    let flattened = name.trim_start_matches('@').replace('/', "-");
+    format!("{flattened}-{version}.tgz")
+}
+
+#[test]
+fn wasm_language_packages_from_npm_load_and_run() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let root = dir.path();
+    let store = deps::Store::open(cache.path());
+
+    write(root, "korvid.toml", WASM_NPM_MANIFEST.as_bytes());
+    write(root, "src/main.js", WASM_MAIN.as_bytes());
+    write(
+        root,
+        "src/adapters/vscode-oniguruma.js",
+        WASM_ONIGURUMA_WRAPPER.as_bytes(),
+    );
+    write(
+        root,
+        "src/adapters/vscode-textmate.js",
+        WASM_TEXTMATE_WRAPPER.as_bytes(),
+    );
+    write(root, "src/adapters/tree-sitter.js", WASM_TREE_SITTER_WRAPPER.as_bytes());
+    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join("wasm-npm");
+    let test_source = std::fs::read_to_string(fixture_dir.join("wasm.test.js"))
+        .map_err(|error| format!("read wasm.test.js: {error}"))?;
+    write(root, "tests/wasm.test.js", test_source.as_bytes());
+
+    let mut locked = std::collections::BTreeMap::new();
+    for (name, version) in WASM_NPM_PACKAGES {
+        let tarball = wasm_package_tarball(name, version);
+        let tarball_path = fixture_dir.join(&tarball);
+        let bytes =
+            std::fs::read(&tarball_path).map_err(|error| format!("read {}: {error}", tarball_path.display()))?;
+        let integrity = deps::sri_sha512(&bytes);
+        let key = format!("{name}@{version}");
+        let base = name.rsplit('/').next().unwrap_or(name);
+        store
+            .extract_package(&key, &integrity, &bytes)
+            .map_err(|error| format!("extract {key}: {error}"))?;
+        locked.insert(
+            key,
+            deps::LockedPackage {
+                name: (*name).to_owned(),
+                version: (*version).to_owned(),
+                resolved: format!("https://registry.npmjs.org/{name}/-/{base}-{version}.tgz"),
+                integrity,
+                dependencies: Default::default(),
+                dev: false,
+                optional: false,
+                os: None,
+                cpu: None,
+                libc: None,
+            },
+        );
+    }
+    let lockfile = deps::Lockfile {
+        lockfile_version: deps::LOCKFILE_VERSION,
+        root: deps::LockRoot {
+            dependencies: string_map(WASM_NPM_PACKAGES),
+            dev_dependencies: Default::default(),
+        },
+        packages: locked,
+    };
+    std::fs::write(root.join("korvid.lock"), lockfile.to_json_pretty())
+        .map_err(|error| format!("write korvid.lock: {error}"))?;
+
+    let project = Project::load_with_store(root, &store).map_err(|error| error.to_string())?;
+    check::verify_project(&project).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot_bytes = snapshot::encode_snapshot(&project, "t", Some(&program)).map_err(|error| error.to_string())?;
+    let payload = &snapshot_bytes[..snapshot_bytes.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+
+    // A package `.wasm` subpath import is a bytes module: the compiled snapshot
+    // keeps the wasm files (JavaScript sources are compiled away) as `Bytes`.
+    let mut wasm_files: Vec<(&str, korvid::FileKind)> = parsed
+        .files
+        .iter()
+        .filter(|file| file.path.ends_with(".wasm"))
+        .map(|file| (file.path.as_str(), file.kind))
+        .collect();
+    wasm_files.sort_by_key(|(path, _)| *path);
+    let expected_wasm = [
+        (
+            "node_modules/.korvid/@vscode/tree-sitter-wasm@0.3.1/node_modules/@vscode/tree-sitter-wasm/wasm/tree-sitter-javascript.wasm",
+            korvid::FileKind::Bytes,
+        ),
+        (
+            "node_modules/.korvid/@vscode/tree-sitter-wasm@0.3.1/node_modules/@vscode/tree-sitter-wasm/wasm/tree-sitter-typescript.wasm",
+            korvid::FileKind::Bytes,
+        ),
+        (
+            "node_modules/.korvid/@vscode/tree-sitter-wasm@0.3.1/node_modules/@vscode/tree-sitter-wasm/wasm/tree-sitter.wasm",
+            korvid::FileKind::Bytes,
+        ),
+        (
+            "node_modules/.korvid/vscode-oniguruma@1.7.0/node_modules/vscode-oniguruma/release/onig.wasm",
+            korvid::FileKind::Bytes,
+        ),
+    ];
+    assert_eq!(wasm_files, expected_wasm.to_vec());
+
+    let config = disk_config(root, &project);
+    let bundle = config.load_bundle(Vec::new()).map_err(|error| error.to_string())?;
+    let report = korvid::testing::run_tests(&bundle, HostBuilder::new()).map_err(|error| error.to_string())?;
+    assert_eq!(report.files, 1, "{}", korvid::testing::format_report(&report));
+    assert_eq!(
+        report.failed(),
+        0,
+        "wasm npm fixture: {}",
+        korvid::testing::format_report(&report)
+    );
+    assert_eq!(
+        report.passed(),
+        3,
+        "wasm npm fixture: {}",
+        korvid::testing::format_report(&report)
+    );
+
+    // Launching the compiled snapshot runs the entry module, which validates
+    // the wasm bytes that survived compilation.
+    let compiled = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    let compiled_bundle = compiled.into_bundle(root, Vec::new());
+    Headless::launch(&compiled_bundle).map_err(|error| error.to_string())?;
+    Ok(())
+}
