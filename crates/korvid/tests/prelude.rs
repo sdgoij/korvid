@@ -162,9 +162,13 @@ fn add_node_modules(context: &mut Context) {
         ("node:events", include_str!("../src/node/events.js")),
         ("node:fs", include_str!("../src/node/fs.js")),
         ("node:fs/promises", include_str!("../src/node/fs_promises.js")),
+        ("node:http", include_str!("../src/node/http.js")),
+        ("node:https", include_str!("../src/node/https.js")),
+        ("node:net", include_str!("../src/node/net.js")),
         ("node:path", include_str!("../src/node/path.js")),
         ("node:process", include_str!("../src/node/process.js")),
         ("node:stream", include_str!("../src/node/stream.js")),
+        ("node:tls", include_str!("../src/node/tls.js")),
         ("node:url", include_str!("../src/node/url.js")),
         ("node:util", include_str!("../src/node/util.js")),
     ] {

@@ -6,6 +6,9 @@
 // The exported names are the API contract in types/korvid.d.ts. Anything else
 // in this file is internal and may change between releases.
 
+import http from "node:http";
+import https from "node:https";
+
 // The bridge is looked up at call time rather than captured here: a compiled
 // build evaluates this module once at build time, snapshots its environment and
 // restores it beside a fresh bridge in the running realm.
@@ -3074,6 +3077,867 @@ const navigatorObject = {
   },
 };
 
+// ---------------------------------------------------------------------------
+// WebSocket (WHATWG client over node:http's upgrade socket)
+// ---------------------------------------------------------------------------
+
+const WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const WEBSOCKET_MAX_FRAME = 64 * 1024 * 1024;
+
+function utf8EncodeBytes(text) {
+  return new TextEncoder().encode(String(text));
+}
+
+function utf8DecodeBytes(bytes) {
+  return new TextDecoder().decode(bytes);
+}
+
+function asciiEncodeBytes(text) {
+  const bytes = new Uint8Array(text.length);
+  for (let index = 0; index < text.length; index++) {
+    bytes[index] = text.charCodeAt(index) & 0xff;
+  }
+  return bytes;
+}
+
+function randomBytes(count) {
+  return decodeBase64(bridge().cryptoRandomBytes(count));
+}
+
+function concatByteArrays(first, second) {
+  if (first.length === 0) {
+    return second;
+  }
+  if (second.length === 0) {
+    return first;
+  }
+  const out = new Uint8Array(first.length + second.length);
+  out.set(first, 0);
+  out.set(second, first.length);
+  return out;
+}
+
+function concatByteList(parts, total) {
+  if (parts.length === 1) {
+    return parts[0];
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (let index = 0; index < parts.length; index++) {
+    out.set(parts[index], offset);
+    offset += parts[index].length;
+  }
+  return out;
+}
+
+function applyMask(payload, mask) {
+  const out = new Uint8Array(payload.length);
+  for (let index = 0; index < payload.length; index++) {
+    out[index] = payload[index] ^ mask[index & 3];
+  }
+  return out;
+}
+
+function sha1Bytes(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const bitLength = bytes.length * 8;
+  const paddedLength = (((bytes.length + 8) >> 6) + 1) << 6;
+  const data = new Uint8Array(paddedLength);
+  data.set(bytes, 0);
+  data[bytes.length] = 0x80;
+  const highBits = Math.floor(bitLength / 0x100000000);
+  const lowBits = bitLength >>> 0;
+  data[paddedLength - 8] = (highBits >>> 24) & 0xff;
+  data[paddedLength - 7] = (highBits >>> 16) & 0xff;
+  data[paddedLength - 6] = (highBits >>> 8) & 0xff;
+  data[paddedLength - 5] = highBits & 0xff;
+  data[paddedLength - 4] = (lowBits >>> 24) & 0xff;
+  data[paddedLength - 3] = (lowBits >>> 16) & 0xff;
+  data[paddedLength - 2] = (lowBits >>> 8) & 0xff;
+  data[paddedLength - 1] = lowBits & 0xff;
+  let h0 = 0x67452301;
+  let h1 = 0xefcdab89;
+  let h2 = 0x98badcfe;
+  let h3 = 0x10325476;
+  let h4 = 0xc3d2e1f0;
+  const words = new Uint32Array(80);
+  for (let offset = 0; offset < paddedLength; offset += 64) {
+    for (let index = 0; index < 16; index++) {
+      const at = offset + index * 4;
+      words[index] = ((data[at] << 24) | (data[at + 1] << 16) | (data[at + 2] << 8) | data[at + 3]) >>> 0;
+    }
+    for (let index = 16; index < 80; index++) {
+      const value = words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[index - 16];
+      words[index] = ((value << 1) | (value >>> 31)) >>> 0;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    for (let index = 0; index < 80; index++) {
+      let mix;
+      let constant;
+      if (index < 20) {
+        mix = (b & c) | (~b & d);
+        constant = 0x5a827999;
+      } else if (index < 40) {
+        mix = b ^ c ^ d;
+        constant = 0x6ed9eba1;
+      } else if (index < 60) {
+        mix = (b & c) | (b & d) | (c & d);
+        constant = 0x8f1bbcdc;
+      } else {
+        mix = b ^ c ^ d;
+        constant = 0xca62c1d6;
+      }
+      const temp = ((((a << 5) | (a >>> 27)) >>> 0) + mix + e + constant + words[index]) >>> 0;
+      e = d;
+      d = c;
+      c = ((b << 30) | (b >>> 2)) >>> 0;
+      b = a;
+      a = temp;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+  }
+  const digest = new Uint8Array(20);
+  const values = [h0, h1, h2, h3, h4];
+  for (let index = 0; index < 5; index++) {
+    digest[index * 4] = (values[index] >>> 24) & 0xff;
+    digest[index * 4 + 1] = (values[index] >>> 16) & 0xff;
+    digest[index * 4 + 2] = (values[index] >>> 8) & 0xff;
+    digest[index * 4 + 3] = values[index] & 0xff;
+  }
+  return digest;
+}
+
+function encodeWebSocketFrame(opcode, payload) {
+  const length = payload.length;
+  const mask = randomBytes(4);
+  let header;
+  if (length < 126) {
+    header = new Uint8Array([0x80 | opcode, 0x80 | length]);
+  } else if (length <= 0xffff) {
+    header = new Uint8Array([0x80 | opcode, 0x80 | 126, (length >> 8) & 0xff, length & 0xff]);
+  } else {
+    const high = Math.floor(length / 0x100000000);
+    const low = length >>> 0;
+    header = new Uint8Array([
+      0x80 | opcode,
+      0x80 | 127,
+      (high >>> 24) & 0xff,
+      (high >>> 16) & 0xff,
+      (high >>> 8) & 0xff,
+      high & 0xff,
+      (low >>> 24) & 0xff,
+      (low >>> 16) & 0xff,
+      (low >>> 8) & 0xff,
+      low & 0xff,
+    ]);
+  }
+  const frame = new Uint8Array(header.length + 4 + length);
+  frame.set(header, 0);
+  frame.set(mask, header.length);
+  for (let index = 0; index < length; index++) {
+    frame[header.length + 4 + index] = payload[index] ^ mask[index & 3];
+  }
+  return frame;
+}
+
+function webSocketClosePayload(code, reason) {
+  const reasonBytes = reason === "" ? new Uint8Array(0) : utf8EncodeBytes(reason);
+  if (code === undefined || code === null || code === 0) {
+    return new Uint8Array(0);
+  }
+  const payload = new Uint8Array(2 + reasonBytes.length);
+  payload[0] = (code >> 8) & 0xff;
+  payload[1] = code & 0xff;
+  payload.set(reasonBytes, 2);
+  return payload;
+}
+
+class MessageEvent extends Event {
+  constructor(type, eventInit = undefined) {
+    if (arguments.length < 1) {
+      throw new TypeError("MessageEvent: 1 argument required, but only 0 present");
+    }
+    super(type, eventInit);
+    let data = null;
+    let origin = "";
+    let lastEventId = "";
+    if (eventInit !== undefined && eventInit !== null) {
+      if ("data" in eventInit) {
+        data = eventInit.data;
+      }
+      if (typeof eventInit.origin === "string") {
+        origin = eventInit.origin;
+      }
+      if (typeof eventInit.lastEventId === "string") {
+        lastEventId = eventInit.lastEventId;
+      }
+    }
+    this._data = data;
+    this._origin = origin;
+    this._lastEventId = lastEventId;
+    this._ports = [];
+  }
+
+  get data() {
+    return this._data;
+  }
+
+  get origin() {
+    return this._origin;
+  }
+
+  get lastEventId() {
+    return this._lastEventId;
+  }
+
+  get ports() {
+    return this._ports;
+  }
+}
+
+class CloseEvent extends Event {
+  constructor(type, eventInit = undefined) {
+    if (arguments.length < 1) {
+      throw new TypeError("CloseEvent: 1 argument required, but only 0 present");
+    }
+    super(type, eventInit);
+    let wasClean = false;
+    let code = 0;
+    let reason = "";
+    if (eventInit !== undefined && eventInit !== null) {
+      wasClean = Boolean(eventInit.wasClean);
+      if (eventInit.code !== undefined && eventInit.code !== null) {
+        code = Number(eventInit.code) || 0;
+      }
+      if (eventInit.reason !== undefined && eventInit.reason !== null) {
+        reason = String(eventInit.reason);
+      }
+    }
+    this._wasClean = wasClean;
+    this._code = code;
+    this._reason = reason;
+  }
+
+  get wasClean() {
+    return this._wasClean;
+  }
+
+  get code() {
+    return this._code;
+  }
+
+  get reason() {
+    return this._reason;
+  }
+}
+
+class WebSocket extends EventTarget {
+  constructor(url, protocols = undefined) {
+    super();
+    if (arguments.length < 1) {
+      throw new TypeError("WebSocket: 1 argument required, but only 0 present");
+    }
+    const parsed = new URL(String(url));
+    const scheme = parsed.protocol.toLowerCase();
+    let secure;
+    if (scheme === "ws:" || scheme === "http:") {
+      secure = false;
+    } else if (scheme === "wss:" || scheme === "https:") {
+      secure = true;
+    } else {
+      throw webApiError("SyntaxError", "WebSocket: unsupported URL scheme `" + scheme + "`");
+    }
+    let requested = [];
+    if (protocols !== undefined && protocols !== null) {
+      if (typeof protocols === "string") {
+        requested = [protocols];
+      } else if (typeof protocols === "object" && typeof protocols.length === "number") {
+        requested = [];
+        for (let index = 0; index < protocols.length; index++) {
+          requested.push(String(protocols[index]));
+        }
+      } else {
+        throw new TypeError("WebSocket: protocols must be a string or a sequence of strings");
+      }
+      const seen = new Set();
+      for (let index = 0; index < requested.length; index++) {
+        const protocol = requested[index];
+        if (protocol.length === 0 || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(protocol)) {
+          throw webApiError("SyntaxError", "WebSocket: invalid subprotocol `" + protocol + "`");
+        }
+        if (seen.has(protocol)) {
+          throw webApiError("SyntaxError", "WebSocket: duplicate subprotocol `" + protocol + "`");
+        }
+        seen.add(protocol);
+      }
+    }
+    this._url = parsed.href;
+    this._protocols = requested;
+    this._origin = scheme === "ws:" || scheme === "wss:"
+      ? (secure ? "https:" : "http:") + "//" + parsed.host
+      : parsed.origin;
+    this._readyState = WebSocket.CONNECTING;
+    this._protocol = "";
+    this._extensions = "";
+    this._binaryType = "blob";
+    this._bufferedAmount = 0;
+    this._buffer = new Uint8Array(0);
+    this._fragmentOpcode = 0;
+    this._fragments = [];
+    this._fragmentLength = 0;
+    this._socket = null;
+    this._request = null;
+    this._receivedClose = false;
+    this._sentClose = false;
+    this._closeEmitted = false;
+    this._closeCode = 1006;
+    this._closeReason = "";
+    this._wasClean = false;
+    this._onopen = null;
+    this._onerror = null;
+    this._onmessage = null;
+    this._onclose = null;
+    this._connect(parsed, secure);
+  }
+
+  get url() {
+    return this._url;
+  }
+
+  get readyState() {
+    return this._readyState;
+  }
+
+  get protocol() {
+    return this._protocol;
+  }
+
+  get extensions() {
+    return this._extensions;
+  }
+
+  get bufferedAmount() {
+    return this._bufferedAmount;
+  }
+
+  get binaryType() {
+    return this._binaryType;
+  }
+
+  set binaryType(value) {
+    const text = String(value);
+    if (text === "blob" || text === "arraybuffer") {
+      this._binaryType = text;
+    }
+  }
+
+  get onopen() {
+    return this._onopen;
+  }
+
+  set onopen(value) {
+    this._onopen = typeof value === "function" ? value : null;
+  }
+
+  get onerror() {
+    return this._onerror;
+  }
+
+  set onerror(value) {
+    this._onerror = typeof value === "function" ? value : null;
+  }
+
+  get onmessage() {
+    return this._onmessage;
+  }
+
+  set onmessage(value) {
+    this._onmessage = typeof value === "function" ? value : null;
+  }
+
+  get onclose() {
+    return this._onclose;
+  }
+
+  set onclose(value) {
+    this._onclose = typeof value === "function" ? value : null;
+  }
+
+  send(data) {
+    if (arguments.length < 1) {
+      throw new TypeError("WebSocket.send: 1 argument required, but only 0 present");
+    }
+    if (this._readyState === WebSocket.CONNECTING) {
+      throw webApiError("InvalidStateError", "WebSocket.send: still connecting");
+    }
+    if (this._readyState !== WebSocket.OPEN) {
+      return;
+    }
+    if (typeof data === "string") {
+      this._sendFrame(1, utf8EncodeBytes(data));
+      return;
+    }
+    if (data instanceof ArrayBuffer) {
+      this._sendFrame(2, new Uint8Array(data.slice(0)));
+      return;
+    }
+    if (ArrayBuffer.isView(data)) {
+      this._sendFrame(2, new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice());
+      return;
+    }
+    if (data !== null && typeof data === "object" && typeof data.arrayBuffer === "function") {
+      data.arrayBuffer().then((buffer) => {
+        if (this._readyState === WebSocket.OPEN) {
+          this._sendFrame(2, new Uint8Array(buffer));
+        }
+      });
+      return;
+    }
+    throw new TypeError("WebSocket.send: unsupported data type");
+  }
+
+  close(code = undefined, reason = undefined) {
+    if (this._readyState === WebSocket.CLOSING || this._readyState === WebSocket.CLOSED) {
+      return;
+    }
+    let closeCode = 1000;
+    if (code !== undefined) {
+      const value = Number(code);
+      if (value !== 1000 && !(value >= 3000 && value <= 4999)) {
+        throw webApiError("InvalidAccessError", "WebSocket.close: invalid close code " + String(code));
+      }
+      closeCode = value;
+    }
+    let closeReason = "";
+    if (reason !== undefined) {
+      closeReason = String(reason);
+      if (utf8EncodeBytes(closeReason).length > 123) {
+        throw webApiError("SyntaxError", "WebSocket.close: reason is longer than 123 bytes");
+      }
+    }
+    if (this._readyState === WebSocket.CONNECTING) {
+      if (this._request !== null) {
+        try {
+          this._request.destroy();
+        } catch (ignored) {
+          void ignored;
+        }
+      }
+      this._failConnect(new Error("WebSocket is closed before the connection is established"));
+      return;
+    }
+    this._sentClose = true;
+    this._closeCode = closeCode;
+    this._closeReason = closeReason;
+    this._writeFrame(8, webSocketClosePayload(closeCode, closeReason));
+    this._readyState = WebSocket.CLOSING;
+  }
+
+  _connect(parsed, secure) {
+    const key = bridge().cryptoRandomBytes(16);
+    const headers = {
+      Connection: "Upgrade",
+      Upgrade: "websocket",
+      "Sec-WebSocket-Key": key,
+      "Sec-WebSocket-Version": "13",
+    };
+    if (this._protocols.length > 0) {
+      headers["Sec-WebSocket-Protocol"] = this._protocols.join(", ");
+    }
+    const options = {
+      host: parsed.hostname,
+      port: parsed.port === "" ? (secure ? 443 : 80) : Number(parsed.port),
+      path: (parsed.pathname || "/") + parsed.search,
+      headers: headers,
+      method: "GET",
+    };
+    let request;
+    try {
+      request = secure ? https.request(options) : http.request(options);
+    } catch (error) {
+      this._failConnect(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
+    this._request = request;
+    request.on("upgrade", (response, socket, head) => {
+      this._onUpgrade(response, socket, head, key);
+    });
+    request.on("response", (response) => {
+      const status = response.statusCode;
+      this._failConnect(new Error("WebSocket: server responded with HTTP " + status));
+      try {
+        request.destroy();
+      } catch (ignored) {
+        void ignored;
+      }
+    });
+    request.on("error", (error) => {
+      this._failConnect(error instanceof Error ? error : new Error(String(error)));
+    });
+    request.end();
+  }
+
+  _onUpgrade(response, socket, head, key) {
+    if (this._readyState !== WebSocket.CONNECTING) {
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+      return;
+    }
+    const accept = String(response.headers["sec-websocket-accept"] || "").trim();
+    const upgrade = String(response.headers["upgrade"] || "").toLowerCase();
+    const expected = encodeBase64(sha1Bytes(asciiEncodeBytes(key + WEBSOCKET_GUID)));
+    if (response.statusCode !== 101 || upgrade !== "websocket" || accept !== expected) {
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+      this._failConnect(new Error("WebSocket: invalid upgrade response"));
+      return;
+    }
+    const selected = response.headers["sec-websocket-protocol"];
+    if (selected !== undefined) {
+      const chosen = String(selected).trim();
+      if (!this._protocols.includes(chosen)) {
+        if (!socket.destroyed) {
+          socket.destroy();
+        }
+        this._failConnect(new Error("WebSocket: server selected an unrequested subprotocol"));
+        return;
+      }
+      this._protocol = chosen;
+    }
+    this._extensions = String(response.headers["sec-websocket-extensions"] || "");
+    this._socket = socket;
+    this._readyState = WebSocket.OPEN;
+    this._emit("open", new Event("open"));
+    if (this._readyState === WebSocket.CLOSED) {
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+      return;
+    }
+    socket.on("data", (chunk) => this._onData(chunk));
+    socket.on("end", () => this._onSocketEnd());
+    socket.on("close", () => this._onSocketClose());
+    socket.on("error", (error) => this._onSocketError(error));
+    if (head !== undefined && head !== null && head.length > 0) {
+      this._onData(head);
+    }
+  }
+
+  _failConnect(error) {
+    if (this._closeEmitted || this._readyState === WebSocket.CLOSED) {
+      return;
+    }
+    this._socket = null;
+    if (this._request !== null) {
+      try {
+        this._request.destroy();
+      } catch (ignored) {
+        void ignored;
+      }
+      this._request = null;
+    }
+    this._emitError(error);
+    this._emitClose(false, 1006, "");
+  }
+
+  _emitError(error) {
+    if (this._closeEmitted) {
+      return;
+    }
+    const event = new Event("error");
+    event.error = error;
+    this._emit("error", event);
+  }
+
+  _emitClose(wasClean, code, reason) {
+    if (this._closeEmitted) {
+      return;
+    }
+    this._closeEmitted = true;
+    this._readyState = WebSocket.CLOSED;
+    this._emit("close", new CloseEvent("close", { wasClean: wasClean, code: code, reason: reason }));
+  }
+
+  _emit(type, event) {
+    const handler = this["_on" + type];
+    if (typeof handler === "function") {
+      try {
+        handler.call(this, event);
+      } catch (error) {
+        if (typeof console !== "undefined" && console !== null && typeof console.error === "function") {
+          console.error(error);
+        }
+      }
+    }
+    this.dispatchEvent(event);
+  }
+
+  _sendFrame(opcode, payload) {
+    if (opcode === 1 || opcode === 2) {
+      this._bufferedAmount += payload.length;
+      const bytes = payload.length;
+      this._writeFrame(opcode, payload, () => {
+        this._bufferedAmount -= bytes;
+        if (this._bufferedAmount < 0) {
+          this._bufferedAmount = 0;
+        }
+      });
+      return;
+    }
+    this._writeFrame(opcode, payload);
+  }
+
+  _writeFrame(opcode, payload, callback = undefined) {
+    const socket = this._socket;
+    if (socket === null || socket.destroyed) {
+      if (typeof callback === "function") {
+        callback();
+      }
+      return;
+    }
+    const frame = encodeWebSocketFrame(opcode, payload);
+    try {
+      socket.write(frame, (error) => {
+        void error;
+        if (typeof callback === "function") {
+          callback();
+        }
+      });
+    } catch (error) {
+      if (typeof callback === "function") {
+        callback();
+      }
+      this._emitError(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
+  _onData(chunk) {
+    if (this._readyState === WebSocket.CLOSED) {
+      return;
+    }
+    const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+    this._buffer = concatByteArrays(this._buffer, bytes);
+    this._drainFrames();
+  }
+
+  _drainFrames() {
+    while (this._readyState !== WebSocket.CLOSED) {
+      const buffer = this._buffer;
+      if (buffer.length < 2) {
+        return;
+      }
+      const first = buffer[0];
+      const second = buffer[1];
+      const fin = (first & 0x80) !== 0;
+      if ((first & 0x70) !== 0) {
+        this._protocolError("reserved frame bits are set");
+        return;
+      }
+      const opcode = first & 0x0f;
+      const masked = (second & 0x80) !== 0;
+      let length = second & 0x7f;
+      let offset = 2;
+      if (length === 126) {
+        if (buffer.length < 4) {
+          return;
+        }
+        length = (buffer[2] << 8) | buffer[3];
+        offset = 4;
+      } else if (length === 127) {
+        if (buffer.length < 10) {
+          return;
+        }
+        const high =
+          ((buffer[2] << 24) | (buffer[3] << 16) | (buffer[4] << 8) | buffer[5]) >>> 0;
+        const low =
+          ((buffer[6] << 24) | (buffer[7] << 16) | (buffer[8] << 8) | buffer[9]) >>> 0;
+        if (high !== 0 || low > 0x7fffffff || low > WEBSOCKET_MAX_FRAME) {
+          this._protocolError("frame is too large");
+          return;
+        }
+        length = low;
+        offset = 10;
+      }
+      if (length > WEBSOCKET_MAX_FRAME) {
+        this._protocolError("frame is too large");
+        return;
+      }
+      let mask = null;
+      if (masked) {
+        if (buffer.length < offset + 4) {
+          return;
+        }
+        mask = buffer.subarray(offset, offset + 4);
+        offset += 4;
+      }
+      if (buffer.length < offset + length) {
+        return;
+      }
+      let payload = buffer.subarray(offset, offset + length);
+      if (mask !== null) {
+        payload = applyMask(payload, mask);
+      }
+      this._buffer = buffer.subarray(offset + length);
+      this._handleFrame(fin, opcode, payload);
+    }
+  }
+
+  _handleFrame(fin, opcode, payload) {
+    if (opcode >= 8) {
+      if (!fin || payload.length > 125) {
+        this._protocolError("invalid control frame");
+        return;
+      }
+      if (opcode === 9) {
+        this._writeFrame(10, payload);
+        return;
+      }
+      if (opcode === 10) {
+        return;
+      }
+      if (opcode === 8) {
+        this._handleCloseFrame(payload);
+        return;
+      }
+      this._protocolError("unknown control frame");
+      return;
+    }
+    if (opcode === 0) {
+      if (this._fragmentOpcode === 0) {
+        this._protocolError("unexpected continuation frame");
+        return;
+      }
+      this._fragments.push(payload);
+      this._fragmentLength += payload.length;
+      if (!fin) {
+        return;
+      }
+      if (this._fragmentLength > WEBSOCKET_MAX_FRAME) {
+        this._protocolError("message is too large");
+        return;
+      }
+      const assembled = concatByteList(this._fragments, this._fragmentLength);
+      const messageOpcode = this._fragmentOpcode;
+      this._fragments = [];
+      this._fragmentLength = 0;
+      this._fragmentOpcode = 0;
+      this._deliverMessage(messageOpcode, assembled);
+      return;
+    }
+    if (opcode === 1 || opcode === 2) {
+      if (this._fragmentOpcode !== 0) {
+        this._protocolError("unexpected data frame while a message is fragmented");
+        return;
+      }
+      if (fin) {
+        this._deliverMessage(opcode, payload);
+        return;
+      }
+      this._fragmentOpcode = opcode;
+      this._fragments = [payload];
+      this._fragmentLength = payload.length;
+      return;
+    }
+    this._protocolError("unknown opcode");
+  }
+
+  _handleCloseFrame(payload) {
+    if (payload.length === 1) {
+      this._protocolError("invalid close payload");
+      return;
+    }
+    let code = 1005;
+    let reason = "";
+    if (payload.length >= 2) {
+      code = (payload[0] << 8) | payload[1];
+      reason = utf8DecodeBytes(payload.subarray(2));
+    }
+    this._receivedClose = true;
+    this._wasClean = true;
+    this._closeCode = code;
+    this._closeReason = reason;
+    if (!this._sentClose) {
+      this._sentClose = true;
+      this._writeFrame(8, code === 1005 ? new Uint8Array(0) : webSocketClosePayload(code, ""));
+    }
+    this._readyState = WebSocket.CLOSING;
+    if (this._socket !== null && !this._socket.destroyed) {
+      this._socket.end();
+    }
+  }
+
+  _deliverMessage(opcode, payload) {
+    if (this._readyState === WebSocket.CLOSED) {
+      return;
+    }
+    let data;
+    if (opcode === 1) {
+      data = utf8DecodeBytes(payload);
+    } else if (this._binaryType === "blob" && typeof globalThis.Blob === "function") {
+      data = new globalThis.Blob([payload]);
+    } else {
+      data = payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength);
+    }
+    this._emit(
+      "message",
+      new MessageEvent("message", { data: data, origin: this._origin }),
+    );
+  }
+
+  _protocolError(message) {
+    this._emitError(new Error("WebSocket: " + message));
+    if (!this._sentClose) {
+      this._sentClose = true;
+      this._writeFrame(8, webSocketClosePayload(1002, ""));
+    }
+    this._readyState = WebSocket.CLOSING;
+    if (this._socket !== null && !this._socket.destroyed) {
+      this._socket.destroy();
+    }
+  }
+
+  _onSocketEnd() {
+    // The peer half-closed; wait for the socket close event to finish.
+  }
+
+  _onSocketClose() {
+    if (this._closeEmitted) {
+      return;
+    }
+    if (!this._receivedClose) {
+      this._emitError(new Error("WebSocket: connection closed abnormally"));
+    }
+    const wasClean = this._wasClean;
+    this._emitClose(wasClean, wasClean ? this._closeCode : 1006, wasClean ? this._closeReason : "");
+  }
+
+  _onSocketError(error) {
+    if (this._closeEmitted) {
+      return;
+    }
+    this._emitError(error instanceof Error ? error : new Error(String(error)));
+  }
+}
+
+WebSocket.CONNECTING = 0;
+WebSocket.OPEN = 1;
+WebSocket.CLOSING = 2;
+WebSocket.CLOSED = 3;
+WebSocket.prototype.CONNECTING = 0;
+WebSocket.prototype.OPEN = 1;
+WebSocket.prototype.CLOSING = 2;
+WebSocket.prototype.CLOSED = 3;
+
 function installConsoleBasics() {
   if (typeof console === "undefined" || console === null) {
     return;
@@ -3172,6 +4036,15 @@ function installWebBasics() {
   }
   if (typeof globalThis.fetch === "undefined") {
     defineGlobal("fetch", fetch);
+  }
+  if (typeof globalThis.MessageEvent === "undefined") {
+    defineGlobal("MessageEvent", MessageEvent);
+  }
+  if (typeof globalThis.CloseEvent === "undefined") {
+    defineGlobal("CloseEvent", CloseEvent);
+  }
+  if (typeof globalThis.WebSocket === "undefined") {
+    defineGlobal("WebSocket", WebSocket);
   }
 }
 

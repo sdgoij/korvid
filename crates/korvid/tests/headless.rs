@@ -2563,6 +2563,225 @@ fn node_http_streams_chunked_request_bodies_to_server() -> Result<(), String> {
     Ok(())
 }
 
+const NODE_WEBSOCKET_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import http from "node:http";
+import { createHash } from "node:crypto";
+
+const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+function serverFrame(opcode, payload) {
+  const bytes = Buffer.from(payload);
+  const length = bytes.length;
+  if (length < 126) {
+    return Buffer.concat([Buffer.from([0x80 | opcode, length]), bytes]);
+  }
+  const head = Buffer.alloc(4);
+  head[0] = 0x80 | opcode;
+  head[1] = 126;
+  head[2] = (length >> 8) & 0xff;
+  head[3] = length & 0xff;
+  return Buffer.concat([head, bytes]);
+}
+
+export default async function main(app) {
+  const state = {
+    opened: false,
+    protocol: "",
+    early: "",
+    messages: "",
+    long: 0,
+    binary: "",
+    pong: "",
+    ready: -1,
+    close: "",
+    closed: false,
+    errors: "",
+    deniedError: false,
+    denied: "",
+    serverClosed: false,
+    failure: "",
+  };
+  const server = http.createServer((req, res) => {
+    res.writeHead(404, { "Content-Length": 0 });
+    res.end();
+  });
+  server.on("close", () => {
+    state.serverClosed = true;
+  });
+  server.on("error", (error) => {
+    state.failure += "listen:" + error.message;
+  });
+  server.on("upgrade", (req, socket, head) => {
+    if (req.url !== "/chat") {
+      socket.destroy();
+      return;
+    }
+    const key = String(req.headers["sec-websocket-key"] || "");
+    const accept = createHash("sha1").update(key + GUID).digest("base64");
+    const protocol = String(req.headers["sec-websocket-protocol"] || "");
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + accept + "\r\n" +
+        "Sec-WebSocket-Protocol: " + protocol + "\r\n\r\n",
+    );
+    let buffer = Buffer.from(head || []);
+    const sendFrame = (opcode, payload) => socket.write(serverFrame(opcode, payload));
+    const handle = (opcode, payload) => {
+      if (opcode === 1) {
+        const text = payload.toString();
+        if (text === "hello") {
+          sendFrame(1, Buffer.from("echo:hello"));
+          sendFrame(2, Buffer.from([1, 2, 3]));
+          sendFrame(9, Buffer.from("hb"));
+        } else if (text.length > 100) {
+          state.long = text.length;
+        } else {
+          state.messages += text + ";";
+        }
+      } else if (opcode === 10) {
+        state.pong = payload.toString();
+        sendFrame(1, Buffer.from("done"));
+      } else if (opcode === 8) {
+        sendFrame(8, payload);
+        socket.end();
+      } else if (opcode === 9) {
+        sendFrame(10, payload);
+      }
+    };
+    const drain = () => {
+      while (buffer.length >= 2) {
+        const first = buffer[0];
+        const second = buffer[1];
+        const opcode = first & 0x0f;
+        const masked = (second & 0x80) !== 0;
+        let length = second & 0x7f;
+        let offset = 2;
+        if (length === 126) {
+          if (buffer.length < 4) return;
+          length = (buffer[2] << 8) | buffer[3];
+          offset = 4;
+        } else if (length === 127) {
+          if (buffer.length < 10) return;
+          length = buffer[6] * 0x1000000 + (buffer[7] << 16) + (buffer[8] << 8) + buffer[9];
+          offset = 10;
+        }
+        let mask = null;
+        if (masked) {
+          if (buffer.length < offset + 4) return;
+          mask = [buffer[offset], buffer[offset + 1], buffer[offset + 2], buffer[offset + 3]];
+          offset += 4;
+        }
+        if (buffer.length < offset + length) return;
+        const payload = Buffer.alloc(length);
+        for (let index = 0; index < length; index++) {
+          const value = buffer[offset + index];
+          payload[index] = masked ? value ^ mask[index & 3] : value;
+        }
+        buffer = buffer.subarray(offset + length);
+        handle(opcode, payload);
+      }
+    };
+    socket.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      drain();
+    });
+    drain();
+  });
+  const openDenied = (port) => {
+    const denied = new WebSocket("ws://127.0.0.1:" + port + "/denied");
+    denied.onerror = () => {
+      state.deniedError = true;
+    };
+    denied.onclose = (event) => {
+      state.denied = event.code + ":" + event.wasClean;
+      server.close();
+    };
+  };
+  server.on("listening", () => {
+    const port = server.address().port;
+    const ws = new WebSocket("ws://127.0.0.1:" + port + "/chat", ["chat"]);
+    ws.binaryType = "arraybuffer";
+    try {
+      ws.send("early");
+    } catch (error) {
+      state.early = error.name;
+    }
+    ws.onopen = () => {
+      state.opened = true;
+      state.protocol = ws.protocol;
+      ws.send("hello");
+      ws.send("x".repeat(300));
+    };
+    ws.onerror = () => {
+      state.errors += "e";
+    };
+    ws.onmessage = (event) => {
+      if (typeof event.data === "string") {
+        state.messages += event.data + ";";
+        if (event.data === "done") {
+          ws.close(1000, "bye");
+        }
+      } else {
+        state.binary = Array.from(new Uint8Array(event.data)).join(",");
+      }
+    };
+    ws.onclose = (event) => {
+      state.closed = true;
+      state.close = event.code + ":" + event.reason + ":" + event.wasClean;
+      state.ready = ws.readyState;
+      openDenied(port);
+    };
+  });
+  server.listen(0, "127.0.0.1");
+
+  await app.openWindow({}, () =>
+    div().child(
+      "opened=" + state.opened +
+        "|protocol=" + state.protocol +
+        "|early=" + state.early +
+        "|messages=" + state.messages +
+        "|binary=" + state.binary +
+        "|long=" + state.long +
+        "|pong=" + state.pong +
+        "|ready=" + state.ready +
+        "|close=" + state.close +
+        "|closed=" + state.closed +
+        "|errors=" + state.errors +
+        "|deniedError=" + state.deniedError +
+        "|denied=" + state.denied +
+        "|serverClosed=" + state.serverClosed +
+        "|failure=" + state.failure,
+    ),
+  );
+}
+"#;
+
+#[test]
+fn node_websocket_client_round_trip() -> Result<(), String> {
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", NODE_WEBSOCKET_APP)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let expected = "opened=true|protocol=chat|early=InvalidStateError|messages=echo:hello;done;|binary=1,2,3|long=300|pong=hb|ready=3|close=1000:bye:true|closed=true|errors=|deniedError=true|denied=1006:false|serverClosed=true|failure=";
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == expected {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("websocket client did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
 const TLS_CLIENT_CERT: &[u8] = include_bytes!("fixtures/tls-client-cert.der");
 const TLS_CLIENT_KEY: &[u8] = include_bytes!("fixtures/tls-client-key.der");
 

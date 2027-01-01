@@ -57,7 +57,7 @@ The answer changes completely depending on which of these is meant:
 | Target | Description | Current verdict |
 |---|---|---|
 | **1. Unmodified desktop VS Code** | Start the VS Code Electron app (main process + Chromium renderer + Node extension host) as a Korvid-managed app | **Blocked at multiple layers.** Needs Electron, a browser DOM/CSS renderer, Node extension host, native addons and OS shell APIs. |
-| **2. VS Code Web in a Korvid window** | Embed the existing browser workbench in a web engine and provide file/system services through Korvid | **Not possible today.** Korvid has no webview/web-engine primitive, DOM, IndexedDB, WebSocket or Web Worker runtime. |
+| **2. VS Code Web in a Korvid window** | Embed the existing browser workbench in a web engine and provide file/system services through Korvid | **Not possible today.** Korvid has no webview/web-engine primitive, DOM, IndexedDB, EventSource or Web Worker runtime (only a `WebSocket` client global). |
 | **3. Korvid-native VS Code port** | Rewrite the workbench, Monaco/editor and terminal against Korvid's React/GPUI host tree and kit components | **Long-term possibility for a subset.** Core shell is plausible with current primitives; full extension/API compatibility is not. |
 | **4. Korvid-native IDE with VS Code-compatible pieces** | Build a Korvid IDE using Korvid UI, reuse pure JS language/WASM libraries, and add a Node-compatible extension host process | **Pragmatic delivery path.** Depends on the P0 runtime investments below; option C is the ambitious browser-compatibility track. |
 
@@ -128,7 +128,7 @@ categories below are the ones that matter for Korvid, not an exhaustive list.
 | **Native addons** | `node-pty`, `@vscode/sqlite3`, `@vscode/spdlog`, `@parcel/watcher`, `native-keymap`, `native-is-elevated`, `@vscode/windows-mutex`, `@vscode/windows-process-tree`, `@vscode/windows-registry`, `@vscode/native-watchdog`, `@vscode/policy-watcher`, `@vscode/deviceid`, `@vscode/sudo-prompt`, `@vscode/os-proxy-resolver`, `kerberos`, `@vscode/sandbox-runtime` | PTYs, SQLite storage, logging, file watching, keyboard layouts, Windows integration, policy and OS services | **Partial.** The N-API 8 bridge exists, but there is no libuv event loop, no install scripts, and only prebuilt target-matching assets or package-specific adapters are supported. |
 | **WASM/language** | `vscode-oniguruma`, `@vscode/tree-sitter-wasm`, `@vscode/vscode-languagedetection` | Syntax highlighting, Tree-sitter parsing, language detection | **Promising.** Korvid imports `.wasm` and exposes `WebAssembly`; package loaders and any browser assumptions need spikes. |
 | **Browser UI/terminal** | `@xterm/xterm` and addons, `@xterm/headless`, `vscode-textmate`, `vscode-regexpp` | Terminal rendering, tokenization, regex handling | **Mostly blocked for UI packages.** xterm expects DOM/Canvas/WebGL; TextMate/oniguruma may be reusable separately. |
-| **Network/remote** | `ws`, `undici`, `ssh2`, `tar`, `yauzl`, `yazl`, `http-proxy-agent`, `https-proxy-agent`, Microsoft dev-tunnel packages, `libsodium-wrappers`, `@hpke/core` | Extension marketplace, remote SSH/tunnels, authentication, downloads, sync | **Mostly missing.** `fetch` is buffered HTTP only; there are no WebSockets, TLS/SSH, proxy/cookie or streaming APIs. |
+| **Network/remote** | `ws`, `undici`, `ssh2`, `tar`, `yauzl`, `yazl`, `http-proxy-agent`, `https-proxy-agent`, Microsoft dev-tunnel packages, `libsodium-wrappers`, `@hpke/core` | Extension marketplace, remote SSH/tunnels, authentication, downloads, sync | **Partial.** `fetch` is buffered HTTP, the `ws` package compiles and runs over the socket stack, and the global `WebSocket` client covers handshakes; there are no SSH, proxy/cookie or streaming-`fetch` APIs. |
 | **Build/dev/test** | `typescript`, `playwright`, `playwright-core`, `chrome-remote-interface`, gulp/pnpm scripts | Building, testing and smoke-testing VS Code | Not a runtime requirement for a port, but shows the existing pipeline is not a Korvid project. |
 | **Pure JS libraries** | `zod`, `minimist`, `katex`, `vscode-regexpp`, much of the VS Code workbench code itself | Schema validation, CLI parsing, math rendering, utilities | **Often portable** if they avoid DOM and unsupported Node modules; package graph and CJS breadth still matter. |
 
@@ -191,7 +191,9 @@ The relevant current capabilities, from the Korvid design documents:
 - **WebAssembly:** `.wasm` module imports and `WebAssembly` APIs; assets
   available by logical path.
 - **Web APIs:** pure-JS `TextEncoder`/`TextDecoder`, `URL`, `structuredClone`,
-  `EventTarget`, `AbortController`; host-backed `requestAnimationFrame`,
+  `EventTarget`, `AbortController`, `MessageEvent`/`CloseEvent` and a
+  `WebSocket` client (ws/wss over the socket stack, capability-gated by `net`);
+  host-backed `requestAnimationFrame`,
   `navigator.clipboard`, `ResizeObserver`, `localStorage`/`sessionStorage`
   (capability-gated) and buffered `fetch` (capability-gated, HTTP/HTTPS only).
 - **Filesystem:** `fs`/`fs/promises` capability-gated; text/binary reads,
@@ -233,8 +235,8 @@ cannot start or run without it).
 | **Workers/threads** | Web Workers in browser code; `worker_threads` in Node; background language services | `node:worker_threads` worker realms on OS threads with copied MessagePorts; no DOM/Web Workers | **Partial.** Long JS work can move off the UI thread, but extension-host integration and worker limits remain. |
 | **Native addons** | Many N-API/native packages, some built or selected per platform; libuv event loop for some addons | N-API 8 bridge; prebuilt assets; adapters; no uv loop; no install scripts | **Partial / blocker depending on package.** Some packages can load today (see compatibility matrix); `node-pty`, storage, watcher and OS integration need either prebuilt assets/adapters or runtime work. |
 | **Filesystem** | Full Node `fs`, binary reads/writes, permissions, recursive operations, watching, atomic patterns, rename/link | Text/binary reads and binary writes, append, recursive mkdir/rm, rename/copy, realpath, symlink/link, chmod, stat metadata, a polling `fs.watch`, file descriptors/FileHandle and read/write streams | **Major gap.** VS Code file editing, extension installs, backups, SCM and watchers all need a fuller filesystem contract. |
-| **Networking** | Streaming HTTP, WebSockets, TLS/SSH, proxies, cookies, certificate stores, downloads, tunnel/marketplace clients | `fetch` is buffered (capability-gated, absolute HTTP/HTTPS); `node:net`/`tls` sockets and `node:http`/`https` stream request and response bodies with `upgrade`; no WebSocket/EventSource globals, proxies, cookies, SSH, HTTP/2 or connection pooling | **Major gap.** Remote development, extension marketplace, GitHub/Copilot and many extensions depend on these. |
-| **Web platform** | DOM, CSSOM, HTML, forms, IndexedDB, Web Workers, WebSockets, Web File System Access, browser history | No DOM/CSSOM; capability-backed storage, RAF, clipboard, ResizeObserver; buffered fetch | **Blocker for unmodified UI.** The workbench and Monaco are DOM/CSS applications. |
+| **Networking** | Streaming HTTP, WebSockets, TLS/SSH, proxies, cookies, certificate stores, downloads, tunnel/marketplace clients | `fetch` is buffered (capability-gated, absolute HTTP/HTTPS); `node:net`/`tls` sockets and `node:http`/`https` stream request and response bodies with `upgrade`; a global `WebSocket` client (ws/wss) sits on that stack; no `EventSource`, proxies, cookies, SSH, HTTP/2 or connection pooling | **Major gap.** Remote development, extension marketplace, GitHub/Copilot and many extensions depend on these. |
+| **Web platform** | DOM, CSSOM, HTML, forms, IndexedDB, Web Workers, WebSockets, Web File System Access, browser history | No DOM/CSSOM; capability-backed storage, RAF, clipboard, ResizeObserver; buffered fetch; WebSocket client global | **Blocker for unmodified UI.** The workbench and Monaco are DOM/CSS applications. |
 | **Canvas/WebGL** | Monaco/xterm rendering and optional WebGL terminal addon; HTMLCanvasElement/2D/WebGL | Korvid `canvas` paint callback only; no HTMLCanvasElement/2D/WebGL | **Blocker for xterm/Monaco as-is.** A native terminal/editor would be required, or a web engine. |
 | **OS shell** | Menus, file dialogs, tray, single instance, file associations, deep links, auto-update, recent files, global shortcuts, native keymap, process tree, policies, Windows registry/mutex | Window actions, clipboard, title/close/focus, assets | **Major gap.** Needed for desktop parity even before VS Code's own features. |
 | **Editor/terminal** | Monaco editor with large-document, multi-cursor, selection, IME, syntax highlighting, decorations, minimap; xterm terminal with PTY | Simple `CodeEditor` kit component; no terminal/PTY; paint-only canvas | **Major UI effort.** Reusing VS Code's editor code would require a DOM/CSS implementation or a deep adapter. |
@@ -457,8 +459,9 @@ These are useful for any serious desktop app, not only VS Code.
 - **Full filesystem contract:** binary read/write, rename/link/symlink,
   recursive operations, permissions, atomic-write patterns and a JS-visible
   watcher. Keep capability gating and add per-path policies where needed.
-- **Streaming and socket network stack:** streaming request/response bodies,
-  WebSocket/EventSource, TLS certificate handling, proxy configuration, cookies
+- **Streaming and socket network stack:** streaming request/response bodies
+  (done for `node:http`/`https`), WebSocket (client global done)/EventSource,
+  TLS certificate handling, proxy configuration, cookies
   and a host allowlist model. Preserve the current capability gate and add
   explicit runtime permissions for extensions.
 - **Native addon gaps:** test real VS Code native packages, add a libuv event
@@ -631,6 +634,12 @@ full VS Code `out/` build.
   `Socket.write()` backpressures and emits `drain`; `http.Server` enforces
   `headersTimeout`, `requestTimeout`, `keepAliveTimeout` and `setTimeout` idle
   timeouts. A headless test asserts the idle-header timeout closes the socket.
+- The prelude installs a WHATWG `WebSocket` client (with `MessageEvent` and
+  `CloseEvent`) over `node:http`'s `upgrade` socket: ws/wss URLs, subprotocol
+  negotiation, masked client frames, fragmentation, ping/pong, close handshake
+  and `net`-capability gating via the socket stack. A headless test runs a
+  client against an in-app `http.createServer` upgrade endpoint (subprotocol,
+  text/binary/ping/close frames and a 404 handshake rejection).
 - Missing optional peer requires now fall back to matching built-in adapters
   (`utf-8-validate` and `bufferutil`), so `ws@8.23.1` passes `korvid check` and
   completes a real server+client WebSocket round-trip in the scratch probe.

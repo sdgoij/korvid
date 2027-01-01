@@ -140,9 +140,14 @@ The prelude also installs web-standard basics on `globalThis` when absent
 (`TextEncoder`/`TextDecoder`, `atob`/`btoa`, `performance`, `URL`/
 `URLSearchParams`, `structuredClone`, `EventTarget`/`Event`/`CustomEvent`,
 `AbortController`/`AbortSignal`, `requestAnimationFrame`/`cancelAnimationFrame`,
-`navigator` with a clipboard) and a `process` object backed by the bridge
+`navigator` with a clipboard, `MessageEvent`/`CloseEvent` and a `WebSocket`
+client over `node:http`'s `upgrade` socket and `node:net` sockets, gated by the
+`net` capability) and a `process` object backed by the bridge
 (`argv`, `env`, `cwd`, `platform`, `arch`, `version`, `versions`, `pid`,
-`nextTick`). Installation is pure JS and never calls a host operation.
+`nextTick`). Installation is pure JS and never calls a host operation; the
+prelude statically imports `node:http`/`node:https`, so the runner and the
+compiled-snapshot builder register the built-in node modules before the
+prelude is linked.
 
 A window's component may carry a `__korvidWindowRenderer` hook (used by
 `"korvid/react"`). The prelude delegates that window's `__korvid_render`,

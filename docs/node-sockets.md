@@ -36,6 +36,11 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
   timeout/abort handling. Headless tests cover a GET response, a 101 upgrade
   with a live socket round-trip, and streamed chunked request bodies over both
   a scripted socket and `http.createServer`.
+- A global WHATWG `WebSocket` client (`MessageEvent`/`CloseEvent` included)
+  now sits in the prelude on top of `http.request`/`https.request` upgrades:
+  ws/wss URLs, subprotocol negotiation, masked frames, fragmentation,
+  ping/pong and the close handshake. A headless test runs the client against
+  an in-app `http.createServer` upgrade endpoint.
 - Missing optional peers now resolve to matching built-in adapters (`utf-8-validate`,
   `bufferutil`) in the package graph, so `ws@8.23.1` passes `korvid check`.
 - `[capabilities] net_listen` is an optional separate listen policy (inherits
@@ -79,7 +84,7 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
 
 ## Non-goals (first iteration)
 
-- HTTP/2, HTTP/3, QUIC, WebFetch, WebSocket globals.
+- HTTP/2, HTTP/3, QUIC, WebFetch, `EventSource`.
 - Unix domain sockets and IPC; IPv6 happy-eyeballs.
 - Keep-alive pooling by default; proxies; client certificates; OCSP/CRL.
 - Full Node `tls` options (`secureContext`, PSK, ALPN beyond `http/1.1`).

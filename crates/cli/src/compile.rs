@@ -438,6 +438,12 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
         .eval(&node_env)
         .map_err(|error| CompileError::Context(describe_js_error(&mut context, &error, None, None)))?;
 
+    // Register the built-in node modules before the prelude is compiled: the
+    // prelude imports node:http/node:https for the WebSocket client, and
+    // compiled snapshots restore whatever its module graph loaded.
+    for (specifier, source) in NODE_MODULE_SOURCES {
+        context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
+    }
     let prelude = context
         .compile_module("korvid", Some("korvid"), PRELUDE_SOURCE)
         .map_err(|error| CompileError::Module {
@@ -460,9 +466,6 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     context.add_module_source("korvid/test", TEST_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
     context.add_module_source("korvid/react", REACT_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
     context.add_module_source("korvid/kit", KIT_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
-    for (specifier, source) in NODE_MODULE_SOURCES {
-        context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
-    }
     for (specifier, source) in korvid::adapters::ADAPTER_MODULE_SOURCES {
         context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
     }
