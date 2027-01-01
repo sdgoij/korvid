@@ -866,6 +866,16 @@ constructor's own work — three `new Uint8Array`/`Uint32Array` allocations per
 string — where Slag is ~25–30× Node rather than ~2×, the next target on this
 path.
 
+**Related Slag fix (`a14bc73b`).** While measuring this, a certified-body
+divergence turned up: a block-scoped `let`/`const` read before its declaration
+(the scope's own TDZ read) threw `ReferenceError` on the first execution but
+returned the previous execution's value when a loop, `switch`, `do`/`while` or
+`for`/`of` re-entered the block. The report is
+`slag/.agents/notes/issue-stale-tdz-loop-reentry.md`; the fix adds
+`Step::ResetTdz`, emitted at the entry of a block that has such a read (and at
+`switch` entry), so a block with no TDZ read pays nothing. Korvid pins the
+fix here.
+
 **Size observation.** Payload growth from a bytes module is small: in a minimal
 project the snapshot payload is 1,972,493 bytes with no packages and 2,470,417
 bytes with `onig.wasm` (466,610 bytes) — about 6.6% overhead over the raw wasm,
