@@ -578,6 +578,52 @@ fn worker_resource_limits_validate_and_apply_the_stack_size() -> Result<(), Stri
     wait_for(&app, "RangeError,TypeError,TypeError|limits:limits")
 }
 
+const HEAP_LIMIT_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const errors = [];
+  for (const resourceLimits of [{ maxOldGenerationSizeMb: 0 }, { maxOldGenerationSizeMb: "big" }]) {
+    try {
+      new Worker("src/worker.js", { resourceLimits: resourceLimits });
+      errors.push("none");
+    } catch (error) {
+      errors.push(error.name);
+    }
+  }
+  let exitCode = -1;
+  const worker = new Worker("src/worker.js", { resourceLimits: { maxOldGenerationSizeMb: 4 } });
+  worker.on("message", (message) => {
+    out = String(message);
+  });
+  worker.on("error", () => {
+    out = "error";
+  });
+  worker.on("exit", (code) => {
+    exitCode = code;
+  });
+  await app.openWindow({}, () => div().child(errors.join(",") + "|" + out + "|" + exitCode));
+}
+"#;
+
+const HEAP_LIMIT_WORKER: &str = r#"
+import { parentPort } from "node:worker_threads";
+
+const items = [];
+for (let index = 0; index < 2000000; index += 1) {
+  items.push({ index: index, text: "x".repeat(64) + index });
+}
+parentPort.postMessage("done:" + items.length);
+"#;
+
+#[test]
+fn worker_resource_limits_enforce_the_old_generation_heap() -> Result<(), String> {
+    let app = launch(HEAP_LIMIT_MAIN, HEAP_LIMIT_WORKER).map_err(|error| error.to_string())?;
+    wait_for(&app, "RangeError,TypeError|error|1")
+}
+
 const CYCLIC_MAIN: &str = r#"
 import { div } from "korvid";
 import { Worker } from "node:worker_threads";

@@ -279,6 +279,7 @@ writable streams, a minimal `process.stdin` readable stream, `process.ppid`
 and Unix `process.on('SIGINT')`-style signal listeners are available.
 `process.chdir` is gated by the fs capability and confined to a rooted fs.
 Process-tree teardown on Unix is implemented; worker `eval`/data-URL entries
-(including compiled builds) and `resourceLimits.stackSizeMb` are supported.
-Windows job objects, non-stack worker resource limits, `SharedArrayBuffer`/
-`sendHandle` and Windows named-pipe IPC remain open.
+(including compiled builds), `resourceLimits.stackSizeMb` and
+`resourceLimits.maxOldGenerationSizeMb` are supported. Windows job objects,
+young-generation worker resource limits, `SharedArrayBuffer`/`sendHandle`
+and Windows named-pipe IPC remain open.

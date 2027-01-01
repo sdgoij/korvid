@@ -443,8 +443,9 @@ builds a fresh Slag realm with the stock bridge and an 8 MiB stack, and
 `receiveMessageOnPort` and the `message`/`error`/`exit`/`online` events.
 Worker entries may be bundle modules, `data:` URLs or `eval: true` inline
 sources (compiled builds compile the inline source into the restored realm),
-and `resourceLimits.stackSizeMb` sizes the worker thread stack (heap limits are
-accepted but Slag does not enforce them). Messages use a JSON clone subset
+and `resourceLimits.stackSizeMb` sizes the worker thread stack while
+`resourceLimits.maxOldGenerationSizeMb` sets Slag's max-old-space heap ceiling
+(the other limit fields are accepted but not enforced). Messages use a JSON clone subset
 (primitives, arrays, plain objects, Date/RegExp/Error with `cause`, Map/Set,
 `DataView` and binary views as base64, with shared references and cycles
 preserved through reference tags; `SharedArrayBuffer` is rejected with

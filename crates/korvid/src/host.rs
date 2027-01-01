@@ -1145,6 +1145,14 @@ impl Shared {
         drop(fs_files);
     }
 
+    /// Bound this realm's accounted heap; a collection that cannot get under
+    /// the ceiling terminates execution (the engine's out-of-memory).
+    pub(crate) fn set_heap_limit(&self, bytes: usize) {
+        let engine_rc = self.engine();
+        let mut engine = engine_rc.borrow_mut();
+        engine.set_max_old_space(bytes);
+    }
+
     /// Give a worker realm its own manager over the process-wide port hub.
     pub(crate) fn set_worker_manager(&self, manager: WorkerManager) {
         self.state().borrow_mut().workers = manager;
@@ -6221,6 +6229,8 @@ struct WorkerSpawnOptions {
     code: Option<String>,
     #[serde(default)]
     stack_size_mb: Option<f64>,
+    #[serde(default)]
+    max_old_generation_size_mb: Option<f64>,
 }
 
 fn worker_stack_size(stack_size_mb: Option<f64>) -> Result<usize, String> {
@@ -6231,6 +6241,16 @@ fn worker_stack_size(stack_size_mb: Option<f64>) -> Result<usize, String> {
         return Err("Worker: resourceLimits.stackSizeMb must be between 0 and 1024".to_owned());
     }
     Ok(((mb * 1024.0 * 1024.0) as usize).max(64 * 1024))
+}
+
+fn worker_max_old_generation_bytes(mb: Option<f64>) -> Result<Option<usize>, String> {
+    let Some(mb) = mb else {
+        return Ok(None);
+    };
+    if !mb.is_finite() || mb <= 0.0 || mb > 1_048_576.0 {
+        return Err("Worker: resourceLimits.maxOldGenerationSizeMb must be a positive number".to_owned());
+    }
+    Ok(Some((mb * 1024.0 * 1024.0) as usize))
 }
 
 fn synthetic_worker_entry(bundle: &Bundle) -> String {
@@ -6336,9 +6356,11 @@ fn native_worker_spawn(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVal
         worker_data,
         code,
         stack_size_mb,
+        max_old_generation_size_mb,
         ..
     } = options;
     let stack_size = worker_stack_size(stack_size_mb).map_err(type_error)?;
+    let max_old_generation = worker_max_old_generation_bytes(max_old_generation_size_mb).map_err(type_error)?;
     let (manager, bundle) = {
         let state_rc = shared.state();
         let state = state_rc.borrow();
@@ -6356,7 +6378,7 @@ fn native_worker_spawn(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVal
     };
     let worker_data_json = worker_data.unwrap_or_else(|| "[\"u\"]".to_owned());
     let spawned = manager
-        .spawn(bundle, worker_data_json, stack_size)
+        .spawn(bundle, worker_data_json, stack_size, max_old_generation)
         .map_err(|message| type_error(format!("Worker: {message}")))?;
     Ok(JsValue::string(
         serde_json::json!({

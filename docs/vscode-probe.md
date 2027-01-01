@@ -171,7 +171,8 @@ The relevant current capabilities, from the Korvid design documents:
   (worker core: `Worker`, `MessageChannel`/`MessagePort`, `parentPort`,
   `workerData`, `terminate`, `ref`/`unref`, `receiveMessageOnPort`, nested and
   compiled-snapshot workers, `eval`/data-URL entries, port/`ArrayBuffer`
-  transfer, `resourceLimits.stackSizeMb`), `vm` (`Script`, sandbox contexts
+  transfer, `resourceLimits.stackSizeMb` and heap ceiling via
+  `maxOldGenerationSizeMb`), `vm` (`Script`, sandbox contexts
   and `compileFunction` over global `eval`/`Function`; not separate realms and
   no timeout), `zlib`; `process`
   is a subset
@@ -708,6 +709,6 @@ full VS Code `out/` build.
    `child_process`/`fork`/IPC, `[capabilities] process`): worker threads,
    child processes, source-bundle fork IPC, sync spawn/exec variants, Unix
    signal listeners and process-tree teardown have landed; Windows job objects,
-   non-stack worker limits and handle passing remain.
+   young-generation worker limits and handle passing remain.
 5. Start the P0 Node stdlib work using real package acceptance cases; this work
    is shared by options C and D.

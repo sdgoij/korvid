@@ -727,8 +727,10 @@ sender's buffer is detached via `ArrayBuffer.prototype.transfer`), and
 `receiveMessageOnPort` dequeues a pending message synchronously. Worker
 entries may be bundle modules, `data:` URLs or `eval: true` inline sources
 (compiled builds compile the inline source into the restored realm), and
-`resourceLimits.stackSizeMb` sizes the worker thread stack (heap limits are
-accepted but not enforced). One shared
+`resourceLimits.stackSizeMb` sizes the worker thread stack and
+`resourceLimits.maxOldGenerationSizeMb` sets Slag's max-old-space heap ceiling
+(worker execution terminates with an error when exceeded; the other limit
+fields are accepted but not enforced). One shared
 reader thread
 fans `process.stdin` chunks out to realms that started consuming stdin.
 `node:child_process` runs children as OS processes with pipe stdio and, for
