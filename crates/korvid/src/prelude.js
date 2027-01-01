@@ -4255,6 +4255,76 @@ EventSource.prototype.CONNECTING = 0;
 EventSource.prototype.OPEN = 1;
 EventSource.prototype.CLOSED = 2;
 
+// ---------------------------------------------------------------------------
+// Web Crypto (the subset ordinary packages use: getRandomValues, randomUUID)
+// ---------------------------------------------------------------------------
+
+const CRYPTO_RANDOM_MAX_BYTES = 65536;
+
+function cryptoIsIntegerTypedArray(value) {
+  if (!ArrayBuffer.isView(value) || value instanceof DataView) {
+    return false;
+  }
+  if (
+    value instanceof Int8Array ||
+    value instanceof Uint8Array ||
+    value instanceof Uint8ClampedArray ||
+    value instanceof Int16Array ||
+    value instanceof Uint16Array ||
+    value instanceof Int32Array ||
+    value instanceof Uint32Array
+  ) {
+    return true;
+  }
+  return (
+    (typeof BigInt64Array === "function" && value instanceof BigInt64Array) ||
+    (typeof BigUint64Array === "function" && value instanceof BigUint64Array)
+  );
+}
+
+function cryptoGetRandomValues(array) {
+  if (!cryptoIsIntegerTypedArray(array)) {
+    throw new TypeError("crypto.getRandomValues: argument must be an integer TypedArray");
+  }
+  const byteLength = array.byteLength;
+  if (byteLength > CRYPTO_RANDOM_MAX_BYTES) {
+    throw webApiError(
+      "QuotaExceededError",
+      "crypto.getRandomValues: the array exceeds 65536 bytes",
+    );
+  }
+  if (byteLength > 0) {
+    new Uint8Array(array.buffer, array.byteOffset, byteLength).set(randomBytes(byteLength));
+  }
+  return array;
+}
+
+function cryptoRandomUUID() {
+  const bytes = randomBytes(16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  let hex = "";
+  for (let index = 0; index < 16; index++) {
+    hex += (bytes[index] + 0x100).toString(16).slice(1);
+  }
+  return (
+    hex.slice(0, 8) +
+    "-" +
+    hex.slice(8, 12) +
+    "-" +
+    hex.slice(12, 16) +
+    "-" +
+    hex.slice(16, 20) +
+    "-" +
+    hex.slice(20)
+  );
+}
+
+const cryptoObject = {
+  getRandomValues: cryptoGetRandomValues,
+  randomUUID: cryptoRandomUUID,
+};
+
 function installConsoleBasics() {
   if (typeof console === "undefined" || console === null) {
     return;
@@ -4296,6 +4366,9 @@ function installWebBasics() {
       configurable: true,
     });
     defineGlobal("performance", performanceObject);
+  }
+  if (typeof globalThis.crypto === "undefined") {
+    defineGlobal("crypto", cryptoObject);
   }
   if (typeof globalThis.URL === "undefined") {
     defineGlobal("URL", URL);

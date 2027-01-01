@@ -165,8 +165,9 @@ easy to unit-test without a window.
 documented form.
 
 The prelude also installs web-standard basics on `globalThis` when absent
-(`TextEncoder`/`TextDecoder`, `atob`/`btoa`, `performance`, `URL`/
-`URLSearchParams`, `structuredClone`, `EventTarget`/`Event`/`CustomEvent`,
+(`TextEncoder`/`TextDecoder`, `atob`/`btoa`, `performance`, `crypto` with
+`getRandomValues`/`randomUUID`, `URL`/`URLSearchParams`, `structuredClone`,
+`EventTarget`/`Event`/`CustomEvent`,
 `AbortController`/`AbortSignal`, `requestAnimationFrame`/`cancelAnimationFrame`,
 `navigator` with a clipboard, `MessageEvent`/`CloseEvent`, a `WebSocket`
 client over `node:http`'s `upgrade` socket and `node:net` sockets, and an

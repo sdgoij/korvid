@@ -126,6 +126,23 @@ globalThis.__korvid = {
   monotonicNow() {
     return globalThis.__now_ms === undefined ? 0 : globalThis.__now_ms;
   },
+  cryptoRandomBytes(count) {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const bytes = [];
+    for (let i = 0; i < count; i++) {
+      bytes.push((i * 7 + 3) & 0xff);
+    }
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 3) {
+      const a = bytes[i];
+      const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+      const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+      out += alphabet[a >> 2] + alphabet[((a & 3) << 4) | (b >> 4)];
+      out += i + 1 < bytes.length ? alphabet[((b & 15) << 2) | (c >> 6)] : "=";
+      out += i + 2 < bytes.length ? alphabet[c & 63] : "=";
+    }
+    return out;
+  },
   processArgv() {
     return JSON.stringify(globalThis.__process_argv === undefined ? ["korvid", "test"] : globalThis.__process_argv);
   },
@@ -3365,6 +3382,101 @@ globalThis.__web_probe = {
         ])
     );
     assert_eq!(probe["performance"], serde_json::json!([12.5, 13.25, true]));
+    Ok(())
+}
+
+#[test]
+fn web_crypto_fills_typed_arrays_and_makes_uuids() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let probe = r#"
+import "korvid";
+
+const bytes = new Uint8Array(4);
+const returned = crypto.getRandomValues(bytes);
+
+// A view over a larger buffer fills only its own range.
+const big = new Uint8Array(8);
+const view = big.subarray(2, 6);
+crypto.getRandomValues(view);
+
+// The words view sees the same bytes the filler produced.
+const words = new Uint32Array(1);
+crypto.getRandomValues(words);
+
+// An empty array is accepted and stays empty.
+const empty = new Uint8Array(0);
+crypto.getRandomValues(empty);
+
+// BigInt64Array is an integer TypedArray too, when the engine has it.
+const bigintFilled = typeof BigInt64Array === "function" ? (() => {
+  const values = new BigInt64Array(1);
+  crypto.getRandomValues(values);
+  return new Uint8Array(values.buffer).join(",");
+})() : "absent";
+
+const rejected = [];
+for (const attempt of [
+  () => crypto.getRandomValues(new Float32Array(1)),
+  () => crypto.getRandomValues(new Float64Array(1)),
+  () => crypto.getRandomValues(new DataView(new ArrayBuffer(4))),
+  () => crypto.getRandomValues(new ArrayBuffer(4)),
+  () => crypto.getRandomValues([1, 2, 3, 4]),
+  () => crypto.getRandomValues(),
+]) {
+  try {
+    attempt();
+    rejected.push("none");
+  } catch (error) {
+    rejected.push(error.name + ":" + (error instanceof TypeError));
+  }
+}
+
+let quota = "";
+try {
+  crypto.getRandomValues(new Uint8Array(65537));
+} catch (error) {
+  quota = error.name;
+}
+
+const uuid = crypto.randomUUID();
+const uuidVersion = uuid.slice(14, 15);
+const uuidVariant = uuid.slice(19, 20);
+const unbound = crypto.getRandomValues;
+const unboundBytes = new Uint8Array(4);
+unbound(unboundBytes);
+
+globalThis.__crypto_probe = {
+  types: [typeof crypto, typeof crypto.getRandomValues, typeof crypto.randomUUID],
+  enumerable: Object.keys(globalThis).indexOf("crypto") !== -1,
+  returnedSame: returned === bytes,
+  bytes: Array.from(bytes),
+  view: [Array.from(big.subarray(0, 2)), Array.from(view), Array.from(big.subarray(6))],
+  words: Array.from(new Uint8Array(words.buffer)),
+  emptyLength: empty.length,
+  bigintFilled,
+  rejected,
+  quota,
+  uuid,
+  uuidShape: [uuid.length, uuidVersion, uuidVariant],
+  unboundBytes: Array.from(unboundBytes),
+};
+"#;
+    evaluate(&mut context, "probe.js", probe)?;
+    let probe = global_json(&mut context, "globalThis.__crypto_probe")?;
+    assert_eq!(probe["types"], serde_json::json!(["object", "function", "function"]));
+    assert_eq!(probe["enumerable"], false);
+    assert_eq!(probe["returnedSame"], true);
+    // The fake bridge fills byte i with (i * 7 + 3) & 0xff: 3, 10, 17, 24.
+    assert_eq!(probe["bytes"], serde_json::json!([3, 10, 17, 24]));
+    assert_eq!(probe["view"], serde_json::json!([[0, 0], [3, 10, 17, 24], [0, 0]]));
+    assert_eq!(probe["words"], serde_json::json!([3, 10, 17, 24]));
+    assert_eq!(probe["emptyLength"], 0);
+    assert_eq!(probe["bigintFilled"], "3,10,17,24,31,38,45,52");
+    assert_eq!(probe["rejected"], serde_json::json!(vec!["TypeError:true"; 6]));
+    assert_eq!(probe["quota"], "QuotaExceededError");
+    assert_eq!(probe["uuid"], "030a1118-1f26-4d34-bb42-4950575e656c");
+    assert_eq!(probe["uuidShape"], serde_json::json!([36, "4", "b"]));
+    assert_eq!(probe["unboundBytes"], serde_json::json!([3, 10, 17, 24]));
     Ok(())
 }
 
