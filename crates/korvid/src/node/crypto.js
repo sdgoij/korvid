@@ -1,11 +1,20 @@
 // node:crypto — the subset libraries commonly need before a full crypto
 // stack lands: OS randomness (randomBytes/randomFill/randomUUID), one-shot
-// hash objects (createHash for sha1/sha224/sha256/sha384/sha512) and
-// timingSafeEqual. Native work is done by the host bridge.
+// hash objects (createHash for sha1/sha224/sha256/sha384/sha512), HMAC
+// (createHmac) and timingSafeEqual. Native work is done by the host bridge.
 
 import { Buffer } from "node:buffer";
 
 const HASH_ALGORITHMS = new Set(["sha1", "sha224", "sha256", "sha384", "sha512"]);
+
+// HMAC key-padding block size in bytes for each hash above (FIPS 180-4).
+const HASH_BLOCK_SIZES = {
+  sha1: 64,
+  sha224: 64,
+  sha256: 64,
+  sha384: 128,
+  sha512: 128,
+};
 
 function bridge() {
   const native = globalThis.__korvid;
@@ -190,6 +199,11 @@ export function randomInt(min, max = undefined, callback = undefined) {
   return result;
 }
 
+function hashBytes(algorithm, bytes) {
+  const encoded = bridge().cryptoHash(algorithm, Buffer.from(bytes).toString("base64"));
+  return Buffer.from(encoded, "base64");
+}
+
 export function createHash(algorithm) {
   return new Hash(algorithm);
 }
@@ -214,9 +228,7 @@ class Hash {
       throw new Error("crypto: digest already called");
     }
     this._digested = true;
-    const input = Buffer.concat(this._chunks);
-    const encoded = bridge().cryptoHash(this._algorithm, input.toString("base64"));
-    const raw = Buffer.from(encoded, "base64");
+    const raw = hashBytes(this._algorithm, Buffer.concat(this._chunks));
     if (typeof encoding === "string") {
       return raw.toString(encoding);
     }
@@ -225,6 +237,71 @@ class Hash {
 
   copy() {
     const copy = new Hash(this._algorithm);
+    copy._chunks = this._chunks.map((chunk) => Buffer.from(chunk));
+    copy._digested = this._digested;
+    return copy;
+  }
+}
+
+export function createHmac(algorithm, key) {
+  return new Hmac(algorithm, key);
+}
+
+// HMAC (RFC 2104): H((K' xor opad) || H((K' xor ipad) || m)), with a key longer
+// than the hash's block size hashed down first and a shorter key zero-padded.
+// The message is buffered like `Hash` so `update` can be chained freely.
+class Hmac {
+  constructor(algorithm, key) {
+    this._algorithm = normalizeAlgorithm(algorithm);
+    if (key === undefined || key === null) {
+      throw new TypeError("crypto.createHmac: key is required");
+    }
+    this._key = Buffer.from(inputBytes(key, undefined));
+    this._chunks = [];
+    this._digested = false;
+  }
+
+  update(data, encoding = undefined) {
+    if (this._digested) {
+      throw new Error("crypto: digest already called");
+    }
+    this._chunks.push(inputBytes(data, encoding));
+    return this;
+  }
+
+  digest(encoding = undefined) {
+    if (this._digested) {
+      throw new Error("crypto: digest already called");
+    }
+    this._digested = true;
+    const message = Buffer.concat(this._chunks);
+    const blockSize = HASH_BLOCK_SIZES[this._algorithm];
+    let key = this._key;
+    if (key.length > blockSize) {
+      key = hashBytes(this._algorithm, key);
+    }
+    const padded = Buffer.alloc(blockSize);
+    padded.set(key);
+    const inner = Buffer.alloc(blockSize + message.length);
+    for (let index = 0; index < blockSize; index++) {
+      inner[index] = padded[index] ^ 0x36;
+    }
+    message.copy(inner, blockSize);
+    const innerDigest = hashBytes(this._algorithm, inner);
+    const outer = Buffer.alloc(blockSize + innerDigest.length);
+    for (let index = 0; index < blockSize; index++) {
+      outer[index] = padded[index] ^ 0x5c;
+    }
+    innerDigest.copy(outer, blockSize);
+    const raw = hashBytes(this._algorithm, outer);
+    if (typeof encoding === "string") {
+      return raw.toString(encoding);
+    }
+    return raw;
+  }
+
+  copy() {
+    const copy = new Hmac(this._algorithm, Buffer.from(this._key));
     copy._chunks = this._chunks.map((chunk) => Buffer.from(chunk));
     copy._digested = this._digested;
     return copy;
@@ -258,6 +335,7 @@ export default {
   randomUUID,
   randomInt,
   createHash,
+  createHmac,
   getHashes,
   timingSafeEqual,
 };

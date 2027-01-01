@@ -1495,6 +1495,84 @@ fn web_crypto_subtle_digests_and_hmac_match_the_reference_vectors() -> Result<()
     Ok(())
 }
 
+const NODE_CRYPTO_HMAC_APP: &str = r#"
+import { div } from "korvid";
+import crypto, { createHmac } from "node:crypto";
+
+const LARGE_MESSAGE = "Test Using Larger Than Block-Size Key - Hash Key First";
+
+export default async function main(app) {
+  // Streamed in two updates; key is a UTF-8 string.
+  const quick = createHmac("sha256", "key")
+    .update("The quick brown fox ")
+    .update("jumps over the lazy dog")
+    .digest("hex");
+  // RFC 2202 case 1 (SHA-1) and RFC 4231 case 1 (SHA-256/SHA-512), the
+  // payload passed as bytes.
+  const blockKey = new Uint8Array(20).fill(0x0b);
+  const hiThere = new TextEncoder().encode("Hi There");
+  const case1 = [
+    createHmac("sha1", blockKey).update(hiThere).digest("hex"),
+    createHmac("sha256", blockKey).update(hiThere).digest("hex"),
+    createHmac("sha512", blockKey).update(hiThere).digest("hex"),
+  ];
+  // Keys longer than the hash block size are hashed down first: RFC 2202
+  // case 6 (SHA-1's 64-byte block) and RFC 4231 case 6 (SHA-256's).
+  const longSha1 = createHmac("sha1", new Uint8Array(80).fill(0xaa))
+    .update(LARGE_MESSAGE)
+    .digest("hex");
+  const longSha256 = createHmac("sha256", new Uint8Array(131).fill(0xaa))
+    .update(LARGE_MESSAGE)
+    .digest("hex");
+  // A copy finishes independently of the original and agrees with it.
+  const base = createHmac("sha256", "key").update("The quick brown fox ");
+  const copy = base.copy();
+  base.update("jumps over the lazy dog");
+  copy.update("jumps over the lazy dog");
+  const copyAgrees = base.digest("hex") === copy.digest("hex");
+  let doubleDigest = "";
+  try {
+    base.digest();
+  } catch (error) {
+    doubleDigest = error.message;
+  }
+  const encoded = createHmac("sha256", "key").update("x").digest("base64");
+  const raw = createHmac("sha256", "key").update("x").digest();
+  await app.openWindow({}, () =>
+    div().child([
+      quick,
+      case1.join(","),
+      longSha1,
+      longSha256,
+      String(copyAgrees) + ":" + doubleDigest,
+      encoded,
+      raw.length + ":" + (raw instanceof Uint8Array) + ":" + raw.toString("hex"),
+      String(typeof crypto.createHmac === "function"),
+    ].join("|")),
+  );
+}
+"#;
+
+#[test]
+fn node_crypto_create_hmac_matches_the_reference_vectors() -> Result<(), String> {
+    let app = launch(NODE_CRYPTO_HMAC_APP).map_err(|error| error.to_string())?;
+    let tree = parse(&app.render(1)?);
+    let expected = concat!(
+        "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8|",
+        "b617318655057264e28bc0b6fb378c8ef146be00",
+        ",b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+        ",87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854|",
+        "aa4ae5e15272d00e95705637ce8a3b55ed402112|",
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54|",
+        "true:crypto: digest already called|",
+        "T8O36vNNfllKb1HZUXulQ6v0EGeydYf/2CujWE5NPN0=|",
+        "32:true:4fc3b7eaf34d7e594a6f51d9517ba543abf41067b27587ffd82ba3584e4d3cdd|",
+        "true",
+    );
+    assert_eq!(texts(&tree), vec![expected]);
+    Ok(())
+}
+
 const NODE_QUERYSTRING_APP: &str = r#"
 import { div } from "korvid";
 import querystring, { escape, unescape, parse, stringify } from "node:querystring";

@@ -1094,8 +1094,9 @@ run the app test suites headlessly; the example conformance tests load
    `PassThrough`, `pipeline`, `finished`), `node:zlib` (deflate/inflate/gzip
    sync helpers plus streaming raw deflate/inflate with sync flush), and a
    core `node:crypto` subset (`randomBytes`/`randomFill`/`randomUUID`/
-   `randomInt`, `createHash` for sha1/sha224/sha256/sha384/sha512,
-   `timingSafeEqual`), `node:querystring`, `node:os` (host facts via
+   `randomInt`, `createHash` and `createHmac` for
+   sha1/sha224/sha256/sha384/sha512, `timingSafeEqual`), `node:querystring`,
+   `node:os` (host facts via
    `sysinfo`, `networkInterfaces()` returns `{}`), `node:timers` (Node-style
    `Timeout`/`Immediate` wrappers), `node:perf_hooks` (`performance`
    `marks`/`measures`), `node:tty` (`isatty` and minimal stream wrappers),

@@ -610,8 +610,11 @@ full VS Code `out/` build.
   `Z_SYNC_FLUSH` and context reset; gzip/gunzip streams buffer until end.
 - `node:crypto` adds OS randomness (`randomBytes`, `randomFillSync`,
   `randomFill`, `randomUUID`, `randomInt`), one-shot hash objects
-  (`createHash` for sha1/sha224/sha256/sha384/sha512) and `timingSafeEqual`;
-  HMAC, ciphers, key derivation and WebCrypto remain out of scope for now.
+  (`createHash` for sha1/sha224/sha256/sha384/sha512), streaming HMAC
+  (`createHmac` for the same hashes) and `timingSafeEqual`; the prelude's
+  Web Crypto `crypto` global covers `getRandomValues`/`randomUUID` and the
+  `subtle` digest + HMAC subset. Symmetric ciphers, key derivation and
+  asymmetric crypto remain out of scope for now.
 - `node:querystring` adds `parse`/`stringify`/`escape`/`unescape` (pure JS).
 - `node:net` adds a native outbound TCP socket path: a worker thread per socket,
   capability-gated `netConnect`, pump-delivered data/end/error/close events and
