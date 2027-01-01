@@ -105,6 +105,12 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   split `\r\n`), answer `question` callbacks/promises (with abort signals),
   expose an async line iterator and cursor-helpers, but do not implement
   terminal raw-mode editing, keypress handling or completion;
+  `node:http`/`node:https` run an HTTP/1.1 client (streaming request bodies
+  with chunked framing unless `Content-Length` is set, streaming
+  `IncomingMessage` responses, `upgrade` with head bytes) and server
+  (`createServer`, request parsing with chunked/`Content-Length` request
+  bodies, `ServerResponse`, `upgrade`) over the `node:net`/`node:tls` socket
+  stack, with no keep-alive connection pool, proxy or cookie jar;
 - implements `HostHooks` for the snapshot's module resolution (relative paths,
   dynamic imports, `"korvid"` built-in), sets `import.meta.url` (the specifier
   for built-ins, a `file://` URL for app modules) and routes console output

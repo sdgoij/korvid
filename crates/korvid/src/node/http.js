@@ -1,6 +1,8 @@
 // node:http — HTTP/1.1 client and server over node:net/node:tls. The request
-// side buffers the outgoing body until end() (enough for handshake requests
-// and ordinary JSON/form bodies), while responses stream through
+// side streams the outgoing body as it is written: the head is sent on the
+// first write, flushHeaders() or end(), bodies without an explicit
+// Content-Length/Transfer-Encoding use HTTP/1.1 chunked framing, and writes
+// acknowledge when the socket flushes. Responses stream through
 // IncomingMessage. A `101` response with an `upgrade` header emits the standard
 // `upgrade` event and hands the still-open socket plus any trailing bytes to
 // the caller (the path `ws` uses for its handshake). The server side accepts
@@ -157,6 +159,14 @@ function findHeader(entries, name) {
     }
   }
   return undefined;
+}
+
+function chunkFrame(bytes) {
+  return Buffer.concat([
+    Buffer.from(bytes.length.toString(16) + "\r\n", "latin1"),
+    bytes,
+    Buffer.from("\r\n", "latin1"),
+  ]);
 }
 
 class IncomingMessage extends Readable {
@@ -506,8 +516,12 @@ class ClientRequest extends Writable {
     this._body = [];
     this._socket = null;
     this._parser = null;
-    this._pendingWrite = null;
-    this._sent = false;
+    this._headSent = false;
+    this._chunked = false;
+    this._finishing = false;
+    this._endSent = false;
+    this._flushOnly = false;
+    this._pendingCallback = null;
     this._closed = false;
     this._aborted = false;
     this._hadError = false;
@@ -564,6 +578,7 @@ class ClientRequest extends Writable {
     });
     socket.on("close", () => {
       this._closed = true;
+      this._settlePendingCallback(null);
     });
     if (socket.encrypted === true) {
       socket.once("secureConnect", () => this._onSocketReady(socket));
@@ -581,13 +596,27 @@ class ClientRequest extends Writable {
   }
 
   _onSocketReady(socket) {
+    void socket;
     if (this._closed || this._aborted) {
       return;
     }
-    if (this._pendingWrite !== null) {
-      const pending = this._pendingWrite;
-      this._pendingWrite = null;
-      this._sendNow(pending, socket);
+    this._flush();
+  }
+
+  _socketReady() {
+    if (this._socket === null) {
+      return false;
+    }
+    return this._socket._connected === true || this._socket._connecting !== true;
+  }
+
+  _settlePendingCallback(error) {
+    const callback = this._pendingCallback;
+    this._pendingCallback = null;
+    if (typeof callback === "function") {
+      callback(error);
+    } else if (error !== null && error !== undefined) {
+      this.emit("error", error);
     }
   }
 
@@ -622,7 +651,11 @@ class ClientRequest extends Writable {
   }
 
   flushHeaders() {
-    // Headers are written with the body at end().
+    if (this._headSent || this._closed || this._aborted) {
+      return;
+    }
+    this._flushOnly = true;
+    this._flush();
   }
 
   abort() {
@@ -648,7 +681,7 @@ class ClientRequest extends Writable {
     return super.destroy(error);
   }
 
-  _buildHeaders(bodyLength) {
+  _buildHeaders() {
     const entries = Array.from(this._headers.values()).map(([name, value]) => [name, value]);
     const hostValue =
       this._port === this._defaultPort ? String(this.host) : String(this.host) + ":" + String(this._port);
@@ -672,75 +705,99 @@ class ClientRequest extends Writable {
     if (findHeader(entries, "connection") === undefined) {
       entries.push(["Connection", "close"]);
     }
-    if (
-      bodyLength > 0 &&
-      findHeader(entries, "content-length") === undefined &&
-      findHeader(entries, "transfer-encoding") === undefined
-    ) {
-      entries.push(["Content-Length", String(bodyLength)]);
-    }
     return entries;
   }
 
-  _serialize() {
-    const body = this._body.length === 0 ? Buffer.alloc(0) : Buffer.concat(this._body);
-    this._body = [];
-    const entries = this._buildHeaders(body.length);
+  _buildRequestHead(hasBody) {
+    const entries = this._buildHeaders();
+    const encodingHeader = findHeader(entries, "transfer-encoding");
+    const lengthHeader = findHeader(entries, "content-length");
+    if (encodingHeader !== undefined) {
+      this._chunked = String(encodingHeader[1]).toLowerCase().includes("chunked");
+    } else if (lengthHeader !== undefined) {
+      this._chunked = false;
+    } else if (hasBody) {
+      this._chunked = true;
+      entries.push(["Transfer-Encoding", "chunked"]);
+    } else {
+      this._chunked = false;
+    }
     const lines = [String(this.method) + " " + String(this.path) + " HTTP/1.1"];
     for (const [name, value] of entries) {
       lines.push(name + ": " + value);
     }
-    const head = Buffer.from(lines.join("\r\n") + "\r\n\r\n", "latin1");
-    return body.length === 0 ? head : Buffer.concat([head, body]);
+    return Buffer.from(lines.join("\r\n") + "\r\n\r\n", "latin1");
   }
 
-  _sendNow(payload, socket) {
-    if (this._sent || this._closed || this._aborted) {
+  _flush(callback = null) {
+    if (callback !== null) {
+      this._pendingCallback = callback;
+    }
+    if (this._closed || this._aborted) {
+      this._settlePendingCallback(null);
       return;
     }
-    this._sent = true;
-    this._parser = attachResponseParser(this, socket, this.method);
+    if (!this._socketReady()) {
+      return;
+    }
+    const socket = this._socket;
+    const parts = [];
     try {
-      socket.write(payload);
+      const body = this._body.length === 0 ? Buffer.alloc(0) : Buffer.concat(this._body);
+      this._body = [];
+      if (!this._headSent) {
+        const hasBody = body.length > 0 || this._flushOnly;
+        parts.push(this._buildRequestHead(hasBody));
+        this._headSent = true;
+        this._flushOnly = false;
+        this._parser = attachResponseParser(this, socket, this.method);
+      }
+      if (body.length > 0) {
+        parts.push(this._chunked ? chunkFrame(body) : body);
+      }
+      if (this._finishing && !this._endSent) {
+        this._endSent = true;
+        if (this._chunked) {
+          parts.push(Buffer.from("0\r\n\r\n", "latin1"));
+        }
+      }
     } catch (error) {
-      this.emit("error", asError(error));
-    }
-  }
-
-  _sendRequest() {
-    if (this._sent || this._closed || this._aborted) {
+      this._settlePendingCallback(asError(error));
       return;
     }
-    const payload = this._serialize();
-    if (this._socket === null) {
-      this._pendingWrite = payload;
+    if (parts.length === 0) {
+      this._settlePendingCallback(null);
       return;
     }
-    if (this._socket._connected === true || this._socket._connecting !== true) {
-      this._sendNow(payload, this._socket);
-    } else {
-      this._pendingWrite = payload;
+    const payload = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+    try {
+      socket.write(payload, (error) => {
+        this._settlePendingCallback(error === null || error === undefined ? null : asError(error));
+      });
+    } catch (error) {
+      this._settlePendingCallback(asError(error));
     }
   }
 
   _write(chunk, encoding, callback) {
+    let bytes;
     try {
-      const bytes =
-        typeof chunk === "string" ? Buffer.from(chunk, encoding || "utf8") : Buffer.from(chunk);
-      this._body.push(bytes);
-      callback();
+      bytes = typeof chunk === "string" ? Buffer.from(chunk, encoding || "utf8") : Buffer.from(chunk);
     } catch (error) {
-      callback(error);
+      callback(asError(error));
+      return;
     }
+    if (bytes.length === 0) {
+      callback();
+      return;
+    }
+    this._body.push(bytes);
+    this._flush(callback);
   }
 
   _final(callback) {
-    try {
-      this._sendRequest();
-      callback();
-    } catch (error) {
-      callback(error);
-    }
+    this._finishing = true;
+    this._flush(callback);
   }
 }
 

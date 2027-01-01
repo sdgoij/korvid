@@ -28,10 +28,14 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
   `rejectUnauthorized: false` verifier). Self-signed fixtures cover both the
   verified and insecure paths.
 - The `node:http`/`node:https` client is implemented in JS over those sockets:
-  request serialization, response parsing (Content-Length/chunked/close,
+  request serialization, streaming request bodies (headers flush on the first
+  write, `flushHeaders()` or `end()`, bodies without an explicit
+  `Content-Length`/`Transfer-Encoding` use chunked framing, and write callbacks
+  wait for the socket flush), response parsing (Content-Length/chunked/close,
   streaming `IncomingMessage`), `upgrade` with trailing head bytes, and basic
-  timeout/abort handling. Headless tests cover a GET response and a 101
-  upgrade with a live socket round-trip.
+  timeout/abort handling. Headless tests cover a GET response, a 101 upgrade
+  with a live socket round-trip, and streamed chunked request bodies over both
+  a scripted socket and `http.createServer`.
 - Missing optional peers now resolve to matching built-in adapters (`utf-8-validate`,
   `bufferutil`) in the package graph, so `ws@8.23.1` passes `korvid check`.
 - `[capabilities] net_listen` is an optional separate listen policy (inherits
@@ -242,7 +246,12 @@ header parsing:
 
 - `http.request(options[, callback])` / `http.get`: builds the request line and
   headers, calls `options.createConnection` (or `net.connect`/`tls.connect`),
-  writes body chunks, and emits `response`/`upgrade`/`error`/`timeout`.
+  streams body chunks (`write()` sends the head on the first call and frames
+  later chunks as HTTP/1.1 chunked unless `Content-Length` or
+  `Transfer-Encoding` is supplied; `end()` writes the terminating chunk; write
+  callbacks fire when the socket flushes), and emits
+  `response`/`upgrade`/`error`/`timeout`. `flushHeaders()` sends the head before
+  any body chunk and assumes a chunked body.
 - `IncomingMessage extends Readable`: status code, status message, raw headers,
   lower-cased `headers`, `rawHeaders`, and body chunks; `socket` attached.
 - `upgrade`: once a `101 Switching Protocols` response with no body is parsed,
@@ -340,8 +349,10 @@ sequenceDiagram
    fixture self-signed cert and `rejectUnauthorized: false`, plus one negative
    test that default verification refuses it.
 3. **HTTP client:** local HTTP/1.1 server in Rust test code; `http.request`
-   `response`, `get`, chunked/`Content-Length` bodies, `upgrade` returning 101
-   with trailing bytes; `https.request` over the TLS fixture.
+   `response`, `get`, chunked/`Content-Length` bodies, streamed request bodies
+   (chunked framing before `end()`, explicit `Content-Length` passthrough),
+   `upgrade` returning 101 with trailing bytes; `https.request` over the TLS
+   fixture.
 4. **WS acceptance:** run `ws` client against a local Node or Rust echo server
    (optional dev tool), then add the in-repo acceptance once the package is
    installed in a fixture.

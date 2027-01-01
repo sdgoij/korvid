@@ -2355,6 +2355,214 @@ fn node_http_server_answers_requests_and_upgrades() -> Result<(), String> {
     Ok(())
 }
 
+const NODE_HTTP_CLIENT_STREAM_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import http from "node:http";
+import { Duplex } from "node:stream";
+
+export default async function main(app) {
+  const writes = [];
+  let status = 0;
+  let body = "";
+  let done = false;
+  let failure = "";
+  const socket = new Duplex({
+    read() {},
+    write(chunk, encoding, callback) {
+      writes.push(Buffer.from(chunk));
+      callback();
+    },
+  });
+  socket._connected = true;
+  socket._connecting = false;
+  const req = http.request(
+    {
+      host: "example.test",
+      port: 80,
+      path: "/upload",
+      method: "POST",
+      createConnection: () => socket,
+    },
+    (res) => {
+      status = res.statusCode;
+      res.on("data", (chunk) => {
+        body += Buffer.from(chunk).toString();
+      });
+      res.on("end", () => {
+        done = true;
+      });
+    },
+  );
+  req.on("error", (error) => {
+    failure = error.message;
+  });
+  req.write("first");
+  const streamed = Buffer.concat(writes).toString("latin1");
+  const headEnd = streamed.indexOf("\r\n\r\n");
+  const head = headEnd === -1 ? streamed : streamed.slice(0, headEnd);
+  const early = headEnd === -1 ? "" : streamed.slice(headEnd + 4);
+  req.write("second");
+  req.end();
+  const all = Buffer.concat(writes).toString("latin1");
+  const bodyStart = all.indexOf("\r\n\r\n");
+  const finalBody = bodyStart === -1 ? "" : all.slice(bodyStart + 4);
+  socket.push(Buffer.from("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"));
+  await app.openWindow({}, () =>
+    div().child(
+      "chunked=" + /transfer-encoding: chunked/i.test(head) +
+        "|noLength=" + !/content-length/i.test(head) +
+        "|early=" + (early === "5\r\nfirst\r\n") +
+        "|final=" + (finalBody === "5\r\nfirst\r\n6\r\nsecond\r\n0\r\n\r\n") +
+        "|status=" + status + "|body=" + body + "|done=" + done + "|error=" + failure,
+    ),
+  );
+}
+"#;
+
+#[test]
+fn node_http_request_streams_chunks_before_end() -> Result<(), String> {
+    let bundle = Bundle::new("src/main.js").add_source("src/main.js", NODE_HTTP_CLIENT_STREAM_APP);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "chunked=true|noLength=true|early=true|final=true|status=200|body=ok|done=true|error=" {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("http streamed request did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+const NODE_HTTP_STREAM_BODY_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import http from "node:http";
+
+export default async function main(app) {
+  let serverFraming = "";
+  let noLength = false;
+  let serverBody = "";
+  let clientBody = "";
+  let lengthHeader = "";
+  let serverFixed = "";
+  let clientFixed = "";
+  let closed = false;
+  let failure = "";
+  let state = "";
+
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += Buffer.from(chunk).toString();
+    });
+    req.on("end", () => {
+      if (req.url === "/chunked") {
+        serverFraming = String(req.headers["transfer-encoding"] || "");
+        noLength = req.headers["content-length"] === undefined;
+        serverBody = body;
+      } else {
+        lengthHeader = String(req.headers["content-length"] || "");
+        serverFixed = body;
+      }
+      res.writeHead(200, { "Content-Type": "text/plain", "Content-Length": String(body.length) });
+      res.end(body);
+    });
+  });
+  server.on("error", (error) => {
+    failure += "listen:" + error.message;
+  });
+  server.on("close", () => {
+    closed = true;
+  });
+  const startFixed = (port) => {
+    const sized = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/sized",
+        method: "POST",
+        headers: { "Content-Length": 4 },
+      },
+      (res) => {
+        res.on("data", (chunk) => {
+          clientFixed += Buffer.from(chunk).toString();
+        });
+        res.on("end", () => {
+          state =
+            "chunked=" + serverFraming +
+            "|noLength=" + noLength +
+            "|serverBody=" + serverBody +
+            "|clientBody=" + clientBody +
+            "|length=" + lengthHeader +
+            "|serverFixed=" + serverFixed +
+            "|clientFixed=" + clientFixed +
+            "|error=" + failure;
+          server.close();
+        });
+      },
+    );
+    sized.on("error", (error) => {
+      failure += "sized:" + error.message;
+    });
+    sized.write("ab");
+    sized.write("cd");
+    sized.end();
+  };
+  server.on("listening", () => {
+    const port = server.address().port;
+    const streamed = http.request(
+      { host: "127.0.0.1", port, path: "/chunked", method: "POST" },
+      (res) => {
+        res.on("data", (chunk) => {
+          clientBody += Buffer.from(chunk).toString();
+        });
+        res.on("end", () => {
+          startFixed(port);
+        });
+      },
+    );
+    streamed.on("error", (error) => {
+      failure += "chunked:" + error.message;
+    });
+    streamed.write("hello ");
+    streamed.write("world");
+    streamed.end();
+  });
+  server.listen(0, "127.0.0.1");
+
+  await app.openWindow({}, () => div().child(state + "|closed=" + closed));
+}
+"#;
+
+#[test]
+fn node_http_streams_chunked_request_bodies_to_server() -> Result<(), String> {
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", NODE_HTTP_STREAM_BODY_APP)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current
+            == "chunked=chunked|noLength=true|serverBody=hello world|clientBody=hello world|length=4|serverFixed=abcd|clientFixed=abcd|error=|closed=true"
+        {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("http stream body did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
 const TLS_CLIENT_CERT: &[u8] = include_bytes!("fixtures/tls-client-cert.der");
 const TLS_CLIENT_KEY: &[u8] = include_bytes!("fixtures/tls-client-key.der");
 

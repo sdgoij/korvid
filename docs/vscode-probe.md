@@ -156,7 +156,8 @@ The relevant current capabilities, from the Korvid design documents:
   bind/connect/send/message/close, capability gated; no multicast or socket
   options), `diagnostics_channel` (named channels and a basic tracing channel
   without async context stores), `events`, `fs`, `fs/promises`, `http`,
-  `https`, `module` (builtin list, `isBuiltin`, and a
+  `https` (HTTP/1.1 client and server with streaming request/response bodies
+  and `upgrade`), `module` (builtin list, `isBuiltin`, and a
   JSON-only `createRequire`; JS/builtin `require` throws), `dns` (host-resolver
   `lookup`, `resolve4`/`resolve6` filtered from the same lookup, net-capability
   gated; other record types report a named error), `net` (outbound),
@@ -232,7 +233,7 @@ cannot start or run without it).
 | **Workers/threads** | Web Workers in browser code; `worker_threads` in Node; background language services | `node:worker_threads` worker realms on OS threads with copied MessagePorts; no DOM/Web Workers | **Partial.** Long JS work can move off the UI thread, but extension-host integration and worker limits remain. |
 | **Native addons** | Many N-API/native packages, some built or selected per platform; libuv event loop for some addons | N-API 8 bridge; prebuilt assets; adapters; no uv loop; no install scripts | **Partial / blocker depending on package.** Some packages can load today (see compatibility matrix); `node-pty`, storage, watcher and OS integration need either prebuilt assets/adapters or runtime work. |
 | **Filesystem** | Full Node `fs`, binary reads/writes, permissions, recursive operations, watching, atomic patterns, rename/link | Text/binary reads and binary writes, append, recursive mkdir/rm, rename/copy, realpath, symlink/link, chmod, stat metadata, a polling `fs.watch`, file descriptors/FileHandle and read/write streams | **Major gap.** VS Code file editing, extension installs, backups, SCM and watchers all need a fuller filesystem contract. |
-| **Networking** | Streaming HTTP, WebSockets, TLS/SSH, proxies, cookies, certificate stores, downloads, tunnel/marketplace clients | Buffered `fetch`, capability-gated, absolute HTTP/HTTPS, no cookies/proxy/CORS | **Major gap.** Remote development, extension marketplace, GitHub/Copilot and many extensions depend on these. |
+| **Networking** | Streaming HTTP, WebSockets, TLS/SSH, proxies, cookies, certificate stores, downloads, tunnel/marketplace clients | `fetch` is buffered (capability-gated, absolute HTTP/HTTPS); `node:net`/`tls` sockets and `node:http`/`https` stream request and response bodies with `upgrade`; no WebSocket/EventSource globals, proxies, cookies, SSH, HTTP/2 or connection pooling | **Major gap.** Remote development, extension marketplace, GitHub/Copilot and many extensions depend on these. |
 | **Web platform** | DOM, CSSOM, HTML, forms, IndexedDB, Web Workers, WebSockets, Web File System Access, browser history | No DOM/CSSOM; capability-backed storage, RAF, clipboard, ResizeObserver; buffered fetch | **Blocker for unmodified UI.** The workbench and Monaco are DOM/CSS applications. |
 | **Canvas/WebGL** | Monaco/xterm rendering and optional WebGL terminal addon; HTMLCanvasElement/2D/WebGL | Korvid `canvas` paint callback only; no HTMLCanvasElement/2D/WebGL | **Blocker for xterm/Monaco as-is.** A native terminal/editor would be required, or a web engine. |
 | **OS shell** | Menus, file dialogs, tray, single instance, file associations, deep links, auto-update, recent files, global shortcuts, native keymap, process tree, policies, Windows registry/mutex | Window actions, clipboard, title/close/focus, assets | **Major gap.** Needed for desktop parity even before VS Code's own features. |
@@ -611,11 +612,15 @@ full VS Code `out/` build.
   default certificate verification, `secureConnect`, and an explicit
   `rejectUnauthorized: false` path.
 - `node:http`/`node:https` add the HTTP/1.1 client and server: request
-  serialization, response parsing (Content-Length/chunked/close), streaming
-  `IncomingMessage`, the `upgrade` event with trailing head bytes, and
-  `http.createServer` with request/response handling and `upgrade` sockets.
-  Headless tests exercise a GET, a 101 upgrade round-trip, a TCP echo server,
-  an HTTP server GET + upgrade, and capability denial on listen.
+  serialization, streamed request bodies (the head flushes on the first
+  write/`flushHeaders()`/`end()`, bodies without `Content-Length` use chunked
+  framing, and write callbacks wait for the socket flush), response parsing
+  (Content-Length/chunked/close), streaming `IncomingMessage`, the `upgrade`
+  event with trailing head bytes, and `http.createServer` with request/response
+  handling and `upgrade` sockets. Headless tests exercise a GET, a 101 upgrade
+  round-trip, streamed chunked request bodies over a scripted socket and
+  `http.createServer`, a TCP echo server, an HTTP server GET + upgrade, and
+  capability denial on listen.
 - `https.createServer` adds TLS servers: PEM `cert`/`key` options are parsed in
   the host and each accepted socket runs the rustls server handshake in its
   worker before feeding the HTTP parser. A headless test covers an HTTPS GET
