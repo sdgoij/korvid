@@ -658,7 +658,7 @@ class ClientRequest extends Writable {
     this._flush();
   }
 
-  abort() {
+  _teardown() {
     if (this._aborted) {
       return;
     }
@@ -666,18 +666,23 @@ class ClientRequest extends Writable {
     this._closed = true;
     if (this._parser !== null) {
       this._parser.cleanup();
+      this._parser = null;
     }
     if (this._socket !== null && !this._socket.destroyed) {
       this._socket.destroy();
     }
+  }
+
+  abort() {
+    if (this._aborted) {
+      return;
+    }
+    this._teardown();
     this.emit("abort");
   }
 
   destroy(error = null) {
-    if (this._destroyed) {
-      return this;
-    }
-    this.abort();
+    this._teardown();
     return super.destroy(error);
   }
 

@@ -2782,6 +2782,117 @@ fn node_websocket_client_round_trip() -> Result<(), String> {
     Ok(())
 }
 
+const NODE_EVENTSOURCE_APP: &str = r#"
+import { div } from "korvid";
+import http from "node:http";
+
+export default async function main(app) {
+  const state = {
+    opened: false,
+    first: "",
+    custom: "",
+    ready: -1,
+    closed: false,
+    deniedErrors: 0,
+    deniedMessage: false,
+    deniedReady: -1,
+    badScheme: "",
+    serverClosed: false,
+    failure: "",
+  };
+  const server = http.createServer((req, res) => {
+    if (req.url === "/events") {
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+      res.write(": comment\nretry: 25\nid: 42\ndata: first\n\nevent: custom\ndata: sec");
+      setTimeout(() => {
+        res.write("ond\n\n");
+      }, 20);
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "text/plain", "Content-Length": 4 });
+    res.end("nope");
+  });
+  server.on("close", () => {
+    state.serverClosed = true;
+  });
+  server.on("error", (error) => {
+    state.failure += "listen:" + error.message;
+  });
+  try {
+    new EventSource("ftp://example.com/events");
+  } catch (error) {
+    state.badScheme = error.name;
+  }
+  server.on("listening", () => {
+    const port = server.address().port;
+    const es = new EventSource("http://127.0.0.1:" + port + "/events");
+    es.onopen = () => {
+      state.opened = true;
+    };
+    es.onmessage = (event) => {
+      state.first = event.data + ":" + event.lastEventId;
+    };
+    es.addEventListener("custom", (event) => {
+      state.custom = event.data + ":" + event.lastEventId;
+      state.ready = es.readyState;
+      es.close();
+      state.closed = es.readyState === EventSource.CLOSED;
+      const denied = new EventSource("http://127.0.0.1:" + port + "/deny");
+      denied.onerror = () => {
+        state.deniedErrors += 1;
+      };
+      denied.onmessage = () => {
+        state.deniedMessage = true;
+      };
+      setTimeout(() => {
+        state.deniedReady = denied.readyState;
+        denied.close();
+        server.close();
+      }, 50);
+    });
+  });
+  server.listen(0, "127.0.0.1");
+
+  await app.openWindow({}, () =>
+    div().child(
+      "opened=" + state.opened +
+        "|first=" + state.first +
+        "|custom=" + state.custom +
+        "|ready=" + state.ready +
+        "|closed=" + state.closed +
+        "|deniedErrors=" + state.deniedErrors +
+        "|deniedMessage=" + state.deniedMessage +
+        "|deniedReady=" + state.deniedReady +
+        "|badScheme=" + state.badScheme +
+        "|serverClosed=" + state.serverClosed +
+        "|failure=" + state.failure,
+    ),
+  );
+}
+"#;
+
+#[test]
+fn node_eventsource_streams_server_events() -> Result<(), String> {
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", NODE_EVENTSOURCE_APP)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let expected = "opened=true|first=first:42|custom=second:42|ready=1|closed=true|deniedErrors=1|deniedMessage=false|deniedReady=2|badScheme=SyntaxError|serverClosed=true|failure=";
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == expected {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("eventsource did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
 const TLS_CLIENT_CERT: &[u8] = include_bytes!("fixtures/tls-client-cert.der");
 const TLS_CLIENT_KEY: &[u8] = include_bytes!("fixtures/tls-client-key.der");
 

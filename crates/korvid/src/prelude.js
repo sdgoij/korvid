@@ -3938,6 +3938,323 @@ WebSocket.prototype.OPEN = 1;
 WebSocket.prototype.CLOSING = 2;
 WebSocket.prototype.CLOSED = 3;
 
+// ---------------------------------------------------------------------------
+// EventSource (text/event-stream client over node:http)
+// ---------------------------------------------------------------------------
+
+const EVENTSOURCE_DEFAULT_RETRY_MS = 3000;
+
+function clearEventSourceTimer(handle) {
+  if (handle !== null && handle !== undefined && typeof globalThis.clearTimeout === "function") {
+    globalThis.clearTimeout(handle);
+  }
+  return null;
+}
+
+class EventSource extends EventTarget {
+  constructor(url, options = undefined) {
+    super();
+    if (arguments.length < 1) {
+      throw new TypeError("EventSource: 1 argument required, but only 0 present");
+    }
+    const parsed = new URL(String(url));
+    const scheme = parsed.protocol.toLowerCase();
+    if (scheme !== "http:" && scheme !== "https:") {
+      throw webApiError("SyntaxError", "EventSource: unsupported URL scheme `" + scheme + "`");
+    }
+    this._url = parsed.href;
+    this._secure = scheme === "https:";
+    this._host = parsed.hostname;
+    this._port = parsed.port === "" ? (this._secure ? 443 : 80) : Number(parsed.port);
+    this._path = (parsed.pathname || "/") + parsed.search;
+    this._origin = parsed.origin;
+    this._withCredentials =
+      options !== undefined && options !== null && Boolean(options.withCredentials);
+    this._readyState = EventSource.CONNECTING;
+    this._request = null;
+    this._timer = null;
+    this._retry = EVENTSOURCE_DEFAULT_RETRY_MS;
+    this._lastEventId = "";
+    this._onopen = null;
+    this._onmessage = null;
+    this._onerror = null;
+    this._connect();
+  }
+
+  get url() {
+    return this._url;
+  }
+
+  get readyState() {
+    return this._readyState;
+  }
+
+  get withCredentials() {
+    return this._withCredentials;
+  }
+
+  get onopen() {
+    return this._onopen;
+  }
+
+  set onopen(value) {
+    this._onopen = typeof value === "function" ? value : null;
+  }
+
+  get onmessage() {
+    return this._onmessage;
+  }
+
+  set onmessage(value) {
+    this._onmessage = typeof value === "function" ? value : null;
+  }
+
+  get onerror() {
+    return this._onerror;
+  }
+
+  set onerror(value) {
+    this._onerror = typeof value === "function" ? value : null;
+  }
+
+  close() {
+    if (this._readyState === EventSource.CLOSED) {
+      return;
+    }
+    this._readyState = EventSource.CLOSED;
+    this._timer = clearEventSourceTimer(this._timer);
+    const request = this._request;
+    this._request = null;
+    if (request !== null) {
+      try {
+        request.destroy();
+      } catch (ignored) {
+        void ignored;
+      }
+    }
+  }
+
+  _connect() {
+    if (this._readyState === EventSource.CLOSED) {
+      return;
+    }
+    const headers = {
+      Accept: "text/event-stream",
+      "Cache-Control": "no-cache",
+    };
+    if (this._lastEventId !== "") {
+      headers["Last-Event-ID"] = this._lastEventId;
+    }
+    const options = {
+      host: this._host,
+      port: this._port,
+      path: this._path,
+      method: "GET",
+      headers: headers,
+    };
+    let request;
+    try {
+      request = this._secure ? https.request(options) : http.request(options);
+    } catch (error) {
+      this._fail();
+      return;
+    }
+    this._request = request;
+    request.on("response", (response) => {
+      if (this._request !== request) {
+        return;
+      }
+      const contentType = String(response.headers["content-type"] || "").toLowerCase();
+      if (response.statusCode !== 200 || !contentType.startsWith("text/event-stream")) {
+        this._fail();
+        return;
+      }
+      this._readyState = EventSource.OPEN;
+      this._emit("open", new Event("open"));
+      if (this._request !== request) {
+        return;
+      }
+      this._consume(response, request);
+    });
+    request.on("error", () => {
+      if (this._request !== request) {
+        return;
+      }
+      this._handleDisconnect();
+    });
+    request.end();
+  }
+
+  _consume(response, request) {
+    const decoder = new TextDecoder();
+    let lineBuffer = "";
+    let dataLines = [];
+    let eventType = "";
+    const dispatch = () => {
+      if (dataLines.length === 0) {
+        eventType = "";
+        return;
+      }
+      const data = dataLines.join("\n");
+      const type = eventType === "" ? "message" : eventType;
+      const lastEventId = this._lastEventId;
+      dataLines = [];
+      eventType = "";
+      if (this._readyState === EventSource.CLOSED) {
+        return;
+      }
+      this._emit(
+        type,
+        new MessageEvent(type, { data: data, origin: this._origin, lastEventId: lastEventId }),
+      );
+    };
+    const processLine = (line) => {
+      if (line === "") {
+        dispatch();
+        return;
+      }
+      if (line.startsWith(":")) {
+        return;
+      }
+      const colon = line.indexOf(":");
+      let field = line;
+      let value = "";
+      if (colon !== -1) {
+        field = line.slice(0, colon);
+        value = line.slice(colon + 1);
+        if (value.startsWith(" ")) {
+          value = value.slice(1);
+        }
+      }
+      if (field === "event") {
+        eventType = value;
+      } else if (field === "data") {
+        dataLines.push(value);
+      } else if (field === "id") {
+        if (!value.includes("\u0000")) {
+          this._lastEventId = value;
+        }
+      } else if (field === "retry") {
+        if (/^[0-9]+$/.test(value)) {
+          this._retry = Number.parseInt(value, 10);
+        }
+      }
+    };
+    const feed = (text) => {
+      lineBuffer += text;
+      while (this._readyState !== EventSource.CLOSED) {
+        let index = -1;
+        let skip = 1;
+        for (let position = 0; position < lineBuffer.length; position++) {
+          const character = lineBuffer[position];
+          if (character === "\n") {
+            index = position;
+            break;
+          }
+          if (character === "\r") {
+            if (position + 1 >= lineBuffer.length) {
+              return;
+            }
+            index = position;
+            skip = lineBuffer[position + 1] === "\n" ? 2 : 1;
+            break;
+          }
+        }
+        if (index === -1) {
+          return;
+        }
+        const line = lineBuffer.slice(0, index);
+        lineBuffer = lineBuffer.slice(index + skip);
+        processLine(line);
+      }
+    };
+    response.on("data", (chunk) => {
+      if (this._request !== request) {
+        return;
+      }
+      feed(decoder.decode(chunk, { stream: true }));
+    });
+    response.on("end", () => {
+      if (this._request !== request) {
+        return;
+      }
+      feed(decoder.decode());
+      this._handleDisconnect();
+    });
+    response.on("error", () => {
+      if (this._request !== request) {
+        return;
+      }
+      this._handleDisconnect();
+    });
+  }
+
+  _handleDisconnect() {
+    if (this._readyState === EventSource.CLOSED) {
+      return;
+    }
+    this._request = null;
+    this._timer = clearEventSourceTimer(this._timer);
+    this._readyState = EventSource.CONNECTING;
+    this._emit("error", new Event("error"));
+    if (this._readyState === EventSource.CLOSED) {
+      return;
+    }
+    this._timer = globalThis.setTimeout(() => {
+      this._timer = null;
+      if (this._readyState === EventSource.CONNECTING) {
+        this._connect();
+      }
+    }, this._retry);
+  }
+
+  _fail() {
+    if (this._readyState === EventSource.CLOSED) {
+      return;
+    }
+    this._timer = clearEventSourceTimer(this._timer);
+    const request = this._request;
+    this._request = null;
+    if (request !== null) {
+      try {
+        request.destroy();
+      } catch (ignored) {
+        void ignored;
+      }
+    }
+    this._readyState = EventSource.CLOSED;
+    this._emit("error", new Event("error"));
+  }
+
+  _emit(type, event) {
+    let handler = null;
+    if (type === "open") {
+      handler = this._onopen;
+    } else if (type === "message") {
+      handler = this._onmessage;
+    } else if (type === "error") {
+      handler = this._onerror;
+    }
+    if (typeof handler === "function") {
+      try {
+        handler.call(this, event);
+      } catch (error) {
+        if (typeof console !== "undefined" && console !== null && typeof console.error === "function") {
+          console.error(error);
+        }
+      }
+    }
+    this.dispatchEvent(event);
+  }
+}
+
+EventSource.CONNECTING = 0;
+EventSource.OPEN = 1;
+EventSource.CLOSED = 2;
+EventSource.prototype.CONNECTING = 0;
+EventSource.prototype.OPEN = 1;
+EventSource.prototype.CLOSED = 2;
+
 function installConsoleBasics() {
   if (typeof console === "undefined" || console === null) {
     return;
@@ -4045,6 +4362,9 @@ function installWebBasics() {
   }
   if (typeof globalThis.WebSocket === "undefined") {
     defineGlobal("WebSocket", WebSocket);
+  }
+  if (typeof globalThis.EventSource === "undefined") {
+    defineGlobal("EventSource", EventSource);
   }
 }
 

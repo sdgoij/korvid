@@ -140,9 +140,10 @@ The prelude also installs web-standard basics on `globalThis` when absent
 (`TextEncoder`/`TextDecoder`, `atob`/`btoa`, `performance`, `URL`/
 `URLSearchParams`, `structuredClone`, `EventTarget`/`Event`/`CustomEvent`,
 `AbortController`/`AbortSignal`, `requestAnimationFrame`/`cancelAnimationFrame`,
-`navigator` with a clipboard, `MessageEvent`/`CloseEvent` and a `WebSocket`
-client over `node:http`'s `upgrade` socket and `node:net` sockets, gated by the
-`net` capability) and a `process` object backed by the bridge
+`navigator` with a clipboard, `MessageEvent`/`CloseEvent`, a `WebSocket`
+client over `node:http`'s `upgrade` socket and `node:net` sockets, and an
+`EventSource` (`text/event-stream`) client over `node:http`/`node:https`,
+gated by the `net` capability) and a `process` object backed by the bridge
 (`argv`, `env`, `cwd`, `platform`, `arch`, `version`, `versions`, `pid`,
 `nextTick`). Installation is pure JS and never calls a host operation; the
 prelude statically imports `node:http`/`node:https`, so the runner and the
