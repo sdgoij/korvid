@@ -119,11 +119,11 @@ fn start_listener(hub: &Arc<SignalHub>) -> bool {
 /// Install the process-wide signal thread for a realm that spawned
 /// non-detached children, so terminal termination signals are forwarded to
 /// the children's process groups before the default action runs.
+///
+/// Unix only: other platforms terminate child processes directly.
+#[cfg(unix)]
 pub(crate) fn ensure_process_guard() {
-    #[cfg(unix)]
-    {
-        let _ = start_listener(hub());
-    }
+    let _ = start_listener(hub());
 }
 
 /// Queue `name` for every realm subscribed to it; returns whether at least
