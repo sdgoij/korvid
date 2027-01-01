@@ -5224,6 +5224,8 @@ struct NetConnectOptions {
     ca_pem: Option<String>,
     cert_pem: Option<String>,
     key_pem: Option<String>,
+    pfx_base64: Option<String>,
+    passphrase: Option<String>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -5232,6 +5234,8 @@ struct NetListenOptions {
     cert_pem: Option<String>,
     key_pem: Option<String>,
     ca_pem: Option<String>,
+    pfx_base64: Option<String>,
+    passphrase: Option<String>,
     request_cert: bool,
 }
 
@@ -6112,6 +6116,13 @@ fn native_tls_system_roots(_call: &FunctionCall<'_>) -> Result<JsValue, JsError>
     Ok(JsValue::string(encoded))
 }
 
+fn resolve_tls_pfx(pfx_base64: &str, passphrase: Option<&str>, label: &str) -> Result<(String, String), JsError> {
+    let bytes = crate::base64::decode(pfx_base64)
+        .map_err(|message| type_error(format!("{label}: invalid base64 PKCS#12 data: {message}")))?;
+    crate::sockets::pkcs12_to_pem(&bytes, passphrase.unwrap_or(""))
+        .map_err(|message| type_error(format!("{label}: {message}")))
+}
+
 fn native_net_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let host = call
         .arg(0)
@@ -6129,6 +6140,13 @@ fn native_net_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValu
             .map_err(|error| type_error(format!("netConnect: invalid options: {error}")))?
     };
     authorize_net_host(shared, &host)?;
+    let (pfx_cert_pem, pfx_key_pem) = match options.pfx_base64.as_deref() {
+        Some(pfx_base64) => {
+            let (cert_pem, key_pem) = resolve_tls_pfx(pfx_base64, options.passphrase.as_deref(), "netConnect")?;
+            (Some(cert_pem), Some(key_pem))
+        }
+        None => (None, None),
+    };
     let tls = options.tls.then(|| TlsClientOptions {
         servername: options
             .servername
@@ -6136,8 +6154,8 @@ fn native_net_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValu
             .unwrap_or_else(|| host.clone()),
         reject_unauthorized: options.reject_unauthorized.unwrap_or(true),
         ca_pem: options.ca_pem,
-        cert_pem: options.cert_pem,
-        key_pem: options.key_pem,
+        cert_pem: pfx_cert_pem.or(options.cert_pem),
+        key_pem: pfx_key_pem.or(options.key_pem),
     });
     let state_rc = shared.state();
     let mut state = state_rc.borrow_mut();
@@ -6163,7 +6181,14 @@ fn native_net_listen(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue
             .map_err(|error| type_error(format!("netListen: invalid options: {error}")))?
     };
     authorize_net_listen_host(shared, &host)?;
-    let tls = match (options.cert_pem, options.key_pem) {
+    let (cert_pem, key_pem) = match options.pfx_base64.as_deref() {
+        Some(pfx_base64) => {
+            let (cert_pem, key_pem) = resolve_tls_pfx(pfx_base64, options.passphrase.as_deref(), "netListen")?;
+            (Some(cert_pem), Some(key_pem))
+        }
+        None => (options.cert_pem, options.key_pem),
+    };
+    let tls = match (cert_pem, key_pem) {
         (None, None) => None,
         (Some(cert_pem), Some(key_pem)) => Some(
             crate::sockets::server_tls_config(&cert_pem, &key_pem, options.ca_pem.as_deref(), options.request_cert)

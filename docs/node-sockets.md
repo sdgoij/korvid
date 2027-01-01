@@ -26,10 +26,11 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
 - `node:tls` is implemented on the same socket workers (rustls with the
   aws-lc provider, bundled webpki roots by default, a custom PEM `ca` chain or
   `ca: "system"` / `tls.getCACertificates("system")` from the platform store,
-  SNI, `secureConnect`, and an explicit
+  PKCS#12 `pfx`/`passphrase` client identities via a pure-Rust decoder, SNI,
+  `secureConnect`, and an explicit
   `rejectUnauthorized: false` verifier). Self-signed fixtures cover both the
-  verified and insecure paths; a CA-signed leaf fixture covers custom-CA
-  verification.
+  verified paths; CA-signed leaf fixtures cover custom-CA verification and mTLS;
+  legacy 3DES PKCS#12 fixtures cover client and server `pfx`.
 - The `node:http`/`node:https` client is implemented in JS over those sockets:
   request serialization, streaming request bodies (headers flush on the first
   write, `flushHeaders()` or `end()`, bodies without an explicit
@@ -69,9 +70,8 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
   free pool, `maxSockets` queues waiting requests per host, `maxFreeSockets`
   caps idle sockets, and `agent.destroy()` closes them. A headless test drives
   five requests over one connection with `maxSockets: 1`.
-- Next: TLS options such as PKCS#12 `pfx` (currently rejected with a clear
-  error; PEM `cert`/`key`/`ca` client certificates and server `requestCert` are
-  supported). Socket writes now wait for a worker acknowledgement, so
+- Next: TLS session resumption and post-quantum/pinned-key options.
+- Socket writes now wait for a worker acknowledgement, so
   `Socket.write()` returns `false` above the writable high-water mark and emits
   `drain` when the worker flushes; `http.Server` enforces `headersTimeout`,
   `requestTimeout`, `keepAliveTimeout` and `setTimeout` socket timeouts.
@@ -223,8 +223,10 @@ destroys every socket from the previous realm (same pattern as
   each accepted worker thread; the decrypted stream reuses the ordinary socket
   I/O loop. `ca` + `requestCert: true` enables mTLS client-certificate
   verification against the given CA, and accepted sockets report `authorized`
-  after verification. `pfx`/`passphrase` and TLS session resumption are out of
-  scope for now.
+  after verification. `pfx` + `passphrase` (PKCS#12, legacy PBE-SHA1-3DES and
+  RC2 bundles) supplies the server certificate chain and key instead of PEM
+  `cert`/`key`; the p12 decoder runs in the host. TLS session resumption stays
+  out of scope for now.
 
 ### 4. JS modules
 
@@ -243,8 +245,9 @@ idiomatic Node shapes:
   `error`/`close` events. Unix domain socket paths are refused clearly.
 - Socket events: `connect`, `data`, `end`, `close`, `error`, `timeout`,
   `drain`, `lookup` (synthetic), plus the worker `written` acknowledgement used
-  internally for backpressure. `pfx` options are rejected with a clear error;
-  use PEM `cert`/`key`.
+  internally for backpressure. `pfx` + `passphrase` (PKCS#12, Buffer or binary
+  string) supplies the client identity and chain, replacing PEM `cert`/`key`;
+  a wrong passphrase fails the integrity check before any socket opens.
 - `setNoDelay`, `setKeepAlive`, `setTimeout`, `ref`/`unref`, `destroy`,
   `pause`/`resume`, `remoteAddress`/`remotePort`/`localPort`.
 - `encoding` handling: `setEncoding`, string writes with utf8/base64/hex, and
@@ -255,7 +258,7 @@ idiomatic Node shapes:
 - `TLSSocket extends net.Socket`; `tls.connect(options[, callback])` requests a
 TLS worker (or upgrades through the `UpgradeTls` command) and maps certificate
 options (`servername`, `rejectUnauthorized`, and PEM `cert`/`key` client
-identities are parsed and forwarded; `pfx` and other unsupported ones fail
+identities are parsed and forwarded; unsupported options fail
 with a clear error). Default port is 443.
 
 #### `node:http` / `node:https`

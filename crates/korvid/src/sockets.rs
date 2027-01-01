@@ -779,18 +779,47 @@ fn root_store_from_pem(ca_pem: &str) -> Result<RootCertStore, String> {
 /// `tls.getCACertificates("system")` (an empty list when the store has none).
 pub(crate) fn system_root_pem_blocks() -> Vec<String> {
     let loaded = rustls_native_certs::load_native_certs();
-    loaded.certs.iter().map(|cert| certificate_pem(cert.as_ref())).collect()
+    loaded
+        .certs
+        .iter()
+        .map(|cert| pem_block("CERTIFICATE", cert.as_ref()))
+        .collect()
 }
 
-fn certificate_pem(der: &[u8]) -> String {
+fn pem_block(label: &str, der: &[u8]) -> String {
     let encoded = base64::encode(der);
-    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    let mut out = format!("-----BEGIN {label}-----\n");
     for chunk in encoded.as_bytes().chunks(64) {
         out.push_str(&String::from_utf8_lossy(chunk));
         out.push('\n');
     }
-    out.push_str("-----END CERTIFICATE-----\n");
+    out.push_str(&format!("-----END {label}-----\n"));
     out
+}
+
+/// Decode a password-protected PKCS#12 bundle into a PEM certificate chain and
+/// PKCS#8 private key (the `pfx`/`passphrase` options of node:tls clients and
+/// HTTPS servers). The certificate bags keep their bundle order (leaf first)
+/// and the first private key is used.
+pub(crate) fn pkcs12_to_pem(data: &[u8], passphrase: &str) -> Result<(String, String), String> {
+    let pfx = p12::PFX::parse(data).map_err(|error| format!("tls: invalid PKCS#12 data: {error}"))?;
+    if !pfx.verify_mac(passphrase) {
+        return Err("tls: PKCS#12 integrity check failed (wrong passphrase?)".to_owned());
+    }
+    let certs = pfx
+        .cert_bags(passphrase)
+        .map_err(|error| format!("tls: cannot read PKCS#12 certificates: {error}"))?;
+    if certs.is_empty() {
+        return Err("tls: PKCS#12 contains no certificate".to_owned());
+    }
+    let keys = pfx
+        .key_bags(passphrase)
+        .map_err(|error| format!("tls: cannot read PKCS#12 private key: {error}"))?;
+    let Some(key) = keys.into_iter().next() else {
+        return Err("tls: PKCS#12 contains no private key".to_owned());
+    };
+    let cert_pem: String = certs.iter().map(|der| pem_block("CERTIFICATE", der)).collect();
+    Ok((cert_pem, pem_block("PRIVATE KEY", &key)))
 }
 
 fn client_config(
@@ -973,6 +1002,26 @@ fn run_io<S: SocketIo>(
                 push_event(&events, SocketEvent::Closed { id, had_error: true });
                 return;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pfx_tests {
+    use super::*;
+
+    #[test]
+    fn pkcs12_fixture_decodes_and_rejects_a_wrong_passphrase() {
+        let data = include_bytes!("../tests/fixtures/tls-client.p12");
+        let (cert_pem, key_pem) = match pkcs12_to_pem(data, "korvid-pass") {
+            Ok(material) => material,
+            Err(error) => panic!("fixture failed to decode: {error}"),
+        };
+        assert!(cert_pem.contains("BEGIN CERTIFICATE"));
+        assert!(key_pem.contains("BEGIN PRIVATE KEY"));
+        match pkcs12_to_pem(data, "wrong-pass") {
+            Ok(_) => panic!("wrong passphrase should fail the integrity check"),
+            Err(error) => assert!(error.contains("PKCS#12"), "unexpected error: {error}"),
         }
     }
 }

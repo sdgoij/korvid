@@ -65,6 +65,7 @@ glob.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true
 rustls-native-certs.workspace = true
+p12.workspace = true
 macros.workspace = true
 notify.workspace = true
 serde.workspace = true

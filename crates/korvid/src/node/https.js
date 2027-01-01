@@ -32,6 +32,19 @@ function pemText(value, name) {
   throw new TypeError("node:https: server option `" + name + "` must be a PEM string, Buffer or array");
 }
 
+function pfxBase64(value) {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (value instanceof Uint8Array) {
+    return Buffer.from(value).toString("base64");
+  }
+  if (typeof value === "string") {
+    return Buffer.from(value, "latin1").toString("base64");
+  }
+  throw new TypeError("node:https: server option `pfx` must be a PKCS#12 Buffer or string");
+}
+
 export class Server extends HttpServer {
   constructor(options = undefined, requestListener = undefined) {
     if (typeof options === "function") {
@@ -40,25 +53,30 @@ export class Server extends HttpServer {
     }
     super();
     const tlsOptions = options !== null && typeof options === "object" ? options : {};
-    if (tlsOptions.pfx !== undefined && tlsOptions.pfx !== null) {
-      throw new Error("node:https: pfx server options are not supported; provide PEM cert/key/ca");
-    }
-    if (tlsOptions.key === undefined || tlsOptions.key === null) {
-      throw new TypeError("node:https: server options must include `key`");
-    }
-    if (tlsOptions.cert === undefined || tlsOptions.cert === null) {
-      throw new TypeError("node:https: server options must include `cert`");
-    }
+    const pfx = pfxBase64(tlsOptions.pfx);
     const requestCert = tlsOptions.requestCert === true;
     const hasCa = tlsOptions.ca !== undefined && tlsOptions.ca !== null;
     if (requestCert && !hasCa) {
       throw new TypeError("node:https: requestCert requires a `ca` certificate");
     }
-    this._listenTls = {
-      certPem: pemText(tlsOptions.cert, "cert"),
-      keyPem: pemText(tlsOptions.key, "key"),
-      requestCert,
-    };
+    if (pfx !== undefined) {
+      this._listenTls = { pfxBase64: pfx, requestCert };
+      if (tlsOptions.passphrase !== undefined && tlsOptions.passphrase !== null) {
+        this._listenTls.passphrase = String(tlsOptions.passphrase);
+      }
+    } else {
+      if (tlsOptions.key === undefined || tlsOptions.key === null) {
+        throw new TypeError("node:https: server options must include `key` or `pfx`");
+      }
+      if (tlsOptions.cert === undefined || tlsOptions.cert === null) {
+        throw new TypeError("node:https: server options must include `cert` or `pfx`");
+      }
+      this._listenTls = {
+        certPem: pemText(tlsOptions.cert, "cert"),
+        keyPem: pemText(tlsOptions.key, "key"),
+        requestCert,
+      };
+    }
     if (hasCa) {
       this._listenTls.caPem = pemText(tlsOptions.ca, "ca");
     }

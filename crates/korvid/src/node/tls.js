@@ -4,6 +4,7 @@
 // store by default, can trust a custom `ca` chain (PEM or "system") and can be
 // disabled per connection with `rejectUnauthorized: false`.
 
+import { Buffer } from "node:buffer";
 import { Socket } from "node:net";
 
 function bridge() {
@@ -63,6 +64,19 @@ function caPemText(ca) {
   throw new TypeError('tls: option `ca` must be a PEM string, Buffer, array or "system"');
 }
 
+function pfxBase64(pfx) {
+  if (pfx === undefined || pfx === null) {
+    return undefined;
+  }
+  if (pfx instanceof Uint8Array) {
+    return Buffer.from(pfx).toString("base64");
+  }
+  if (typeof pfx === "string") {
+    return Buffer.from(pfx, "latin1").toString("base64");
+  }
+  throw new TypeError("tls: option `pfx` must be a PKCS#12 Buffer or string");
+}
+
 function normalizeArgs(args) {
   const first = args[0];
   let options;
@@ -101,8 +115,12 @@ function normalizeArgs(args) {
   if (caPem !== undefined) {
     options.caPem = caPem;
   }
-  if (options.pfx !== undefined && options.pfx !== null) {
-    throw new Error("tls: pfx client certificates are not supported; provide PEM cert/key");
+  const pfx = pfxBase64(options.pfx);
+  if (pfx !== undefined) {
+    options.pfxBase64 = pfx;
+  }
+  if (options.passphrase !== undefined && options.passphrase !== null) {
+    options.passphrase = String(options.passphrase);
   }
   options.tls = true;
   return { options, callback };

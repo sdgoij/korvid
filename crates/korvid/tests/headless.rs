@@ -1803,6 +1803,8 @@ const TLS_KEY: &[u8] = include_bytes!("fixtures/tls-key.der");
 const TLS_CA_CERT: &[u8] = include_bytes!("fixtures/tls-ca.der");
 const TLS_LEAF_CERT: &[u8] = include_bytes!("fixtures/tls-leaf-cert.der");
 const TLS_LEAF_KEY: &[u8] = include_bytes!("fixtures/tls-leaf-key.der");
+const TLS_SERVER_P12: &[u8] = include_bytes!("fixtures/tls-server.p12");
+const TLS_CLIENT_P12: &[u8] = include_bytes!("fixtures/tls-client.p12");
 
 fn spawn_tls_echo_server() -> Result<(u16, std::thread::JoinHandle<Result<(), String>>), String> {
     spawn_tls_echo_server_with(TLS_CERT, TLS_KEY)
@@ -2022,6 +2024,128 @@ fn node_tls_trusts_a_custom_ca_and_exposes_system_roots() -> Result<(), String> 
     server
         .join()
         .map_err(|error| format!("custom ca server panicked: {error:?}"))??;
+    Ok(())
+}
+
+const NODE_TLS_PFX_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import https from "node:https";
+
+export default async function main(app) {
+  const state = {
+    status: 0,
+    body: "",
+    authorized: false,
+    wrongPassError: "",
+    closed: false,
+    failure: "",
+  };
+  const clientP12 = Buffer.from(__CLIENT_P12__, "base64");
+  const server = https.createServer(
+    {
+      pfx: Buffer.from(__SERVER_P12__, "base64"),
+      passphrase: "korvid-server",
+      ca: __CA__,
+      requestCert: true,
+    },
+    (req, res) => {
+      state.authorized = Boolean(req.socket && req.socket.authorized);
+      const payload = "secured";
+      res.writeHead(200, { "Content-Type": "text/plain", "Content-Length": payload.length });
+      res.end(payload);
+    },
+  );
+  server.on("close", () => {
+    state.closed = true;
+  });
+  server.on("error", (error) => {
+    state.failure += "listen:" + error.message;
+  });
+  server.on("listening", () => {
+    const port = server.address().port;
+    const wrong = https.get(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/secure",
+        ca: __CA__,
+        pfx: clientP12,
+        passphrase: "wrong-pass",
+      },
+      (res) => {
+        state.failure += "wrong:unexpected-response";
+        res.resume();
+      },
+    );
+    wrong.on("error", (error) => {
+      state.wrongPassError = error.message.includes("PKCS#12") ? "pkcs12" : error.message;
+    });
+    const request = https.get(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/secure",
+        ca: __CA__,
+        pfx: clientP12,
+        passphrase: "korvid-pass",
+      },
+      (res) => {
+        state.status = res.statusCode;
+        res.on("data", (chunk) => {
+          state.body += Buffer.from(chunk).toString();
+        });
+        res.on("end", () => {
+          server.close();
+        });
+      },
+    );
+    request.on("error", (error) => {
+      state.failure += "request:" + error.message;
+    });
+  });
+  server.listen(0, "127.0.0.1");
+
+  await app.openWindow({}, () =>
+    div().child(
+      "status=" + state.status +
+        "|body=" + state.body +
+        "|authorized=" + state.authorized +
+        "|wrongPassError=" + state.wrongPassError +
+        "|closed=" + state.closed +
+        "|failure=" + state.failure,
+    ),
+  );
+}
+"#;
+
+#[test]
+fn node_tls_pfx_authenticates_client_and_server() -> Result<(), String> {
+    let ca = serde_json::to_string(&pem_block("CERTIFICATE", TLS_CA_CERT)).map_err(|error| error.to_string())?;
+    let server_p12 = serde_json::to_string(&base64::engine::general_purpose::STANDARD.encode(TLS_SERVER_P12))
+        .map_err(|error| error.to_string())?;
+    let client_p12 = serde_json::to_string(&base64::engine::general_purpose::STANDARD.encode(TLS_CLIENT_P12))
+        .map_err(|error| error.to_string())?;
+    let source = NODE_TLS_PFX_APP
+        .replace("__CA__", &ca)
+        .replace("__SERVER_P12__", &server_p12)
+        .replace("__CLIENT_P12__", &client_p12);
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", &source)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "status=200|body=secured|authorized=true|wrongPassError=pkcs12|closed=true|failure=" {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("tls pfx did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     Ok(())
 }
 

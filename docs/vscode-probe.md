@@ -462,8 +462,8 @@ These are useful for any serious desktop app, not only VS Code.
   watcher. Keep capability gating and add per-path policies where needed.
 - **Streaming and socket network stack:** streaming request/response bodies
   (done for `node:http`/`https`), WebSocket and EventSource (client globals
-  done), TLS certificate handling (custom `ca` and the system trust store done;
-  PKCS#12 `pfx` pending), proxy configuration, cookies
+  done), TLS certificate handling (custom `ca`, the system trust store and
+  PKCS#12 `pfx` done), proxy configuration, cookies
   and a host allowlist model. Preserve the current capability gate and add
   explicit runtime permissions for extensions.
 - **Native addon gaps:** test real VS Code native packages, add a libuv event
@@ -656,6 +656,14 @@ full VS Code `out/` build.
   Handshakes verify the server leaf against only that store when `ca` is
   given. A headless test connects to a CA-signed leaf fixture with `ca` and
   asserts the system store query.
+- `pfx` + `passphrase` client identities and HTTPS server certificates decode
+  PKCS#12 in the host (pure-Rust `p12` crate, legacy PBE-SHA1-3DES bundles). A
+  wrong passphrase fails the integrity check with an error before a socket
+  opens. A headless test runs an mTLS HTTPS server and client both configured
+  from PKCS#12 fixtures and asserts the server sees `authorized`. Fixing this
+  also tightened `ClientRequest._socketReady()`, which previously treated a
+  failed connect as ready and surfaced "socket is not connected" instead of
+  the real connect/TLS error.
 - `node:http.Agent` pools keep-alive connections when `keepAlive: true` is
   set (the default agent still sends `Connection: close`; `agent: false` opens
   a fresh socket per request). Completed HTTP/1.1 responses without a

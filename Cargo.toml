@@ -86,6 +86,8 @@ webpki-roots = { version = "1", default-features = false }
 # Platform trust store for the `ca: "system"` / `tls.getCACertificates("system")`
 # option (Apache-2.0 OR ISC OR MIT; already in the lock via ureq).
 rustls-native-certs = "0.8"
+# Pure-Rust PKCS#12 decoding for the `pfx` option (MIT OR Apache-2.0).
+p12 = "0.6"
 
 # Cross-platform filesystem notifications for the dev watchers (CC0-1.0).
 notify = "8"

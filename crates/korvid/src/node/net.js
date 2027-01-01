@@ -156,9 +156,6 @@ function pemText(value, name) {
 }
 
 function bridgeConnectOptions(options) {
-  if (options.pfx !== undefined && options.pfx !== null) {
-    throw new Error("net: pfx client certificates are not supported; provide PEM cert/key");
-  }
   const payload = {
     tls: options.tls === true,
     rejectUnauthorized: options.rejectUnauthorized !== false,
@@ -177,6 +174,12 @@ function bridgeConnectOptions(options) {
   }
   if (typeof options.caPem === "string") {
     payload.caPem = options.caPem;
+  }
+  if (typeof options.pfxBase64 === "string") {
+    payload.pfxBase64 = options.pfxBase64;
+  }
+  if (typeof options.passphrase === "string") {
+    payload.passphrase = options.passphrase;
   }
   return JSON.stringify(payload);
 }

@@ -929,7 +929,8 @@ class ClientRequest extends Writable {
     if (this._socket === null) {
       return false;
     }
-    return this._socket._connected === true || this._socket._connecting !== true;
+    const connected = this._socket._connected;
+    return connected === true || connected === undefined;
   }
 
   _settlePendingCallback(error) {
