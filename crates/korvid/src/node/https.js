@@ -4,14 +4,20 @@
 
 import { Buffer } from "node:buffer";
 import {
+  Agent as HttpAgent,
   ClientRequest,
   IncomingMessage,
   METHODS,
   STATUS_CODES,
   Server as HttpServer,
   _requestWithSecure,
+  globalAgent as httpGlobalAgent,
 } from "node:http";
 import tls from "node:tls";
+
+export class Agent extends HttpAgent {}
+
+export const globalAgent = httpGlobalAgent;
 
 function pemText(value, name) {
   if (typeof value === "string") {
@@ -85,12 +91,14 @@ export function get(...args) {
 export { ClientRequest, IncomingMessage, METHODS, STATUS_CODES };
 
 export default {
+  Agent,
   METHODS,
   STATUS_CODES,
   ClientRequest,
   IncomingMessage,
   Server,
   createServer,
+  globalAgent,
   request,
   get,
 };

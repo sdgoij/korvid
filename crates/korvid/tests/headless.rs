@@ -2893,6 +2893,118 @@ fn node_eventsource_streams_server_events() -> Result<(), String> {
     Ok(())
 }
 
+const NODE_HTTP_AGENT_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import http from "node:http";
+
+export default async function main(app) {
+  const state = {
+    connections: 0,
+    requests: 0,
+    sequential: "",
+    concurrent: "",
+    connectionsAtEnd: 0,
+    order: "",
+    closed: false,
+    failure: "",
+  };
+  const server = http.createServer((req, res) => {
+    state.requests += 1;
+    state.order += req.url + ":" + state.connections + ";";
+    const payload = req.url;
+    res.writeHead(200, { "Content-Type": "text/plain", "Content-Length": payload.length });
+    res.end(payload);
+  });
+  server.on("connection", () => {
+    state.connections += 1;
+  });
+  server.on("close", () => {
+    state.closed = true;
+  });
+  server.on("error", (error) => {
+    state.failure += "listen:" + error.message;
+  });
+  server.on("listening", () => {
+    const port = server.address().port;
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    const send = (path, done) => {
+      const req = http.request({ host: "127.0.0.1", port, path, agent }, (res) => {
+        let body = "";
+        res.on("data", (chunk) => {
+          body += Buffer.from(chunk).toString();
+        });
+        res.on("end", () => {
+          done(body);
+        });
+      });
+      req.on("error", (error) => {
+        state.failure += path + ":" + error.message;
+        done("error");
+      });
+      req.end();
+    };
+    send("/a", (first) => {
+      state.sequential += first;
+      send("/b", (second) => {
+        state.sequential += second;
+        send("/c", (third) => {
+          state.sequential += third;
+          const results = [];
+          const collect = (value) => {
+            results.push(value);
+            if (results.length === 2) {
+              state.concurrent = results.slice().sort().join(",");
+              state.connectionsAtEnd = state.connections;
+              agent.destroy();
+              server.close();
+            }
+          };
+          send("/d", collect);
+          send("/e", collect);
+        });
+      });
+    });
+  });
+  server.listen(0, "127.0.0.1");
+
+  await app.openWindow({}, () =>
+    div().child(
+      "connections=" + state.connections +
+        "|requests=" + state.requests +
+        "|sequential=" + state.sequential +
+        "|concurrent=" + state.concurrent +
+        "|connectionsAtEnd=" + state.connectionsAtEnd +
+        "|order=" + state.order +
+        "|closed=" + state.closed +
+        "|failure=" + state.failure,
+    ),
+  );
+}
+"#;
+
+#[test]
+fn node_http_agent_pools_keep_alive_connections() -> Result<(), String> {
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", NODE_HTTP_AGENT_APP)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let expected = "connections=1|requests=5|sequential=/a/b/c|concurrent=/d,/e|connectionsAtEnd=1|order=/a:1;/b:1;/c:1;/d:1;/e:1;|closed=true|failure=";
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == expected {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("http agent did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
 const TLS_CLIENT_CERT: &[u8] = include_bytes!("fixtures/tls-client-cert.der");
 const TLS_CLIENT_KEY: &[u8] = include_bytes!("fixtures/tls-client-key.der");
 

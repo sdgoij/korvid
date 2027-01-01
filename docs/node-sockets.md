@@ -60,8 +60,13 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
   in the worker, and the decrypted stream feeds the `node:http` server parser.
   A headless test covers HTTPS GET plus a TLS `upgrade` round-trip, and socket
   workers send a `close_notify` on peer EOF so TLS peers close cleanly.
-- Next: hardening (timeouts, backpressure, TLS options such as client
-  - Next: TLS options such as PKCS#12 `pfx` (currently rejected with a clear
+- `node:http`/`node:https` `Agent` pools keep-alive connections when
+  `keepAlive: true` is set (off by default; `agent: false` opens a fresh socket
+  per request). Reusable HTTP/1.1 responses return the socket to the agent's
+  free pool, `maxSockets` queues waiting requests per host, `maxFreeSockets`
+  caps idle sockets, and `agent.destroy()` closes them. A headless test drives
+  five requests over one connection with `maxSockets: 1`.
+- Next: TLS options such as PKCS#12 `pfx` (currently rejected with a clear
   error; PEM `cert`/`key`/`ca` client certificates and server `requestCert` are
   supported). Socket writes now wait for a worker acknowledgement, so
   `Socket.write()` returns `false` above the writable high-water mark and emits
@@ -76,8 +81,9 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
 - `node:tls` `connect`/`TLSSocket` over rustls, with HTTPS root verification by
   default, SNI and an explicit `rejectUnauthorized: false` escape hatch.
 - `node:http`/`node:https` `request`/`get`, `ClientRequest` (`response`,
-  `upgrade`, `error`, `timeout`, `end`, `abort`), `IncomingMessage` and a
-  minimal `Agent` that can be disabled (`agent: false`).
+  `upgrade`, `error`, `timeout`, `end`, `abort`), `IncomingMessage` and an
+  `Agent` with opt-in keep-alive pooling, per-host `maxSockets` queueing and
+  `agent: false`.
 - `http.createServer`/`https.createServer` plus `net.Server` for the WebSocket
   server path, behind an explicit listen capability.
 - The same socket stack works in the GPUI app and in headless tests, and is
@@ -268,8 +274,9 @@ header parsing:
   installed `ws` version destructures them; `ws` already falls back to its JS
   masker when they are absent.
 - `https.request` is `http.request` with `https.Agent` defaults (port 443, TLS
-  connect). Phase 1 Agents are simple (`agent: false` always opens a fresh
-  socket; a default agent may keep one socket per origin only after tests).
+  connect). Agents pool idle sockets when `keepAlive: true`; the default agent
+  sends `Connection: close`, `agent: false` opens a fresh socket per request and
+  a keep-alive request without `Connection` sends `Connection: keep-alive`.
 - `http.createServer([options][, requestListener])` returns an `http.Server`
   wrapping `net.Server`: it parses request heads, lower-cases headers, streams
   `Content-Length`/chunked bodies into an `IncomingMessage`, emits `request`

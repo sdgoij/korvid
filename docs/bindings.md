@@ -109,8 +109,9 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   with chunked framing unless `Content-Length` is set, streaming
   `IncomingMessage` responses, `upgrade` with head bytes) and server
   (`createServer`, request parsing with chunked/`Content-Length` request
-  bodies, `ServerResponse`, `upgrade`) over the `node:net`/`node:tls` socket
-  stack, with no keep-alive connection pool, proxy or cookie jar;
+  `ServerResponse`, `upgrade`) over the `node:net`/`node:tls` socket
+  stack, with an `http.Agent` keep-alive pool (off by default; `agent: false`
+  opens a fresh socket per request) and no proxy or cookie jar;
 - implements `HostHooks` for the snapshot's module resolution (relative paths,
   dynamic imports, `"korvid"` built-in), sets `import.meta.url` (the specifier
   for built-ins, a `file://` URL for app modules) and routes console output
