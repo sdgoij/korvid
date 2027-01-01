@@ -873,8 +873,11 @@ returned the previous execution's value when a loop, `switch`, `do`/`while` or
 `for`/`of` re-entered the block. The report is
 `slag/.agents/notes/issue-stale-tdz-loop-reentry.md`; the fix adds
 `Step::ResetTdz`, emitted at the entry of a block that has such a read (and at
-`switch` entry), so a block with no TDZ read pays nothing. Korvid pins the
-fix here.
+`switch` entry), so a block with no TDZ read pays nothing. A second
+certified-body divergence surfaced in the same test pass: a closure capturing
+a lexical declared in a `while` or `do`/`while` body saw the last iteration's
+value (the scan never marked those bodies as loop bodies, so the capture never
+bailed). Slag `c2884110` fixes it; Korvid pins both.
 
 **Size observation.** Payload growth from a bytes module is small: in a minimal
 project the snapshot payload is 1,972,493 bytes with no packages and 2,470,417

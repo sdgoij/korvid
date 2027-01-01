@@ -18,7 +18,7 @@ publish = false
 # capability (docs/cli.md): Slag leaves host filesystem globals off by default.
 # The `jit` feature is Slag's Cranelift JIT hook (docs/cli.md: the runner
 # enables it); the runner installs it on its context at startup.
-slag = { git = "https://github.com/sdgoij/slag", rev = "a14bc73b73a9e19f2f2b2402fe11f099a545de79", features = ["fs", "jit"] }
+slag = { git = "https://github.com/sdgoij/slag", rev = "c28841104fa8a9c7521e3c9665da462c7518a679", features = ["fs", "jit"] }
 
 # Workspace crates, consumed by the runner and the CLI tests.
 korvid = { path = "crates/korvid" }
