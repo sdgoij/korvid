@@ -1043,7 +1043,8 @@ run the app test suites headlessly; the example conformance tests load
   `EventTarget`/`Event`/`CustomEvent` and
   `AbortController`/`AbortSignal`/`AbortSignal.timeout`.
 - Milestone 3 adds the built-in `node:` modules `node:assert`,
-  `node:buffer`, `node:crypto`, `node:dgram`, `node:diagnostics_channel`,
+  `node:async_hooks`, `node:buffer`, `node:crypto`, `node:dgram`,
+  `node:diagnostics_channel`,
   `node:dns`, `node:events`, `node:fs`, `node:fs/promises`, `node:http`,
   `node:https`,
   `node:module`, `node:net`, `node:os`, `node:path`, `node:perf_hooks`,
@@ -1107,7 +1108,9 @@ run the app test suites headlessly; the example conformance tests load
    contexts and `compileFunction` over global `eval`/`Function`; not separate
    realms, no timeout), `node:string_decoder` (incremental UTF-8/UTF-16LE/
    base64 decoding), `node:diagnostics_channel` (named channels and a basic
-   tracing channel; no async context propagation), `node:dgram` (UDP sockets
+   tracing channel), `node:async_hooks` (`AsyncLocalStorage`/`AsyncResource`
+   over engine-level async-context propagation across promises, timers,
+   microtasks and built-in event dispatch; no `createHook`), `node:dgram` (UDP sockets
    over per-socket worker threads, capability gated; no multicast options),
    `node:readline`/`node:readline/promises` (stream line events, question
    callbacks/promises and an async iterator; no raw-mode terminal editing),
@@ -1118,7 +1121,7 @@ run the app test suites headlessly; the example conformance tests load
    `rejectUnauthorized: false`), and the `node:http`/`node:https` HTTP/1.1
    client (`request`/`get`, `IncomingMessage` bodies, `upgrade` with head bytes;
    servers/listen are next).
-   Deferred: `async_hooks` and DNS wire-record queries. Each accepted module
+   Deferred: DNS wire-record queries. Each accepted module
    gets Deno/Node-derived conformance cases and named unsupported-surface
    diagnostics.
 4. **Host-backed web APIs (done, network deferred).**

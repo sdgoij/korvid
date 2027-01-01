@@ -13,6 +13,7 @@ pub(crate) fn is_node_builtin(specifier: &str) -> bool {
     matches!(
         specifier,
         "node:assert"
+            | "node:async_hooks"
             | "node:buffer"
             | "node:child_process"
             | "node:crypto"

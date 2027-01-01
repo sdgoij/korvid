@@ -3055,11 +3055,21 @@ export default async function main(app) {
       denied.onmessage = () => {
         state.deniedMessage = true;
       };
-      setTimeout(() => {
+      // Wait on the observable state rather than a fixed delay: under
+      // parallel test load a 50ms timer can fire before the 404 response is
+      // pumped, which made this test flake. The deadline still fails the test
+      // (deniedReady stays CONNECTING) if a terminal error never arrives.
+      const denyDeadline = Date.now() + 1000;
+      const settleDenied = () => {
+        if (denied.readyState !== EventSource.CLOSED && Date.now() < denyDeadline) {
+          setTimeout(settleDenied, 5);
+          return;
+        }
         state.deniedReady = denied.readyState;
         denied.close();
         server.close();
-      }, 50);
+      };
+      settleDenied();
     });
   });
   server.listen(0, "127.0.0.1");
@@ -4316,5 +4326,138 @@ fn assets_example_renders_and_clicks_headlessly() -> Result<(), String> {
     app.click(1, toggle)?;
     let after = parse(&app.render(1)?);
     assert_eq!(after["children"][3]["children"][0], "Clicks: 1");
+    Ok(())
+}
+
+const ASYNC_HOOKS_SOCKET_APP: &str = r#"
+import { div } from "korvid";
+import net from "node:net";
+import { AsyncLocalStorage } from "node:async_hooks";
+
+const als = new AsyncLocalStorage();
+const errors = [];
+let completed = 0;
+
+function check(label, expected) {
+  const value = als.getStore();
+  if (value !== expected) {
+    errors.push(label + ":" + value);
+  }
+  completed += 1;
+}
+
+export default async function main(app) {
+  const server = net.createServer((socket) => {
+    check("connection", "server");
+    socket.on("data", (chunk) => {
+      check("server-data", "server");
+      socket.write(chunk);
+    });
+  });
+  server.on("listening", () => {
+    check("listening", "server");
+    const port = server.address().port;
+    als.run("client", () => {
+      const client = net.connect({ host: "127.0.0.1", port });
+      client.on("connect", () => {
+        check("connect", "client");
+        client.write("ping");
+      });
+      client.on("data", () => {
+        check("client-data", "client");
+        client.end();
+        server.close();
+      });
+    });
+  });
+  als.run("server", () => {
+    server.listen(0, "127.0.0.1");
+  });
+  await app.openWindow({}, () =>
+    div().child("completed=" + completed + "|errors=" + errors.join(",")),
+  );
+}
+"#;
+
+#[test]
+fn node_async_hooks_context_follows_socket_events() -> Result<(), String> {
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", ASYNC_HOOKS_SOCKET_APP)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "completed=5|errors=" {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("socket context did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+const ASYNC_HOOKS_APP: &str = r#"
+import { div } from "korvid";
+import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
+
+const als = new AsyncLocalStorage();
+const errors = [];
+let completed = 0;
+
+function check(label, expected) {
+  const value = als.getStore();
+  if (value !== expected) {
+    errors.push(label + ":" + value);
+  }
+  completed += 1;
+}
+
+als.run("A", () => {
+  check("sync", "A");
+  Promise.resolve().then(() => check("promise", "A"));
+  setTimeout(() => check("timer", "A"), 0);
+  queueMicrotask(() => check("microtask", "A"));
+  const resource = new AsyncResource("test");
+  resource.runInAsyncScope(() => check("resource", "A"));
+  als.run("B", () => {
+    check("nested-sync", "B");
+    Promise.resolve().then(() => check("nested-promise", "B"));
+  });
+  (async () => {
+    await null;
+    check("await", "A");
+  })();
+});
+
+if (als.getStore() !== undefined) {
+  errors.push("outside:" + als.getStore());
+}
+
+export default async function main(app) {
+  await app.openWindow({}, () =>
+    div().child("completed=" + completed + "|errors=" + errors.join(",")),
+  );
+}
+"#;
+
+#[test]
+fn node_async_hooks_propagates_async_local_storage() -> Result<(), String> {
+    let app = launch(ASYNC_HOOKS_APP).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "completed=8|errors=" {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("async_hooks did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     Ok(())
 }

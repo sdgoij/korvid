@@ -8,6 +8,7 @@
 
 import { EventEmitter } from "node:events";
 import { Buffer } from "node:buffer";
+import { _currentContextId, _runWithContext } from "node:async_hooks";
 
 const portWrappers = new Map();
 const workerHandles = new Map();
@@ -328,6 +329,7 @@ export class MessagePort extends EventEmitter {
     this._onmessageWrapper = null;
     this._eventListeners = new Map();
     this._messages = [];
+    this._asyncContext = _currentContextId();
     portWrappers.set(portId, this);
   }
 
@@ -346,8 +348,10 @@ export class MessagePort extends EventEmitter {
     if (this._closed || this._detached) {
       return;
     }
-    this._messages.push(value);
-    this._flushMessages();
+    _runWithContext(this._asyncContext, () => {
+      this._messages.push(value);
+      this._flushMessages();
+    });
   }
 
   _flushMessages() {
@@ -618,6 +622,7 @@ export class Worker extends EventEmitter {
     const info = JSON.parse(bridge().workerSpawn(source, payload));
     this._id = info.id;
     this.threadId = info.threadId;
+    this._asyncContext = _currentContextId();
     this._port = new MessagePort(info.portId, true);
     this._port.on("message", (value) => {
       this.emit("message", value);
@@ -687,26 +692,30 @@ export class Worker extends EventEmitter {
   }
 
   _onError(message) {
-    this.emit("error", message instanceof Error ? message : new Error(String(message)));
+    _runWithContext(this._asyncContext, () => {
+      this.emit("error", message instanceof Error ? message : new Error(String(message)));
+    });
   }
 
   _onExit(code) {
     if (this._exited) {
       return;
     }
-    this._exited = true;
-    this._exitCode = code;
-    workerHandles.delete(this._id);
-    if (!this._onlineEmitted) {
-      this._onlineEmitted = true;
-      this.emit("online");
-    }
-    this.emit("exit", code);
-    if (this._terminateResolve !== null) {
-      const resolve = this._terminateResolve;
-      this._terminateResolve = null;
-      resolve(code);
-    }
+    _runWithContext(this._asyncContext, () => {
+      this._exited = true;
+      this._exitCode = code;
+      workerHandles.delete(this._id);
+      if (!this._onlineEmitted) {
+        this._onlineEmitted = true;
+        this.emit("online");
+      }
+      this.emit("exit", code);
+      if (this._terminateResolve !== null) {
+        const resolve = this._terminateResolve;
+        this._terminateResolve = null;
+        resolve(code);
+      }
+    });
   }
 }
 

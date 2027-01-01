@@ -21,6 +21,7 @@ const LOADER_MODULE_SOURCES: &[(&str, &str)] =
     &[("korvid/napi-loader", include_str!("../../korvid/src/napi_loader.js"))];
 const NODE_MODULE_SOURCES: &[(&str, &str)] = &[
     ("node:assert", include_str!("../../korvid/src/node/assert.js")),
+    ("node:async_hooks", include_str!("../../korvid/src/node/async_hooks.js")),
     ("node:buffer", include_str!("../../korvid/src/node/buffer.js")),
     (
         "node:child_process",
@@ -77,6 +78,8 @@ pub(crate) const HOST_MODULE_MARKER: &str = "// korvid host module placeholder: 
 /// a host call during module evaluation names what the author wrote.
 const BRIDGE_STUB_SOURCE: &str = r#"(() => {
   const labels = {
+    asyncContextCurrent: "async context",
+    asyncContextSet: "async context",
     openWindow: "app.openWindow",
     notify: "window updates",
     stopPropagation: "Event.stopPropagation",

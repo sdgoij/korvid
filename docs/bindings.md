@@ -48,7 +48,8 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   the `"korvid/react"` adapter, `"korvid/kit"` theme and component module and
   `"korvid/test"`
   modules, and the built-in
-  `node:` modules (`node:assert`, `node:buffer`, `node:child_process`,
+  `node:` modules (`node:assert`, `node:async_hooks`, `node:buffer`,
+  `node:child_process`,
   `node:crypto`, `node:dgram`, `node:diagnostics_channel`, `node:dns`,
   `node:events`,
   `node:fs`, `node:fs/promises`, `node:http`, `node:https`, `node:module`,
@@ -79,7 +80,14 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   incomplete tail is carried across writes and flushed by `end()`);
   `node:diagnostics_channel` provides named `Channel` pub/sub plus a
   `tracingChannel` that publishes `start`/`end`/`error` around sync, promise
-  and callback calls (no async context store propagation); `node:dgram`
+  and callback calls; `node:async_hooks` provides `AsyncLocalStorage`
+  (`run`/`enterWith`/`exit`/`getStore`/`bind`/`snapshot`/`disable`),
+  `AsyncResource`, `executionAsyncId` and `triggerAsyncId` over host-captured
+  async-context ids (`createHook` throws an unsupported error), where Slag
+  records the current context when a job (promise, timer, microtask) is
+  scheduled and restores it while the job runs, and the socket/server,
+  child-process and worker-thread event dispatch in the built-in modules runs
+  each event in the owning object's creation context; `node:dgram`
   provides UDP `createSocket`/`Socket` over the `dgramCreate`/`dgramBind`/
   `dgramConnect`/`dgramSend`/`dgramClose` bridge functions with one worker
   thread per socket, bind and send gated by `net_listen`/`net` (multicast and
@@ -589,6 +597,8 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `windowInfo(windowId)` | Cached window JSON (`title`, `bounds`, `viewportSize`, `isActive`) or `null`. |
 | `elementBounds(windowId, elementId)` | Last laid-out bounds JSON (`origin`, `size`) for the element, or `null`. |
 | `requestMeasure(windowId)` | Mark a measurement pending for the live window (returns `false` without a frame loop). |
+| `asyncContextCurrent()` | The realm's current async-context id (`node:async_hooks`; captured per scheduled job by Slag and restored while it runs). |
+| `asyncContextSet(id)` | Set the realm's current async-context id and return the previous one, so JS callbacks can scope work and restore it in `finally`. |
 | `clipboardRead()` / `clipboardWrite(text)` | Snapshot read / queued write. |
 | `activeWindow()` | The id of the cached active window, or `null`. |
 | `monotonicNow()` | Milliseconds from the host's monotonic clock (`performance.now`). |

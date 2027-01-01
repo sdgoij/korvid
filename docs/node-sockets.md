@@ -75,6 +75,11 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
   `Socket.write()` returns `false` above the writable high-water mark and emits
   `drain` when the worker flushes; `http.Server` enforces `headersTimeout`,
   `requestTimeout`, `keepAliveTimeout` and `setTimeout` socket timeouts.
+- Socket and server event dispatch (`Socket._onEvent`,
+  `Server._onServerEvent`, accepted sockets) runs each event in the owning
+  object's async context (`node:async_hooks`), so `AsyncLocalStorage` stores
+  set by the creating code are visible in data/connection/request handlers.
+  Headless tests cover a store surviving across socket events.
 
 ## Goals
 

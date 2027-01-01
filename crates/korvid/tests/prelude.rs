@@ -44,6 +44,7 @@ globalThis.__fetch_requests = [];
 globalThis.__fetch_aborted = [];
 globalThis.__fetch_next = 1;
 globalThis.__active_window = 1;
+globalThis.__async_context = 0;
 globalThis.__assets = {
   "assets/logo.png": { base64: "AQID", text: null },
   "assets/note.txt": { base64: "aGVsbG8=", text: "hello" },
@@ -114,6 +115,14 @@ globalThis.__korvid = {
   activeWindow() {
     return globalThis.__active_window;
   },
+  asyncContextCurrent() {
+    return globalThis.__async_context;
+  },
+  asyncContextSet(id) {
+    const previous = globalThis.__async_context;
+    globalThis.__async_context = id;
+    return previous;
+  },
   monotonicNow() {
     return globalThis.__now_ms === undefined ? 0 : globalThis.__now_ms;
   },
@@ -158,6 +167,7 @@ globalThis.__korvid = {
 fn add_node_modules(context: &mut Context) {
     for (specifier, source) in [
         ("node:assert", include_str!("../src/node/assert.js")),
+        ("node:async_hooks", include_str!("../src/node/async_hooks.js")),
         ("node:buffer", include_str!("../src/node/buffer.js")),
         ("node:events", include_str!("../src/node/events.js")),
         ("node:fs", include_str!("../src/node/fs.js")),

@@ -1065,6 +1065,7 @@ impl Server {
     ) -> Vec<CompletionItem> {
         const NODE_BUILTINS: &[&str] = &[
             "node:assert",
+            "node:async_hooks",
             "node:buffer",
             "node:child_process",
             "node:crypto",

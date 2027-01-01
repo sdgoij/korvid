@@ -441,7 +441,8 @@ through the same path namespace.
 - Static imports are validated at build time (see `check`): each relative
   specifier must resolve to a bundled file, and bare specifiers other than the
   built-ins (`korvid`, `korvid/react`, `korvid/test` and the supported `node:`
-  modules: `node:assert`, `node:buffer`, `node:child_process`,
+  modules: `node:assert`, `node:async_hooks`, `node:buffer`,
+  `node:child_process`,
   `node:crypto`, `node:dgram`, `node:diagnostics_channel`, `node:dns`,
   `node:events`,
   `node:fs`, `node:fs/promises`, `node:http`, `node:https`, `node:module`,

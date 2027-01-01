@@ -5,6 +5,7 @@
 import { EventEmitter } from "node:events";
 import { Readable, Writable } from "node:stream";
 import { Buffer } from "node:buffer";
+import { _currentContextId, _runWithContext } from "node:async_hooks";
 
 const children = new Map();
 
@@ -178,6 +179,7 @@ export class ChildProcess extends EventEmitter {
     this._exited = false;
     this._closed = false;
     this._pendingWrite = null;
+    this._asyncContext = _currentContextId();
     this.stdin = null;
     this.stdout = null;
     this.stderr = null;
@@ -242,6 +244,10 @@ export class ChildProcess extends EventEmitter {
   }
 
   _onEvent(event) {
+    _runWithContext(this._asyncContext, () => this._handleEvent(event));
+  }
+
+  _handleEvent(event) {
     if (event.type === "data") {
       const stream = event.stream === 0 ? this.stdout : this.stderr;
       if (stream !== null) {

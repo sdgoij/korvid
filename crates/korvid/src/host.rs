@@ -3883,6 +3883,27 @@ fn entry_failure(engine: &mut JsContext, entry_path: &str, entry: &JsModule) -> 
 fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsError> {
     let bridge = context.create_object()?;
 
+    let async_current = context.create_function(
+        "asyncContextCurrent",
+        0,
+        Box::new(|call| {
+            let id = call.current_async_context()?;
+            Ok(JsValue::number(id as f64))
+        }),
+    )?;
+    bridge.set("asyncContextCurrent", async_current)?;
+
+    let async_set = context.create_function(
+        "asyncContextSet",
+        1,
+        Box::new(|call| {
+            let id = arg_u64(call, 0, "asyncContextSet id")?;
+            let previous = call.set_async_context(id as usize)?;
+            Ok(JsValue::number(previous as f64))
+        }),
+    )?;
+    bridge.set("asyncContextSet", async_set)?;
+
     let open_shared = shared.clone();
     let open = context.create_function(
         "openWindow",

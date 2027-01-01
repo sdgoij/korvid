@@ -6,6 +6,7 @@
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
 import { Duplex } from "node:stream";
+import { _currentContextId, _runWithContext } from "node:async_hooks";
 
 const socketListeners = new Map();
 const serverListeners = new Map();
@@ -223,6 +224,7 @@ export class Socket extends Duplex {
     this._timeoutMs = 0;
     this._timer = null;
     this._pendingWrite = null;
+    this._asyncContext = _currentContextId();
   }
 
   get connecting() {
@@ -256,6 +258,7 @@ export class Socket extends Duplex {
     this._host = host;
     this._port = port;
     this._connecting = true;
+    this._asyncContext = _currentContextId();
     let id;
     try {
       id = bridge().netConnect(host, port, bridgeConnectOptions(options));
@@ -280,10 +283,13 @@ export class Socket extends Duplex {
     return this;
   }
 
-  _attachAccepted(id, remoteAddress, remotePort) {
+  _attachAccepted(id, remoteAddress, remotePort, asyncContext = undefined) {
     this._socketId = id;
     this._connecting = false;
     this._connected = true;
+    if (typeof asyncContext === "number") {
+      this._asyncContext = asyncContext;
+    }
     if (typeof remoteAddress === "string" && remoteAddress.length > 0) {
       this._host = remoteAddress;
     }
@@ -297,6 +303,10 @@ export class Socket extends Duplex {
     if (this._closed) {
       return;
     }
+    _runWithContext(this._asyncContext, () => this._handleEvent(event));
+  }
+
+  _handleEvent(event) {
     switch (event.type) {
       case "connect":
         this._connecting = false;
@@ -560,6 +570,7 @@ export class Server extends EventEmitter {
     this._closing = false;
     this._address = null;
     this._connections = new Set();
+    this._asyncContext = _currentContextId();
     this._connectionListener = typeof connectionListener === "function" ? connectionListener : null;
     if (this._connectionListener !== null) {
       this.on("connection", this._connectionListener);
@@ -583,6 +594,7 @@ export class Server extends EventEmitter {
     if (typeof callback === "function") {
       this.once("listening", callback);
     }
+    this._asyncContext = _currentContextId();
     let id;
     try {
       const tlsPayload =
@@ -674,6 +686,10 @@ export class Server extends EventEmitter {
   }
 
   _onServerEvent(event) {
+    _runWithContext(this._asyncContext, () => this._handleServerEvent(event));
+  }
+
+  _handleServerEvent(event) {
     switch (event.type) {
       case "listening": {
         this._listening = true;
@@ -688,7 +704,7 @@ export class Server extends EventEmitter {
       }
       case "accepted": {
         const socket = this._newAcceptedSocket();
-        socket._attachAccepted(event.socketId, event.remoteAddress, event.remotePort);
+        socket._attachAccepted(event.socketId, event.remoteAddress, event.remotePort, this._asyncContext);
         this._connections.add(socket);
         socket.once("close", () => {
           this._connections.delete(socket);

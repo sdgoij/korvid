@@ -231,7 +231,7 @@ cannot start or run without it).
 | Subsystem | VS Code requirement | Korvid today | Gap / impact |
 |---|---|---|---|
 | **Module/runtime** | ESM and CJS packages; VS Code's own AMD/dynamic module loader; `vm`, `module`, `createRequire`; large module graph | ESM; static literal CJS; TypeScript erasure; `import.meta.url`, JSON-only `createRequire` and a sandbox-scoped `node:vm` (no separate realms or timeouts); no runtime `require` of JS or built-ins | **Blocker for unmodified VS Code / extensions.** VS Code's renderer and extension host load modules dynamically and through `amdX`; Korvid's module graph is deliberately static and snapshot-oriented. |
-| **Node stdlib** | `stream`, `crypto`, `zlib`, `http`/`https`/`net`/`tls`, `os`, `child_process`, `worker_threads`, `timers`, `dns`, `tty`, `module`, `vm`, `perf_hooks`, ... | Node modules listed above, including `worker_threads`, `child_process`, `os`, `timers`, `perf_hooks`, `tty`, `dns`, `vm`, `v8`, `dgram`, `readline`, `string_decoder` and `diagnostics_channel`; `module` partial (`isBuiltin`/`builtinModules`/JSON-only `createRequire`); `dns` partial (system resolver A/AAAA lookup, no wire-record queries); `vm` partial (sandbox-scoped eval, no separate realms/timeouts); `diagnostics_channel` partial (no async context stores) | **Blocker.** Extensions and VS Code services import these directly. Deno's `ext/node` is the natural semantics reference for incremental additions. |
+| **Node stdlib** | `stream`, `crypto`, `zlib`, `http`/`https`/`net`/`tls`, `os`, `child_process`, `worker_threads`, `timers`, `dns`, `tty`, `module`, `vm`, `perf_hooks`, `async_hooks`, ... | Node modules listed above, including `worker_threads`, `child_process`, `os`, `timers`, `perf_hooks`, `tty`, `dns`, `vm`, `v8`, `dgram`, `readline`, `string_decoder`, `diagnostics_channel` and `async_hooks` (`AsyncLocalStorage`/`AsyncResource` over engine async-context propagation, no `createHook`); `module` partial (`isBuiltin`/`builtinModules`/JSON-only `createRequire`); `dns` partial (system resolver A/AAAA lookup, no wire-record queries); `vm` partial (sandbox-scoped eval, no separate realms/timeouts) | **Blocker.** Extensions and VS Code services import these directly. Deno's `ext/node` is the natural semantics reference for incremental additions. |
 | **Process model** | Electron main process; separate extension-host process; utility processes; child processes for LSP/DAP/tasks; IPC | One Slag realm on the UI thread; `child_process` spawn/exec/execFile and sync variants with pipe stdio and kill, plus `fork` IPC from source bundles and compiled snapshots | **Blocker.** A separate host process is required for an extension host and for keeping long-running work off the UI thread. |
 | **Workers/threads** | Web Workers in browser code; `worker_threads` in Node; background language services | `node:worker_threads` worker realms on OS threads with copied MessagePorts; no DOM/Web Workers | **Partial.** Long JS work can move off the UI thread, but extension-host integration and worker limits remain. |
 | **Native addons** | Many N-API/native packages, some built or selected per platform; libuv event loop for some addons | N-API 8 bridge; prebuilt assets; adapters; no uv loop; no install scripts | **Partial / blocker depending on package.** Some packages can load today (see compatibility matrix); `node-pty`, storage, watcher and OS integration need either prebuilt assets/adapters or runtime work. |
@@ -466,7 +466,7 @@ These are useful for any serious desktop app, not only VS Code.
   PKCS#12 `pfx` done), proxy configuration, cookies
   and a host allowlist model. Preserve the current capability gate and add
   explicit runtime permissions for extensions.
-- **Native addon gaps:** test real VS Code native packages, add a libuv event
+| **Native addon gaps:** test real VS Code native packages, add a libuv event
   loop or a compatibility layer for addons that require one, and decide the
   adapter vs prebuilt-asset policy per package. Keep the N-API feature ladder
   (`napi8` baseline) explicit.
@@ -586,7 +586,7 @@ full VS Code `out/` build.
 |---|---|---|---|
 | **TextMate/oniguruma WASM** | `vscode-textmate@9.4.1` + `vscode-oniguruma@1.7.0` (VS Code's pinned versions) from npm; `onig.wasm` imported as a project asset | `korvid install`: 2 packages; `korvid check`: ok, 1,367,144-byte payload. After runtime shims, Oniguruma WASM scans and TextMate tokenizes a small grammar in `korvid test`. | UMD/CJS packages resolve as default-only (`import * as` gives no named exports); host `console.log`/`console.warn`/`console.error` lack `Function.prototype.bind` (emscripten calls `.bind`); `vscode-oniguruma@2.0.1` also needs `TextDecoder("utf-16le")`, which Korvid's pure-JS decoder rejects. |
 | **Pure JS package** | `katex@0.16.47` | `korvid check`: ok, 3,360,080-byte payload. | Pure ESM/CJS packages can compile, but snapshot size grows quickly; payload/startup budgeting is required. |
-| **Node networking package** | `ws@8.23.1` | `korvid install` warns about optional `bufferutil`/`utf-8-validate`; `korvid check` now succeeds (`15 files`, `2,516,588`-byte payload) after the full socket stack (`stream`, `zlib`, `crypto`, `querystring`, `net`, `tls`, `http`, `https`), optional-peer adapter fallback and the server/listen slice (`net.Server`, `http.createServer`, `https.createServer`) landed. In the scratch probe, a `ws` `WebSocketServer` + client complete a real message round-trip (`echo:ping`) under `korvid run`. | Listen uses a separate optional `[capabilities] net_listen` (inherits `net` when unset); socket writes acknowledge flushes for backpressure, HTTP server timeouts are enforced, and TLS supports PEM client certificates (`ca`/`requestCert`, client `cert`/`key`); `pfx` is rejected with a clear error. |
+| **Node networking package** | `ws@8.23.1` | `korvid install` warns about optional `bufferutil`/`utf-8-validate`; `korvid check` now succeeds (`15 files`, `2,516,588`-byte payload) after the full socket stack (`stream`, `zlib`, `crypto`, `querystring`, `net`, `tls`, `http`, `https`), optional-peer adapter fallback and the server/listen slice (`net.Server`, `http.createServer`, `https.createServer`) landed. In the scratch probe, a `ws` `WebSocketServer` + client complete a real message round-trip (`echo:ping`) under `korvid run`. | Listen uses a separate optional `[capabilities] net_listen` (inherits `net` when unset); socket writes acknowledge flushes for backpressure, HTTP server timeouts are enforced, and TLS supports PEM client certificates (`ca`/`requestCert`, client `cert`/`key`), and `pfx`/`passphrase` client and server identities decode PKCS#12 in the host. |
 | **Headless terminal package** | `@xterm/headless@6.1.0-beta.335` | Initial `korvid check` evaluation failed because the package probes `navigator.userAgent`; the prelude now supplies `navigator.userAgent`/`platform`, so the package evaluates without shims. Its official ESM build (`lib-headless/xterm-headless.mjs`) evaluates without shims and constructs a terminal. The UMD `main` build also constructs a terminal and writes a line after the Slag fix below. | Root cause isolated to a Slag lexical-scoping bug: UMD's `_setupOptions` closes over the module `t`, but a minifier-created `for (const t in ...)` loop variable shadows it; a minimal closure test reproduces the failure, while the ESM build uses different names and works. Fixed upstream in Slag `d9104e9` (scope-aware closure capture resolution); Korvid now pins that revision and the UMD probe passes without shims or a wrapper. |
 | **DOM/CSS translation prototype** | JS-only spike: `document.createElement`/text nodes, `id`/`class`/`classList`, inline style, append/remove/insert, simple selector/cascade parser, ~20 CSS properties mapped to GPUI descriptors; workbench-like DOM tree | `korvid check`: ok, 959,556-byte payload; 3 headless tests pass (workbench rendering, cascade/inline override, DOM mutation re-render). | Confirms the descriptor pipeline can express the basic DOM/CSS subset. It does **not** validate ADR 030's host-owned tree, incremental GPUI updates, synchronous layout readback, events/observers, IME/contenteditable, 2D canvas or performance; the prototype rebuilds descriptors per render and is not the accepted architecture. |
 | **Host-owned DOM/layout prototype** | Standalone Rust spike over Taffy: retained `DomId` tree, append/remove/style mutations, dirty layout flush on first `bounds()` read, repeated clean reads, viewport 720×520 | Assertions pass for title/workspace/sidebar/content/status bounds; one layout pass for a batch of reads, one more after a width mutation, one more after removal; 3 total layout passes. | Validates host-owned IDs, batched mutation semantics, dirty layout, and synchronous bounds readback in isolation. It does not yet use the Slag bridge, GPUI text/measure/paint, CSS cascade, or incremental Taffy updates; next step is wiring the retained tree into `crates/korvid` behind an opt-in boundary. |
@@ -675,6 +675,18 @@ full VS Code `out/` build.
 - Missing optional peer requires now fall back to matching built-in adapters
   (`utf-8-validate` and `bufferutil`), so `ws@8.23.1` passes `korvid check` and
   completes a real server+client WebSocket round-trip in the scratch probe.
+- `node:async_hooks` now provides `AsyncLocalStorage` and `AsyncResource`
+  (plus `executionAsyncId`/`triggerAsyncId`) over an engine-level
+  async-context id. Slag captures the current context when a promise,
+  timer, microtask or generic job is scheduled and restores it while the
+  job runs (promise reactions inherit the source promise's creation
+  context; `await` continuations keep the suspended function's context), so
+  stores follow async work without per-API engine callbacks. The
+  socket/server, `child_process` and `worker_threads` event dispatch in the
+  built-ins runs each event in the owning object's creation context.
+  `createHook` reports that it is unsupported. Two headless tests run an
+  `AsyncLocalStorage` context across promises, timers, microtasks and
+  `await`, and a context across `net` socket events.
 - The first host-owned DOM/layout spike is recorded above; the JS-only
   descriptor prototype remains scratch evidence only.
 - `TextDecoder` now supports UTF-16LE (`utf-16`, `utf-16le`, `ucs-2` labels,
@@ -748,8 +760,10 @@ full VS Code `out/` build.
 2. The first spikes and follow-up fixes are complete (see "Spike results"):
    console wrapping, ADR 031, `node:stream`, UTF-16LE/navigator compatibility,
    the host-owned layout spike, the Slag closure-scoping fix behind the
-   `@xterm/headless` UMD build, `node:zlib`, and `node:crypto`. Next: the Node
-   socket stack (`net`/`tls`/`http`/`https`).
+   `@xterm/headless` UMD build, `node:zlib`, `node:crypto`, and the Node
+   socket stack (`net`/`tls`/`http`/`https`, WebSocket/EventSource, keep-alive
+   agents, `async_hooks` context propagation). Next: real-package acceptance
+   for proxy and cookie packages against local servers.
 3. Wire the host-owned DOM tree into `crates/korvid` behind the ADR 030 opt-in
    boundary, then add Slag/GPUI text measure, events and readback tests.
 4. Continue the process/worker work from
