@@ -1800,10 +1800,20 @@ fn http_server_headers_timeout_closes_idle_connections() -> Result<(), String> {
 
 const TLS_CERT: &[u8] = include_bytes!("fixtures/tls-cert.der");
 const TLS_KEY: &[u8] = include_bytes!("fixtures/tls-key.der");
+const TLS_CA_CERT: &[u8] = include_bytes!("fixtures/tls-ca.der");
+const TLS_LEAF_CERT: &[u8] = include_bytes!("fixtures/tls-leaf-cert.der");
+const TLS_LEAF_KEY: &[u8] = include_bytes!("fixtures/tls-leaf-key.der");
 
 fn spawn_tls_echo_server() -> Result<(u16, std::thread::JoinHandle<Result<(), String>>), String> {
-    let certificate = CertificateDer::from(TLS_CERT.to_vec());
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TLS_KEY.to_vec()));
+    spawn_tls_echo_server_with(TLS_CERT, TLS_KEY)
+}
+
+fn spawn_tls_echo_server_with(
+    cert: &[u8],
+    key: &[u8],
+) -> Result<(u16, std::thread::JoinHandle<Result<(), String>>), String> {
+    let certificate = CertificateDer::from(cert.to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec()));
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|error| error.to_string())?
@@ -1935,6 +1945,83 @@ fn node_tls_rejects_an_untrusted_self_signed_certificate_by_default() -> Result<
         std::thread::sleep(Duration::from_millis(5));
     }
     let _ = server.join();
+    Ok(())
+}
+
+const NODE_TLS_CUSTOM_CA_APP: &str = r#"
+import { div } from "korvid";
+import { Buffer } from "node:buffer";
+import tls from "node:tls";
+
+export default async function main(app) {
+  const system = tls.getCACertificates("system");
+  let bundledError = "";
+  try {
+    tls.getCACertificates("bundled");
+  } catch (error) {
+    bundledError = error.message;
+  }
+  let out = "";
+  let secure = false;
+  let closed = false;
+  let failure = "";
+  const socket = tls.connect({
+    host: "127.0.0.1",
+    port: __PORT__,
+    ca: [__CERT__],
+  });
+  socket.on("secureConnect", () => {
+    secure = true;
+    socket.write("ping");
+  });
+  socket.on("data", (chunk) => {
+    out += Buffer.from(chunk).toString();
+  });
+  socket.on("error", (error) => {
+    failure = error.message;
+  });
+  socket.on("close", () => {
+    closed = true;
+  });
+  await app.openWindow({}, () =>
+    div().child(
+      "tls=" + out +
+        "|secure=" + secure +
+        "|closed=" + closed +
+        "|error=" + failure +
+        "|system=" + Array.isArray(system) +
+        "|bundled=" + (bundledError.length > 0),
+    ),
+  );
+}
+"#;
+
+#[test]
+fn node_tls_trusts_a_custom_ca_and_exposes_system_roots() -> Result<(), String> {
+    let (port, server) = spawn_tls_echo_server_with(TLS_LEAF_CERT, TLS_LEAF_KEY)?;
+    let cert = serde_json::to_string(&pem_block("CERTIFICATE", TLS_CA_CERT)).map_err(|error| error.to_string())?;
+    let source = NODE_TLS_CUSTOM_CA_APP
+        .replace("__PORT__", &port.to_string())
+        .replace("__CERT__", &cert);
+    let bundle = Bundle::new("src/main.js")
+        .add_source("src/main.js", &source)
+        .with_net(NetCapability::Unrestricted);
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if current == "tls=tls:ping|secure=true|closed=true|error=|system=true|bundled=true" {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("tls custom ca did not settle: {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    server
+        .join()
+        .map_err(|error| format!("custom ca server panicked: {error:?}"))??;
     Ok(())
 }
 

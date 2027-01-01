@@ -3794,6 +3794,7 @@ dependencies = [
  "notify 8.2.2",
  "rustix",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2",

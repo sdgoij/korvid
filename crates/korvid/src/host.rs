@@ -4284,6 +4284,9 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     let crypto_hash_fn = context.create_function("cryptoHash", 2, Box::new(native_crypto_hash))?;
     bridge.set("cryptoHash", crypto_hash_fn)?;
 
+    let tls_system_roots_fn = context.create_function("tlsSystemRoots", 0, Box::new(native_tls_system_roots))?;
+    bridge.set("tlsSystemRoots", tls_system_roots_fn)?;
+
     let net_connect_shared = shared.clone();
     let net_connect = context.create_function(
         "netConnect",
@@ -5218,6 +5221,7 @@ struct NetConnectOptions {
     tls: bool,
     servername: Option<String>,
     reject_unauthorized: Option<bool>,
+    ca_pem: Option<String>,
     cert_pem: Option<String>,
     key_pem: Option<String>,
 }
@@ -6101,6 +6105,13 @@ fn native_fs_watch_close(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsV
     Ok(fs_ok_value())
 }
 
+fn native_tls_system_roots(_call: &FunctionCall<'_>) -> Result<JsValue, JsError> {
+    let pems = crate::sockets::system_root_pem_blocks();
+    let encoded = serde_json::to_string(&pems)
+        .map_err(|error| JsError::new(ErrorKind::Error, format!("tlsSystemRoots: {error}")))?;
+    Ok(JsValue::string(encoded))
+}
+
 fn native_net_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let host = call
         .arg(0)
@@ -6124,6 +6135,7 @@ fn native_net_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValu
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| host.clone()),
         reject_unauthorized: options.reject_unauthorized.unwrap_or(true),
+        ca_pem: options.ca_pem,
         cert_pem: options.cert_pem,
         key_pem: options.key_pem,
     });

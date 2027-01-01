@@ -175,6 +175,9 @@ function bridgeConnectOptions(options) {
     payload.certPem = pemText(options.cert, "cert");
     payload.keyPem = pemText(options.key, "key");
   }
+  if (typeof options.caPem === "string") {
+    payload.caPem = options.caPem;
+  }
   return JSON.stringify(payload);
 }
 

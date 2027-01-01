@@ -24,9 +24,12 @@ modules layered on it and the same `[capabilities] net` gate at connect time.
   event-driven wake-up described below can replace that without changing the
   bridge contract.
 - `node:tls` is implemented on the same socket workers (rustls with the
-  aws-lc provider, bundled webpki roots, SNI, `secureConnect`, and an explicit
+  aws-lc provider, bundled webpki roots by default, a custom PEM `ca` chain or
+  `ca: "system"` / `tls.getCACertificates("system")` from the platform store,
+  SNI, `secureConnect`, and an explicit
   `rejectUnauthorized: false` verifier). Self-signed fixtures cover both the
-  verified and insecure paths.
+  verified and insecure paths; a CA-signed leaf fixture covers custom-CA
+  verification.
 - The `node:http`/`node:https` client is implemented in JS over those sockets:
   request serialization, streaming request bodies (headers flush on the first
   write, `flushHeaders()` or `end()`, bodies without an explicit
@@ -205,8 +208,12 @@ destroys every socket from the previous realm (same pattern as
   (`net = true`, `net_listen = false`). The listen allowlist checks the bind
   host the same way it checks a connect host.
 - TLS is rustls with a platform-independent root store (the same crate family
-  `ureq` already brings in; pick the root source once and share it with the
-  fetch transport if possible). SNI is the requested hostname unless
+  as `fetch`) by default. The client accepts `ca` (PEM string, Buffer, array of
+  PEM blocks, or `"system"` for the OS trust store loaded through
+  `rustls-native-certs`); `tls.getCACertificates("system")` returns those
+  certificates as PEM strings while the other store names report a clear
+  error because the bundled roots are compiled-in trust anchors.
+  SNI is the requested hostname unless
   `servername` is provided; `rejectUnauthorized: false` is per-connection and
   surfaces a warning path. Verification failures are `Error` events with a
   `code` (`DEPTH_ZERO_SELF_SIGNED_CERT`, `ERR_TLS_CERT_ALTNAME_INVALID`,

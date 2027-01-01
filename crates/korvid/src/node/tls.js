@@ -1,9 +1,67 @@
 // node:tls — TLS client sockets over the native socket worker + rustls.
 // The TCP connect and TLS handshake happen in the worker; `secureConnect`
 // fires once the handshake completes. Verification uses the bundled root
-// store and can be disabled per connection with `rejectUnauthorized: false`.
+// store by default, can trust a custom `ca` chain (PEM or "system") and can be
+// disabled per connection with `rejectUnauthorized: false`.
 
 import { Socket } from "node:net";
+
+function bridge() {
+  const native = globalThis.__korvid;
+  if (!native) {
+    throw new Error("korvid: the native host bridge is not installed");
+  }
+  return native;
+}
+
+let systemCACertificates = null;
+
+export function getCACertificates(type = "default") {
+  const kind = String(type === undefined || type === null ? "default" : type);
+  if (kind === "system") {
+    if (systemCACertificates === null) {
+      const parsed = JSON.parse(bridge().tlsSystemRoots());
+      systemCACertificates = Array.isArray(parsed) ? parsed : [];
+    }
+    return systemCACertificates.slice();
+  }
+  throw new Error(
+    'tls.getCACertificates: only the "system" store is available; the default store uses bundled trust anchors',
+  );
+}
+
+function caPemText(ca) {
+  if (ca === undefined || ca === null) {
+    return undefined;
+  }
+  if (ca === "system") {
+    const certificates = getCACertificates("system");
+    if (certificates.length === 0) {
+      throw new Error("tls: the system certificate store returned no certificates");
+    }
+    return certificates.join("");
+  }
+  if (ca === "default" || ca === "bundled") {
+    return undefined;
+  }
+  if (typeof ca === "string") {
+    return ca;
+  }
+  if (ca instanceof Uint8Array) {
+    return new TextDecoder().decode(ca);
+  }
+  if (Array.isArray(ca)) {
+    let text = "";
+    for (const entry of ca) {
+      const pem = caPemText(entry);
+      if (pem !== undefined) {
+        text += pem;
+      }
+    }
+    return text;
+  }
+  throw new TypeError('tls: option `ca` must be a PEM string, Buffer, array or "system"');
+}
 
 function normalizeArgs(args) {
   const first = args[0];
@@ -38,6 +96,10 @@ function normalizeArgs(args) {
   }
   if (options.rejectUnauthorized === undefined) {
     options.rejectUnauthorized = true;
+  }
+  const caPem = caPemText(options.ca);
+  if (caPem !== undefined) {
+    options.caPem = caPem;
   }
   if (options.pfx !== undefined && options.pfx !== null) {
     throw new Error("tls: pfx client certificates are not supported; provide PEM cert/key");
@@ -80,4 +142,5 @@ export default {
   TLSSocket,
   connect,
   createSecureContext,
+  getCACertificates,
 };

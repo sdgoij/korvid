@@ -64,6 +64,7 @@ getrandom.workspace = true
 glob.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true
+rustls-native-certs.workspace = true
 macros.workspace = true
 notify.workspace = true
 serde.workspace = true

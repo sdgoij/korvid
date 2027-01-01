@@ -38,6 +38,7 @@ pub(crate) struct SocketManager {
 pub(crate) struct TlsClientOptions {
     pub servername: String,
     pub reject_unauthorized: bool,
+    pub ca_pem: Option<String>,
     pub cert_pem: Option<String>,
     pub key_pem: Option<String>,
 }
@@ -684,6 +685,7 @@ fn establish_tls(
 ) -> Option<StreamOwned<ClientConnection, TcpStream>> {
     let config = match client_config(
         options.reject_unauthorized,
+        options.ca_pem.as_deref(),
         options.cert_pem.as_deref(),
         options.key_pem.as_deref(),
     ) {
@@ -759,8 +761,41 @@ fn tls_error_code(error: &TlsError) -> &'static str {
     }
 }
 
+fn root_store_from_pem(ca_pem: &str) -> Result<RootCertStore, String> {
+    let blocks = parse_pem_blocks(ca_pem, "CERTIFICATE")?;
+    if blocks.is_empty() {
+        return Err("tls: no CERTIFICATE block found in `ca`".to_owned());
+    }
+    let mut roots = RootCertStore::empty();
+    for der in blocks {
+        roots
+            .add(CertificateDer::from(der))
+            .map_err(|error| format!("tls: invalid CA certificate: {error}"))?;
+    }
+    Ok(roots)
+}
+
+/// PEM-encode every certificate in the platform trust store for
+/// `tls.getCACertificates("system")` (an empty list when the store has none).
+pub(crate) fn system_root_pem_blocks() -> Vec<String> {
+    let loaded = rustls_native_certs::load_native_certs();
+    loaded.certs.iter().map(|cert| certificate_pem(cert.as_ref())).collect()
+}
+
+fn certificate_pem(der: &[u8]) -> String {
+    let encoded = base64::encode(der);
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in encoded.as_bytes().chunks(64) {
+        out.push_str(&String::from_utf8_lossy(chunk));
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
 fn client_config(
     reject_unauthorized: bool,
+    ca_pem: Option<&str>,
     cert_pem: Option<&str>,
     key_pem: Option<&str>,
 ) -> Result<Arc<ClientConfig>, String> {
@@ -769,8 +804,14 @@ fn client_config(
         .with_safe_default_protocol_versions()
         .map_err(|error| format!("tls: cannot build client configuration: {error}"))?;
     let builder = if reject_unauthorized {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let roots = match ca_pem {
+            Some(ca_pem) => root_store_from_pem(ca_pem)?,
+            None => {
+                let mut roots = RootCertStore::empty();
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                roots
+            }
+        };
         builder.with_root_certificates(roots)
     } else {
         let verifier = Arc::new(NoCertificateVerification(provider));

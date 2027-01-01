@@ -111,7 +111,10 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   (`createServer`, request parsing with chunked/`Content-Length` request
   `ServerResponse`, `upgrade`) over the `node:net`/`node:tls` socket
   stack, with an `http.Agent` keep-alive pool (off by default; `agent: false`
-  opens a fresh socket per request) and no proxy or cookie jar;
+  opens a fresh socket per request) and no proxy or cookie jar; `node:tls`
+  clients verify against the bundled roots by default, a custom PEM `ca`, or
+  `ca: "system"` / `tls.getCACertificates("system")` from the platform trust
+  store (`tlsSystemRoots` bridge function);
 - implements `HostHooks` for the snapshot's module resolution (relative paths,
   dynamic imports, `"korvid"` built-in), sets `import.meta.url` (the specifier
   for built-ins, a `file://` URL for app modules) and routes console output

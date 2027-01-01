@@ -236,7 +236,7 @@ cannot start or run without it).
 | **Workers/threads** | Web Workers in browser code; `worker_threads` in Node; background language services | `node:worker_threads` worker realms on OS threads with copied MessagePorts; no DOM/Web Workers | **Partial.** Long JS work can move off the UI thread, but extension-host integration and worker limits remain. |
 | **Native addons** | Many N-API/native packages, some built or selected per platform; libuv event loop for some addons | N-API 8 bridge; prebuilt assets; adapters; no uv loop; no install scripts | **Partial / blocker depending on package.** Some packages can load today (see compatibility matrix); `node-pty`, storage, watcher and OS integration need either prebuilt assets/adapters or runtime work. |
 | **Filesystem** | Full Node `fs`, binary reads/writes, permissions, recursive operations, watching, atomic patterns, rename/link | Text/binary reads and binary writes, append, recursive mkdir/rm, rename/copy, realpath, symlink/link, chmod, stat metadata, a polling `fs.watch`, file descriptors/FileHandle and read/write streams | **Major gap.** VS Code file editing, extension installs, backups, SCM and watchers all need a fuller filesystem contract. |
-| **Networking** | Streaming HTTP, WebSockets, TLS/SSH, proxies, cookies, certificate stores, downloads, tunnel/marketplace clients | `fetch` is buffered (capability-gated, absolute HTTP/HTTPS); `node:net`/`tls` sockets and `node:http`/`https` stream request and response bodies with `upgrade` and an opt-in `http.Agent` keep-alive pool; global `WebSocket` and `EventSource` clients sit on that stack; no proxies, cookies, SSH or HTTP/2 | **Major gap.** Remote development, extension marketplace, GitHub/Copilot and many extensions depend on these. |
+| **Networking** | Streaming HTTP, WebSockets, TLS/SSH, proxies, cookies, certificate stores, downloads, tunnel/marketplace clients | `fetch` is buffered (capability-gated, absolute HTTP/HTTPS); `node:net`/`tls` sockets (custom `ca` chains and a `"system"` platform-trust-store option) and `node:http`/`https` stream request and response bodies with `upgrade` and an opt-in `http.Agent` keep-alive pool; global `WebSocket` and `EventSource` clients sit on that stack; no proxies, cookies, SSH or HTTP/2 | **Major gap.** Remote development, extension marketplace, GitHub/Copilot and many extensions depend on these. |
 | **Web platform** | DOM, CSSOM, HTML, forms, IndexedDB, Web Workers, WebSockets, Web File System Access, browser history | No DOM/CSSOM; capability-backed storage, RAF, clipboard, ResizeObserver; buffered fetch; WebSocket and EventSource client globals | **Blocker for unmodified UI.** The workbench and Monaco are DOM/CSS applications. |
 | **Canvas/WebGL** | Monaco/xterm rendering and optional WebGL terminal addon; HTMLCanvasElement/2D/WebGL | Korvid `canvas` paint callback only; no HTMLCanvasElement/2D/WebGL | **Blocker for xterm/Monaco as-is.** A native terminal/editor would be required, or a web engine. |
 | **OS shell** | Menus, file dialogs, tray, single instance, file associations, deep links, auto-update, recent files, global shortcuts, native keymap, process tree, policies, Windows registry/mutex | Window actions, clipboard, title/close/focus, assets | **Major gap.** Needed for desktop parity even before VS Code's own features. |
@@ -462,7 +462,8 @@ These are useful for any serious desktop app, not only VS Code.
   watcher. Keep capability gating and add per-path policies where needed.
 - **Streaming and socket network stack:** streaming request/response bodies
   (done for `node:http`/`https`), WebSocket and EventSource (client globals
-  done), TLS certificate handling, proxy configuration, cookies
+  done), TLS certificate handling (custom `ca` and the system trust store done;
+  PKCS#12 `pfx` pending), proxy configuration, cookies
   and a host allowlist model. Preserve the current capability gate and add
   explicit runtime permissions for extensions.
 - **Native addon gaps:** test real VS Code native packages, add a libuv event
@@ -649,6 +650,12 @@ full VS Code `out/` build.
   responses. `ClientRequest.destroy()` now tears down the socket even after the
   writable side finished, so clients can abort a streaming response. A headless
   test streams two events and rejects a 404 response.
+- `node:tls` accepts a custom `ca` list (PEM string, Buffer or array) and
+  `ca: "system"` for the OS trust store (loaded in the host via
+  `rustls-native-certs` and exposed by `tls.getCACertificates("system")`).
+  Handshakes verify the server leaf against only that store when `ca` is
+  given. A headless test connects to a CA-signed leaf fixture with `ca` and
+  asserts the system store query.
 - `node:http.Agent` pools keep-alive connections when `keepAlive: true` is
   set (the default agent still sends `Connection: close`; `agent: false` opens
   a fresh socket per request). Completed HTTP/1.1 responses without a

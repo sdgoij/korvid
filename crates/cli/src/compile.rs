@@ -128,6 +128,7 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     zlibClose: "zlib",
     cryptoRandomBytes: "crypto randomness",
     cryptoHash: "crypto hashing",
+    tlsSystemRoots: "tls system certificate store",
     netConnect: "node:net sockets",
     netListen: "node:net server",
     netServerClose: "node:net server",
