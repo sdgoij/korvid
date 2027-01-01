@@ -184,4 +184,10 @@ export function once(emitter, name, options = undefined) {
   });
 }
 
+// Node's `require("events")` is the EventEmitter constructor itself, with the
+// module functions attached as properties; CommonJS consumers extend it and
+// call `events.once(...)` through the default import.
+EventEmitter.EventEmitter = EventEmitter;
+EventEmitter.once = once;
+
 export { EventEmitter as default };

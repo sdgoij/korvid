@@ -118,6 +118,21 @@ This proposal adds a **first-class dependency installer and package resolver**:
   dev-only `korvid-refresh` alias; the checked-in tarballs remain only for the
   offline conformance tests. The vendor/bundle workflow remains an available
   escape hatch.
+- **Proxy/cookie package acceptance (implemented).** Checked-in tarballs under
+  `crates/cli/fixtures/proxy-npm/` (`http-proxy-agent@7.0.2`,
+  `https-proxy-agent@7.0.6`, `tough-cookie@6.1.1` and their dependencies) back
+  a network-free conformance test that runs both agents against in-process
+  proxy and origin servers: an HTTP request through an absolute-URI proxy with
+  a `tough-cookie` jar storing the response's cookie, and an HTTPS request
+  tunneled through a proxy `CONNECT` (with the origin TLS handshake verified
+  against the fixture CA). Supporting them required: archive extraction
+  accepting `.` path components and byte-identical repeated entries (as
+  `agent-base@7.1.4` ships), compiling `module`-field targets and their
+  relative subtree as ESM even when the package has no `"type": "module"`
+  (`tldts`), and compiling a `try { require("optional") } catch {}` probe of a
+  missing module to a catchable runtime `MODULE_NOT_FOUND` throw instead of a
+  build error (`debug`'s optional `supports-color`). The packages expose their
+  names through the ADR 031 wrapper pattern (`src/adapters/*.js`).
 
 ## Current model
 

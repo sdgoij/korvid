@@ -16,13 +16,46 @@ pub(crate) struct ModuleSource<'a> {
     pub(crate) map: Option<SourceMap>,
 }
 
+/// Whether `specifier`, imported by `importer`, is something the module loader
+/// links: a relative path, a built-in/host module, or an entry in the
+/// project's resolved import table.
+pub(crate) fn resolves(project: &crate::project::Project, importer: &str, specifier: &str) -> bool {
+    if specifier.starts_with("./") || specifier.starts_with("../") {
+        return true;
+    }
+    if specifier == "korvid"
+        || specifier == "korvid/react"
+        || specifier == "korvid/kit"
+        || specifier == "korvid/test"
+        || korvid::adapters::is_adapter_module(specifier)
+        || korvid::adapters::is_loader_module(specifier)
+    {
+        return true;
+    }
+    if crate::paths::is_node_builtin(specifier) {
+        return true;
+    }
+    if !specifier.starts_with("node:") && crate::paths::is_node_builtin(&format!("node:{specifier}")) {
+        return true;
+    }
+    if project.manifest.module_aliases(false).contains_key(specifier) {
+        return true;
+    }
+    project.resolved_imports.resolve(Some(importer), specifier).is_some()
+}
+
 /// Decode `bytes` and erase TypeScript syntax when `path` is a TS module, or
 /// transform CommonJS to ESM when `common_js` is true under `env`.
+///
+/// `resolves` answers whether a `require` specifier links in this project; a
+/// guarded `require` of an unresolvable module becomes a catchable runtime
+/// throw instead of an import.
 pub(crate) fn load<'a>(
     path: &str,
     bytes: &'a [u8],
     common_js: bool,
     env: ts::NodeEnv,
+    resolves: &dyn Fn(&str) -> bool,
 ) -> Result<ModuleSource<'a>, SourceError> {
     let source = std::str::from_utf8(bytes).map_err(|error| SourceError::Utf8(error.to_string()))?;
     if ts::is_ts_path(path) {
@@ -32,7 +65,9 @@ pub(crate) fn load<'a>(
             map: transpiled.map,
         })
     } else if common_js {
-        let transformed = ts::transform_common_js_with_env(path, source, env).map_err(SourceError::Ts)?;
+        let transformed =
+            ts::transform_common_js_with_options(path, source, env, &ts::CjsTransformOptions { resolves })
+                .map_err(SourceError::Ts)?;
         Ok(ModuleSource {
             code: Cow::Owned(transformed.code),
             map: None,

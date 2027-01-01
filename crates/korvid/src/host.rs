@@ -4316,6 +4316,14 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     )?;
     bridge.set("netConnect", net_connect)?;
 
+    let net_start_tls_shared = shared.clone();
+    let net_start_tls = context.create_function(
+        "netStartTls",
+        2,
+        Box::new(move |call| native_net_start_tls(call, &net_start_tls_shared)),
+    )?;
+    bridge.set("netStartTls", net_start_tls)?;
+
     let net_listen_shared = shared.clone();
     let net_listen = context.create_function(
         "netListen",
@@ -6182,6 +6190,40 @@ fn native_net_connect(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValu
     let mut state = state_rc.borrow_mut();
     let id = state.sockets.connect(&host, port as u16, tls);
     Ok(JsValue::number(id as f64))
+}
+
+fn native_net_start_tls(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = arg_u64(call, 0, "netStartTls socket id")?;
+    let options_json = call.arg(1).and_then(|value| value.as_string()).unwrap_or_default();
+    let options: NetConnectOptions = if options_json.trim().is_empty() {
+        NetConnectOptions::default()
+    } else {
+        serde_json::from_str(&options_json)
+            .map_err(|error| type_error(format!("netStartTls: invalid options: {error}")))?
+    };
+    let (pfx_cert_pem, pfx_key_pem) = match options.pfx_base64.as_deref() {
+        Some(pfx_base64) => {
+            let (cert_pem, key_pem) = resolve_tls_pfx(pfx_base64, options.passphrase.as_deref(), "netStartTls")?;
+            (Some(cert_pem), Some(key_pem))
+        }
+        None => (None, None),
+    };
+    let tls = TlsClientOptions {
+        servername: options
+            .servername
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "localhost".to_owned()),
+        reject_unauthorized: options.reject_unauthorized.unwrap_or(true),
+        ca_pem: options.ca_pem,
+        cert_pem: pfx_cert_pem.or(options.cert_pem),
+        key_pem: pfx_key_pem.or(options.key_pem),
+    };
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    if !state.sockets.start_tls(id, tls) {
+        return Err(type_error(format!("netStartTls: socket {id} is not connected")));
+    }
+    Ok(JsValue::boolean(true))
 }
 
 fn native_net_listen(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {

@@ -117,13 +117,28 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
   with chunked framing unless `Content-Length` is set, streaming
   `IncomingMessage` responses, `upgrade` with head bytes) and server
   (`createServer`, request parsing with chunked/`Content-Length` request
-  `ServerResponse`, `upgrade`) over the `node:net`/`node:tls` socket
-  stack, with an `http.Agent` keep-alive pool (off by default; `agent: false`
-  opens a fresh socket per request) and no proxy or cookie jar; `node:tls`
+  `ServerResponse`, `upgrade`, and `connect` for proxy `CONNECT` tunnels) over
+  the `node:net`/`node:tls` socket stack, with an `http.Agent` keep-alive pool
+  (off by default; `agent: false` opens a fresh socket per request) that
+  follows Node's agent contract — `Agent` extends `EventEmitter` and exposes
+  `addRequest`/`createSocket`/`createConnection`/`getName` plus the
+  `sockets`/`totalSocketCount`/`maxTotalSockets` fields, and `ClientRequest`
+  has `onSocket`, the `socket` event, `_header`/`_implicitHeader()` and
+  `outputData` — so user-space agents (`http-proxy-agent`,
+  `https-proxy-agent`) work; `http.get(url, options, callback)` accepts the
+  three-argument form, and a read-only socket is not written to when the
+  request is flushed. There is no built-in proxy or cookie jar: userspace
+  agents and cookie jars (`tough-cookie`) run as packages. `node:net`
+  `Socket` exposes `connecting` and writable `readable`/`writable` flags, and
+  the stream `Readable` emits paused-mode `readable` events; `node:tls`
   clients verify against the bundled roots by default, a custom PEM `ca`, or
   `ca: "system"` / `tls.getCACertificates("system")` from the platform trust
-  store (`tlsSystemRoots` bridge function), and PKCS#12 `pfx`/`passphrase`
-  identities decoded in the host for both clients and HTTPS servers;
+  store (`tlsSystemRoots` bridge function), decode PKCS#12 `pfx`/`passphrase`
+  identities in the host for both clients and HTTPS servers, and support
+  `tls.connect({ socket })` to upgrade an established socket in place through
+  the `netStartTls` bridge function (the CONNECT-tunnel path);
+  `node:events`'s default export is the `EventEmitter` class with
+  `EventEmitter`/`once` statics, matching `require("events")`;
 - implements `HostHooks` for the snapshot's module resolution (relative paths,
   dynamic imports, `"korvid"` built-in), sets `import.meta.url` (the specifier
   for built-ins, a `file://` URL for app modules) and routes console output

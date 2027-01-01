@@ -51,6 +51,10 @@ pub struct PackageRoot {
     pub files: Vec<String>,
     /// The package's `package.json` `type` field, when present.
     pub package_type: Option<String>,
+    /// Selected package-relative files compiled as ESM even though
+    /// `package_type` is not `"module"` (resolved through the bundler-style
+    /// `module` field), sorted.
+    pub esm_files: Vec<String>,
 }
 
 impl PackageRoot {
@@ -472,6 +476,7 @@ struct GraphBuilder<'a> {
     instances: BTreeMap<String, PackageInstance>,
     files: BTreeMap<String, VirtualFile>,
     selected_files: BTreeMap<String, BTreeSet<String>>,
+    esm_files: BTreeMap<String, BTreeSet<String>>,
     queue: VecDeque<QueuedFile>,
     queued: BTreeSet<String>,
     root_imports: BTreeMap<String, String>,
@@ -511,6 +516,7 @@ impl<'a> GraphBuilder<'a> {
             instances: BTreeMap::new(),
             files: BTreeMap::new(),
             selected_files: BTreeMap::new(),
+            esm_files: BTreeMap::new(),
             queue: VecDeque::new(),
             queued: BTreeSet::new(),
             root_imports: BTreeMap::new(),
@@ -608,6 +614,7 @@ impl<'a> GraphBuilder<'a> {
             specifier: specifier.to_owned(),
             message: error.to_string(),
         })?;
+        self.mark_module_field_esm(&key, &relative, ExportKind::Import, specifier, &name);
         Ok(Some(self.include_entry_file(&key, &relative)?))
     }
 
@@ -857,6 +864,33 @@ impl<'a> GraphBuilder<'a> {
         Ok(())
     }
 
+    fn package_file_is_common_js(&self, key: &str, virtual_path: &str) -> bool {
+        let Some(instance) = self.instances.get(key) else {
+            return false;
+        };
+        let relative = virtual_path.strip_prefix(&instance.prefix).unwrap_or(virtual_path);
+        if self.esm_files.get(key).is_some_and(|files| files.contains(relative)) {
+            return false;
+        }
+        is_common_js(virtual_path, instance.package_json.package_type.as_deref())
+    }
+
+    fn mark_module_field_esm(&mut self, key: &str, relative: &str, kind: ExportKind, specifier: &str, name: &str) {
+        let esm = {
+            let Some(instance) = self.instances.get(key) else {
+                return;
+            };
+            let exists = |path: &str| package_file_exists(&instance.file_set, path);
+            deps::uses_module_field(kind, &instance.package_json, name, specifier, &self.conditions, &exists)
+        };
+        if esm {
+            self.esm_files
+                .entry(key.to_owned())
+                .or_default()
+                .insert(relative.to_owned());
+        }
+    }
+
     fn scan_package_queue(&mut self) -> Result<(), PackageError> {
         while let Some(item) = self.queue.pop_front() {
             let bytes = match self.files.get(&item.virtual_path) {
@@ -869,11 +903,7 @@ impl<'a> GraphBuilder<'a> {
                 column: 1,
                 message: "package file is not valid UTF-8".to_owned(),
             })?;
-            let package_type = self
-                .instances
-                .get(&item.key)
-                .and_then(|instance| instance.package_json.package_type.clone());
-            if is_common_js(&item.virtual_path, package_type.as_deref()) {
+            if self.package_file_is_common_js(&item.key, &item.virtual_path) {
                 self.scan_common_js_package_file(&item.key, &item.virtual_path, source)?;
             } else {
                 self.scan_esm_package_file(&item.key, &item.virtual_path, source)?;
@@ -891,7 +921,10 @@ impl<'a> GraphBuilder<'a> {
         })?;
         for import in &scan.imports {
             if is_relative_specifier(&import.specifier) {
-                self.resolve_relative_import(key, virtual_path, &import.specifier)?;
+                let target = self.resolve_relative_import(key, virtual_path, &import.specifier)?;
+                if self.package_file_uses_module_field(key, virtual_path) {
+                    self.propagate_esm_to_relative(key, &target);
+                }
             } else {
                 self.resolve_package_import(key, &import.specifier, ExportKind::Import)?;
             }
@@ -902,6 +935,34 @@ impl<'a> GraphBuilder<'a> {
         Ok(())
     }
 
+    /// Whether `virtual_path` is ESM only because it was reached through a
+    /// package's `module` field (the package itself is not `type: module`).
+    fn package_file_uses_module_field(&self, key: &str, virtual_path: &str) -> bool {
+        let Some(instance) = self.instances.get(key) else {
+            return false;
+        };
+        let relative = virtual_path.strip_prefix(&instance.prefix).unwrap_or(virtual_path);
+        self.esm_files.get(key).is_some_and(|files| files.contains(relative))
+    }
+
+    /// Files that the `module` field entry imports are part of the same ESM
+    /// tree: a `.js`/`.jsx` relative import of an ESM-override file is ESM too,
+    /// even though the package has no `"type": "module"`.
+    fn propagate_esm_to_relative(&mut self, key: &str, virtual_path: &str) {
+        let Some(instance) = self.instances.get(key) else {
+            return;
+        };
+        let relative = virtual_path
+            .strip_prefix(&instance.prefix)
+            .unwrap_or(virtual_path)
+            .to_owned();
+        let lower = relative.to_ascii_lowercase();
+        if !(lower.ends_with(".js") || lower.ends_with(".jsx")) {
+            return;
+        }
+        self.esm_files.entry(key.to_owned()).or_default().insert(relative);
+    }
+
     fn scan_common_js_package_file(&mut self, key: &str, virtual_path: &str, source: &str) -> Result<(), PackageError> {
         let scan = ts::scan_common_js_with_env(virtual_path, source, self.env).map_err(|error| PackageError::Scan {
             path: error.path,
@@ -910,11 +971,20 @@ impl<'a> GraphBuilder<'a> {
             message: error.message,
         })?;
         for specifier in &scan.requires {
+            let guarded = scan.guarded_requires.iter().any(|candidate| candidate == specifier);
             if is_relative_specifier(specifier) {
-                let target = self.resolve_relative_import(key, virtual_path, specifier)?;
-                self.record_package_import(key, specifier, &target)?;
-            } else {
-                self.resolve_package_import(key, specifier, ExportKind::Require)?;
+                match self.resolve_relative_import(key, virtual_path, specifier) {
+                    Ok(target) => self.record_package_import(key, specifier, &target)?,
+                    Err(PackageError::Resolution { .. }) if guarded => continue,
+                    Err(error) => return Err(error),
+                }
+            } else if let Err(error) = self.resolve_package_import(key, specifier, ExportKind::Require) {
+                // `try { require("optional") } catch {}` is a Node idiom for an
+                // optional feature probe: the module may be missing, and the
+                // loader compiles the call to a catchable runtime throw.
+                if !matches!(error, PackageError::Resolution { .. }) || !guarded {
+                    return Err(error);
+                }
             }
         }
         for specifier in &scan.dynamic_imports {
@@ -1118,6 +1188,7 @@ impl<'a> GraphBuilder<'a> {
             specifier: specifier.to_owned(),
             message: error.to_string(),
         })?;
+        self.mark_module_field_esm(&target_key, &relative, kind, specifier, &name);
         self.include_entry_file(&target_key, &relative)
     }
 
@@ -1316,6 +1387,11 @@ impl<'a> GraphBuilder<'a> {
                 dir: instance.dir.clone(),
                 files: relative_files.iter().cloned().collect(),
                 package_type: instance.package_json.package_type.clone(),
+                esm_files: self
+                    .esm_files
+                    .get(key)
+                    .map(|files| files.iter().cloned().collect())
+                    .unwrap_or_default(),
             });
         }
         roots.sort_by(|left, right| left.prefix.cmp(&right.prefix));
@@ -1689,6 +1765,7 @@ conditions = ["browser"]
                     ),
                     files: vec!["shim/index.js".to_owned()],
                     package_type: Some("module".to_owned()),
+                    esm_files: Vec::new(),
                 },
                 PackageRoot {
                     prefix: zustand_prefix,
@@ -1704,6 +1781,7 @@ conditions = ["browser"]
                         "esm/sub.js".to_owned(),
                     ],
                     package_type: Some("module".to_owned()),
+                    esm_files: Vec::new(),
                 },
             ]
         );
@@ -2364,6 +2442,7 @@ cjs-pkg = "^1.0.0"
                 ),
                 files: vec!["impl.js".to_owned(), "index.cjs".to_owned(), "leaf.cjs".to_owned(),],
                 package_type: None,
+                esm_files: Vec::new(),
             }]
         );
     }
@@ -2498,6 +2577,7 @@ esm-pkg = "^1.0.0"
                 ),
                 files: vec!["dep.js".to_owned(), "index.js".to_owned(), "other.mjs".to_owned(),],
                 package_type: Some("module".to_owned()),
+                esm_files: Vec::new(),
             }]
         );
     }

@@ -495,6 +495,7 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
                     &file.bytes,
                     project.file_is_common_js(&file.path),
                     project.node_env,
+                    &|specifier| module::resolves(project, &file.path, specifier),
                 ) {
                     Ok(loaded) => loaded,
                     Err(SourceError::Utf8(message)) => {

@@ -427,8 +427,9 @@ impl Project {
     /// Whether `path` is a CommonJS module in this project.
     ///
     /// Package files follow Node rules from the owning package's `package.json`
-    /// `type` (`ts::is_common_js_file`); app files are ESM unless they use the
-    /// explicit `.cjs` extension.
+    /// `type` (`ts::is_common_js_file`), except that a file resolved through a
+    /// package's `module` field is always ESM; app files are ESM unless they
+    /// use the explicit `.cjs` extension.
     pub fn file_is_common_js(&self, path: &str) -> bool {
         if path.starts_with(packages::VIRTUAL_ROOT) {
             let root = self
@@ -437,7 +438,11 @@ impl Project {
                 .filter(|root| path.starts_with(&root.prefix))
                 .max_by_key(|root| root.prefix.len());
             return match root {
-                Some(root) => ts::is_common_js_file(path, root.package_type.as_deref()),
+                Some(root) => {
+                    let relative = path.strip_prefix(&root.prefix).unwrap_or(path);
+                    !root.esm_files.iter().any(|file| file == relative)
+                        && ts::is_common_js_file(path, root.package_type.as_deref())
+                }
                 None => false,
             };
         }

@@ -696,6 +696,7 @@ fn disk_config(root: &Path, project: &Project) -> korvid::DiskConfig {
                 dir: root.dir.clone(),
                 files: root.files.clone(),
                 package_type: root.package_type.clone(),
+                esm_files: root.esm_files.clone(),
             })
             .collect(),
         node_env: project.node_env.into(),
@@ -4264,5 +4265,372 @@ include = ["data/**"]
     assert!(parsed_data.asset.source.is_none());
     let compiled_bundle = parsed.into_bundle(Path::new("."), Vec::new());
     Headless::launch(&compiled_bundle).map_err(|error| format!("compiled native run failed: {error}"))?;
+    Ok(())
+}
+
+const PROXY_NPM_MANIFEST: &str = r#"[package]
+name = "proxy-npm-fixture"
+entry = "src/main.js"
+
+[build]
+include = ["src/**"]
+
+[capabilities]
+fs = false
+net = true
+net_listen = true
+
+[dependencies]
+http-proxy-agent = "7.0.2"
+https-proxy-agent = "7.0.6"
+tough-cookie = "6.1.1"
+"#;
+
+type ProxyNpmPackageSpec<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+/// Package metadata for the checked-in proxy/cookie fixture tarballs.
+const PROXY_NPM_PACKAGES: &[ProxyNpmPackageSpec<'_>] = &[
+    (
+        "http-proxy-agent",
+        "7.0.2",
+        &[("agent-base", "7.1.4"), ("debug", "4.4.3")],
+    ),
+    (
+        "https-proxy-agent",
+        "7.0.6",
+        &[("agent-base", "7.1.4"), ("debug", "4.4.3")],
+    ),
+    ("tough-cookie", "6.1.1", &[("tldts", "7.6.10")]),
+    ("agent-base", "7.1.4", &[]),
+    ("debug", "4.4.3", &[("ms", "2.1.3")]),
+    ("ms", "2.1.3", &[]),
+    ("tldts", "7.6.10", &[("tldts-core", "7.6.10")]),
+    ("tldts-core", "7.6.10", &[]),
+];
+
+const PROXY_HTTP_WRAPPER: &str = r#"import pkg from "http-proxy-agent";
+
+export const HttpProxyAgent = pkg.HttpProxyAgent;
+export default pkg;
+"#;
+
+const PROXY_HTTPS_WRAPPER: &str = r#"import pkg from "https-proxy-agent";
+
+export const HttpsProxyAgent = pkg.HttpsProxyAgent;
+export default pkg;
+"#;
+
+const PROXY_MAIN: &str = r#"import { div } from "korvid";
+import { CookieJar } from "tough-cookie";
+import { HttpProxyAgent } from "./adapters/http-proxy-agent.js";
+import { HttpsProxyAgent } from "./adapters/https-proxy-agent.js";
+
+export default async function main(app) {
+  const agent = new HttpProxyAgent("http://127.0.0.1:8888");
+  const secure = new HttpsProxyAgent("http://127.0.0.1:8888");
+  const jar = new CookieJar();
+  await app.openWindow({}, () => div().child(String(Boolean(agent) && Boolean(secure) && Boolean(jar))));
+}
+"#;
+
+const PROXY_TEST_SOURCE: &str = r#"import { test } from "korvid/test";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import { CookieJar } from "tough-cookie";
+import { HttpProxyAgent } from "../src/adapters/http-proxy-agent.js";
+import { HttpsProxyAgent } from "../src/adapters/https-proxy-agent.js";
+
+const CA_PEM = __CA_PEM__;
+const CERT_PEM = __CERT_PEM__;
+const KEY_PEM = __KEY_PEM__;
+
+function listen(server) {
+  return new Promise((resolve, reject) => {
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve(server.address().port));
+  });
+}
+
+test("http-proxy-agent routes an HTTP request through a proxy and tough-cookie stores the cookie", async () => {
+  const origin = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain", "Set-Cookie": "session=abc123; Path=/; HttpOnly" });
+    res.end("origin:" + req.url);
+  });
+  const originPort = await listen(origin);
+  const seen = [];
+  const proxy = http.createServer((req, res) => {
+    seen.push(req.url);
+    const target = new URL(req.url);
+    const upstream = http.request(
+      {
+        host: target.hostname,
+        port: Number(target.port),
+        path: target.pathname + target.search,
+        method: req.method,
+        headers: req.headers,
+      },
+      (upstreamRes) => {
+        res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
+        upstreamRes.pipe(res);
+      },
+    );
+    upstream.on("error", (error) => {
+      res.writeHead(502, { "Content-Type": "text/plain" });
+      res.end(String(error));
+    });
+    req.pipe(upstream);
+  });
+  const proxyPort = await listen(proxy);
+  const agent = new HttpProxyAgent("http://127.0.0.1:" + proxyPort);
+  const response = await new Promise((resolve, reject) => {
+    const request = http.get("http://127.0.0.1:" + originPort + "/hello?x=1", { agent }, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => (body += chunk));
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body }));
+    });
+    request.on("error", reject);
+  });
+  const jar = new CookieJar();
+  const setCookie = response.headers["set-cookie"];
+  await jar.setCookie(Array.isArray(setCookie) ? setCookie[0] : setCookie, "http://127.0.0.1:" + originPort + "/");
+  const stored = await jar.getCookieString("http://127.0.0.1:" + originPort + "/hello");
+  origin.close();
+  proxy.close();
+  if (response.status !== 200 || response.body !== "origin:/hello?x=1") {
+    throw new Error("unexpected response " + JSON.stringify(response));
+  }
+  if (seen[0] !== "http://127.0.0.1:" + originPort + "/hello?x=1") {
+    throw new Error("proxy did not see absolute URI: " + JSON.stringify(seen));
+  }
+  if (stored !== "session=abc123") {
+    throw new Error("tough-cookie stored " + JSON.stringify(stored));
+  }
+});
+
+test("https-proxy-agent tunnels through CONNECT to an HTTPS origin", async () => {
+  const origin = https.createServer({ cert: CERT_PEM, key: KEY_PEM, ca: CA_PEM }, (req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("secure:" + req.url);
+  });
+  const originPort = await listen(origin);
+  const connects = [];
+  const proxy = http.createServer();
+  proxy.on("connect", (req, socket, head) => {
+    connects.push(req.url);
+    const parts = req.url.split(":");
+    const upstream = net.connect(Number(parts[1]), parts[0], () => {
+      socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head.length > 0) {
+        upstream.write(head);
+      }
+      upstream.pipe(socket);
+      socket.pipe(upstream);
+    });
+    upstream.on("error", () => socket.destroy());
+    socket.on("error", () => upstream.destroy());
+  });
+  const proxyPort = await listen(proxy);
+  const agent = new HttpsProxyAgent("http://127.0.0.1:" + proxyPort);
+  const response = await new Promise((resolve, reject) => {
+    const request = https.get(
+      "https://127.0.0.1:" + originPort + "/secret",
+      { agent, ca: CA_PEM, servername: "localhost" },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => (body += chunk));
+        res.on("end", () => resolve({ status: res.statusCode, body }));
+      },
+    );
+    request.on("error", reject);
+  });
+  origin.close();
+  proxy.close();
+  if (response.status !== 200 || response.body !== "secure:/secret") {
+    throw new Error("unexpected response " + JSON.stringify(response));
+  }
+  if (connects[0] !== "127.0.0.1:" + originPort) {
+    throw new Error("proxy did not see CONNECT: " + JSON.stringify(connects));
+  }
+});
+"#;
+
+fn pem_block_from_der(label: &str, der: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut payload = String::new();
+    for chunk in der.chunks(3) {
+        let first = u32::from(chunk[0]);
+        let second = u32::from(*chunk.get(1).unwrap_or(&0));
+        let third = u32::from(*chunk.get(2).unwrap_or(&0));
+        let packed = (first << 16) | (second << 8) | third;
+        payload.push(char::from(ALPHABET[((packed >> 18) & 63) as usize]));
+        payload.push(char::from(ALPHABET[((packed >> 12) & 63) as usize]));
+        payload.push(if chunk.len() > 1 {
+            char::from(ALPHABET[((packed >> 6) & 63) as usize])
+        } else {
+            '='
+        });
+        payload.push(if chunk.len() > 2 {
+            char::from(ALPHABET[(packed & 63) as usize])
+        } else {
+            '='
+        });
+    }
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for line in payload.as_bytes().chunks(64) {
+        out.push_str(&String::from_utf8_lossy(line));
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
+fn extract_proxy_npm_fixture(store: &deps::Store) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join("proxy-npm");
+    let mut integrities = std::collections::BTreeMap::new();
+    for (name, version, _) in PROXY_NPM_PACKAGES {
+        let tarball_path = fixture_dir.join(format!("{name}-{version}.tgz"));
+        let bytes =
+            std::fs::read(&tarball_path).map_err(|error| format!("read {}: {error}", tarball_path.display()))?;
+        let integrity = deps::sri_sha512(&bytes);
+        let key = format!("{name}@{version}");
+        store
+            .extract_package(&key, &integrity, &bytes)
+            .map_err(|error| format!("extract {key}: {error}"))?;
+        integrities.insert(key, integrity);
+    }
+    Ok(integrities)
+}
+
+#[test]
+fn proxy_and_cookie_packages_from_npm_work_against_local_servers() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    let cache = tempfile::tempdir().map_err(|error| format!("cache temp dir: {error}"))?;
+    let root = dir.path();
+    let store = deps::Store::open(cache.path());
+
+    write(root, "korvid.toml", PROXY_NPM_MANIFEST.as_bytes());
+    write(root, "src/main.js", PROXY_MAIN.as_bytes());
+    write(root, "src/adapters/http-proxy-agent.js", PROXY_HTTP_WRAPPER.as_bytes());
+    write(
+        root,
+        "src/adapters/https-proxy-agent.js",
+        PROXY_HTTPS_WRAPPER.as_bytes(),
+    );
+    let fixture_dir = repository()
+        .join("crates")
+        .join("korvid")
+        .join("tests")
+        .join("fixtures");
+    let read_der = |file: &str| -> Result<Vec<u8>, String> {
+        let path = fixture_dir.join(file);
+        std::fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))
+    };
+    let ca_pem = pem_block_from_der("CERTIFICATE", &read_der("tls-ca.der")?);
+    let cert_pem = pem_block_from_der("CERTIFICATE", &read_der("tls-leaf-cert.der")?);
+    let key_pem = pem_block_from_der("PRIVATE KEY", &read_der("tls-leaf-key.der")?);
+    let write_json = |value: &str| serde_json::to_string(value).map_err(|error| error.to_string());
+    let test_source = PROXY_TEST_SOURCE
+        .replace("__CA_PEM__", &write_json(&ca_pem)?)
+        .replace("__CERT_PEM__", &write_json(&cert_pem)?)
+        .replace("__KEY_PEM__", &write_json(&key_pem)?);
+    write(root, "tests/proxy.test.js", test_source.as_bytes());
+
+    let integrities = extract_proxy_npm_fixture(&store)?;
+    let mut locked = std::collections::BTreeMap::new();
+    for (name, version, dependencies) in PROXY_NPM_PACKAGES {
+        let key = format!("{name}@{version}");
+        let integrity = integrities
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| format!("fixture integrity missing for {key}"))?;
+        locked.insert(
+            key,
+            deps::LockedPackage {
+                name: (*name).to_owned(),
+                version: (*version).to_owned(),
+                resolved: format!("https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"),
+                integrity,
+                dependencies: string_map(dependencies),
+                dev: false,
+                optional: false,
+                os: None,
+                cpu: None,
+                libc: None,
+            },
+        );
+    }
+    let lockfile = deps::Lockfile {
+        lockfile_version: deps::LOCKFILE_VERSION,
+        root: deps::LockRoot {
+            dependencies: string_map(&[
+                ("http-proxy-agent", "7.0.2"),
+                ("https-proxy-agent", "7.0.6"),
+                ("tough-cookie", "6.1.1"),
+            ]),
+            dev_dependencies: Default::default(),
+        },
+        packages: locked,
+    };
+    std::fs::write(root.join("korvid.lock"), lockfile.to_json_pretty())
+        .map_err(|error| format!("write korvid.lock: {error}"))?;
+
+    let project = Project::load_with_store(root, &store).map_err(|error| error.to_string())?;
+
+    // tldts has no `type: module` but exposes its ESM through `module`; that
+    // whole relative subtree must compile as ESM, while agent-base stays CJS.
+    assert!(
+        !project.file_is_common_js("node_modules/.korvid/tldts@7.6.10/node_modules/tldts/dist/es6/index.js"),
+        "tldts' `module` entry must compile as ESM"
+    );
+    assert!(
+        !project.file_is_common_js("node_modules/.korvid/tldts@7.6.10/node_modules/tldts/dist/es6/src/suffix-trie.js"),
+        "relative files imported by a `module` entry are ESM too"
+    );
+    assert!(
+        project.file_is_common_js("node_modules/.korvid/agent-base@7.1.4/node_modules/agent-base/dist/index.js"),
+        "a package without `type: module` stays CommonJS"
+    );
+
+    check::verify_project(&project).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot_bytes = snapshot::encode_snapshot(&project, "t", Some(&program)).map_err(|error| error.to_string())?;
+    let payload = &snapshot_bytes[..snapshot_bytes.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    assert_eq!(parsed.entry, "src/main.js");
+
+    let mut config = disk_config(root, &project);
+    let net = match &project.manifest.capabilities.net {
+        cli::manifest::NetSetting::Disabled => korvid::disk::DiskNet::Toggle(false),
+        cli::manifest::NetSetting::Unrestricted => korvid::disk::DiskNet::Toggle(true),
+        cli::manifest::NetSetting::AllowList(patterns) => korvid::disk::DiskNet::List(patterns.clone()),
+    };
+    config.net = Some(net);
+    config.net_listen = project
+        .manifest
+        .capabilities
+        .net_listen
+        .as_ref()
+        .map(|setting| match setting {
+            cli::manifest::NetSetting::Disabled => korvid::disk::DiskNet::Toggle(false),
+            cli::manifest::NetSetting::Unrestricted => korvid::disk::DiskNet::Toggle(true),
+            cli::manifest::NetSetting::AllowList(patterns) => korvid::disk::DiskNet::List(patterns.clone()),
+        });
+    let bundle = config.load_bundle(Vec::new()).map_err(|error| error.to_string())?;
+    let report = korvid::testing::run_tests(&bundle, HostBuilder::new()).map_err(|error| error.to_string())?;
+    assert_eq!(report.files, 1, "{}", korvid::testing::format_report(&report));
+    assert_eq!(
+        report.failed(),
+        0,
+        "proxy npm fixture: {}",
+        korvid::testing::format_report(&report)
+    );
+    assert!(
+        report.passed() >= 2,
+        "proxy npm fixture: {}",
+        korvid::testing::format_report(&report)
+    );
     Ok(())
 }

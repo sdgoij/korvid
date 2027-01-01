@@ -43,6 +43,14 @@ pub(crate) struct TlsClientOptions {
     pub key_pem: Option<String>,
 }
 
+/// How a socket worker's I/O loop ended: the socket closed, or the worker was
+/// asked to hand its TCP stream over for a TLS handshake (the CONNECT-tunnel
+/// `tls.connect({ socket })` upgrade).
+enum IoOutcome<S> {
+    Closed,
+    StartTls(S, TlsClientOptions),
+}
+
 /// Build a rustls server configuration from PEM-encoded certificate chain and
 /// private key text (the `cert`/`key` options of `https.createServer`).
 /// `request_cert` enables mTLS client verification against `ca_pem`.
@@ -154,6 +162,7 @@ struct ServerHandle {
 enum SocketCommand {
     Write(Vec<u8>),
     End,
+    StartTls(Box<TlsClientOptions>),
     Close,
 }
 
@@ -362,6 +371,19 @@ impl SocketManager {
         id
     }
 
+    /// Upgrade an existing plain socket to TLS in place (the CONNECT-tunnel
+    /// `tls.connect({ socket })` path). The worker completes the handshake and
+    /// emits `secureConnect`; on failure it reports the TLS error and closes.
+    pub(crate) fn start_tls(&mut self, id: u64, options: TlsClientOptions) -> bool {
+        let Ok(inner) = self.inner.lock() else {
+            return false;
+        };
+        match inner.sockets.get(&id) {
+            Some(handle) => handle.commands.send(SocketCommand::StartTls(Box::new(options))).is_ok(),
+            None => false,
+        }
+    }
+
     pub(crate) fn write(&mut self, id: u64, bytes: Vec<u8>) -> bool {
         let Ok(inner) = self.inner.lock() else {
             return false;
@@ -499,12 +521,35 @@ fn run_socket(
     let _ = stream.set_nodelay(true);
     push_event(&events, SocketEvent::Connected { id });
 
-    match tls {
-        None => run_io(id, stream, commands, events),
-        Some(options) => {
-            if let Some(stream) = establish_tls(id, stream, &options, &events) {
+    let mut options = tls;
+    let mut stream = stream;
+    loop {
+        match options.take() {
+            None => match run_io(id, stream, &commands, events.clone()) {
+                IoOutcome::Closed => return,
+                IoOutcome::StartTls(plain, requested) => {
+                    stream = plain;
+                    options = Some(requested);
+                }
+            },
+            Some(tls_options) => {
+                let Some(tls_stream) = establish_tls(id, stream, &tls_options, &events) else {
+                    return;
+                };
                 push_event(&events, SocketEvent::SecureConnected { id });
-                run_io(id, stream, commands, events);
+                match run_io(id, tls_stream, &commands, events.clone()) {
+                    IoOutcome::Closed => return,
+                    IoOutcome::StartTls(_, _) => {
+                        push_error_message(
+                            &events,
+                            id,
+                            "tls: cannot start TLS on an already encrypted socket".to_owned(),
+                            "ERR_TLS",
+                        );
+                        push_event(&events, SocketEvent::Closed { id, had_error: true });
+                        return;
+                    }
+                }
             }
         }
     }
@@ -585,7 +630,25 @@ fn run_server(
                 let spawned = thread::Builder::new()
                     .name(format!("korvid-socket-{socket_id}"))
                     .spawn(move || match tls_config {
-                        None => run_io(socket_id, stream, receiver, events_clone),
+                        None => {
+                            if let IoOutcome::StartTls(_, _) =
+                                run_io(socket_id, stream, &receiver, events_clone.clone())
+                            {
+                                push_error_message(
+                                    &events_clone,
+                                    socket_id,
+                                    "tls: TLS upgrades of accepted sockets are not supported".to_owned(),
+                                    "ERR_TLS",
+                                );
+                                push_event(
+                                    &events_clone,
+                                    SocketEvent::Closed {
+                                        id: socket_id,
+                                        had_error: true,
+                                    },
+                                );
+                            }
+                        }
                         Some(config) => run_server_tls_io(socket_id, stream, config, receiver, events_clone),
                     });
                 if let Err(error) = spawned {
@@ -674,7 +737,15 @@ fn run_server_tls_io(
             authorized: stream.conn.peer_certificates().is_some_and(|certs| !certs.is_empty()),
         },
     );
-    run_io(id, stream, commands, events);
+    if let IoOutcome::StartTls(_, _) = run_io(id, stream, &commands, events.clone()) {
+        push_error_message(
+            &events,
+            id,
+            "tls: TLS upgrades of accepted sockets are not supported".to_owned(),
+            "ERR_TLS",
+        );
+        push_event(&events, SocketEvent::Closed { id, had_error: true });
+    }
 }
 
 fn establish_tls(
@@ -938,10 +1009,11 @@ impl SocketIo for StreamOwned<ServerConnection, TcpStream> {
 
 fn run_io<S: SocketIo>(
     id: u64,
-    mut stream: S,
-    commands: Receiver<SocketCommand>,
+    stream: S,
+    commands: &Receiver<SocketCommand>,
     events: Arc<Mutex<VecDeque<SocketEvent>>>,
-) {
+) -> IoOutcome<S> {
+    let mut stream = stream;
     let mut buffer = vec![0u8; READ_BUFFER_SIZE];
     let mut write_closed = false;
     loop {
@@ -953,7 +1025,7 @@ fn run_io<S: SocketIo>(
                     {
                         push_error(&events, id, &error);
                         push_event(&events, SocketEvent::Closed { id, had_error: true });
-                        return;
+                        return IoOutcome::Closed;
                     }
                     push_event(&events, SocketEvent::Writable { id });
                 }
@@ -963,14 +1035,15 @@ fn run_io<S: SocketIo>(
                         write_closed = true;
                     }
                 }
+                Ok(SocketCommand::StartTls(options)) => return IoOutcome::StartTls(stream, *options),
                 Ok(SocketCommand::Close) => {
                     push_event(&events, SocketEvent::Closed { id, had_error: false });
-                    return;
+                    return IoOutcome::Closed;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     push_event(&events, SocketEvent::Closed { id, had_error: false });
-                    return;
+                    return IoOutcome::Closed;
                 }
             }
         }
@@ -981,7 +1054,7 @@ fn run_io<S: SocketIo>(
                 stream.shutdown_write();
                 push_event(&events, SocketEvent::End { id });
                 push_event(&events, SocketEvent::Closed { id, had_error: false });
-                return;
+                return IoOutcome::Closed;
             }
             Ok(length) => {
                 push_event(
@@ -1000,7 +1073,7 @@ fn run_io<S: SocketIo>(
             Err(error) => {
                 push_error(&events, id, &error);
                 push_event(&events, SocketEvent::Closed { id, had_error: true });
-                return;
+                return IoOutcome::Closed;
             }
         }
     }

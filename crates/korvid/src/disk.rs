@@ -131,6 +131,11 @@ pub struct DiskPackageRoot {
     /// The package's `package.json` `type` field, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_type: Option<String>,
+    /// Package-relative files resolved through the bundler-style `module`
+    /// field; the `module` field always names an ES module, so these files
+    /// compile as ESM even when `package_type` is not `"module"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub esm_files: Vec<String>,
 }
 
 /// Where a development run reads the project from, supplied by the CLI.
@@ -263,10 +268,12 @@ impl DiskConfig {
             let kind = file_kind(&relative);
             let common_js = ts::is_cjs_path(&relative);
             loaded.insert(relative.clone());
-            bundle = add_preprocessed_file(bundle, &relative, kind, bytes, common_js, env)?;
+            let resolved = &self.resolved_imports;
+            let resolves = |specifier: &str| specifier_resolves(resolved, &relative, specifier);
+            bundle = add_preprocessed_file(bundle, &relative, kind, bytes, common_js, env, &resolves)?;
         }
         for root in &self.package_roots {
-            bundle = load_package_root(bundle, root, &mut loaded, env)?;
+            bundle = load_package_root(bundle, root, &mut loaded, env, &self.resolved_imports)?;
         }
         let mut native_assets = Vec::with_capacity(self.native_assets.len());
         for asset in &self.native_assets {
@@ -364,6 +371,7 @@ fn add_preprocessed_file(
     bytes: Vec<u8>,
     common_js: bool,
     env: ts::NodeEnv,
+    resolves: &dyn Fn(&str) -> bool,
 ) -> Result<Bundle, RunnerError> {
     let mut bytes = bytes;
     if kind == FileKind::Js {
@@ -383,8 +391,9 @@ fn add_preprocessed_file(
         } else if path.to_ascii_lowercase().ends_with(".jsx") {
             bytes = crate::refresh::instrument_source(path, source).into_bytes();
         } else if common_js {
-            let transformed = ts::transform_common_js_with_env(path, source, env)
-                .map_err(|error| RunnerError::Startup(error.to_string()))?;
+            let transformed =
+                ts::transform_common_js_with_options(path, source, env, &ts::CjsTransformOptions { resolves })
+                    .map_err(|error| RunnerError::Startup(error.to_string()))?;
             bytes = transformed.code.into_bytes();
         }
     }
@@ -396,6 +405,7 @@ fn load_package_root(
     root: &DiskPackageRoot,
     loaded: &mut BTreeSet<String>,
     env: ts::NodeEnv,
+    resolved_imports: &ResolvedImports,
 ) -> Result<Bundle, RunnerError> {
     let Some(prefix_dir) = root.prefix.strip_suffix('/') else {
         return Err(RunnerError::Startup(format!(
@@ -435,10 +445,36 @@ fn load_package_root(
             ))
         })?;
         let kind = file_kind(&virtual_path);
-        let common_js = ts::is_common_js_file(&virtual_path, root.package_type.as_deref());
-        bundle = add_preprocessed_file(bundle, &virtual_path, kind, bytes, common_js, env)?;
+        let esm_override = root.esm_files.iter().any(|file| file == relative);
+        let common_js = !esm_override && ts::is_common_js_file(&virtual_path, root.package_type.as_deref());
+        let resolves = |specifier: &str| specifier_resolves(resolved_imports, &virtual_path, specifier);
+        bundle = add_preprocessed_file(bundle, &virtual_path, kind, bytes, common_js, env, &resolves)?;
     }
     Ok(bundle)
+}
+
+/// Whether `specifier` imported by `importer` links in this bundle: a relative
+/// path, a built-in/host module, or an entry in the resolved import table.
+fn specifier_resolves(resolved_imports: &ResolvedImports, importer: &str, specifier: &str) -> bool {
+    if specifier.starts_with("./") || specifier.starts_with("../") {
+        return true;
+    }
+    if specifier == "korvid"
+        || specifier.starts_with("korvid/")
+        || crate::adapters::is_adapter_module(specifier)
+        || crate::adapters::is_loader_module(specifier)
+    {
+        return true;
+    }
+    let node_name = if specifier.starts_with("node:") {
+        specifier.to_owned()
+    } else {
+        format!("node:{specifier}")
+    };
+    if crate::node_modules::is_node_module(&node_name) {
+        return true;
+    }
+    resolved_imports.resolve(Some(importer), specifier).is_some()
 }
 
 fn file_kind(path: &str) -> FileKind {
@@ -1031,6 +1067,7 @@ mod tests {
             dir: package_dir,
             files: vec!["index.js".to_owned(), "package.json".to_owned()],
             package_type: Some("module".to_owned()),
+            esm_files: Vec::new(),
         }];
         let bundle = config.load_bundle(Vec::new()).map_err(|error| error.to_string())?;
         let paths: Vec<&str> = bundle.files().iter().map(|file| file.path.as_str()).collect();
@@ -1084,6 +1121,7 @@ mod tests {
             dir: package_dir,
             files: vec!["App.jsx".to_owned(), "index.ts".to_owned()],
             package_type: None,
+            esm_files: Vec::new(),
         }];
         let bundle = config.load_bundle(Vec::new()).map_err(|error| error.to_string())?;
         let index_path = format!("{prefix}index.ts");
@@ -1138,12 +1176,14 @@ mod tests {
                 dir: package_dir,
                 files: vec!["index.js".to_owned(), "cjs/branch.cjs".to_owned()],
                 package_type: None,
+                esm_files: Vec::new(),
             },
             DiskPackageRoot {
                 prefix: typed_prefix.to_owned(),
                 dir: typed_dir,
                 files: vec!["index.js".to_owned(), "extra.cjs".to_owned()],
                 package_type: Some("module".to_owned()),
+                esm_files: Vec::new(),
             },
         ];
         let bundle = config.load_bundle(Vec::new()).map_err(|error| error.to_string())?;
@@ -1257,6 +1297,7 @@ mod tests {
                 "cjs/x.production.js".to_owned(),
             ],
             package_type: None,
+            esm_files: Vec::new(),
         }];
         let index_path = format!("{prefix}index.js");
         let index_source = |node_env: DiskNodeEnv| -> Result<String, String> {
@@ -1291,6 +1332,7 @@ mod tests {
             dir: dir.path().join("plain"),
             files: vec!["index.js".to_owned()],
             package_type: None,
+            esm_files: Vec::new(),
         }];
         let plain_json = serde_json::to_string(&config).map_err(|error| error.to_string())?;
         assert!(!plain_json.contains("package_type"), "{plain_json}");
@@ -1302,6 +1344,7 @@ mod tests {
             dir: dir.path().join("typed"),
             files: vec!["index.js".to_owned()],
             package_type: Some("module".to_owned()),
+            esm_files: Vec::new(),
         }];
         let typed_json = serde_json::to_string(&config).map_err(|error| error.to_string())?;
         assert!(typed_json.contains("\"package_type\":\"module\""), "{typed_json}");
@@ -1324,6 +1367,7 @@ mod tests {
             dir: package_dir.clone(),
             files: vec!["index.js".to_owned()],
             package_type: None,
+            esm_files: Vec::new(),
         }];
         let error = startup_error(config.load_bundle(Vec::new()));
         assert!(error.contains("must end with `/`"), "{error}");
@@ -1337,6 +1381,7 @@ mod tests {
             dir: package_dir.clone(),
             files: vec!["index.js".to_owned()],
             package_type: None,
+            esm_files: Vec::new(),
         }];
         let error = startup_error(config.load_bundle(Vec::new()));
         assert!(error.contains("canonical path"), "{error}");
@@ -1347,6 +1392,7 @@ mod tests {
             dir: package_dir,
             files: vec!["../escape.js".to_owned()],
             package_type: None,
+            esm_files: Vec::new(),
         }];
         let error = startup_error(config.load_bundle(Vec::new()));
         assert!(error.contains("non-canonical"), "{error}");
@@ -1370,12 +1416,14 @@ mod tests {
                 dir: package_dir.clone(),
                 files: vec!["index.js".to_owned()],
                 package_type: Some("module".to_owned()),
+                esm_files: Vec::new(),
             },
             DiskPackageRoot {
                 prefix: prefix.to_owned(),
                 dir: package_dir,
                 files: vec!["index.js".to_owned()],
                 package_type: Some("module".to_owned()),
+                esm_files: Vec::new(),
             },
         ];
         let error = startup_error(config.load_bundle(Vec::new()));
@@ -1400,6 +1448,7 @@ mod tests {
             dir: package_dir,
             files: vec!["main.js".to_owned()],
             package_type: None,
+            esm_files: Vec::new(),
         }];
         let error = startup_error(config.load_bundle(Vec::new()));
         assert!(error.contains("collides"), "{error}");
@@ -1420,6 +1469,7 @@ mod tests {
             dir: package_dir.clone(),
             files: vec!["missing.js".to_owned()],
             package_type: None,
+            esm_files: Vec::new(),
         }];
         let error = startup_error(config.load_bundle(Vec::new()));
         assert!(error.contains(prefix), "{error}");
@@ -1431,6 +1481,7 @@ mod tests {
             dir: root.join("store").join("absent"),
             files: vec!["index.js".to_owned()],
             package_type: None,
+            esm_files: Vec::new(),
         }];
         let error = startup_error(config.load_bundle(Vec::new()));
         assert!(error.contains(prefix), "{error}");
@@ -1454,6 +1505,7 @@ mod tests {
             dir: dir.path().join("store").join("pkg"),
             files: vec!["index.js".to_owned()],
             package_type: None,
+            esm_files: Vec::new(),
         }];
         let json = serde_json::to_string(&config).map_err(|error| error.to_string())?;
         assert!(json.contains("package_roots"), "{json}");

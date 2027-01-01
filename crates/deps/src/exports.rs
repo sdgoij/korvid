@@ -218,6 +218,52 @@ pub fn resolve_package_specifier_for(
     resolve_package_subpath_for(kind, package, package_name, &subpath, conditions, exists)
 }
 
+/// Whether an `Import`-mode resolution of `specifier` against `package` picked
+/// the non-standard `module` field instead of `main`.
+///
+/// The `module` field is a bundler convention and always names an ES module,
+/// even when the package declares no `"type": "module"`. Callers use this to
+/// compile the resolved file as ESM.
+pub fn uses_module_field(
+    kind: ExportKind,
+    package: &PackageJson,
+    package_name: &str,
+    specifier: &str,
+    conditions: &[String],
+    exists: &dyn Fn(&str) -> bool,
+) -> bool {
+    if !matches!(kind, ExportKind::Import) {
+        return false;
+    }
+    if package.exports.as_ref().is_some_and(|exports| !exports.is_null()) {
+        return false;
+    }
+    let Ok((name, subpath)) = split_package_specifier_detailed(specifier) else {
+        return false;
+    };
+    if name != package_name || subpath != "." {
+        return false;
+    }
+    let Some(module) = package.module.as_deref() else {
+        return false;
+    };
+    let trimmed = module.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(candidate) = normalize_relative_path(trimmed, true) else {
+        return false;
+    };
+    let resolver = Resolver::new(kind, package, package_name, conditions, exists);
+    let Some(module_path) = resolver.find_entry_candidate(&candidate) else {
+        return false;
+    };
+    matches!(
+        resolver.resolve_without_exports("."),
+        Ok(resolved) if resolved == module_path
+    )
+}
+
 fn validate_name_segment(segment: &str) -> Result<(), String> {
     if segment.is_empty() {
         return Err("package name segment is empty".to_owned());
@@ -1552,5 +1598,62 @@ mod tests {
             Err(error) => panic!("unexpected error variant: {error}"),
             Ok(path) => panic!("blocked wildcard subpath should fail, resolved `{path}`"),
         }
+    }
+
+    #[test]
+    fn uses_module_field_reports_import_only_module_resolution() {
+        let exists = |path: &str| ["dist/es6/index.js", "dist/cjs/index.js", "dist/index.js"].contains(&path);
+        let conditions: Vec<String> = Vec::new();
+
+        // Bundler-style package: no `type`, no `exports`, `module` names ESM.
+        let package = package_from(r#"{"main":"dist/cjs/index.js","module":"dist/es6/index.js"}"#);
+        assert!(uses_module_field(
+            ExportKind::Import,
+            &package,
+            "pkg",
+            "pkg",
+            &conditions,
+            &exists
+        ));
+        assert!(!uses_module_field(
+            ExportKind::Require,
+            &package,
+            "pkg",
+            "pkg",
+            &conditions,
+            &exists
+        ));
+
+        // With `exports` the condition set decides; `module` is ignored.
+        let exported = package_from(r#"{"exports":{".":"./dist/index.js"},"module":"dist/es6/index.js"}"#);
+        assert!(!uses_module_field(
+            ExportKind::Import,
+            &exported,
+            "pkg",
+            "pkg",
+            &conditions,
+            &exists
+        ));
+
+        // A missing module target falls through to main and is not marked.
+        let missing = package_from(r#"{"main":"dist/cjs/index.js","module":"dist/esm/index.js"}"#);
+        assert!(!uses_module_field(
+            ExportKind::Import,
+            &missing,
+            "pkg",
+            "pkg",
+            &conditions,
+            &exists
+        ));
+
+        // A subpath specifier resolves through the direct candidate search.
+        assert!(!uses_module_field(
+            ExportKind::Import,
+            &package,
+            "pkg",
+            "pkg/sub",
+            &conditions,
+            &exists
+        ));
     }
 }

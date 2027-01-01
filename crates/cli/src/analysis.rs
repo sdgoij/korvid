@@ -109,7 +109,15 @@ fn range_from_ts(position: ts::Position, width: u32) -> Range {
 /// when the manifest is broken or missing.
 pub fn diagnose_document(path: &str, bytes: &[u8], common_js: bool, env: ts::NodeEnv) -> Vec<Diagnostic> {
     let mut out = Vec::new();
-    let loaded = match module::load(path, bytes, common_js, env) {
+    let loaded = match module::load(path, bytes, common_js, env, &|specifier| {
+        // Document-local analysis has no project import table: relative and
+        // built-in specifiers link, other bare specifiers are treated as
+        // possibly missing so guarded requires stay a runtime probe.
+        specifier.starts_with("./")
+            || specifier.starts_with("../")
+            || crate::paths::is_node_builtin(specifier)
+            || (!specifier.starts_with("node:") && crate::paths::is_node_builtin(&format!("node:{specifier}")))
+    }) {
         Ok(loaded) => loaded,
         Err(SourceError::Utf8(message)) => {
             out.push(Diagnostic::error(
@@ -379,7 +387,13 @@ fn verify_js(
     aliases: &BTreeMap<String, String>,
     out: &mut Vec<Diagnostic>,
 ) {
-    let loaded = match module::load(path, bytes, project.file_is_common_js(path), project.node_env) {
+    let loaded = match module::load(
+        path,
+        bytes,
+        project.file_is_common_js(path),
+        project.node_env,
+        &|specifier| module::resolves(project, path, specifier),
+    ) {
         Ok(loaded) => loaded,
         Err(SourceError::Utf8(message)) => {
             out.push(Diagnostic::error(

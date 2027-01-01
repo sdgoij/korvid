@@ -4558,6 +4558,65 @@ globalThis.__stream_probe = results;
 }
 
 #[test]
+fn node_stream_readable_mode_and_socket_writable_flags_match_node() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let probe = r##"
+import "korvid";
+import { Readable } from "node:stream";
+import DefaultEventEmitter, { EventEmitter } from "node:events";
+import { Buffer } from "node:buffer";
+import { Socket } from "node:net";
+
+const results = [];
+const stream = new Readable({ read() {} });
+const reads = [];
+stream.on("readable", () => {
+  let chunk;
+  while ((chunk = stream.read()) !== null) {
+    reads.push(String(chunk));
+  }
+});
+stream.push("a");
+stream.push("b");
+stream.push(null);
+
+Promise.resolve().then(() => {
+  results.push("readable:" + reads.join(","));
+
+  const fake = new Socket({ writable: false });
+  results.push("fake-writable:" + fake.writable);
+  fake.readable = true;
+  results.push("fake-readable:" + fake.readable);
+  let replayed = "";
+  fake.on("end", () => {
+    results.push("fake-data:" + replayed);
+    results.push(
+      "events-default:" + typeof DefaultEventEmitter.once + ":" + (DefaultEventEmitter.EventEmitter === EventEmitter),
+    );
+    globalThis.__stream_readable_probe = results;
+  });
+  fake.on("data", (chunk) => {
+    replayed += String(chunk);
+  });
+  fake.push(Buffer.from("replay"));
+  fake.push(null);
+});
+"##;
+    evaluate(&mut context, "probe.js", probe)?;
+    assert_eq!(
+        global_json(&mut context, "globalThis.__stream_readable_probe")?,
+        serde_json::json!([
+            "readable:ab",
+            "fake-writable:false",
+            "fake-readable:true",
+            "fake-data:replay",
+            "events-default:function:true"
+        ])
+    );
+    Ok(())
+}
+
+#[test]
 fn node_fs_wraps_the_manifest_gated_fs_global() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let mut context = Context::new()?;

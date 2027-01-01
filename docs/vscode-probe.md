@@ -236,7 +236,7 @@ cannot start or run without it).
 | **Workers/threads** | Web Workers in browser code; `worker_threads` in Node; background language services | `node:worker_threads` worker realms on OS threads with copied MessagePorts; no DOM/Web Workers | **Partial.** Long JS work can move off the UI thread, but extension-host integration and worker limits remain. |
 | **Native addons** | Many N-API/native packages, some built or selected per platform; libuv event loop for some addons | N-API 8 bridge; prebuilt assets; adapters; no uv loop; no install scripts | **Partial / blocker depending on package.** Some packages can load today (see compatibility matrix); `node-pty`, storage, watcher and OS integration need either prebuilt assets/adapters or runtime work. |
 | **Filesystem** | Full Node `fs`, binary reads/writes, permissions, recursive operations, watching, atomic patterns, rename/link | Text/binary reads and binary writes, append, recursive mkdir/rm, rename/copy, realpath, symlink/link, chmod, stat metadata, a polling `fs.watch`, file descriptors/FileHandle and read/write streams | **Major gap.** VS Code file editing, extension installs, backups, SCM and watchers all need a fuller filesystem contract. |
-| **Networking** | Streaming HTTP, WebSockets, TLS/SSH, proxies, cookies, certificate stores, downloads, tunnel/marketplace clients | `fetch` is buffered (capability-gated, absolute HTTP/HTTPS); `node:net`/`tls` sockets (custom `ca` chains and a `"system"` platform-trust-store option) and `node:http`/`https` stream request and response bodies with `upgrade` and an opt-in `http.Agent` keep-alive pool; global `WebSocket` and `EventSource` clients sit on that stack; no proxies, cookies, SSH or HTTP/2 | **Major gap.** Remote development, extension marketplace, GitHub/Copilot and many extensions depend on these. |
+| **Networking** | Streaming HTTP, WebSockets, TLS/SSH, proxies, cookies, certificate stores, downloads, tunnel/marketplace clients | `fetch` is buffered (capability-gated, absolute HTTP/HTTPS); `node:net`/`tls` sockets (custom `ca` chains and a `"system"` platform-trust-store option) and `node:http`/`https` stream request and response bodies with `upgrade` and an opt-in `http.Agent` keep-alive pool; global `WebSocket` and `EventSource` clients sit on that stack; the agent contract is Node-compatible, so `http-proxy-agent`/`https-proxy-agent` (absolute-URI proxying and `CONNECT` tunneling) and `tough-cookie` run as packages; no built-in proxy configuration, cookie jar, SSH or HTTP/2 | **Major gap narrowed.** Remote development, extension marketplace, GitHub/Copilot depend on these; user-space agents/cookie jars now cover the common cases, SSH and HTTP/2 remain. |
 | **Web platform** | DOM, CSSOM, HTML, forms, IndexedDB, Web Workers, WebSockets, Web File System Access, browser history | No DOM/CSSOM; capability-backed storage, RAF, clipboard, ResizeObserver; buffered fetch; WebSocket and EventSource client globals | **Blocker for unmodified UI.** The workbench and Monaco are DOM/CSS applications. |
 | **Canvas/WebGL** | Monaco/xterm rendering and optional WebGL terminal addon; HTMLCanvasElement/2D/WebGL | Korvid `canvas` paint callback only; no HTMLCanvasElement/2D/WebGL | **Blocker for xterm/Monaco as-is.** A native terminal/editor would be required, or a web engine. |
 | **OS shell** | Menus, file dialogs, tray, single instance, file associations, deep links, auto-update, recent files, global shortcuts, native keymap, process tree, policies, Windows registry/mutex | Window actions, clipboard, title/close/focus, assets | **Major gap.** Needed for desktop parity even before VS Code's own features. |
@@ -463,9 +463,12 @@ These are useful for any serious desktop app, not only VS Code.
 - **Streaming and socket network stack:** streaming request/response bodies
   (done for `node:http`/`https`), WebSocket and EventSource (client globals
   done), TLS certificate handling (custom `ca`, the system trust store and
-  PKCS#12 `pfx` done), proxy configuration, cookies
-  and a host allowlist model. Preserve the current capability gate and add
-  explicit runtime permissions for extensions.
+  PKCS#12 `pfx` done), Node's `http.Agent` contract (done: `http-proxy-agent`
+  and `https-proxy-agent` work, including `CONNECT` tunneling and
+  `tls.connect({ socket })`; `tough-cookie` runs as a package) and
+  a host allowlist model. Preserve the current capability gate and add
+  explicit runtime permissions for extensions. A built-in proxy configuration
+  or cookie jar is not planned: user-space packages cover them.
 | **Native addon gaps:** test real VS Code native packages, add a libuv event
   loop or a compatibility layer for addons that require one, and decide the
   adapter vs prebuilt-asset policy per package. Keep the N-API feature ladder
@@ -687,6 +690,21 @@ full VS Code `out/` build.
   `createHook` reports that it is unsupported. Two headless tests run an
   `AsyncLocalStorage` context across promises, timers, microtasks and
   `await`, and a context across `net` socket events.
+- User-space proxy and cookie packages now work: `http-proxy-agent@7.0.2`
+  routes an HTTP request through an absolute-URI proxy and
+  `https-proxy-agent@7.0.6` tunnels an HTTPS request through proxy `CONNECT`
+  (upgrading the tunnel with `tls.connect({ socket })`), while
+  `tough-cookie@6.1.1` stores the response cookie. Supporting them added
+  Node's `http.Agent` contract (`EventEmitter` agent, `addRequest`,
+  `createSocket`/`createConnection`/`getName`, `ClientRequest.onSocket`,
+  the `socket` event, `_header`/`_implicitHeader()`/`outputData`), the HTTP
+  server `connect` event, `netStartTls` for in-place TLS upgrades, paused-mode
+  stream `readable` events and writable `readable`/`writable` socket flags.
+  A Slag fix was needed too: a nested for-in head inside a register-lowered
+  outer loop body jumped past its bind (fixed in Slag `eb808b2e`). The
+  network-free conformance test
+  `proxy_and_cookie_packages_from_npm_work_against_local_servers` covers it
+  with checked-in tarballs under `crates/cli/fixtures/proxy-npm/`.
 - The first host-owned DOM/layout spike is recorded above; the JS-only
   descriptor prototype remains scratch evidence only.
 - `TextDecoder` now supports UTF-16LE (`utf-16`, `utf-16le`, `ucs-2` labels,
@@ -762,8 +780,8 @@ full VS Code `out/` build.
    the host-owned layout spike, the Slag closure-scoping fix behind the
    `@xterm/headless` UMD build, `node:zlib`, `node:crypto`, and the Node
    socket stack (`net`/`tls`/`http`/`https`, WebSocket/EventSource, keep-alive
-   agents, `async_hooks` context propagation). Next: real-package acceptance
-   for proxy and cookie packages against local servers.
+   agents, `async_hooks` context propagation, proxy/cookie package
+   acceptance). Next: native-addon libuv event loop work or WASM verification.
 3. Wire the host-owned DOM tree into `crates/korvid` behind the ADR 030 opt-in
    boundary, then add Slag/GPUI text measure, events and readback tests.
 4. Continue the process/worker work from

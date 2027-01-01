@@ -211,7 +211,13 @@ fn verify_js(
     allow_host_modules: bool,
     aliases: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), CheckError> {
-    let loaded = match module::load(path, bytes, project.file_is_common_js(path), project.node_env) {
+    let loaded = match module::load(
+        path,
+        bytes,
+        project.file_is_common_js(path),
+        project.node_env,
+        &|specifier| module::resolves(project, path, specifier),
+    ) {
         Ok(loaded) => loaded,
         Err(SourceError::Utf8(message)) => {
             return Err(CheckError::Utf8 {

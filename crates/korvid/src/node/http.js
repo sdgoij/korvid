@@ -10,6 +10,7 @@
 // emits `request`, or `upgrade` with the trailing bytes for a client handshake.
 
 import { Buffer } from "node:buffer";
+import { EventEmitter } from "node:events";
 import { Readable, Writable } from "node:stream";
 import net from "node:net";
 import tls from "node:tls";
@@ -100,9 +101,45 @@ function defer(task) {
   }
 }
 
+function isSecureOptions(options) {
+  if (options === null || typeof options !== "object") {
+    return false;
+  }
+  if (typeof options.secureEndpoint === "boolean") {
+    return options.secureEndpoint;
+  }
+  return options.protocol === "https:";
+}
+
+// Whether an agent-provided socket can start sending. Foreign sockets (a
+// subclass's `createConnection`, a fake replay socket) report `connecting` or
+// `_connected` rather than going through this module's own socket code.
+function socketIsReady(socket) {
+  if (socket.encrypted === true) {
+    return socket._secureConnected === true;
+  }
+  if (socket._connected === true) {
+    return true;
+  }
+  if (socket.connecting === false) {
+    return true;
+  }
+  return socket.connecting === undefined && socket._connected === undefined;
+}
+
 function normalizeRequestArgs(args) {
   let first = args[0];
-  let callback = typeof args[1] === "function" ? args[1] : undefined;
+  let callback;
+  let extra;
+  for (const arg of args.slice(1)) {
+    if (typeof arg === "function") {
+      if (callback === undefined) {
+        callback = arg;
+      }
+    } else if (arg !== null && typeof arg === "object") {
+      extra = arg;
+    }
+  }
   let options = {};
   if (typeof first === "string" || first instanceof URL) {
     const url = first instanceof URL ? first : new URL(String(first));
@@ -113,8 +150,14 @@ function normalizeRequestArgs(args) {
       path: url.pathname + url.search,
       auth: url.username ? decodeURIComponent(url.username) + (url.password ? ":" + decodeURIComponent(url.password) : "") : undefined,
     };
+    if (extra !== undefined) {
+      Object.assign(options, extra);
+    }
   } else if (first !== null && typeof first === "object") {
     options = { ...first };
+    if (extra !== undefined) {
+      Object.assign(options, extra);
+    }
   } else {
     throw new TypeError("http.request: expected a URL, hostname or options object");
   }
@@ -519,8 +562,9 @@ function attachResponseParser(request, socket, method) {
   return { cleanup };
 }
 
-class Agent {
+class Agent extends EventEmitter {
   constructor(options = undefined) {
+    super();
     const normalized = options !== null && typeof options === "object" ? options : {};
     this.keepAlive = normalized.keepAlive === true;
     this.keepAliveMsecs =
@@ -536,9 +580,103 @@ class Agent {
         ? Math.floor(normalized.maxFreeSockets)
         : 256;
     this.timeout = typeof normalized.timeout === "number" && normalized.timeout > 0 ? normalized.timeout : 0;
+    this.maxTotalSockets =
+      typeof normalized.maxTotalSockets === "number" && normalized.maxTotalSockets > 0
+        ? Math.floor(normalized.maxTotalSockets)
+        : Infinity;
+    // Node exposes these per-agent pools; third-party agents (agent-base and
+    // friends) read and update them while reserving proxy connections.
+    this.sockets = {};
+    this.totalSocketCount = 0;
     this._free = new Map();
     this._active = new Map();
     this._queue = new Map();
+  }
+
+  getName(options = undefined) {
+    const normalized = options !== null && typeof options === "object" ? options : {};
+    const secure = isSecureOptions(normalized);
+    const host = normalized.host ?? normalized.hostname ?? "localhost";
+    const port = normalized.port === undefined || normalized.port === null
+      ? (secure ? 443 : 80)
+      : Number(normalized.port);
+    return this._key(secure, host, port);
+  }
+
+  createConnection(options = undefined, callback = undefined) {
+    const normalized = options !== null && typeof options === "object" ? { ...options } : {};
+    let socket;
+    try {
+      socket = isSecureOptions(normalized) ? tls.connect(normalized) : net.connect(normalized);
+    } catch (error) {
+      if (typeof callback === "function") {
+        callback(asError(error));
+        return undefined;
+      }
+      throw error;
+    }
+    return socket;
+  }
+
+  createSocket(req, options = undefined, callback = undefined) {
+    const normalized = options !== null && typeof options === "object" ? { ...options } : {};
+    const done = typeof callback === "function" ? callback : () => {};
+    const socketOptions = { ...normalized, agent: this, _agentKey: this.getName(normalized) };
+    let handled = false;
+    const oncreate = (error, socket) => {
+      if (handled) {
+        return;
+      }
+      handled = true;
+      if (error !== null && error !== undefined) {
+        done(asError(error));
+        return;
+      }
+      if (socket === null || socket === undefined || typeof socket.on !== "function") {
+        done(new TypeError("http.Agent.createSocket: connection did not return a socket"));
+        return;
+      }
+      req.onSocket(socket);
+      done(null, socket);
+    };
+    let socket;
+    try {
+      socket = this.createConnection(socketOptions, oncreate);
+    } catch (error) {
+      oncreate(asError(error));
+      return;
+    }
+    if (!handled && socket !== null && socket !== undefined && typeof socket === "object") {
+      oncreate(null, socket);
+    }
+  }
+
+  addRequest(req, options = undefined) {
+    const normalized = options !== null && typeof options === "object" ? options : {};
+    const secure = isSecureOptions(normalized);
+    const host = normalized.host ?? normalized.hostname ?? req.host;
+    const port = normalized.port === undefined || normalized.port === null
+      ? (secure ? 443 : 80)
+      : Number(normalized.port);
+    const key = this._key(secure, host, port);
+    req._agent = this;
+    req._agentKey = key;
+    req._agentReserved = false;
+    const pooled = this._takeFree(key, req);
+    if (pooled !== null) {
+      req.onSocket(pooled);
+      return;
+    }
+    if (!this._reserve(key, req)) {
+      return;
+    }
+    const socketOptions = { ...normalized, host, port, agent: this };
+    this.createSocket(req, socketOptions, (error) => {
+      if (error !== null && error !== undefined) {
+        req._releaseAgentSlot();
+        req._deferredError(asError(error));
+      }
+    });
   }
 
   destroy() {
@@ -717,12 +855,17 @@ class ClientRequest extends Writable {
     this.method = (options.method === undefined ? "GET" : String(options.method)).toUpperCase();
     this.path = options.path;
     this.host = options.host;
-    this.protocol = options.protocol;
+    this.protocol = options.protocol === undefined || options.protocol === null
+      ? (secure === true ? "https:" : "http:")
+      : String(options.protocol);
     this.secure = secure === true;
     this._headers = new Map();
     for (const [name, value] of headerEntries(options.headers)) {
       this._headers.set(name.toLowerCase(), [name, value]);
     }
+    this._header = null;
+    this.outputData = [];
+    this._socketEmitted = false;
     this._body = [];
     this._socket = null;
     this._parser = null;
@@ -744,6 +887,11 @@ class ClientRequest extends Writable {
     this._defaultPort = this.secure ? 443 : 80;
     this._port = options.port === undefined || options.port === null ? this._defaultPort : Number(options.port);
     this._connectOptions = options;
+    if (options.setHost !== false && !this._headers.has("host")) {
+      const hostValue =
+        this._port === this._defaultPort ? String(this.host) : String(this.host) + ":" + String(this._port);
+      this._headers.set("host", ["Host", hostValue]);
+    }
     if (typeof callback === "function") {
       this.once("response", callback);
     }
@@ -756,6 +904,9 @@ class ClientRequest extends Writable {
       return null;
     }
     if (option instanceof Agent) {
+      return option;
+    }
+    if (option !== undefined && option !== null && typeof option.addRequest === "function") {
       return option;
     }
     if (option !== undefined && option !== null) {
@@ -791,29 +942,62 @@ class ClientRequest extends Writable {
       this._attachSocket(socket, false);
       return;
     }
-    const agent = this._resolveAgent();
+    let agent = null;
+    try {
+      agent = this._resolveAgent();
+    } catch (error) {
+      this._deferredError(asError(error));
+      return;
+    }
     this._agent = agent;
     if (agent !== null) {
-      const key = agent._key(this.secure, this.host, this._port);
-      this._agentKey = key;
-      const pooled = agent._takeFree(key, this);
-      if (pooled !== null) {
-        this._attachSocket(pooled, true);
-        return;
-      }
-      if (!agent._reserve(key, this)) {
-        return;
-      }
+      agent.addRequest(this, {
+        ...connectOptions,
+        protocol: this.protocol,
+        secureEndpoint: this.secure,
+      });
+      return;
     }
     let socket;
     try {
       socket = this.secure ? tls.connect(connectOptions) : net.connect(connectOptions);
     } catch (error) {
-      this._releaseAgentSlot();
       this._deferredError(asError(error));
       return;
     }
     this._attachSocket(socket, false);
+  }
+
+  // Node's agent contract: an agent hands the request its socket here, whether
+  // freshly created, reused from a pool, or synthesized by a proxy agent.
+  onSocket(socket) {
+    if (this._closed || this._aborted || this._destroyed) {
+      if (socket !== null && socket !== undefined && typeof socket.destroy === "function" && !socket.destroyed) {
+        socket.destroy();
+      }
+      return;
+    }
+    if (socket === null || socket === undefined || typeof socket.on !== "function") {
+      this._deferredError(new TypeError("http.request: onSocket expects a socket"));
+      return;
+    }
+    this._attachSocket(socket, false);
+  }
+
+  _emitSocketEvent(socket) {
+    if (this._socketEmitted) {
+      return;
+    }
+    this._socketEmitted = true;
+    this.emit("socket", socket);
+  }
+
+  // Serialize the request head into `_header`, as Node does. Proxy agents call
+  // this after rewriting `path` (absolute-URI proxy requests) to regenerate
+  // the header before the socket is attached.
+  _implicitHeader() {
+    const hasBody = this._body.length > 0 || this._flushOnly;
+    this._header = this._buildRequestHead(hasBody).toString("latin1");
   }
 
   _attachSocket(socket, reused) {
@@ -842,6 +1026,15 @@ class ClientRequest extends Writable {
     socket.on("error", onError);
     socket.on("close", onClose);
     if (reused) {
+      defer(() => {
+        if (!this._closed && !this._aborted) {
+          this._emitSocketEvent(socket);
+        }
+      });
+      return;
+    }
+    if (socketIsReady(socket)) {
+      defer(() => this._onSocketReady(socket));
       return;
     }
     if (socket.encrypted === true) {
@@ -868,7 +1061,12 @@ class ClientRequest extends Writable {
   _releaseSocket(socket) {
     this._detachSocket(socket);
     const agent = this._agent;
-    if (agent !== null && this._agentKey !== null && agent._release(this._agentKey, socket, this)) {
+    if (
+      agent !== null &&
+      this._agentKey !== null &&
+      typeof agent._release === "function" &&
+      agent._release(this._agentKey, socket, this)
+    ) {
       this._socket = null;
       return;
     }
@@ -893,7 +1091,7 @@ class ClientRequest extends Writable {
       return;
     }
     this._agentReserved = false;
-    if (this._agent !== null && this._agentKey !== null) {
+    if (this._agent !== null && this._agentKey !== null && typeof this._agent._unreserve === "function") {
       this._agent._unreserve(this._agentKey);
     }
   }
@@ -918,7 +1116,14 @@ class ClientRequest extends Writable {
   }
 
   _onSocketReady(socket) {
-    void socket;
+    if (this._closed || this._aborted) {
+      return;
+    }
+    this._implicitHeader();
+    if (this._parser === null) {
+      this._parser = attachResponseParser(this, socket, this.method);
+    }
+    this._emitSocketEvent(socket);
     if (this._closed || this._aborted) {
       return;
     }
@@ -929,8 +1134,7 @@ class ClientRequest extends Writable {
     if (this._socket === null) {
       return false;
     }
-    const connected = this._socket._connected;
-    return connected === true || connected === undefined;
+    return socketIsReady(this._socket) || this._socket._connected === undefined;
   }
 
   _settlePendingCallback(error) {
@@ -987,7 +1191,12 @@ class ClientRequest extends Writable {
     }
     this._aborted = true;
     this._closed = true;
-    if (this._queuedForAgent && this._agent !== null && this._agentKey !== null) {
+    if (
+      this._queuedForAgent &&
+      this._agent !== null &&
+      this._agentKey !== null &&
+      typeof this._agent._removeQueued === "function"
+    ) {
       this._queuedForAgent = false;
       this._agent._removeQueued(this._agentKey, this);
     }
@@ -1084,10 +1293,15 @@ class ClientRequest extends Writable {
       this._body = [];
       if (!this._headSent) {
         const hasBody = body.length > 0 || this._flushOnly;
-        parts.push(this._buildRequestHead(hasBody));
+        const head = this._header !== null && this._header !== undefined
+          ? Buffer.from(this._header, "latin1")
+          : this._buildRequestHead(hasBody);
+        parts.push(head);
         this._headSent = true;
         this._flushOnly = false;
-        this._parser = attachResponseParser(this, socket, this.method);
+        if (this._parser === null) {
+          this._parser = attachResponseParser(this, socket, this.method);
+        }
       }
       if (body.length > 0) {
         parts.push(this._chunked ? chunkFrame(body) : body);
@@ -1107,6 +1321,13 @@ class ClientRequest extends Writable {
       return;
     }
     const payload = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+    if (socket.writable === false) {
+      // A proxy that rejected CONNECT hands back a read-only replay socket:
+      // the request bytes must not reach the proxy, but the replayed response
+      // still flows through the parser above.
+      this._settlePendingCallback(null);
+      return;
+    }
     try {
       socket.write(payload, (error) => {
         this._settlePendingCallback(error === null || error === undefined ? null : asError(error));
@@ -1320,8 +1541,20 @@ class ServerResponse extends Writable {
       headers.set("connection", ["Connection", [this._keepAlive ? "keep-alive" : "close"]]);
     }
     const bodyAllowed = code !== 204 && code !== 304 && !(code >= 100 && code < 200);
-    const framed = headers.has("content-length") || headers.has("transfer-encoding");
-    if (!framed && bodyAllowed && !this._isHead && this.req.httpVersion === "1.1") {
+    const encoding = headers.get("transfer-encoding");
+    const chunkedHeader =
+      encoding !== undefined &&
+      encoding[1].some((value) =>
+        String(value)
+          .toLowerCase()
+          .split(",")
+          .some((part) => part.trim() === "chunked"));
+    const framed = headers.has("content-length") || encoding !== undefined;
+    if (chunkedHeader) {
+      // A caller-provided `Transfer-Encoding: chunked` still expects `write()`
+      // to frame the body (as Node does).
+      this._chunked = true;
+    } else if (!framed && bodyAllowed && !this._isHead && this.req.httpVersion === "1.1") {
       headers.set("transfer-encoding", ["Transfer-Encoding", ["chunked"]]);
       this._chunked = true;
     }
@@ -1550,6 +1783,25 @@ function setupConnection(server, socket) {
             info = parseRequestHead(headText);
           } catch (error) {
             fail(asError(error).message, error.code || "HPE_INVALID_CONSTANT");
+            return;
+          }
+          if (info.method === "CONNECT") {
+            // Node's proxy-server seam: hand the raw tunnel socket to the
+            // `connect` listener instead of producing a request/response.
+            state = "upgrade";
+            const head = buffer.length > 0 ? buffer : Buffer.alloc(0);
+            buffer = Buffer.alloc(0);
+            detach();
+            const req = new IncomingMessage(socket, info.method);
+            req.url = info.url;
+            req.httpVersion = info.httpVersion;
+            const parts = info.httpVersion.split(".");
+            req.httpVersionMajor = Number(parts[0]) || 1;
+            req.httpVersionMinor = Number(parts[1]) || 0;
+            req.headers = info.headers;
+            req.rawHeaders = info.rawHeaders;
+            req.complete = true;
+            server.emit("connect", req, socket, head);
             return;
           }
           if (info.headers.upgrade !== undefined) {

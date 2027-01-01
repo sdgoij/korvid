@@ -5,7 +5,7 @@
 // disabled per connection with `rejectUnauthorized: false`.
 
 import { Buffer } from "node:buffer";
-import { Socket } from "node:net";
+import { Socket, _connectOptionsJson, _takeOverTransport } from "node:net";
 
 function bridge() {
   const native = globalThis.__korvid;
@@ -139,7 +139,57 @@ export class TLSSocket extends Socket {
     if (typeof callback === "function") {
       this.once("secureConnect", callback);
     }
+    if (options.socket !== undefined && options.socket !== null) {
+      return this._startTls(options);
+    }
     return super.connect(options);
+  }
+
+  // `tls.connect({ socket })`: upgrade an established plain socket in place
+  // (the CONNECT-tunnel case). The worker completes the handshake on the same
+  // socket id and emits `secureConnect` (or the TLS error and a close).
+  _startTls(options) {
+    const base = options.socket;
+    if (typeof base !== "object") {
+      throw new TypeError("tls.connect: option `socket` must be a net.Socket");
+    }
+    const id = _takeOverTransport(base, this);
+    if (id === null) {
+      this._closed = true;
+      const error = new Error("tls.connect: option `socket` is not connected");
+      const fail = () => this.emit("error", error);
+      if (typeof globalThis.queueMicrotask === "function") {
+        globalThis.queueMicrotask(fail);
+      } else {
+        Promise.resolve().then(fail);
+      }
+      return this;
+    }
+    let payload;
+    try {
+      payload = _connectOptionsJson({ ...options, tls: true });
+    } catch (error) {
+      this._socketId = null;
+      this._closed = true;
+      const failure = error instanceof Error ? error : new Error(String(error));
+      if (typeof globalThis.queueMicrotask === "function") {
+        globalThis.queueMicrotask(() => this.emit("error", failure));
+      } else {
+        Promise.resolve().then(() => this.emit("error", failure));
+      }
+      return this;
+    }
+    try {
+      bridge().netStartTls(id, payload);
+    } catch (error) {
+      const failure = error instanceof Error ? error : new Error(String(error));
+      if (typeof globalThis.queueMicrotask === "function") {
+        globalThis.queueMicrotask(() => this.emit("error", failure));
+      } else {
+        Promise.resolve().then(() => this.emit("error", failure));
+      }
+    }
+    return this;
   }
 
   getProtocol() {

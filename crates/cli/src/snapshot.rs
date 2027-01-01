@@ -22,7 +22,7 @@ pub const API_VERSION: (u16, u16) = (0, 1);
 /// The CLI and `korvid` crate version recorded in the manifest.
 pub const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The pinned Slag revision recorded in the manifest for diagnostics (ADR 009).
-pub const SLAG_REV: &str = "5d10afb850cf7b0d0d51376973856d9dc2e3013a";
+pub const SLAG_REV: &str = "eb808b2e3da587ba45747de57beb6aedf96e0564";
 
 const HEADER_LEN: usize = 16 + 4 + 4 + 4 + 4 + 4;
 
@@ -126,7 +126,7 @@ pub fn encode_payload(project: &Project, target: &str, program: Option<&[u8]>) -
             if file.kind != FileKind::Js || !ts::is_ts_path(&file.path) {
                 continue;
             }
-            let loaded = crate::module::load(&file.path, &file.bytes, false, node_env).map_err(|error| {
+            let loaded = crate::module::load(&file.path, &file.bytes, false, node_env, &|_| true).map_err(|error| {
                 let message = match error {
                     crate::module::SourceError::Utf8(message) => message,
                     crate::module::SourceError::Ts(error) => {

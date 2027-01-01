@@ -392,6 +392,7 @@ pub(crate) fn disk_config_value(
                 dir: root.dir.clone(),
                 files: root.files.clone(),
                 package_type: root.package_type.clone(),
+                esm_files: root.esm_files.clone(),
             })
             .collect(),
         native_assets: project.native_assets.iter().map(|entry| entry.asset.clone()).collect(),

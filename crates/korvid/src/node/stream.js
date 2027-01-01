@@ -180,6 +180,7 @@ function initWritableState(options) {
     length: 0,
     writing: false,
     ended: false,
+    writable: options.writable !== false,
     finished: false,
     finishing: false,
     needDrain: false,
@@ -200,7 +201,15 @@ class Readable extends Stream {
   }
 
   get readable() {
+    if (this._readableOverride !== undefined) {
+      return this._readableOverride && !this._readableState.destroyed;
+    }
     return !this._readableState.destroyed;
+  }
+
+  // Node allows `stream.readable = true` (net.Socket's replay sockets set it).
+  set readable(value) {
+    this._readableOverride = Boolean(value);
   }
 
   get readableEnded() {
@@ -240,6 +249,8 @@ class Readable extends Stream {
       if (state.flowing && !state.paused && state.buffer.length === 0 && !state.endEmitted) {
         state.endEmitted = true;
         this.emit("end");
+      } else {
+        scheduleReadable(this);
       }
       return false;
     }
@@ -258,6 +269,7 @@ class Readable extends Stream {
     } else {
       state.buffer.push(value);
       state.length += chunkSize(value, state.objectMode);
+      scheduleReadable(this);
     }
     return state.length < state.highWaterMark;
   }
@@ -378,6 +390,8 @@ class Readable extends Stream {
     super.on(event, listener);
     if (event === "data") {
       this.resume();
+    } else if (event === "readable") {
+      scheduleReadable(this);
     }
     return this;
   }
@@ -390,8 +404,47 @@ class Readable extends Stream {
     super.once(event, listener);
     if (event === "data") {
       this.resume();
+    } else if (event === "readable") {
+      scheduleReadable(this);
     }
     return this;
+  }
+}
+
+// Node's paused-mode notification: emit `readable` once buffered data (or the
+// end of the stream) is available to `read()`. Emitted on a microtask so a
+// push never re-enters the code that produced the chunk.
+function scheduleReadable(stream) {
+  const state = stream._readableState;
+  if (state === undefined || state.destroyed || state.readableScheduled) {
+    return;
+  }
+  if (state.flowing && !state.paused) {
+    return;
+  }
+  if (state.buffer.length === 0 && !state.ended) {
+    return;
+  }
+  if (stream.listenerCount("readable") === 0) {
+    return;
+  }
+  state.readableScheduled = true;
+  const notify = () => {
+    state.readableScheduled = false;
+    if (state.destroyed || (state.flowing && !state.paused)) {
+      return;
+    }
+    if (state.buffer.length === 0 && !state.ended) {
+      return;
+    }
+    if (stream.listenerCount("readable") > 0) {
+      stream.emit("readable");
+    }
+  };
+  if (typeof globalThis.queueMicrotask === "function") {
+    globalThis.queueMicrotask(notify);
+  } else {
+    Promise.resolve().then(notify);
   }
 }
 
@@ -409,7 +462,7 @@ class Writable extends Stream {
   }
 
   get writable() {
-    return !this._writableState.destroyed && !this._writableState.ended;
+    return this._writableState.writable !== false && !this._writableState.destroyed && !this._writableState.ended;
   }
 
   get writableEnded() {

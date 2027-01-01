@@ -113,10 +113,23 @@ pub fn is_common_js_file(path: &str, package_type: Option<&str>) -> bool {
 pub struct CjsScan {
     /// Literal `require("...")` specifiers in source order (duplicates preserved).
     pub requires: Vec<String>,
+    /// Specifiers required from inside a `try` block (a subset of `requires`).
+    /// A guarded require of an unresolvable module may compile to a runtime
+    /// "Cannot find module" throw, as on Node, instead of failing the build.
+    pub guarded_requires: Vec<String>,
     /// Literal `import("...")` specifiers in source order (duplicates preserved).
     pub dynamic_imports: Vec<String>,
     /// Whether a non-literal `import(expr)` appears (package whole-file fallback).
     pub has_non_literal_dynamic_import: bool,
+}
+
+/// Optional inputs for [`transform_common_js_with_options`].
+pub struct CjsTransformOptions<'a> {
+    /// Reports whether a specifier resolves in the module's import graph.
+    /// Guarded `require` calls whose specifier does not resolve compile to a
+    /// catchable runtime throw instead of an import; every other require is
+    /// still emitted as an import regardless of this answer.
+    pub resolves: &'a dyn Fn(&str) -> bool,
 }
 
 /// Result of transforming a CommonJS file into an ESM module.
@@ -158,8 +171,19 @@ pub fn transform_common_js(path: &str, source: &str) -> Result<CjsTransformed, T
 /// `module.exports` is the default export. Unsupported `require` patterns are
 /// rejected with positioned [`TsError`]s.
 pub fn transform_common_js_with_env(path: &str, source: &str, env: NodeEnv) -> Result<CjsTransformed, TsError> {
+    transform_common_js_with_options(path, source, env, &CjsTransformOptions { resolves: &|_| true })
+}
+
+/// Transform a CommonJS source into an ESM module for Slag under `env`, using
+/// `options` to decide whether a guarded `require` becomes a runtime throw.
+pub fn transform_common_js_with_options(
+    path: &str,
+    source: &str,
+    env: NodeEnv,
+    options: &CjsTransformOptions<'_>,
+) -> Result<CjsTransformed, TsError> {
     let analysis = analyze(path, source, env)?;
-    let code = emit(path, source, &analysis)?;
+    let code = emit(path, source, &analysis, options)?;
     Ok(CjsTransformed {
         code,
         scan: analysis.scan,
@@ -170,6 +194,9 @@ struct RequireCall {
     start: u32,
     end: u32,
     specifier: String,
+    /// Whether the call sits inside a `try` block, so a runtime throw is
+    /// catchable by the module's own code.
+    guarded: bool,
 }
 
 struct Analysis {
@@ -224,9 +251,16 @@ fn analyze(path: &str, source: &str, env: NodeEnv) -> Result<Analysis, TsError> 
 
     let mut scan = CjsScan {
         requires: Vec::new(),
+        guarded_requires: Vec::new(),
         dynamic_imports: Vec::new(),
         has_non_literal_dynamic_import: false,
     };
+    let mut try_ranges: Vec<(u32, u32)> = Vec::new();
+    for node in semantic.nodes().iter() {
+        if let AstKind::TryStatement(statement) = node.kind() {
+            try_ranges.push((statement.block.span.start, statement.block.span.end));
+        }
+    }
     let mut replacements: Vec<RequireCall> = Vec::new();
     let mut handled_require_callees: HashSet<u32> = HashSet::new();
 
@@ -246,11 +280,18 @@ fn analyze(path: &str, source: &str, env: NodeEnv) -> Result<Analysis, TsError> 
                 match call.arguments.as_slice() {
                     [argument] => {
                         if let Some(specifier) = literal_argument(argument) {
+                            let guarded = try_ranges
+                                .iter()
+                                .any(|&(start, end)| start <= call.span.start && call.span.end <= end);
                             scan.requires.push(specifier.clone());
+                            if guarded && !scan.guarded_requires.contains(&specifier) {
+                                scan.guarded_requires.push(specifier.clone());
+                            }
                             replacements.push(RequireCall {
                                 start: call.span.start,
                                 end: call.span.end,
                                 specifier,
+                                guarded,
                             });
                         } else {
                             errors.push(AnalysisError {
@@ -536,14 +577,17 @@ fn first_error(path: &str, source: &str, mut errors: Vec<AnalysisError>) -> Opti
     })
 }
 
-fn emit(path: &str, source: &str, analysis: &Analysis) -> Result<String, TsError> {
+fn emit(path: &str, source: &str, analysis: &Analysis, options: &CjsTransformOptions<'_>) -> Result<String, TsError> {
     let prefix = generated_prefix(source);
     let module_binding = format!("{prefix}module");
 
     let mut unique_specifiers: Vec<&str> = Vec::new();
-    for specifier in &analysis.scan.requires {
-        if !unique_specifiers.contains(&specifier.as_str()) {
-            unique_specifiers.push(specifier.as_str());
+    for call in &analysis.replacements {
+        if call.guarded && !(options.resolves)(&call.specifier) {
+            continue;
+        }
+        if !unique_specifiers.contains(&call.specifier.as_str()) {
+            unique_specifiers.push(call.specifier.as_str());
         }
     }
 
@@ -582,6 +626,14 @@ fn emit(path: &str, source: &str, analysis: &Analysis) -> Result<String, TsError
             ));
         }
         previous_start = Some(start);
+        if call.guarded && !(options.resolves)(&call.specifier) {
+            let message = quote_js_string(&format!("Cannot find module '{}'", call.specifier));
+            let stub = format!(
+                "(function () {{ const error = new Error({message}); error.code = \"MODULE_NOT_FOUND\"; throw error; }})()"
+            );
+            body.replace_range(start..end, &stub);
+            continue;
+        }
         let Some(binding) = bindings_by_specifier.get(call.specifier.as_str()) else {
             return Err(internal_error(
                 path,
@@ -1031,6 +1083,7 @@ mod tests {
             scan("pkg/index.js", "module.exports = 1;\n"),
             CjsScan {
                 requires: Vec::new(),
+                guarded_requires: Vec::new(),
                 dynamic_imports: Vec::new(),
                 has_non_literal_dynamic_import: false,
             }
@@ -1754,5 +1807,67 @@ mod tests {
         assert_eq!(development_dynamic_error.message, NON_LITERAL_REQUIRE_MESSAGE);
         let production_clean = scan_with_env("pkg/index.js", development_dynamic, NodeEnv::Production);
         assert_eq!(production_clean.requires, vec!["./prod.js"]);
+    }
+
+    #[test]
+    fn guarded_requires_of_unresolved_modules_become_runtime_throws() {
+        let source = concat!(
+            "try {\n",
+            "  const optional = require('optional-pkg');\n",
+            "} catch (error) {\n",
+            "  const fallback = null;\n",
+            "}\n",
+            "const core = require('./core.js');\n",
+            "module.exports = { optional: typeof optional !== 'undefined', core };\n",
+        );
+        let scanned = scan("pkg/index.js", source);
+        assert_eq!(scanned.requires, vec!["optional-pkg", "./core.js"]);
+        assert_eq!(scanned.guarded_requires, vec!["optional-pkg"]);
+
+        let resolves = |specifier: &str| specifier != "optional-pkg";
+        let output = match transform_common_js_with_options(
+            "pkg/index.js",
+            source,
+            NodeEnv::Development,
+            &CjsTransformOptions { resolves: &resolves },
+        ) {
+            Ok(output) => output,
+            Err(error) => panic!("transform failed: {error}"),
+        };
+        assert!(
+            !output
+                .code
+                .contains("import __korvid_cjs_import_0 from \"optional-pkg\""),
+            "an unresolved guarded require must not emit an import: {}",
+            output.code
+        );
+        assert!(
+            output.code.contains("import __korvid_cjs_import_0 from \"./core.js\""),
+            "resolved requires still import: {}",
+            output.code
+        );
+        assert!(
+            output.code.contains("error.code = \"MODULE_NOT_FOUND\""),
+            "the guarded require must throw MODULE_NOT_FOUND at runtime: {}",
+            output.code
+        );
+        assert_esm_parses(&output.code);
+
+        // A resolved guarded require stays an ordinary import.
+        let all = |_: &str| true;
+        let resolved_output = match transform_common_js_with_options(
+            "pkg/index.js",
+            source,
+            NodeEnv::Development,
+            &CjsTransformOptions { resolves: &all },
+        ) {
+            Ok(output) => output,
+            Err(error) => panic!("transform failed: {error}"),
+        };
+        assert!(
+            resolved_output.code.contains("from \"optional-pkg\""),
+            "a resolved guarded require still imports: {}",
+            resolved_output.code
+        );
     }
 }

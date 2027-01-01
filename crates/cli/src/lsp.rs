@@ -1923,6 +1923,7 @@ mod tests {
                 dir: package_dir.clone(),
                 files: vec!["index.js".to_owned()],
                 package_type: None,
+                esm_files: Vec::new(),
             }],
             store: None,
             native_assets: Vec::new(),

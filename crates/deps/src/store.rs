@@ -17,7 +17,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -545,12 +545,36 @@ fn extract_archive(staging: &Path, tarball: &[u8], key: &str) -> Result<(), DepE
             }
             continue;
         };
-        if !seen.insert(relative.clone()) {
+        if seen.contains(&relative) {
+            // Published tarballs can repeat an entry (for example
+            // `agent-base@7.1.4` carries both `package/dist/index.js` and
+            // `package/./dist/index.js`). A repeated directory is harmless; a
+            // repeated file is accepted only when it repeats the same bytes as
+            // the entry already extracted.
+            if is_dir {
+                continue;
+            }
+            let destination = staging.join(&relative);
+            let mut repeated = Vec::new();
+            entry.read_to_end(&mut repeated).map_err(|error| {
+                archive_error(
+                    key,
+                    format!(
+                        "failed to read repeated entry `package/{}`: {error}",
+                        relative.display()
+                    ),
+                )
+            })?;
+            let existing = fs::read(&destination).ok();
+            if existing.as_deref() == Some(repeated.as_slice()) {
+                continue;
+            }
             return Err(archive_error(
                 key,
                 format!("duplicate tar entry `package/{}`", relative.display()),
             ));
         }
+        seen.insert(relative.clone());
         let destination = staging.join(&relative);
         if is_dir {
             fs::create_dir_all(&destination).map_err(|error| {
@@ -664,7 +688,7 @@ fn package_relative_path(raw: &[u8], is_dir: bool, key: &str) -> Result<Option<P
                 format!("entry path contains an empty component: `{}`", path_for_message(raw)),
             ));
         }
-        if segment == b"." || segment == b".." {
+        if segment == b".." {
             return Err(archive_error(
                 key,
                 format!(
@@ -673,6 +697,10 @@ fn package_relative_path(raw: &[u8], is_dir: bool, key: &str) -> Result<Option<P
                     path_for_message(raw)
                 ),
             ));
+        }
+        if segment == b"." {
+            // `package/./dist/index.js` is equivalent to `package/dist/index.js`.
+            continue;
         }
         let text = std::str::from_utf8(segment).map_err(|_| {
             archive_error(
@@ -1109,7 +1137,7 @@ mod tests {
     #[test]
     fn rejects_path_traversal_absolute_and_windows_paths() {
         let (_directory, store) = temp_store();
-        let cases: [(&str, Vec<u8>, &str); 6] = [
+        let cases: [(&str, Vec<u8>, &str); 5] = [
             (
                 "package/../evil",
                 tgz(&[file_entry("package/../evil", b"evil")]),
@@ -1135,16 +1163,30 @@ mod tests {
                 tgz(&[file_entry("package//evil", b"evil")]),
                 "empty component",
             ),
-            (
-                "package/./index.js",
-                tgz(&[file_entry("package/./index.js", b"evil")]),
-                "`.` component",
-            ),
         ];
         for (index, (_, archive, expected)) in cases.iter().enumerate() {
             let key = format!("evil-{index}@1.0.0");
             assert_rejects_archive(&store, &key, archive, expected);
         }
+    }
+
+    #[test]
+    fn normalizes_dot_components_and_repeated_identical_entries() {
+        let (directory, store) = temp_store();
+        let archive = tgz(&[
+            file_entry("package/./index.js", b"export default 1;\n"),
+            file_entry("package/index.js", b"export default 1;\n"),
+        ]);
+        let integrity_text = sri_sha512(&archive);
+        let path = must(
+            store.extract_package("normalized@1.0.0", &integrity_text, &archive),
+            "dot components and identical repeats are accepted",
+        );
+        assert_eq!(
+            must(fs::read(path.join("index.js")), "read index.js"),
+            b"export default 1;\n"
+        );
+        drop(directory);
     }
 
     #[test]

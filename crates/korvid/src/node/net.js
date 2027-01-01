@@ -185,6 +185,29 @@ function bridgeConnectOptions(options) {
   return JSON.stringify(payload);
 }
 
+// Internal seam for node:tls: the connect-options JSON the bridge expects.
+export function _connectOptionsJson(options) {
+  return bridgeConnectOptions(options);
+}
+
+// Internal seam for node:tls: hand an established plain socket's transport to
+// the TLS wrapper created by `tls.connect({ socket })`.
+export function _takeOverTransport(source, target) {
+  const id = source._socketId;
+  if (typeof id !== "number") {
+    return null;
+  }
+  source._socketId = null;
+  source._closed = true;
+  target._socketId = id;
+  target._connected = true;
+  target._connecting = false;
+  target._host = source._host;
+  target._port = source._port;
+  socketListeners.set(id, (event) => target._onEvent(event));
+  return id;
+}
+
 function parseConnectArgs(args) {
   let portOrOptions = args[0];
   let hostOrCallback = args[1];
@@ -216,6 +239,7 @@ export class Socket extends Duplex {
     this._socketId = null;
     this._connecting = false;
     this._connected = false;
+    this._secureConnected = false;
     this._closed = false;
     this._readEnded = false;
     this._hadError = false;
@@ -316,6 +340,7 @@ export class Socket extends Duplex {
         this.emit("ready");
         break;
       case "secureConnect":
+        this._secureConnected = true;
         this.emit("secureConnect");
         break;
       case "secure":
