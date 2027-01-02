@@ -277,6 +277,79 @@ Because `korvid check`/`korvid test` stop at the module-kind error, no Monaco
 DOM/CSS failure is observed — only the module-model blockers above and the
 static inventory.
 
+### After batch 1 (phase 4 batch 1, 2027-01-02)
+
+The small DOM/window slice (build-time-safe `navigator`, `window` delegation,
+`ownerDocument`, `DocumentFragment`, `createElementNS`/`createEvent`,
+`document.hasFocus` and the document state constants) was implemented and the
+probe was rerun with a debug CLI built from the change. No shim was added to
+the probe; the existing `tests/shim.js` and `tests/shim2.js` are now no-ops
+because `navigator.language` and `Element.prototype.ownerDocument` exist, so
+their logged `XTERM_PROBE`/`XTERM_PROBE2` results are the unshimmed behaviour.
+
+`korvid check` (exit 1):
+
+```
+error: evaluating `src/main.js`: Error: korvid: process.versions is not available while modules evaluate at build time; move host calls into a component, effect or event handler
+    at <anonymous>:160:21
+    at get:7695:43
+    at <anonymous> (node_modules/.korvid/@xterm/xterm@6.0.0/node_modules/@xterm/xterm/lib/xterm.mjs:45:3012)
+```
+
+Observed: the build-time `navigator.userAgent` failure is gone (`xterm.mjs`
+line 45 now reads the static constant); the next build-time host call is the
+prelude's `process.versions` getter (prelude line 7695). Reading `xterm.mjs`
+line 45 shows the only `process?.versions` read there is xterm's Node
+environment detection (`typeof process<"u"&&typeof process?.versions?.node=="string"`
+around character 3509; the reported stack column 3012 is the compiled span for
+the surrounding statement). **Remaining blocker (observed):** `process.versions`
+(and `process.platform`) are still runtime-only bridge getters; a build-time
+safe `process.versions`/`process.platform` would unblock the next `check` step
+but was outside this batch's navigator scope.
+
+`korvid test` (exit 0, 4 test files, 4 passed):
+
+```
+XTERM_PROBE={"terminalCtor":"function","constructed":true,"error":"TypeError: undefined is not a function","stack":"TypeError: undefined is not a function //     at _updateDpr (node_modules/.korvid/@xterm/xterm@6.0.0/node_modules/@xterm/xterm/lib/xterm.mjs:47:36245) //     at gs (node_modules/.korvid/@xterm/xterm@6.0.0/node_modules/@xterm/xterm/lib/xterm.mjs:47:35541) //     at Jr (node_modules/.korvid/@xterm/xterm@6.0.0/node_modules/@xterm/xterm/lib/xterm.mjs:47:34366) //     at createInstance (node_modules/.korvid/@xterm/xterm@6.0.0/node_modules/@xterm/xterm/lib/xterm.mjs:49:16485) //     at open (node_modules/.korvid/@xterm/xterm@6.0.0/node_modules/@xterm/xterm/lib/xterm.mjs:51:20316) //     at open (node_modules/.korvid/@xterm/xterm@6.0.0/node_modules/@xterm/xterm/lib/xterm.mjs:51:39751) //     at <anonymous> (tests/xterm-shim.test.js:16:14)"}
+```
+
+Observed headless progression since the earlier probe:
+
+1. `navigator.language` no longer fails module evaluation (static `"en-US"`).
+2. `new Terminal({ cols: 80, rows: 24 })` constructs (`constructed: true`).
+3. `terminal.open(container)` gets past `e.ownerDocument`,
+   `this._document.createElement(...)` and
+   `this._document.createDocumentFragment()` (all present now) and constructs
+   the terminal's internal services up to `DprMonitor`.
+4. The exact next failure is xterm's `DprMonitor._updateDpr`
+   (`xterm.mjs:47:36245`): it reads
+   `this._parentWindow.devicePixelRatio` (now `1`) and then calls
+   `this._parentWindow.matchMedia("screen and (resolution: ...dppx)")`, which
+   is `undefined`; the legacy `MediaQueryList.addListener`/`removeListener`
+   are also expected by the same method. Reading `xterm.mjs:47` shows
+   `_updateDpr` is unguarded, so `open` cannot proceed without
+   `window.matchMedia`. **Remaining blocker (observed):**
+   `window.matchMedia` + a `MediaQueryList` with `matches`, `addListener` and
+   `removeListener` (inferred from the same source; the earlier probe noted
+   matchMedia was only guarded at the standalone/display-mode detection).
+
+The DOM wrapper surface probe (`tests/probe.test.js`) now reports
+`ownerDocument: object`, `hasFocus: function`, `createDocumentFragment:
+function`, `createElementNS: function`, `createEvent: function` and
+`currentScript: object` (null); still `undefined` (observed):
+`queryCommandSupported`, `append`, `closest`, `replaceChildren`,
+`insertAdjacentHTML`, `innerHTML`/`outerHTML`, `dataset`, the `*AttributeNS`
+methods, `cloneNode` and `compareDocumentPosition`. The probe tests only log
+these surfaces and do not assert native behaviour, so the 4 passed tests do not
+mean `open()` succeeded.
+
+Next batch candidates (ordered): `window.matchMedia`/`MediaQueryList` and its
+change events (the observed `open()` blocker, also needed by
+`@xterm/addon-fit` indirectly through layout reads), a build-time-safe
+`process.versions`/`process.platform` (the observed `korvid check` blocker),
+then `getSelection`/`Selection`/`Range` and CSS features as in the recommended
+order above. `document.queryCommandSupported` remains a soft, guarded gap.
+
 ## Global conflict: `ResizeObserver` (observed, fixed)
 
 `crates/korvid/src/prelude.js` defines a descriptor `ResizeObserver`

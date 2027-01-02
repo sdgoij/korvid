@@ -609,8 +609,9 @@ compatibility layer ([`docs/dom-layer.md`](dom-layer.md)): a native Korvid app
 that never imports it has no `document`/`window` globals and its realm
 allocates no DOM host state. Evaluating the module installs `document`,
 `window`, `getComputedStyle`, `Node`, `Element`, `HTMLElement`, `Text`,
-`Comment`, `Document`, `DOMException`, `NodeList`, `HTMLCollection`,
-`MutationObserver` and `ResizeObserver` on `globalThis`; the named exports are
+`Comment`, `Document`, `DocumentFragment`, `DOMException`, `NodeList`,
+`HTMLCollection`, `MutationObserver` and `ResizeObserver` on `globalThis`; the
+named exports are
 `document`, `window`, `Node`, `Element`, `Text`, `Comment`, `Document`,
 `setViewport` and `domView` (re-exported from `"korvid"`). Each realm owns one
 `DomHost` (one document), created by the first `dom*` bridge call and released
@@ -630,7 +631,16 @@ list, painted by the DOM window). Phase 3 slice 2 adds the multi-line
 text-editing/IME prototype: a host-owned `TextEditModel`, `<textarea>` and
 plain-text `contenteditable` editing, JS-applied DOM mutations with
 `beforeinput`/`input`, GPUI typing/IME through `EntityInputHandler`, and
-caret/selection/composition painting.
+caret/selection/composition painting. Phase 4 batch 1 adds the small
+DOM/window slice the xterm probe observed first: build-time-safe static
+`navigator` fields (version and platform injected at compile time),
+`DomWindow` delegation onto the realm's globals, `Node.ownerDocument`,
+`DocumentFragment`/`document.createDocumentFragment`, `document.createElementNS`
+with `Element.namespaceURI`, `document.createEvent` for `Event`/`CustomEvent`,
+`document.hasFocus` (host-backed active DOM window) and the `readyState`/
+`visibilityState`/`hidden`/`currentScript` constants. See
+[`dom-layer.md`](dom-layer.md) "Phase 4" for the fragment insertion/observer
+rules and the remaining approximations.
 
 Phase-1/2 slice-1 supported subset (the first entry in the ADR 030
 compatibility matrix):
@@ -641,6 +651,10 @@ compatibility matrix):
   `WrongDocumentError`/`NotSupportedError` exceptions; wrapper identity is
   cached per host node (`el.parentNode === el.parentNode`).
 - **Node/Element API.** `nodeType`/`nodeName`/`tagName`/`localName`,
+  `namespaceURI` (HTML namespace for `createElement`, the recorded namespace
+  for `createElementNS`, `null` for `createElementNS(null, ...)`; SVG/MathML
+  names are lowercased plain boxes without SVG rendering), `ownerDocument`
+  (the realm's `Document` for every non-document node, `null` for the document),
   `parentNode`/`parentElement`, `childNodes`/`children`/`childElementCount`/
   `firstChild`/`lastChild`/`firstElementChild`/`lastElementChild`/
   `nextSibling`/`previousSibling`/`nextElementSibling`/`previousElementSibling`
@@ -667,9 +681,32 @@ compatibility matrix):
   non-finite numbers throw `TypeError`) and minimal `scrollIntoView`.
 - **Document.** Initial `<html>`/`<head>`/`<body>` tree built on first use;
   `documentElement`/`head`/`body`/`title`/`defaultView`; `createElement`/
-  `createTextNode`/`createComment`/`getElementById`/`querySelector`/
-  `querySelectorAll`/`getElementsByTagName`; `nodeType` 9, `nodeName`
-  `#document`.
+  `createElementNS`/`createTextNode`/`createComment`/`createDocumentFragment`/
+  `createEvent`/`getElementById`/`querySelector`/`querySelectorAll`/
+  `getElementsByTagName`; `hasFocus()` (true when a GPUI window painting this
+  document is the app's active window; `false` headless); `readyState`
+  (`"complete"`), `visibilityState` (`"visible"`), `hidden` (`false`) and
+  `currentScript` (`null`) constants; `nodeType` 9, `nodeName` `#document`.
+- **`DocumentFragment`.** `document.createDocumentFragment()` returns a
+  detached fragment (`nodeType` 11, `nodeName` `#document-fragment`) with
+  `appendChild`/`insertBefore`/`removeChild`/`replaceChild`/`textContent`,
+  `querySelector`/`querySelectorAll`/`getElementById`, `ownerDocument` and
+  `isConnected` false. Inserting a fragment into a node moves its children in
+  order at that position and leaves the fragment empty; inserting it into
+  itself or one of its own descendants is a `HierarchyRequestError`. One
+  `childList` record with all added nodes is recorded on the receiving parent.
+- **Window and `navigator`.** `window` keeps `document`/`innerWidth`/
+  `innerHeight`/`getComputedStyle`/event methods and delegates
+  `globalThis[name]` on read for the realm's web APIs (`requestAnimationFrame`,
+  timers, `queueMicrotask`, `navigator`, `performance`, `crypto`, observers,
+  the DOM constructors and `Event`/`CustomEvent`/`EventTarget`), with
+  `window`/`self`/`parent`/`top`/`frames` returning the window itself and
+  `devicePixelRatio` 1; missing globals (`matchMedia`, `IntersectionObserver`,
+  `getSelection`, `localStorage`, `DOMRect`, ...) stay `undefined`. `navigator`
+  exposes static `userAgent`/`platform`/`language` (`"en-US"`)/`languages`
+  (`["en-US"]`)/`maxTouchPoints` (`0`) with the version and platform injected
+  at compile time so top-level reads compile host-free, plus the lazy host
+  `clipboard` bridge.
 - **CSS.** `<style>` elements drive the cascade: every connected `style`
   element's `text_content` is concatenated in document order and re-parsed
   with `parse_stylesheet` when a style element is connected, removed or its
@@ -907,15 +944,15 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `fetchStart(requestJson)` | Validate a normalized fetch request and capability, queue it off the UI thread, and return its numeric id; throws a `TypeError` for capability/scheme/argument failures. |
 | `fetchAbort(id)` | Mark an in-flight request abandoned (the promise already rejected in JS). |
 | `domDocument()` | The realm's document node handle (`"korvid/dom"`; the first call creates the realm's `DomHost`). |
-| `domCreateElement(tag)` / `domCreateText(text)` / `domCreateComment(text)` | Create a detached node and return its opaque handle. |
-| `domAppendChild(parent, child)` / `domInsertBefore(parent, node, reference)` / `domRemoveChild(parent, child)` / `domReplaceChild(parent, newChild, oldChild)` / `domRemove(node)` | Tree mutations applied synchronously (DOM exceptions raise at the call); children are marked dirty for style and layout. |
-| `domSetAttribute(node, name, value)` / `domRemoveAttribute(node, name)` / `domGetAttribute(node, name)` / `domAttributeNames(node)` / `domSetTextData(node, data)` / `domGetTextContent(node)` / `domSetTextContent(node, text)` | Attributes, character data and `textContent` (element replace-children semantics; `domSetTextContent` returns the created text node's handle as `textId` for `MutationObserver`). |
-| `domParent(node)` / `domChildren(node)` / `domChildNodes(node)` / `domKind(node)` / `domIsConnected(node)` | Read tree links, the node kind/tag and connectivity. |
-| `domFindById(id)` / `domQuerySelector(root, selector)` / `domQuerySelectorAll(root, selector)` / `domMatches(node, selector)` / `domElementsByTag(root, tag)` | Selector queries against the host tree (invalid selectors raise `SyntaxError`). |
+| `domCreateElement(tag)` / `domCreateElementNS(tag, namespace \| null)` / `domCreateText(text)` / `domCreateComment(text)` / `domCreateDocumentFragment()` | Create a detached node and return its opaque handle; `domCreateElement` records the HTML namespace and `domCreateElementNS` records the given namespace (both lowercase the tag); a fragment is a detached `NodeKind::DocumentFragment`. |
+| `domAppendChild(parent, child)` / `domInsertBefore(parent, node, reference)` / `domRemoveChild(parent, child)` / `domReplaceChild(parent, newChild, oldChild)` / `domRemove(node)` | Tree mutations applied synchronously (DOM exceptions raise at the call); children are marked dirty for style and layout. Inserting a `DocumentFragment` expands its children in order at that position and empties the fragment (`HierarchyRequestError` for a fragment into itself or a descendant). |
+| `domSetAttribute(node, name, value)` / `domRemoveAttribute(node, name)` / `domGetAttribute(node, name)` / `domAttributeNames(node)` / `domSetTextData(node, data)` / `domGetTextContent(node)` / `domSetTextContent(node, text)` | Attributes, character data and `textContent` (element/fragment replace-children semantics; `domSetTextContent` returns the created text node's handle as `textId` for `MutationObserver`). |
+| `domParent(node)` / `domChildren(node)` / `domChildNodes(node)` / `domKind(node)` / `domIsConnected(node)` | Read tree links, the node kind (`document`/`element`/`text`/`comment`/`fragment`), tag, element namespace and connectivity. |
+| `domFindById(id)` / `domFindByIdIn(root, id)` / `domQuerySelector(root, selector)` / `domQuerySelectorAll(root, selector)` / `domMatches(node, selector)` / `domElementsByTag(root, tag)` | Selector queries against the host tree (invalid selectors raise `SyntaxError`); `domFindByIdIn` walks a fragment's subtree for `DocumentFragment.getElementById`. |
 | `domSetViewport(width, height)` / `domViewport()` | Set or read the layout viewport in px (`setViewport`, `window.innerWidth`/`innerHeight`). |
 | `domFlushLayout()` / `domBounds(node)` / `domComputedStyle(node)` / `domLayoutPasses()` / `domPaintList()` | Style/layout readback: flush, border-box bounds (with ancestor scroll offsets applied, matching paint), computed style map (including resolved `--name` custom properties), layout-pass counter and the paint display list (headless assertions). |
 | `domLayoutBounds(node)` / `domScrollTo(node, left, top)` / `domScrollMetrics(node)` / `domScrollIntoView(node)` | The un-scrolled layout box behind `offsetLeft`/`offsetTop`; clamped scrolling (returns `changed` and the clamped offsets, bumping the dirty generation); scroll/client metrics (`scrollWidth`/`scrollHeight`/`clientWidth`/`clientHeight`/`scrollLeft`/`scrollTop`); minimal scroll-into-view returning the scrolled ancestor handles. |
-| `domElementFromPoint(x, y)` / `domSetFocus(node \| null)` / `domActiveElement()` | Host hit testing with scroll translation and clipping (flushes style/layout) and the host focus slot behind `document.elementFromPoint`, `Element.focus()`/`blur()` and `document.activeElement`; `domSetFocus` returns the previous/current handles and whether the previous focus was explicit. |
+| `domElementFromPoint(x, y)` / `domSetFocus(node \| null)` / `domActiveElement()` / `domHasFocus()` | Host hit testing with scroll translation and clipping (flushes style/layout) and the host focus slot behind `document.elementFromPoint`, `Element.focus()`/`blur()` and `document.activeElement`; `domSetFocus` returns the previous/current handles and whether the previous focus was explicit. `domHasFocus` reports `focused: true` when a GPUI window that rendered the DOM root is the app's active window (`false` headless). |
 | `domResizeObserve(node, observerId, box)` / `domResizeUnobserve(node, observerId)` / `domResizeClear(observerId)` / `domResizeTake()` | `ResizeObserver` watches (`box` is `"content-box"` or `"border-box"`; `observe` replies with `hostDriven` true when a GPUI window paints the DOM); `domResizeTake` flushes styles/layout, collects size changes and returns and clears the pending entries (`observer`, `target`, `contentRect`, `borderBoxSize`, `contentBoxSize`, at most one per `(observer, target)` with the latest sizes). |
 | `domCanvasOp(canvasHandle, opJson)` / `domCanvasReset(canvasHandle)` | Record one validated 2D canvas operation (`fillRect`/`strokeRect`/`clearRect`/`fillPath`/`strokePath`/`fillText`; `TypeError` for a bad colour, rect, number, path, text or font, `NotSupportedError` for an unknown op or a non-canvas node, `SyntaxError` for malformed JSON) or clear a canvas's display list; both bump the dirty generation so DOM windows repaint. |
 | `domCanvasColor(canvasHandle, text)` / `domCanvasMeasureText(canvasHandle, text, fontJson)` | Validate a canvas colour with the host parser and return its `[r, g, b, a]` channels (reads, no dirty bump), and measure text at the context font with the host text measure returning `{ width }`. |

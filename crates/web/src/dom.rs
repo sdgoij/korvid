@@ -32,13 +32,26 @@ pub struct DomId {
     generation: u32,
 }
 
+/// The HTML namespace `document.createElement` records on its elements and
+/// `Element.namespaceURI` reports.
+pub const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
+
 /// What a node is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeKind {
     Document,
-    Element { tag: String },
-    Text { data: String },
-    Comment { data: String },
+    Element {
+        tag: String,
+    },
+    Text {
+        data: String,
+    },
+    Comment {
+        data: String,
+    },
+    /// A detached container whose children are moved into a parent when the
+    /// fragment is inserted. A fragment is never a child of another node.
+    DocumentFragment,
 }
 
 /// A node in the arena. Fields are private; read them through [`Dom`] methods
@@ -46,6 +59,11 @@ pub enum NodeKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
     kind: NodeKind,
+    /// The namespace URI recorded when the node was created
+    /// (`Element.namespaceURI`): `Some("http://www.w3.org/1999/xhtml")` for
+    /// `createElement`, the caller's namespace for `createElementNS`, `None`
+    /// for `createElementNS(null, ...)` and for non-element nodes.
+    namespace_uri: Option<String>,
     parent: Option<DomId>,
     children: Vec<DomId>,
     attributes: Vec<(String, String)>,
@@ -54,6 +72,12 @@ pub struct Node {
 impl Node {
     pub fn kind(&self) -> &NodeKind {
         &self.kind
+    }
+
+    /// The element's namespace URI, or `None` when it was created without one
+    /// (and for non-element nodes).
+    pub fn namespace_uri(&self) -> Option<&str> {
+        self.namespace_uri.as_deref()
     }
 
     pub fn parent(&self) -> Option<DomId> {
@@ -127,6 +151,7 @@ impl Dom {
                 generation,
                 node: Node {
                     kind: NodeKind::Document,
+                    namespace_uri: None,
                     parent: None,
                     children: Vec::new(),
                     attributes: Vec::new(),
@@ -160,11 +185,21 @@ impl Dom {
         DomId { index, generation }
     }
 
+    /// Creates an element in the HTML namespace (`document.createElement`).
     pub fn create_element(&mut self, tag: &str) -> DomId {
+        self.create_element_ns(tag, Some(HTML_NAMESPACE))
+    }
+
+    /// Creates an element with an explicit namespace URI
+    /// (`document.createElementNS`). The tag is ASCII-lowercased and stored as
+    /// a plain element tag for every namespace: SVG/MathML elements are
+    /// ordinary boxes, not a separate renderer.
+    pub fn create_element_ns(&mut self, tag: &str, namespace: Option<&str>) -> DomId {
         self.push_node(Node {
             kind: NodeKind::Element {
                 tag: tag.to_ascii_lowercase(),
             },
+            namespace_uri: namespace.map(str::to_owned),
             parent: None,
             children: Vec::new(),
             attributes: Vec::new(),
@@ -174,6 +209,7 @@ impl Dom {
     pub fn create_text(&mut self, data: &str) -> DomId {
         self.push_node(Node {
             kind: NodeKind::Text { data: data.to_owned() },
+            namespace_uri: None,
             parent: None,
             children: Vec::new(),
             attributes: Vec::new(),
@@ -183,10 +219,27 @@ impl Dom {
     pub fn create_comment(&mut self, data: &str) -> DomId {
         self.push_node(Node {
             kind: NodeKind::Comment { data: data.to_owned() },
+            namespace_uri: None,
             parent: None,
             children: Vec::new(),
             attributes: Vec::new(),
         })
+    }
+
+    /// Creates an empty document fragment (`document.createDocumentFragment`).
+    pub fn create_document_fragment(&mut self) -> DomId {
+        self.push_node(Node {
+            kind: NodeKind::DocumentFragment,
+            namespace_uri: None,
+            parent: None,
+            children: Vec::new(),
+            attributes: Vec::new(),
+        })
+    }
+
+    /// Whether `node` is a [`NodeKind::DocumentFragment`].
+    pub fn is_fragment(&self, node: DomId) -> bool {
+        matches!(self.kind(node), Some(NodeKind::DocumentFragment))
     }
 
     pub fn kind(&self, node: DomId) -> Option<&NodeKind> {
@@ -295,18 +348,80 @@ impl Dom {
             return Err(DomError::HierarchyRequest);
         }
         match parent_node.kind {
-            NodeKind::Element { .. } | NodeKind::Document => {}
+            NodeKind::Element { .. } | NodeKind::Document | NodeKind::DocumentFragment => {}
             NodeKind::Text { .. } | NodeKind::Comment { .. } => return Err(DomError::HierarchyRequest),
         }
         if self.is_inclusive_ancestor(new_child, parent) {
+            // A fragment inserted into itself or one of its own descendants
+            // would move its children into the descendant; same rule as a
+            // node inserted into itself/its descendants.
             return Err(DomError::HierarchyRequest);
         }
         if matches!(parent_node.kind, NodeKind::Document)
-            && !matches!(child_node.kind, NodeKind::Element { .. } | NodeKind::Comment { .. })
+            && !matches!(
+                child_node.kind,
+                NodeKind::Element { .. } | NodeKind::Comment { .. } | NodeKind::DocumentFragment
+            )
         {
             // A document accepts elements and comments only: no text
             // nodes, and at most one element child (checked by the caller).
+            // A fragment's children are checked individually when it is
+            // expanded.
             return Err(DomError::HierarchyRequest);
+        }
+        Ok(())
+    }
+
+    /// Validates inserting `new_child` (or, for a fragment, each of its
+    /// children) below `parent` and that the document's single-element rule
+    /// would hold once `replacing` is removed first. Returns the nodes to
+    /// insert in order (the node itself, or the fragment's children).
+    fn insert_plan(&self, parent: DomId, new_child: DomId, replacing: Option<DomId>) -> Result<Vec<DomId>, DomError> {
+        self.check_insert(parent, new_child)?;
+        if !self.is_fragment(new_child) {
+            if self.document_element_conflict(parent, new_child, replacing) {
+                return Err(DomError::HierarchyRequest);
+            }
+            return Ok(vec![new_child]);
+        }
+        let nodes = self.children(new_child).to_vec();
+        for &node in &nodes {
+            self.check_insert(parent, node)?;
+        }
+        if matches!(self.kind(parent), Some(NodeKind::Document)) {
+            let mut element_seen = false;
+            for &node in &nodes {
+                if matches!(self.kind(node), Some(NodeKind::Element { .. })) {
+                    if element_seen || self.document_element_conflict(parent, node, replacing) {
+                        return Err(DomError::HierarchyRequest);
+                    }
+                    element_seen = true;
+                }
+            }
+        }
+        Ok(nodes)
+    }
+
+    /// Moves `nodes` (detached from a fragment) into `parent` at `at` (before
+    /// that child) or at the end when `None`.
+    fn insert_nodes_at(&mut self, parent: DomId, nodes: &[DomId], at: Option<DomId>) -> Result<(), DomError> {
+        for &node in nodes {
+            self.detach_from_parent(node);
+            let Some(parent_node) = self.resolve_mut(parent) else {
+                return Err(DomError::NotFound);
+            };
+            match at {
+                Some(reference) => {
+                    let Some(position) = parent_node.children.iter().position(|&child| child == reference) else {
+                        return Err(DomError::NotFound);
+                    };
+                    parent_node.children.insert(position, node);
+                }
+                None => parent_node.children.push(node),
+            }
+            if let Some(node_ref) = self.resolve_mut(node) {
+                node_ref.parent = Some(parent);
+            }
         }
         Ok(())
     }
@@ -329,11 +444,13 @@ impl Dom {
     }
 
     /// Appends `child` as the last child of `parent`. An already-attached child
-    /// is detached from its old parent first.
+    /// is detached from its old parent first. A `DocumentFragment` inserts its
+    /// children in order and is left empty; the fragment itself is returned.
     pub fn append_child(&mut self, parent: DomId, child: DomId) -> Result<DomId, DomError> {
-        self.check_insert(parent, child)?;
-        if self.document_element_conflict(parent, child, None) {
-            return Err(DomError::HierarchyRequest);
+        let nodes = self.insert_plan(parent, child, None)?;
+        if self.is_fragment(child) {
+            self.insert_nodes_at(parent, &nodes, None)?;
+            return Ok(child);
         }
         self.detach_from_parent(child);
         let Some(parent_node) = self.resolve_mut(parent) else {
@@ -347,7 +464,8 @@ impl Dom {
     }
 
     /// Inserts `new_child` before `reference` (a child of `parent`), or appends
-    /// it when `reference` is `None`.
+    /// it when `reference` is `None`. A `DocumentFragment` inserts its
+    /// children in order before `reference` and is left empty.
     pub fn insert_before(
         &mut self,
         parent: DomId,
@@ -364,8 +482,10 @@ impl Dom {
         if !parent_node.children.contains(&reference) {
             return Err(DomError::NotFound);
         }
-        if self.document_element_conflict(parent, new_child, None) {
-            return Err(DomError::HierarchyRequest);
+        let nodes = self.insert_plan(parent, new_child, None)?;
+        if self.is_fragment(new_child) {
+            self.insert_nodes_at(parent, &nodes, Some(reference))?;
+            return Ok(new_child);
         }
         if reference == new_child {
             return Ok(new_child);
@@ -401,7 +521,9 @@ impl Dom {
     }
 
     /// Replaces `old_child` (which must be a child of `parent`) with
-    /// `new_child` in place, returning `old_child`.
+    /// `new_child` in place, returning `old_child`. A `DocumentFragment`
+    /// replaces the child with its children in order and is left empty (an
+    /// empty fragment just removes the old child).
     pub fn replace_child(&mut self, parent: DomId, new_child: DomId, old_child: DomId) -> Result<DomId, DomError> {
         let Some(parent_node) = self.node(parent) else {
             return Err(DomError::NotFound);
@@ -409,9 +531,17 @@ impl Dom {
         if !parent_node.children.contains(&old_child) {
             return Err(DomError::NotFound);
         }
-        self.check_insert(parent, new_child)?;
-        if self.document_element_conflict(parent, new_child, Some(old_child)) {
-            return Err(DomError::HierarchyRequest);
+        let nodes = self.insert_plan(parent, new_child, Some(old_child))?;
+        if self.is_fragment(new_child) {
+            self.insert_nodes_at(parent, &nodes, Some(old_child))?;
+            let Some(parent_node) = self.resolve_mut(parent) else {
+                return Err(DomError::NotFound);
+            };
+            parent_node.children.retain(|&child| child != old_child);
+            if let Some(old_node) = self.resolve_mut(old_child) {
+                old_node.parent = None;
+            }
+            return Ok(old_child);
         }
         if new_child == old_child {
             return Ok(old_child);
@@ -481,15 +611,16 @@ impl Dom {
         }
     }
 
-    /// `textContent` semantics: an element returns the concatenation of its
-    /// descendant text nodes (comments excluded), a text or comment node its
-    /// own data, and the document node `None` (null in the DOM).
+    /// `textContent` semantics: an element or fragment returns the
+    /// concatenation of its descendant text nodes (comments excluded), a text
+    /// or comment node its own data, and the document node `None` (null in the
+    /// DOM).
     pub fn text_content(&self, node: DomId) -> Option<String> {
         let node_ref = self.node(node)?;
         match &node_ref.kind {
             NodeKind::Document => None,
             NodeKind::Text { data } | NodeKind::Comment { data } => Some(data.clone()),
-            NodeKind::Element { .. } => {
+            NodeKind::Element { .. } | NodeKind::DocumentFragment => {
                 let mut out = String::new();
                 self.collect_text(node, &mut out);
                 Some(out)
@@ -503,7 +634,7 @@ impl Dom {
         };
         match &node_ref.kind {
             NodeKind::Text { data } => out.push_str(data),
-            NodeKind::Document | NodeKind::Element { .. } => {
+            NodeKind::Document | NodeKind::Element { .. } | NodeKind::DocumentFragment => {
                 for &child in &node_ref.children {
                     self.collect_text(child, out);
                 }
@@ -515,7 +646,14 @@ impl Dom {
     /// First connected element, in document order, whose `id` attribute equals
     /// `id`. Detached subtrees are not searched (`document.getElementById`).
     pub fn find_by_id(&self, id: &str) -> Option<DomId> {
-        self.descendants(self.document).into_iter().find(|&node| {
+        self.find_by_id_in(self.document, id)
+    }
+
+    /// First descendant element of `root`, in tree order, whose `id`
+    /// attribute equals `id` (`DocumentFragment.getElementById` walks the
+    /// fragment's subtree).
+    pub fn find_by_id_in(&self, root: DomId, id: &str) -> Option<DomId> {
+        self.descendants(root).into_iter().find(|&node| {
             matches!(self.kind(node), Some(NodeKind::Element { .. })) && self.get_attribute(node, "id") == Some(id)
         })
     }
@@ -944,5 +1082,199 @@ mod tests {
         assert!(DomError::NotSupported.to_string().starts_with("NotSupportedError"));
         let error: &dyn std::error::Error = &DomError::NotFound;
         assert!(error.to_string().contains("NotFoundError"));
+    }
+
+    #[test]
+    fn create_element_records_the_namespace_and_create_element_ns_keeps_the_caller_namespace() {
+        let mut dom = Dom::new();
+        let html = dom.create_element("DIV");
+        assert_eq!(dom.node(html).and_then(Node::namespace_uri), Some(HTML_NAMESPACE));
+        let plain = dom.create_element_ns("SVG", None);
+        assert_eq!(dom.tag_name(plain), Some("svg"));
+        assert_eq!(dom.node(plain).and_then(Node::namespace_uri), None);
+        let namespaced = dom.create_element_ns("Circle", Some("http://www.w3.org/2000/svg"));
+        assert_eq!(dom.tag_name(namespaced), Some("circle"));
+        assert_eq!(
+            dom.node(namespaced).and_then(Node::namespace_uri),
+            Some("http://www.w3.org/2000/svg")
+        );
+        let text = dom.create_text("x");
+        assert_eq!(dom.node(text).and_then(Node::namespace_uri), None);
+    }
+
+    #[test]
+    fn appending_a_fragment_inserts_its_children_in_order_and_empties_it() {
+        let mut dom = Dom::new();
+        let document = dom.document();
+        let root = attach_element(&mut dom, document, "html");
+        let body = attach_element(&mut dom, root, "body");
+        let existing = attach_element(&mut dom, body, "div");
+        let fragment = dom.create_document_fragment();
+        let first = dom.create_element("span");
+        let text = dom.create_text("hi");
+        let comment = dom.create_comment("c");
+        assert_eq!(dom.append_child(fragment, first), Ok(first));
+        assert_eq!(dom.append_child(fragment, text), Ok(text));
+        assert_eq!(dom.append_child(fragment, comment), Ok(comment));
+        assert!(dom.is_fragment(fragment));
+        assert_eq!(dom.append_child(body, fragment), Ok(fragment));
+        assert_eq!(dom.children(body), &[existing, first, text, comment]);
+        assert!(dom.children(fragment).is_empty());
+        assert_eq!(dom.parent(first), Some(body));
+        assert_eq!(dom.parent(text), Some(body));
+        assert_eq!(dom.parent(comment), Some(body));
+        assert_eq!(dom.parent(fragment), None);
+        assert_eq!(dom.parent(body), Some(root));
+        assert!(!dom.is_connected(fragment));
+        assert!(dom.is_connected(first));
+    }
+
+    #[test]
+    fn inserting_a_fragment_before_a_reference_keeps_the_child_order() {
+        let mut dom = Dom::new();
+        let document = dom.document();
+        let root = attach_element(&mut dom, document, "html");
+        let body = attach_element(&mut dom, root, "body");
+        let first = attach_element(&mut dom, body, "div");
+        let last = attach_element(&mut dom, body, "div");
+        let fragment = dom.create_document_fragment();
+        let a = dom.create_element("em");
+        let b = dom.create_element("strong");
+        assert_eq!(dom.append_child(fragment, a), Ok(a));
+        assert_eq!(dom.append_child(fragment, b), Ok(b));
+        assert_eq!(dom.insert_before(body, fragment, Some(last)), Ok(fragment));
+        assert_eq!(dom.children(body), &[first, a, b, last]);
+        assert!(dom.children(fragment).is_empty());
+        assert_eq!(dom.parent(a), Some(body));
+        assert_eq!(dom.parent(b), Some(body));
+        // Replacing with a fragment puts its children at the old child's slot.
+        let fragment2 = dom.create_document_fragment();
+        let c = dom.create_element("i");
+        assert_eq!(dom.append_child(fragment2, c), Ok(c));
+        assert_eq!(dom.replace_child(body, fragment2, a), Ok(a));
+        assert_eq!(dom.children(body), &[first, c, b, last]);
+        assert!(dom.children(fragment2).is_empty());
+        assert_eq!(dom.parent(a), None);
+        assert_eq!(dom.parent(c), Some(body));
+        // An empty fragment replacing a child removes it.
+        let empty = dom.create_document_fragment();
+        assert_eq!(dom.replace_child(body, empty, b), Ok(b));
+        assert_eq!(dom.children(body), &[first, c, last]);
+        // An empty fragment appended is a no-op that still reports success.
+        assert_eq!(dom.append_child(body, empty), Ok(empty));
+        assert_eq!(dom.children(body), &[first, c, last]);
+    }
+
+    #[test]
+    fn a_fragment_inserted_into_a_fragment_moves_its_children() {
+        let mut dom = Dom::new();
+        let outer = dom.create_document_fragment();
+        let inner = dom.create_document_fragment();
+        let a = dom.create_element("div");
+        let b = dom.create_text("t");
+        assert_eq!(dom.append_child(inner, a), Ok(a));
+        assert_eq!(dom.append_child(inner, b), Ok(b));
+        assert_eq!(dom.append_child(outer, inner), Ok(inner));
+        assert_eq!(dom.children(outer), &[a, b]);
+        assert!(dom.children(inner).is_empty());
+        assert_eq!(dom.parent(a), Some(outer));
+        assert_eq!(dom.parent(b), Some(outer));
+        let head = dom.create_comment("head");
+        assert_eq!(dom.insert_before(outer, inner, Some(a)), Ok(inner));
+        assert_eq!(dom.children(outer), &[a, b]);
+        let unique = dom.create_element("p");
+        assert_eq!(dom.append_child(inner, unique), Ok(unique));
+        assert_eq!(dom.append_child(outer, inner), Ok(inner));
+        assert_eq!(dom.children(outer), &[a, b, unique]);
+        assert_eq!(dom.insert_before(outer, head, Some(a)), Ok(head));
+        assert_eq!(dom.children(outer), &[head, a, b, unique]);
+    }
+
+    #[test]
+    fn inserting_a_fragment_into_itself_or_a_descendant_is_hierarchy_request() {
+        let mut dom = Dom::new();
+        let fragment = dom.create_document_fragment();
+        let child = dom.create_element("div");
+        let grandchild = dom.create_element("span");
+        let leaf = dom.create_element("b");
+        assert_eq!(dom.append_child(fragment, child), Ok(child));
+        assert_eq!(dom.append_child(child, grandchild), Ok(grandchild));
+        assert_eq!(dom.append_child(grandchild, leaf), Ok(leaf));
+        assert_eq!(dom.append_child(fragment, fragment), Err(DomError::HierarchyRequest));
+        assert_eq!(dom.append_child(grandchild, fragment), Err(DomError::HierarchyRequest));
+        assert_eq!(
+            dom.insert_before(grandchild, fragment, Some(leaf)),
+            Err(DomError::HierarchyRequest)
+        );
+        assert_eq!(
+            dom.replace_child(grandchild, fragment, leaf),
+            Err(DomError::HierarchyRequest)
+        );
+        assert_eq!(dom.children(fragment), &[child]);
+        assert_eq!(dom.children(child), &[grandchild]);
+        assert_eq!(dom.parent(fragment), None);
+    }
+
+    #[test]
+    fn fragment_text_content_and_find_by_id_walk_the_subtree() {
+        let mut dom = Dom::new();
+        let fragment = dom.create_document_fragment();
+        let first = dom.create_element("div");
+        let inner = dom.create_element("span");
+        assert_eq!(dom.set_attribute(inner, "id", "target"), Ok(()));
+        let text = dom.create_text("hello");
+        let comment = dom.create_comment("ignored");
+        assert_eq!(dom.append_child(fragment, first), Ok(first));
+        assert_eq!(dom.append_child(first, inner), Ok(inner));
+        assert_eq!(dom.append_child(inner, text), Ok(text));
+        assert_eq!(dom.append_child(fragment, comment), Ok(comment));
+        assert_eq!(dom.text_content(fragment), Some("hello".to_owned()));
+        assert_eq!(dom.find_by_id_in(fragment, "target"), Some(inner));
+        assert_eq!(dom.find_by_id("target"), None);
+        // A fragment accepts elements, text and comments, never a document.
+        let document = dom.document();
+        assert_eq!(dom.append_child(fragment, document), Err(DomError::HierarchyRequest));
+        assert_eq!(dom.text_content(document), None);
+    }
+
+    #[test]
+    fn fragment_operations_on_text_comment_and_document_parents_follow_tree_rules() {
+        let mut dom = Dom::new();
+        let document = dom.document();
+        let text = dom.create_text("x");
+        let comment = dom.create_comment("y");
+        let fragment = dom.create_document_fragment();
+        let child = dom.create_element("div");
+        assert_eq!(dom.append_child(fragment, child), Ok(child));
+        assert_eq!(dom.append_child(text, fragment), Err(DomError::HierarchyRequest));
+        assert_eq!(dom.append_child(comment, fragment), Err(DomError::HierarchyRequest));
+        // Fragment children follow the document's child rules when inserted.
+        let with_text = dom.create_document_fragment();
+        let loose = dom.create_text("stray");
+        assert_eq!(dom.append_child(with_text, loose), Ok(loose));
+        assert_eq!(dom.append_child(document, with_text), Err(DomError::HierarchyRequest));
+        let html = dom.create_element("html");
+        assert_eq!(dom.append_child(document, html), Ok(html));
+        let elements = dom.create_document_fragment();
+        let one = dom.create_element("body");
+        let two = dom.create_element("body");
+        assert_eq!(dom.append_child(elements, one), Ok(one));
+        assert_eq!(dom.append_child(elements, two), Ok(two));
+        assert_eq!(dom.append_child(document, elements), Err(DomError::HierarchyRequest));
+        assert_eq!(dom.children(document), &[html]);
+        // Attributes and text data are not supported on a fragment.
+        assert_eq!(dom.set_attribute(fragment, "id", "f"), Err(DomError::NotSupported));
+        assert_eq!(dom.set_text_data(fragment, "x"), Err(DomError::NotSupported));
+    }
+
+    #[test]
+    fn foreign_fragments_are_wrong_document() {
+        let mut first = Dom::new();
+        let mut second = Dom::new();
+        let parent = first.create_element("div");
+        let foreign = second.create_document_fragment();
+        assert_eq!(first.append_child(parent, foreign), Err(DomError::WrongDocument));
+        assert_eq!(first.insert_before(parent, foreign, None), Err(DomError::WrongDocument));
+        assert_eq!(first.replace_child(parent, foreign, parent), Err(DomError::NotFound));
     }
 }

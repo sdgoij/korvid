@@ -31,6 +31,7 @@ mod node_modules;
 mod options;
 mod paths;
 mod plugin_bridge;
+pub mod prelude_source;
 mod process;
 mod refresh;
 pub mod resolved;
@@ -75,6 +76,7 @@ pub fn napi_version() -> Option<u32> {
     }
 }
 pub use net::{NetError, NetRequest, NetResponse, NetTransport};
+pub use prelude_source::prelude_source;
 pub use resolved::{ResolvedImports, ResolvedPackageImports};
 pub use runner::{
     Bundle, FileKind, FsCapability, Launch, NetCapability, ProcessCapability, RunnerError, SourceFile,

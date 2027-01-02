@@ -2511,4 +2511,37 @@ export default async function main(app) {
         drop(visual);
         cx.run_until_parked();
     }
+
+    const FOCUS_APP: &str = r##"
+import { domView } from "korvid/dom";
+
+function App() {
+  return domView();
+}
+
+export default async function main(app) {
+  globalThis.__documentHasFocus = () => String(document.hasFocus());
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, App);
+}
+"##;
+
+    #[gpui::test]
+    fn dom_document_has_focus_follows_the_active_dom_window(cx: &mut TestAppContext) {
+        let (shared, mut visual) = open_app(cx, FOCUS_APP);
+        assert_eq!(
+            call_string(&shared, "__documentHasFocus"),
+            "false",
+            "a DOM window that is not the app's active window does not focus the document"
+        );
+        visual.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|cx| shared.sync_app_state(cx));
+        assert_eq!(
+            call_string(&shared, "__documentHasFocus"),
+            "true",
+            "the active DOM window reports document.hasFocus() === true"
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
 }

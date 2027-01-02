@@ -544,7 +544,52 @@ flowchart LR
   called as `callback(entries, observer)` with the DOM wrapper as observer,
   `options` ignored on that path), while DOM `Element` targets keep the host
   layout path and other DOM nodes still throw `TypeError`. `disconnect`
-  clears both. The contract description was updated and `types/korvid.d.ts`
+  The contract description was updated and `types/korvid.d.ts`
   regenerated; the regression test is
   `dom_resize_observer_chains_the_prelude_observer_for_descriptor_targets`
   in `crates/korvid/tests/dom.rs`.
+- 2027-01-02: phase 4 batch 1 (`docs/dom-layer.md` "Phase 4") implemented the
+  small DOM/window slice the target probe observed first for xterm. Decisions
+  settled:
+  - **Injected navigator constants.** `navigator.userAgent`,
+    `navigator.platform`, `navigator.language` (`"en-US"`),
+    `navigator.languages` (`["en-US"]`) and `navigator.maxTouchPoints` (`0`) are
+    static data so top-level reads evaluate host-free at build time (ADR 017).
+    `korvid::prelude_source()` substitutes the workspace version
+    (`HOST_VERSION`, giving `"Korvid/<version>"`) and the compile-target OS
+    platform (`Win32`/`MacIntel`/`Linux x86_64`, matching `processPlatform()`)
+    into the prelude source, and both the runtime host and the CLI compile path
+    use it; a cross-target snapshot carries the build host's platform string.
+    `navigator.clipboard` keeps its lazy host bridge; `process.versions` stays a
+    runtime-only getter and is the next build-time host call the xterm probe
+    hits.
+  - **`DomWindow` delegation.** `DomWindow` keeps its own members and exposes
+    the realm's web APIs through getters resolving `globalThis[name]` on read
+    (`requestAnimationFrame`, timers, `queueMicrotask`, `navigator`,
+    `performance`, `crypto`, `ResizeObserver`, `MutationObserver`, the DOM
+    constructors and `Event`/`CustomEvent`/`EventTarget`), with
+    `window`/`self`/`parent`/`top`/`frames` returning the window itself and
+    `devicePixelRatio` 1. Globals the realm does not provide (`matchMedia`,
+    `IntersectionObserver`, `getSelection`, `localStorage`, `DOMRect`, ...)
+    stay `undefined` rather than being stubbed. `Node.ownerDocument` returns
+    the realm's `Document` wrapper for every non-document node.
+  - **`DocumentFragment` is a host node kind.** `web::Dom` gained
+    `NodeKind::DocumentFragment`; `appendChild`/`insertBefore`/`replaceChild`
+    with a fragment insert its children in order at that position and empty the
+    fragment, reject inserting a fragment into itself or a descendant with
+    `HierarchyRequestError`, and apply the document child rules to the expanded
+    children. Fragments never appear in the connected tree, so layout and paint
+    skip the kind by invariant. JS inserts record one `childList` record on the
+    receiving parent with all added nodes (empty for an empty fragment).
+  - **`createElementNS` creates plain elements.** The tag is lowercased in
+    every namespace and the namespace is recorded on the host node for
+    `Element.namespaceURI`; SVG/MathML elements are plain boxes with no SVG
+    rendering. `document.createElement` records the HTML namespace.
+  - **`createEvent` is a subset.** `"Event"` returns the prelude `Event` and
+    `"CustomEvent"` the prelude `CustomEvent` (now with `initCustomEvent`);
+    unsupported interface names throw `DOMException` `NotSupportedError`.
+  - **Document state is constant, focus is host-backed.** `readyState` is
+    `"complete"`, `visibilityState` `"visible"`, `hidden` `false` and
+    `currentScript` `null`. `document.hasFocus()` is true when a GPUI window
+    that painted the DOM root is the app's active window and false on a
+    headless host (no DOM window registered).

@@ -87,6 +87,14 @@ joins them.
   `@xterm/addon-fit`, `monaco-editor`) were run against `"korvid/dom"`; the
   observed blockers and the ranked gap list are recorded in
   [`dom-probe.md`](dom-probe.md). It is the evidence for phase 4 slice order.
+- Phase 4 batch 1 (the "xterm opens" small DOM/window slice: build-time-safe
+  `navigator`, `window` global delegation, `Node.ownerDocument`,
+  `DocumentFragment`/`document.createDocumentFragment`, `createElementNS`/
+  `namespaceURI`, `createEvent`, `document.hasFocus` and the document state
+  constants) is implemented; see "Phase 4" below for the supported surface,
+  the documented approximations and the re-probe result. The larger phase-4
+  items (Selection/Range, `matchMedia`, `IntersectionObserver`, CSS features,
+  the module model) are not started.
 
 **Phase-1 limitations recorded while implementing task 3:**
 
@@ -281,6 +289,11 @@ naming the DOM exception (`HierarchyRequestError`, `NotFoundError`,
   `domActiveElement` and the `ResizeObserver` bridge (`domResizeObserve`,
   `domResizeUnobserve`, `domResizeClear`, `domResizeTake`);
   `domSetTextContent` now also returns the created text node handle (`textId`).
+  Phase 4 batch 1 added `domCreateElementNS`, `domCreateDocumentFragment`,
+  `domFindByIdIn` and `domHasFocus`; `domKind` also reports the `"fragment"`
+  kind and the element `namespace`, `domAppendChild`/`domInsertBefore`/
+  `domReplaceChild` expand a fragment through the host tree rules, and
+  `domSetTextContent` accepts a fragment.
 - **Batching:** a mutation call applies to the host tree synchronously (so a
   DOM exception such as `HierarchyRequestError` is raised at the call, exactly
   as in a browser); style and layout recomputation is what is deferred and
@@ -309,7 +322,11 @@ naming the DOM exception (`HierarchyRequestError`, `NotFoundError`,
   capture/target/bubble order. Phase 2 added custom properties, scroll and
   wheel, `NodeList`/`HTMLCollection`, and the `MutationObserver` and
   `ResizeObserver` globals (with `__korvid_dom_deliver_resize` for the GPUI
-  prepaint delivery path).
+  prepaint delivery path). Phase 4 batch 1 added the `DocumentFragment`
+  wrapper (installed as a global), `Node.ownerDocument`, `Element.namespaceURI`,
+  `Document.createElementNS`/`createDocumentFragment`/`createEvent`/`hasFocus`,
+  `readyState`/`visibilityState`/`hidden`/`currentScript` and `DomWindow`
+  delegation onto the realm's globals.
 - **Deviation and limitations recorded while implementing task 2:**
   - Module evaluation is host-free (ADR 017) so a compiled build can carry
     `"korvid/dom"` in the snapshot: the module installs the wrapper classes and
@@ -876,6 +893,98 @@ geometry ignores transforms on the editable element and its ancestors. Direct
 script mutations of a focused editable element's DOM text through
 `textContent` (not `value`) are not pushed into the host model until the next
 focus or `input`-listener resync.
+
+## Phase 4
+
+ADR 030's phase 4 takes real browser-oriented packages from `check` through a
+headless run, one probe-driven slice at a time. Batch 1 is the small DOM/window
+slice the [`dom-probe.md`](dom-probe.md) probe observed first for
+`@xterm/xterm`; Selection/Range, `matchMedia`/`MediaQueryList`,
+`IntersectionObserver`, CSS features and the module model stay later slices.
+
+- **Build-time-safe `navigator`.** `navigator.userAgent`,
+  `navigator.platform`, `navigator.language` (`"en-US"`), `navigator.languages`
+  (`["en-US"]`) and `navigator.maxTouchPoints` (`0`) are plain data, not
+  bridge-calling getters, so a module that reads them at top level compiles
+  during host-free build-time evaluation (ADR 017). The version and platform
+  constants are injected into the prelude source once by
+  `korvid::prelude_source()` (used by both the runtime host and the CLI compile
+  path): `userAgent` is `"Korvid/<version>"` from the workspace crate version
+  (`korvid::prelude_source::HOST_VERSION`), and `platform` is the compile-target
+  OS constant `Win32`/`MacIntel`/`Linux x86_64` (matching the runtime
+  `processPlatform()` mapping). A compiled snapshot is evaluated by the CLI at
+  build time, so a cross-target build (CLI on one OS, runner for another)
+  carries the build host's platform string; the payload itself stays
+  target-independent. `navigator.clipboard` is unchanged (its methods call the
+  host lazily); `process.versions`/`process.platform` remain runtime-only bridge
+  getters and still fail as named build-time host calls.
+- **`window` as a view of the realm's globals.** `DomWindow` keeps its own
+  members (`document`, `innerWidth`/`innerHeight`, `getComputedStyle`,
+  `addEventListener`/`removeEventListener`/`dispatchEvent`) and adds getters
+  resolving `globalThis[name]` on read for `requestAnimationFrame`,
+  `cancelAnimationFrame`, `setTimeout`, `clearTimeout`, `setInterval`,
+  `clearInterval`, `queueMicrotask`, `navigator`, `performance`, `crypto`,
+  `ResizeObserver`, `MutationObserver`, `Node`, `Element`, `HTMLElement`,
+  `Text`, `Comment`, `Document`, `DocumentFragment`, `DOMException`, `DOMRect`,
+  `NodeList`, `HTMLCollection`, `Event`, `CustomEvent` and `EventTarget`.
+  Reading on demand keeps a late-installed global and hot reload working. A
+  name the realm does not provide stays `undefined` (`DOMRect`, and the
+  deliberately non-delegated `matchMedia`, `IntersectionObserver`,
+  `getSelection`, `localStorage`, `sessionStorage`, `open`, `postMessage`,
+  `location`, `screen`, `history`, `visualViewport`); nothing is stubbed.
+  `window.window`/`self`/`parent`/`top`/`frames` return the window itself and
+  `devicePixelRatio` is `1` (the layer's viewport is 1:1 CSS px).
+- **`Node.ownerDocument`.** Every node wrapper except the document itself
+  reports the realm's `Document` wrapper (`el.ownerDocument === document`);
+  `document.ownerDocument` is `null`. There is one document per realm, so a
+  detached node still reports it.
+- **`DocumentFragment` as a host node kind.** `web::Dom` gained
+  `NodeKind::DocumentFragment` and `document.createDocumentFragment()`/
+  `DocumentFragment` (nodeType 11, nodeName `#document-fragment`). A fragment
+  accepts elements, text and comments (never a document) and is never a child
+  of another node: `appendChild`/`insertBefore`/`replaceChild` with a fragment
+  insert its children in order at that position (before the reference, or at
+  the replaced child's slot) and leave the fragment empty; appending or
+  inserting a fragment into itself or one of its own descendants is a
+  `HierarchyRequestError`; document child rules apply to the expanded children
+  (a fragment holding text cannot be inserted into the document; two fragment
+  elements conflict). `textContent` reads and replaces a fragment's children
+  like an element; `querySelector`/`querySelectorAll`/`getElementById` walk the
+  fragment's subtree (`domFindByIdIn`). Fragments never appear in the connected
+  tree, so layout and paint skip the kind by invariant (no layout or paint
+  behaviour was added). A fragment's `parentNode` is always `null` and
+  `isConnected` always `false`; its children report the fragment as
+  `parentNode` until moved and become connected when inserted into a connected
+  parent. **MutationObserver rule:** inserting a fragment records one
+  `childList` record on the receiving parent whose `addedNodes` are the
+  fragment's children in order at the mutation (an empty fragment records one
+  record with empty `addedNodes`; the fragment itself is never in `addedNodes`
+  and no removal record is recorded on the fragment); mutations inside a
+  detached observed fragment record normally, including `subtree: true`.
+- **`createElementNS`/`namespaceURI`.** `document.createElementNS(namespace,
+  qualifiedName)` validates the arguments (`namespace` a string or
+  `null`/`undefined`, `qualifiedName` a string; otherwise `TypeError`) and
+  creates the element with the namespace recorded in the host node;
+  `Element.namespaceURI` reports it. `document.createElement` elements report
+  `"http://www.w3.org/1999/xhtml"` and `createElementNS(null, ...)` reports
+  `null`. Tag names are ASCII-lowercased in every namespace (the existing HTML
+  rule): SVG/MathML elements are plain boxes and there is no SVG renderer.
+- **`createEvent` subset.** `document.createEvent("Event")` returns a prelude
+  `Event` and `"CustomEvent"` a prelude `CustomEvent` (which gained the legacy
+  `initCustomEvent`), both with type `""` until initialized with
+  `initEvent`/`initCustomEvent`; they work with `dispatchEvent` and listeners.
+  Any other interface name (e.g. `"MouseEvent"`) throws `DOMException` with
+  name `NotSupportedError` rather than approximating the subclass.
+- **Document state and focus.** `readyState` is `"complete"` (the document is
+  evaluated after load in this layer), `visibilityState` `"visible"`, `hidden`
+  `false` and `currentScript` `null`; these are constants, not host state.
+  `document.hasFocus()` is host-backed: true when at least one GPUI window that
+  has rendered this document's `domView()` root is the app's active window
+  (`WindowSlot::info.is_active`, refreshed by `sync_app_state`), read through
+  `domHasFocus`. A headless host registers no DOM window, so `hasFocus()` is
+  `false` there; a GPUI `test-support` window is not active until
+  `activate_window()` and then reports true (covered in `dom_view.rs`).
+  `window` has no `hasFocus` member.
 
 ## Task order
 

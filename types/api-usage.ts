@@ -50,6 +50,7 @@ import type {
   CanvasRenderingContext2D,
   CanvasTextMetrics,
   ComputedStyle,
+  DocumentFragment,
   DOMRect,
   HTMLCollection,
   MutationObserver,
@@ -588,6 +589,116 @@ function DomLayer(): void {
   const documentProto: { prototype: Document } = Document;
   const elementProto: { prototype: Element } = Element;
   const nodeProto: { prototype: Node } = Node;
+  const ownerDocument: Document | null = panel.ownerDocument;
+  const documentOwner: Document | null = document.ownerDocument;
+  const namespaceURI: string | null = panel.namespaceURI;
+  const namespaced: Element = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+  const namespacedURI: string | null = namespaced.namespaceURI;
+  const nullNamespace: Element = document.createElementNS(null, "x-foo");
+  const fragment: DocumentFragment = document.createDocumentFragment();
+  const fragmentInserted: Node = fragment.appendChild(text);
+  const fragmentFound: Element | null = fragment.getElementById("panel");
+  const fragmentQuery: Element | null = fragment.querySelector("div");
+  const fragmentAll: NodeList = fragment.querySelectorAll("div");
+  const fragmentType: number = fragment.nodeType;
+  const createdEvent = document.createEvent("Event");
+  createdEvent.initEvent("probe", true, true);
+  createdEvent.preventDefault();
+  const customEvent = document.createEvent("CustomEvent");
+  customEvent.initCustomEvent?.("probe", true, true, { ok: true });
+  const readyState: string = document.readyState;
+  const visibilityState: string = document.visibilityState;
+  const hidden: boolean = document.hidden;
+  const currentScript: null = document.currentScript;
+  const documentHasFocus: boolean = document.hasFocus();
+  const devicePixelRatio: number = window.devicePixelRatio;
+  const windowSelf: boolean = window.window === window && window.self === window;
+  const windowParent: boolean = window.parent === window && window.top === window && window.frames === window;
+  const navigatorUserAgent: string = window.navigator.userAgent;
+  const navigatorPlatform: string = window.navigator.platform;
+  const navigatorLanguage: string = window.navigator.language;
+  const navigatorLanguages: readonly string[] = window.navigator.languages;
+  const navigatorTouch: number = window.navigator.maxTouchPoints;
+  const navigatorClipboard: Promise<string> = window.navigator.clipboard.readText();
+  const animationFrame: number = window.requestAnimationFrame(() => {});
+  window.cancelAnimationFrame(animationFrame);
+  const timeoutHandle: number = window.setTimeout(() => {}, 10);
+  window.clearTimeout(timeoutHandle);
+  const intervalHandle: number = window.setInterval(() => {}, 100);
+  window.clearInterval(intervalHandle);
+  window.queueMicrotask(() => {});
+  const performanceNow: number = window.performance.now();
+  const randomUUID: string = window.crypto.randomUUID();
+  const windowMutationObserver = new window.MutationObserver((records) => {
+    void records;
+  });
+  windowMutationObserver.disconnect();
+  const windowResizeObserver = new window.ResizeObserver((entries) => {
+    void entries;
+  });
+  windowResizeObserver.disconnect();
+  const windowNode: { prototype: Node } = window.Node;
+  const windowElement: { prototype: Element } = window.Element;
+  const windowHTMLElement: { prototype: Element } = window.HTMLElement;
+  const windowText: { prototype: Text } = window.Text;
+  const windowComment: { prototype: Comment } = window.Comment;
+  const windowDocument: { prototype: Document } = window.Document;
+  const windowFragment: { prototype: DocumentFragment } = window.DocumentFragment;
+  const windowException = window.DOMException;
+  const windowNodeList: { prototype: NodeList } = window.NodeList;
+  const windowCollection: { prototype: HTMLCollection } = window.HTMLCollection;
+  const windowDOMRect: { prototype: DOMRect } | undefined = window.DOMRect;
+  const windowEvent = new window.Event("probe", { bubbles: true });
+  windowEvent.initEvent("probe", false, false);
+  const windowCustomEvent = new window.CustomEvent("probe", { detail: 1 });
+  windowCustomEvent.initCustomEvent?.("probe", true, false, 2);
+  const windowEventTarget = new window.EventTarget();
+  windowEventTarget.addEventListener("probe", () => {});
+  void [
+    ownerDocument,
+    documentOwner,
+    namespaceURI,
+    namespaced,
+    namespacedURI,
+    nullNamespace,
+    fragment,
+    fragmentInserted,
+    fragmentFound,
+    fragmentQuery,
+    fragmentAll,
+    fragmentType,
+    createdEvent,
+    customEvent,
+    readyState,
+    visibilityState,
+    hidden,
+    currentScript,
+    documentHasFocus,
+    devicePixelRatio,
+    windowSelf,
+    windowParent,
+    navigatorUserAgent,
+    navigatorPlatform,
+    navigatorLanguage,
+    navigatorLanguages,
+    navigatorTouch,
+    navigatorClipboard,
+    performanceNow,
+    randomUUID,
+    windowNode,
+    windowElement,
+    windowHTMLElement,
+    windowText,
+    windowComment,
+    windowDocument,
+    windowFragment,
+    windowException,
+    windowNodeList,
+    windowCollection,
+    windowDOMRect,
+    windowEvent,
+    windowCustomEvent,
+  ];
   panel.addEventListener("click", (event) => {
     event.preventDefault();
     event.stopPropagation();

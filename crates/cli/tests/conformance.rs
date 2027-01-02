@@ -667,6 +667,65 @@ export default async function main(app) {
 }
 
 #[test]
+fn module_top_level_navigator_reads_compile_and_match_runtime() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    write(
+        dir.path(),
+        "korvid.toml",
+        b"[package]\nname = \"nav-demo\"\nversion = \"0.1.0\"\nentry = \"src/main.js\"\n\n[build]\ninclude = [\"src/**\"]\n",
+    );
+    write(
+        dir.path(),
+        "src/main.js",
+        br##"import { div } from "korvid";
+import { userAgent, platform, language, touchPoints } from "./probe.js";
+
+export default async function main(app) {
+  await app.openWindow({ title: "nav", width: 400, height: 300 }, () =>
+    div()
+      .child("ua=" + userAgent)
+      .child("platform=" + platform)
+      .child("language=" + language)
+      .child("touch=" + touchPoints),
+  );
+}
+"##,
+    );
+    write(
+        dir.path(),
+        "src/probe.js",
+        br##"// Top-level navigator reads evaluate at build time (host-free, ADR 017).
+export const userAgent = navigator.userAgent;
+export const platform = navigator.platform;
+export const language = navigator.language.toLowerCase();
+export const touchPoints = navigator.maxTouchPoints;
+"##,
+    );
+    check::check(dir.path()).map_err(|error| format!("check failed: {error}"))?;
+    let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot = snapshot::encode_snapshot(&project, "x86_64-pc-windows-msvc", Some(&program))
+        .map_err(|error| error.to_string())?;
+    let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    let bundle = parsed.into_bundle(dir.path(), Vec::new());
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let window = app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the navigator project must open a window".to_owned())?;
+    let tree = app.render(window)?;
+    let user_agent = format!("ua=Korvid/{}", korvid::prelude_source::HOST_VERSION);
+    let platform = format!("platform={}", korvid::prelude_source::NAVIGATOR_PLATFORM);
+    assert!(tree.contains(&user_agent), "{tree}");
+    assert!(tree.contains(&platform), "{tree}");
+    assert!(tree.contains("language=en-us"), "{tree}");
+    assert!(tree.contains("touch=0"), "{tree}");
+    Ok(())
+}
+
+#[test]
 fn compiled_errors_keep_project_relative_paths() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
     write(

@@ -262,7 +262,9 @@ impl Walker<'_> {
     fn plan(&mut self, node: DomId, state: WalkState) -> Option<NodePlan> {
         let node_ref = self.dom.node(node)?;
         let text = match node_ref.kind() {
-            NodeKind::Comment { .. } => return None,
+            // Comments and fragments never paint: a fragment is never a child
+            // of another node, so it cannot appear in the connected tree.
+            NodeKind::Comment { .. } | NodeKind::DocumentFragment => return None,
             NodeKind::Text { data } => Some(data.clone()),
             NodeKind::Element { .. } | NodeKind::Document => None,
         };

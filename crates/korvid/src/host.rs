@@ -48,8 +48,6 @@ use crate::storage::{StorageArea, StorageState};
 use crate::view::JsView;
 use crate::workers::{SharedAttachment, WorkerManager};
 
-pub(crate) const PRELUDE_SOURCE: &str = include_str!("prelude.js");
-
 /// The entity GPUI opens as a window root. With gpui-kit (ADR 029) the
 /// `JsView` sits inside `gpui_base::Root`, which supplies the text selection
 /// layer and overlay host.
@@ -762,7 +760,8 @@ impl Shared {
                 bundle.entry()
             )));
         }
-        let compiled = context.compile_module("korvid", Some("korvid"), PRELUDE_SOURCE);
+        let prelude_source = crate::prelude_source::prelude_source();
+        let compiled = context.compile_module("korvid", Some("korvid"), prelude_source);
         let prelude = match compiled {
             Ok(module) => module,
             Err(error) => {
@@ -5618,6 +5617,22 @@ fn install_dom_bridge(context: &mut JsContext, bridge: &JsObject, shared: &Share
         shared,
         native_dom_create_element,
     )?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domCreateElement",
+        1,
+        shared,
+        native_dom_create_element,
+    )?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domCreateElementNS",
+        2,
+        shared,
+        native_dom_create_element_ns,
+    )?;
     register_dom_fn(context, bridge, "domCreateText", 1, shared, native_dom_create_text)?;
     register_dom_fn(
         context,
@@ -5626,6 +5641,14 @@ fn install_dom_bridge(context: &mut JsContext, bridge: &JsObject, shared: &Share
         1,
         shared,
         native_dom_create_comment,
+    )?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domCreateDocumentFragment",
+        0,
+        shared,
+        native_dom_create_document_fragment,
     )?;
     register_dom_fn(context, bridge, "domAppendChild", 2, shared, native_dom_append_child)?;
     register_dom_fn(context, bridge, "domInsertBefore", 3, shared, native_dom_insert_before)?;
@@ -5673,6 +5696,8 @@ fn install_dom_bridge(context: &mut JsContext, bridge: &JsObject, shared: &Share
     register_dom_fn(context, bridge, "domKind", 1, shared, native_dom_kind)?;
     register_dom_fn(context, bridge, "domIsConnected", 1, shared, native_dom_is_connected)?;
     register_dom_fn(context, bridge, "domFindById", 1, shared, native_dom_find_by_id)?;
+    register_dom_fn(context, bridge, "domFindByIdIn", 2, shared, native_dom_find_by_id_in)?;
+    register_dom_fn(context, bridge, "domHasFocus", 0, shared, native_dom_has_focus)?;
     register_dom_fn(
         context,
         bridge,
@@ -5898,6 +5923,16 @@ fn native_dom_create_element(call: &FunctionCall<'_>, shared: &Shared) -> Result
     with_dom_host(shared, |host| host.create_element(&tag))
 }
 
+fn native_dom_create_element_ns(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let tag = dom_arg(call, 0, "domCreateElementNS")?;
+    let namespace = dom_arg_optional(call, 1, "domCreateElementNS")?;
+    with_dom_host(shared, |host| host.create_element_ns(&tag, namespace.as_deref()))
+}
+
+fn native_dom_create_document_fragment(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    with_dom_host(shared, |host| host.create_document_fragment())
+}
+
 fn native_dom_create_text(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let data = dom_arg(call, 0, "domCreateText")?;
     with_dom_host(shared, |host| host.create_text(&data))
@@ -6008,6 +6043,30 @@ fn native_dom_is_connected(call: &FunctionCall<'_>, shared: &Shared) -> Result<J
 fn native_dom_find_by_id(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let id = dom_arg(call, 0, "domFindById")?;
     with_dom_host(shared, |host| host.find_by_id(&id))
+}
+
+fn native_dom_find_by_id_in(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let root = dom_arg(call, 0, "domFindByIdIn")?;
+    let id = dom_arg(call, 1, "domFindByIdIn")?;
+    with_dom_host(shared, |host| host.find_by_id_in(&root, &id))
+}
+
+/// `domHasFocus()`: whether the document's window is focused. A DOM window is
+/// one that has painted this document's `domView()` root; the answer is true
+/// when at least one of them is the app's active window
+/// (`WindowSlot::info.is_active`, refreshed by `sync_app_state`). A headless
+/// host registers no DOM window, so `document.hasFocus()` is `false` there.
+fn native_dom_has_focus(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let state_rc = shared.state();
+    let state = state_rc.borrow();
+    let focused = state.dom.as_ref().is_some_and(|host| {
+        host.window_ids()
+            .into_iter()
+            .any(|id| state.windows.get(&id).is_some_and(|slot| slot.info.is_active))
+    });
+    Ok(JsValue::string(
+        serde_json::json!({ "ok": true, "focused": focused }).to_string(),
+    ))
 }
 
 fn native_dom_query_selector(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {

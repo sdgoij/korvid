@@ -22,9 +22,14 @@ import { domView } from "korvid";
 export { domView };
 
 const PRELUDE_EVENT = globalThis.Event;
+const PRELUDE_CUSTOM_EVENT = globalThis.CustomEvent;
 const PRELUDE_EVENT_TARGET = globalThis.EventTarget;
-if (typeof PRELUDE_EVENT !== "function" || typeof PRELUDE_EVENT_TARGET !== "function") {
-  throw new Error("korvid/dom requires the prelude's Event and EventTarget globals");
+if (
+  typeof PRELUDE_EVENT !== "function" ||
+  typeof PRELUDE_CUSTOM_EVENT !== "function" ||
+  typeof PRELUDE_EVENT_TARGET !== "function"
+) {
+  throw new Error("korvid/dom requires the prelude's Event, CustomEvent and EventTarget globals");
 }
 
 class DOMException extends Error {
@@ -83,9 +88,11 @@ function wrap(id) {
   }
   let wrapper;
   if (info.kind === "element") {
-    wrapper = new Element(id, info.tag === null ? "" : info.tag);
+    wrapper = new Element(id, info.tag === null ? "" : info.tag, info.namespace ?? null);
   } else if (info.kind === "text") {
     wrapper = new Text(id);
+  } else if (info.kind === "fragment") {
+    wrapper = new DocumentFragment(id);
   } else {
     wrapper = new Comment(id);
   }
@@ -111,6 +118,17 @@ function wrapList(ids, Collection) {
     list.push(wrap(id));
   }
   return list;
+}
+
+// The nodes one wrapper insertion adds to the parent: a fragment contributes
+// its children (the host moves them and empties the fragment); any other node
+// is itself. Called before the host mutation so the children are still in the
+// fragment.
+function insertedNodesFor(node) {
+  if (node instanceof DocumentFragment) {
+    return Array.from(node.childNodes);
+  }
+  return [node];
 }
 
 function reportListenerError(error) {
@@ -178,6 +196,12 @@ class Node extends PRELUDE_EVENT_TARGET {
 
   get nodeName() {
     return "";
+  }
+
+  // Every node except the document itself reports the realm's document
+  // wrapper; there is one document per realm in this layer.
+  get ownerDocument() {
+    return this.nodeType === 9 ? null : document;
   }
 
   get parentNode() {
@@ -402,6 +426,7 @@ class Node extends PRELUDE_EVENT_TARGET {
     }
     const matches = mutationMatches(this, "childList", null);
     let previousSibling = null;
+    let addedNodes = null;
     if (matches !== null) {
       const siblings = this.childNodes;
       for (let index = siblings.length - 1; index >= 0; index--) {
@@ -410,6 +435,7 @@ class Node extends PRELUDE_EVENT_TARGET {
           break;
         }
       }
+      addedNodes = insertedNodesFor(child);
     }
     const result = call("domAppendChild", this._handle(), child._handle());
     scheduleResizeDrainIfObserved();
@@ -419,7 +445,7 @@ class Node extends PRELUDE_EVENT_TARGET {
         {
           type: "childList",
           target: this,
-          addedNodes: [child],
+          addedNodes: addedNodes,
           removedNodes: [],
           previousSibling: previousSibling,
           nextSibling: null,
@@ -448,7 +474,9 @@ class Node extends PRELUDE_EVENT_TARGET {
     const matches = noop ? null : mutationMatches(this, "childList", null);
     let previousSibling = null;
     let nextSibling = null;
+    let addedNodes = null;
     if (matches !== null) {
+      addedNodes = insertedNodesFor(node);
       const siblings = this.childNodes;
       if (referenceNode === null) {
         for (let index = siblings.length - 1; index >= 0; index--) {
@@ -480,7 +508,7 @@ class Node extends PRELUDE_EVENT_TARGET {
         {
           type: "childList",
           target: this,
-          addedNodes: [node],
+          addedNodes: addedNodes,
           removedNodes: [],
           previousSibling: previousSibling,
           nextSibling: nextSibling,
@@ -539,6 +567,7 @@ class Node extends PRELUDE_EVENT_TARGET {
     const matches = noop ? null : mutationMatches(this, "childList", null);
     let previousSibling = null;
     let nextSibling = null;
+    let addedNodes = null;
     if (matches !== null) {
       const siblings = this.childNodes;
       const index = siblings.indexOf(oldChild);
@@ -548,6 +577,7 @@ class Node extends PRELUDE_EVENT_TARGET {
       if (index !== -1 && index + 1 < siblings.length) {
         nextSibling = siblings[index + 1];
       }
+      addedNodes = insertedNodesFor(newChild);
     }
     const result = call("domReplaceChild", this._handle(), newChild._handle(), oldChild._handle());
     if (!noop) {
@@ -559,7 +589,7 @@ class Node extends PRELUDE_EVENT_TARGET {
         {
           type: "childList",
           target: this,
-          addedNodes: [newChild],
+          addedNodes: addedNodes,
           removedNodes: [oldChild],
           previousSibling: previousSibling,
           nextSibling: nextSibling,
@@ -621,9 +651,10 @@ class Node extends PRELUDE_EVENT_TARGET {
 }
 
 class Element extends Node {
-  constructor(id, tag) {
+  constructor(id, tag, namespace = null) {
     super(id);
     this._tag = tag;
+    this._namespaceURI = namespace;
     this._classList = null;
     this._style = null;
     this._context2d = null;
@@ -631,6 +662,13 @@ class Element extends Node {
 
   get nodeType() {
     return 1;
+  }
+
+  // The namespace recorded at creation: the HTML namespace for
+  // `document.createElement`, the caller's namespace for `createElementNS`
+  // (including `null`). SVG/MathML elements are plain boxes in this layer.
+  get namespaceURI() {
+    return this._namespaceURI;
   }
 
   get localName() {
@@ -1643,6 +1681,31 @@ class Document extends Node {
     return windowObject;
   }
 
+  // The document is evaluated after load in this layer, so the readiness and
+  // visibility milestones are constants; there is no script loader, so no
+  // current script element.
+  get readyState() {
+    return "complete";
+  }
+
+  get visibilityState() {
+    return "visible";
+  }
+
+  get hidden() {
+    return false;
+  }
+
+  get currentScript() {
+    return null;
+  }
+
+  // Host-backed: true when a GPUI window painting this document is the app's
+  // active window. A headless host registers no DOM window and reports false.
+  hasFocus() {
+    return call("domHasFocus").focused === true;
+  }
+
   get activeElement() {
     this._ensureInitialized();
     return wrap(call("domActiveElement").id);
@@ -1659,6 +1722,45 @@ class Document extends Node {
   createElement(tag) {
     this._ensureInitialized();
     return wrap(call("domCreateElement", String(tag)).id);
+  }
+
+  // `namespace` is a string or `null`/`undefined` (WebIDL `DOMString?`); the
+  // qualified name is lowercased by the host and the recorded namespace is
+  // reported by `Element.namespaceURI`. SVG/MathML elements are plain boxes:
+  // there is no SVG renderer in this layer.
+  createElementNS(namespace, qualifiedName) {
+    if (namespace !== null && namespace !== undefined && typeof namespace !== "string") {
+      throw new TypeError("Document.createElementNS: namespace must be a string or null");
+    }
+    if (typeof qualifiedName !== "string") {
+      throw new TypeError("Document.createElementNS: qualifiedName must be a string");
+    }
+    this._ensureInitialized();
+    const uri = namespace === undefined ? null : namespace;
+    return wrap(call("domCreateElementNS", qualifiedName, uri).id);
+  }
+
+  // `Document.createEvent(interfaceName)` returns an uninitialized event that
+  // is initialized with `initEvent`/`initCustomEvent`. Only "Event" and
+  // "CustomEvent" exist in this layer; any other interface name throws
+  // `NotSupportedError`.
+  createEvent(interfaceName) {
+    const name = String(interfaceName);
+    if (name === "Event") {
+      return new PRELUDE_EVENT("");
+    }
+    if (name === "CustomEvent") {
+      return new PRELUDE_CUSTOM_EVENT("");
+    }
+    throw new DOMException(
+      `Document.createEvent: unsupported event interface \`${name}\``,
+      "NotSupportedError",
+    );
+  }
+
+  createDocumentFragment() {
+    this._ensureInitialized();
+    return wrap(call("domCreateDocumentFragment").id);
   }
 
   createTextNode(text) {
@@ -1699,6 +1801,38 @@ class Document extends Node {
       this._head.appendChild(title);
     }
     title.textContent = String(value);
+  }
+}
+
+// A detached container of nodes. The host inserts its children in order when
+// the fragment is appended/inserted/replaced and leaves the fragment empty; a
+// fragment is never a child of another node, so `parentNode` is always null for
+// the fragment itself and `isConnected` is always false for it (its children
+// become connected when they move into the parent). Its own children report
+// the fragment as `parentNode` while detached.
+class DocumentFragment extends Node {
+  constructor(id) {
+    super(id);
+  }
+
+  get nodeType() {
+    return 11;
+  }
+
+  get nodeName() {
+    return "#document-fragment";
+  }
+
+  querySelector(selector) {
+    return wrap(call("domQuerySelector", this._handle(), String(selector)).id);
+  }
+
+  querySelectorAll(selector) {
+    return wrapList(call("domQuerySelectorAll", this._handle(), String(selector)).ids, NodeList);
+  }
+
+  getElementById(id) {
+    return wrap(call("domFindByIdIn", this._handle(), String(id)).id);
   }
 }
 
@@ -2744,9 +2878,81 @@ class DomWindow extends PRELUDE_EVENT_TARGET {
     return call("domViewport").height;
   }
 
+  // The layer's viewport is 1:1 CSS px (no DPI conversion in ADR 030), so the
+  // device pixel ratio is always 1.
+  get devicePixelRatio() {
+    return 1;
+  }
+
+  // A top-level browsing context: the realm has one window and no frames.
+  get window() {
+    return windowObject;
+  }
+
+  get self() {
+    return windowObject;
+  }
+
+  get parent() {
+    return windowObject;
+  }
+
+  get top() {
+    return windowObject;
+  }
+
+  get frames() {
+    return windowObject;
+  }
+
   getComputedStyle(element) {
     return getComputedStyle(element);
   }
+}
+
+// Web APIs the realm provides globally (the prelude and this module install
+// them) are exposed on `window` by resolving `globalThis[name]` on read, so a
+// late-installed global and hot reload keep working. Only names the global
+// actually defines have a value: `matchMedia`, `IntersectionObserver`,
+// `getSelection`, `localStorage` and `DOMRect` are not provided by this layer
+// and read `undefined` rather than a stub.
+const WINDOW_GLOBAL_DELEGATES = [
+  "requestAnimationFrame",
+  "cancelAnimationFrame",
+  "setTimeout",
+  "clearTimeout",
+  "setInterval",
+  "clearInterval",
+  "queueMicrotask",
+  "navigator",
+  "performance",
+  "crypto",
+  "ResizeObserver",
+  "MutationObserver",
+  "Node",
+  "Element",
+  "HTMLElement",
+  "Text",
+  "Comment",
+  "Document",
+  "DocumentFragment",
+  "DOMException",
+  "DOMRect",
+  "NodeList",
+  "HTMLCollection",
+  "Event",
+  "CustomEvent",
+  "EventTarget",
+];
+
+for (const name of WINDOW_GLOBAL_DELEGATES) {
+  Object.defineProperty(DomWindow.prototype, name, {
+    get() {
+      return globalThis[name];
+    },
+    enumerable: true,
+    configurable: true,
+  });
 }
 
 const document = new Document();
@@ -2789,6 +2995,7 @@ function installGlobals() {
   defineGlobal("Text", Text);
   defineGlobal("Comment", Comment);
   defineGlobal("Document", Document);
+  defineGlobal("DocumentFragment", DocumentFragment);
   defineGlobal("DOMException", DOMException);
   defineGlobal("NodeList", NodeList);
   defineGlobal("HTMLCollection", HTMLCollection);

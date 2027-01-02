@@ -386,7 +386,10 @@ impl LayoutEngine {
     ) -> Option<TaffyNode> {
         let dom_node = dom.node(node)?;
         let is_document = matches!(dom_node.kind(), NodeKind::Document);
-        if matches!(dom_node.kind(), NodeKind::Comment { .. }) {
+        // Comments and document fragments never have a layout box: a fragment
+        // is never a child of another node (its children move into the parent
+        // on insertion), so it cannot appear in the connected tree.
+        if matches!(dom_node.kind(), NodeKind::Comment { .. } | NodeKind::DocumentFragment) {
             return None;
         }
         let (taffy_style, leaf, position, is_canvas) = {

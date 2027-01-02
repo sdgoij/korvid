@@ -3345,3 +3345,505 @@ export default async function main(app) {
         );
     }
 }
+
+#[test]
+fn window_delegates_realm_globals_and_keeps_its_window_members() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  const delegates = [
+    "requestAnimationFrame",
+    "cancelAnimationFrame",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    "clearInterval",
+    "queueMicrotask",
+    "navigator",
+    "performance",
+    "crypto",
+    "ResizeObserver",
+    "MutationObserver",
+    "Node",
+    "Element",
+    "HTMLElement",
+    "Text",
+    "Comment",
+    "Document",
+    "DocumentFragment",
+    "DOMException",
+    "DOMRect",
+    "NodeList",
+    "HTMLCollection",
+    "Event",
+    "CustomEvent",
+    "EventTarget",
+  ];
+  eq("delegatesMatchGlobals", delegates.filter((name) => window[name] !== globalThis[name]).join(","), "");
+  eq("delegatesAreGlobalValues", window.Element === globalThis.Element && window.Document === globalThis.Document && window.Event === globalThis.Event, true);
+  eq("navigatorIdentity", window.navigator === globalThis.navigator, true);
+  eq("constructorsPresent", ["Node", "Element", "HTMLElement", "Text", "Comment", "Document", "DocumentFragment", "DOMException", "NodeList", "HTMLCollection", "Event", "CustomEvent", "EventTarget"].filter((name) => typeof window[name] !== "function").join(","), "");
+  eq("timersPresent", ["requestAnimationFrame", "cancelAnimationFrame", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "queueMicrotask"].filter((name) => typeof window[name] !== "function").join(","), "");
+  eq("observersPresent", typeof window.ResizeObserver === "function" && typeof window.MutationObserver === "function", true);
+  eq("globalsPresent", typeof window.performance === "object" && typeof window.crypto === "object", true);
+  eq("domRectAbsent", window.DOMRect, undefined);
+  eq("selfReferences", window.window === window && window.self === window && window.parent === window && window.top === window && window.frames === window, true);
+  eq("devicePixelRatio", window.devicePixelRatio, 1);
+  eq("windowDocument", window.document === document, true);
+  eq("windowSpecific", typeof window.getComputedStyle === "function" && typeof window.innerWidth === "number" && typeof window.innerHeight === "number" && typeof window.addEventListener === "function" && typeof window.removeEventListener === "function" && typeof window.dispatchEvent === "function", true);
+  eq("absentGlobalsUndefined", ["getSelection", "matchMedia", "IntersectionObserver", "localStorage", "sessionStorage", "open", "postMessage", "location", "screen", "history", "visualViewport"].filter((name) => window[name] !== undefined).join(","), "");
+  let heard = 0;
+  const listener = () => { heard += 1; };
+  window.addEventListener("probe", listener);
+  window.dispatchEvent(new Event("probe"));
+  window.removeEventListener("probe", listener);
+  window.dispatchEvent(new Event("probe"));
+  eq("windowEventTarget", heard, 1);
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "window delegation test failed: {out:#?}"
+    );
+    for expected in [
+        "delegatesMatchGlobals",
+        "delegatesAreGlobalValues",
+        "navigatorIdentity",
+        "constructorsPresent",
+        "timersPresent",
+        "observersPresent",
+        "globalsPresent",
+        "domRectAbsent",
+        "selfReferences",
+        "devicePixelRatio",
+        "windowDocument",
+        "windowSpecific",
+        "absentGlobalsUndefined",
+        "windowEventTarget",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn owner_document_is_the_document_wrapper_for_every_other_node() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  const element = document.createElement("div");
+  const text = document.createTextNode("x");
+  const comment = document.createComment("y");
+  const fragment = document.createDocumentFragment();
+  eq("documentNull", document.ownerDocument, null);
+  eq("body", document.body.ownerDocument === document, true);
+  eq("documentElement", document.documentElement.ownerDocument === document, true);
+  eq("head", document.head.ownerDocument === document, true);
+  eq("element", element.ownerDocument === document, true);
+  eq("text", text.ownerDocument === document, true);
+  eq("comment", comment.ownerDocument === document, true);
+  eq("fragment", fragment.ownerDocument === document, true);
+  eq("detachedAfterAttach", element.ownerDocument === document, true);
+  document.body.appendChild(element);
+  eq("connected", element.ownerDocument === document, true);
+  element.remove();
+  eq("stillDocument", element.ownerDocument === document, true);
+  eq("proto", "ownerDocument" in Node.prototype, true);
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "ownerDocument test failed: {out:#?}"
+    );
+}
+
+#[test]
+fn document_fragment_insertion_text_content_query_and_observers() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  const nameOf = (error) => (error && error.name) || String(error);
+  const fragment = document.createDocumentFragment();
+  eq("instance", fragment instanceof DocumentFragment && fragment instanceof Node, true);
+  eq("type", fragment.nodeType, 11);
+  eq("name", fragment.nodeName, "#document-fragment");
+  eq("owner", fragment.ownerDocument === document, true);
+  eq("parentNull", fragment.parentNode, null);
+  eq("notConnected", fragment.isConnected, false);
+  const a = document.createElement("span");
+  a.id = "a";
+  const text = document.createTextNode("hello");
+  const comment = document.createComment("note");
+  const returned = fragment.appendChild(a);
+  eq("appendReturnsChild", returned, a);
+  fragment.appendChild(text);
+  fragment.appendChild(comment);
+  eq("childrenOfFragment", fragment.childNodes.length, 3);
+  eq("firstLast", fragment.firstChild === a && fragment.lastChild === comment && fragment.firstElementChild === a, true);
+  eq("childParentIsFragment", a.parentNode === fragment && text.parentNode === fragment, true);
+  eq("fragmentText", fragment.textContent, "hello");
+  eq("querySelector", fragment.querySelector("span") === a, true);
+  eq("querySelectorAll", fragment.querySelectorAll("span").length, 1);
+  eq("querySelectorAllMatches", fragment.querySelectorAll("*").length, 1);
+  eq("getElementById", fragment.getElementById("a") === a, true);
+  eq("getElementByIdMissing", fragment.getElementById("missing"), null);
+
+  const parent = document.createElement("div");
+  document.body.appendChild(parent);
+  const existing = document.createElement("em");
+  parent.appendChild(existing);
+  parent.appendChild(fragment);
+  eq("insertedOrder", Array.from(parent.childNodes).map((node) => node.nodeName).join(","), "em,span,#text,#comment");
+  eq("fragmentEmptied", fragment.childNodes.length, 0);
+  eq("fragmentStillDetached", fragment.parentNode, null);
+  eq("childrenParent", a.parentNode === parent && text.parentNode === parent && comment.parentNode === parent, true);
+  eq("connectedChildren", a.isConnected && text.isConnected, true);
+  eq("fragmentNotConnected", fragment.isConnected, false);
+  eq("siblings", parent.firstChild === existing && existing.nextSibling === a && a.nextSibling === text, true);
+
+  const before = document.createElement("div");
+  const reference = document.createElement("i");
+  before.appendChild(reference);
+  const ins = document.createDocumentFragment();
+  const one = document.createElement("b");
+  const two = document.createElement("u");
+  ins.appendChild(one);
+  ins.appendChild(two);
+  const insReturn = before.insertBefore(ins, reference);
+  eq("insertBeforeReturnsFragment", insReturn, ins);
+  eq("insertBeforeOrder", Array.from(before.children).map((node) => node.nodeName).join(","), "b,u,i");
+  eq("insertBeforeEmptied", ins.childNodes.length, 0);
+
+  const outer = document.createDocumentFragment();
+  const inner = document.createDocumentFragment();
+  const nested = document.createElement("p");
+  inner.appendChild(nested);
+  outer.appendChild(inner);
+  eq("fragmentIntoFragment", outer.childNodes.length === 1 && outer.firstChild === nested && inner.childNodes.length === 0, true);
+  eq("outerParentLink", nested.parentNode === outer, true);
+
+  const nestedParent = document.createElement("div");
+  const nestedChild = document.createElement("div");
+  const nestedLeaf = document.createElement("span");
+  nestedParent.appendChild(nestedChild);
+  nestedChild.appendChild(nestedLeaf);
+  const own = document.createDocumentFragment();
+  own.appendChild(nestedParent);
+  let selfError = "none";
+  try {
+    own.appendChild(own);
+  } catch (error) {
+    selfError = nameOf(error);
+  }
+  eq("fragmentIntoSelf", selfError, "HierarchyRequestError");
+  let descendantError = "none";
+  try {
+    nestedLeaf.appendChild(own);
+  } catch (error) {
+    descendantError = nameOf(error);
+  }
+  eq("fragmentIntoDescendant", descendantError, "HierarchyRequestError");
+  let insertDescendantError = "none";
+  try {
+    nestedLeaf.insertBefore(own, null);
+  } catch (error) {
+    insertDescendantError = nameOf(error);
+  }
+  eq("insertFragmentIntoDescendant", insertDescendantError, "HierarchyRequestError");
+  eq("fragmentIntactAfterFailure", own.childNodes.length === 1 && own.firstChild === nestedParent, true);
+
+  const replaceParent = document.createElement("div");
+  const old = document.createElement("em");
+  replaceParent.appendChild(old);
+  const replacement = document.createDocumentFragment();
+  const r1 = document.createElement("b");
+  const r2 = document.createElement("b");
+  replacement.appendChild(r1);
+  replacement.appendChild(r2);
+  const replaced = replaceParent.replaceChild(replacement, old);
+  eq("replaceReturnsOld", replaced, old);
+  eq("replaceOrder", Array.from(replaceParent.children).map((node) => node.nodeName).join(","), "b,b");
+  eq("replaceOldDetached", old.parentNode, null);
+  eq("replacementEmptied", replacement.childNodes.length, 0);
+
+  const tc = document.createDocumentFragment();
+  tc.appendChild(document.createElement("span"));
+  tc.appendChild(document.createTextNode("one"));
+  tc.appendChild(document.createComment("skip"));
+  tc.appendChild(document.createTextNode("two"));
+  eq("fragmentTextConcat", tc.textContent, "onetwo");
+  tc.textContent = "solo";
+  eq("fragmentTextSet", tc.textContent, "solo");
+  eq("fragmentTextSetOneNode", tc.childNodes.length === 1 && tc.firstChild.nodeType === 3, true);
+  tc.textContent = "";
+  eq("fragmentTextClear", tc.childNodes.length, 0);
+  eq("fragmentTextClearValue", tc.textContent, "");
+
+  const obsParent = document.createElement("div");
+  document.body.appendChild(obsParent);
+  const anchor = document.createElement("div");
+  obsParent.appendChild(anchor);
+  const records = [];
+  const parentObserver = new MutationObserver((batch) => records.push(...batch));
+  parentObserver.observe(obsParent, { childList: true });
+  const moving = document.createDocumentFragment();
+  const m1 = document.createElement("span");
+  const m2 = document.createElement("em");
+  moving.appendChild(m1);
+  moving.appendChild(m2);
+  obsParent.appendChild(moving);
+  await Promise.resolve();
+  eq("fragmentOneRecord", records.length, 1);
+  eq("fragmentRecordTarget", records[0].target === obsParent, true);
+  eq("fragmentRecordAdded", records[0].addedNodes.length === 2 && records[0].addedNodes[0] === m1 && records[0].addedNodes[1] === m2, true);
+  eq("fragmentRecordSiblings", records[0].previousSibling === anchor && records[0].nextSibling === null, true);
+  eq("fragmentRecordRemovedEmpty", records[0].removedNodes.length, 0);
+  eq("fragmentNotInAdded", Array.from(records[0].addedNodes).includes(moving), false);
+  eq("fragmentEmptiedAfterRecord", moving.childNodes.length, 0);
+  const empty = document.createDocumentFragment();
+  obsParent.appendChild(empty);
+  await Promise.resolve();
+  eq("emptyFragmentRecord", records.length === 2 && records[1].addedNodes.length === 0, true);
+  parentObserver.disconnect();
+
+  const inside = [];
+  const fragObserver = new MutationObserver((batch) => inside.push(...batch));
+  const observed = document.createDocumentFragment();
+  fragObserver.observe(observed, { childList: true, subtree: true });
+  const insideChild = document.createElement("span");
+  observed.appendChild(insideChild);
+  const insideText = document.createTextNode("x");
+  insideChild.appendChild(insideText);
+  insideText.data = "y";
+  await Promise.resolve();
+  eq("insideRecordCount", inside.length, 2);
+  eq("insideRecordTargets", inside[0].target === observed && inside[0].addedNodes[0] === insideChild, true);
+  eq("insideSubtreeRecord", inside[1].target === insideChild && inside[1].addedNodes[0] === insideText, true);
+  fragObserver.disconnect();
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "document fragment test failed: {out:#?}"
+    );
+    for expected in [
+        "instance",
+        "insertedOrder",
+        "fragmentEmptied",
+        "insertBeforeOrder",
+        "fragmentIntoFragment",
+        "fragmentIntoSelf",
+        "insertFragmentIntoDescendant",
+        "replaceOrder",
+        "fragmentTextConcat",
+        "fragmentTextSet",
+        "fragmentOneRecord",
+        "fragmentRecordAdded",
+        "emptyFragmentRecord",
+        "insideRecordCount",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn create_element_ns_namespace_uri_and_create_event() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  const nameOf = (error) => (error && error.name) || String(error);
+  const html = document.createElement("div");
+  eq("htmlNamespace", html.namespaceURI, "http://www.w3.org/1999/xhtml");
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "SVGCircle");
+  eq("svgNamespace", svg.namespaceURI, "http://www.w3.org/2000/svg");
+  eq("svgLowercased", svg.localName + ":" + svg.tagName + ":" + svg.nodeName, "svgcircle:SVGCIRCLE:svgcircle");
+  eq("svgInstance", svg instanceof Element && svg instanceof Node, true);
+  const plain = document.createElementNS(null, "x-foo");
+  eq("nullNamespace", plain.namespaceURI, null);
+  eq("undefinedNamespace", document.createElementNS(undefined, "y").namespaceURI, null);
+  eq("createElementStillHtml", document.createElement("span").namespaceURI, "http://www.w3.org/1999/xhtml");
+  const typeError = (fn) => {
+    try {
+      fn();
+      return "none";
+    } catch (error) {
+      return error instanceof TypeError ? "TypeError" : nameOf(error);
+    }
+  };
+  eq("namespaceType", typeError(() => document.createElementNS(42, "div")), "TypeError");
+  eq("qualifiedType", typeError(() => document.createElementNS(null, 42)), "TypeError");
+  eq("noNamespaceArg", typeError(() => document.createElementNS()), "TypeError");
+
+  const event = document.createEvent("Event");
+  eq("eventInstance", event instanceof Event, true);
+  eq("eventUninitializedType", event.type, "");
+  event.initEvent("ping", true, true);
+  eq("eventInit", event.type + ":" + event.bubbles + ":" + event.cancelable, "ping:true:true");
+  const seen = [];
+  const listener = (received) => seen.push(received.type + ":" + received.bubbles + ":" + received.cancelable);
+  document.body.addEventListener("ping", listener);
+  document.body.dispatchEvent(event);
+  document.body.removeEventListener("ping", listener);
+  eq("eventDispatched", seen.join(","), "ping:true:true");
+
+  const custom = document.createEvent("CustomEvent");
+  eq("customInstance", custom instanceof CustomEvent && custom instanceof Event, true);
+  custom.initCustomEvent("gesture", true, true, { kind: "tap" });
+  eq("customInit", custom.type + ":" + custom.bubbles + ":" + custom.cancelable + ":" + custom.detail.kind, "gesture:true:true:tap");
+  const details = [];
+  const customListener = (received) => details.push(received.type + ":" + received.detail.kind);
+  document.body.addEventListener("gesture", customListener);
+  document.body.dispatchEvent(custom);
+  document.body.removeEventListener("gesture", customListener);
+  eq("customDispatched", details.join(","), "gesture:tap");
+
+  let unsupported = "none";
+  let unsupportedIsException = false;
+  try {
+    document.createEvent("MouseEvent");
+  } catch (error) {
+    unsupported = nameOf(error);
+    unsupportedIsException = error instanceof DOMException;
+  }
+  eq("unsupportedName", unsupported, "NotSupportedError");
+  eq("unsupportedIsDomException", unsupportedIsException, true);
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "createElementNS/createEvent test failed: {out:#?}"
+    );
+    for expected in [
+        "htmlNamespace",
+        "svgNamespace",
+        "svgLowercased",
+        "nullNamespace",
+        "namespaceType",
+        "qualifiedType",
+        "eventInit",
+        "eventDispatched",
+        "customInit",
+        "customDispatched",
+        "unsupportedName",
+        "unsupportedIsDomException",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn document_readiness_visibility_focus_and_current_script() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  eq("readyState", document.readyState, "complete");
+  eq("visibilityState", document.visibilityState, "visible");
+  eq("hidden", document.hidden, false);
+  eq("currentScript", document.currentScript, null);
+  eq("hasFocusType", typeof document.hasFocus, "function");
+  eq("hasFocusHeadless", document.hasFocus(), false);
+  eq("windowHasFocusAbsent", typeof window.hasFocus, "undefined");
+
+  function App() {
+    // Headless hosts register no GPUI DOM window, so hasFocus stays false.
+    eq("hasFocusAtRender", document.hasFocus(), false);
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  }
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, App);
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "document state test failed: {out:#?}"
+    );
+    for expected in [
+        "readyState",
+        "visibilityState",
+        "hidden",
+        "currentScript",
+        "hasFocusType",
+        "hasFocusHeadless",
+        "windowHasFocusAbsent",
+        "hasFocusAtRender",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}

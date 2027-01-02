@@ -3271,6 +3271,27 @@ change while the mode is system). Returns an unsubscribe function."###,
                             "void",
                             "Stop the remaining listeners and further propagation.",
                         ),
+                        method(
+                            "initEvent",
+                            "",
+                            &[
+                                param("type", "string"),
+                                opt_param("bubbles", "boolean"),
+                                opt_param("cancelable", "boolean"),
+                            ],
+                            "void",
+                            r###"Re-initialize an event created with `document.createEvent("Event")` (or a
+plain `Event`); a no-op while the event is being dispatched. The prelude's
+`Event` implements this legacy initializer."###,
+                        ),
+                        opt_prop(
+                            "initCustomEvent",
+                            "(type: string, bubbles?: boolean, cancelable?: boolean, detail?: unknown) => void",
+                            r###"Present on `CustomEvent` instances (including the result of
+`document.createEvent("CustomEvent")`): re-initializes the event fields and
+`detail` (a no-op while the event is being dispatched); `undefined` on a plain
+`Event`."###,
+                        ),
                     ],
                     r###"The prelude's `Event`/`CustomEvent` instances travel through DOM dispatch.
 `korvid/dom` does not define a second event class; declare events with the
@@ -3887,8 +3908,23 @@ coalesced microtask drain in headless runs."###,
                     "",
                     &["DomEventTarget"],
                     &[
-                        ro_prop("nodeType", "number", "1 element, 3 text, 8 comment, 9 document."),
-                        ro_prop("nodeName", "string", "`#document`/`#text`/`#comment` or the tag name."),
+                        ro_prop(
+                            "nodeType",
+                            "number",
+                            "1 element, 3 text, 8 comment, 9 document, 11 document fragment.",
+                        ),
+                        ro_prop(
+                            "nodeName",
+                            "string",
+                            "`#document`/`#text`/`#comment`/`#document-fragment` or the tag name.",
+                        ),
+                        ro_prop(
+                            "ownerDocument",
+                            "Document | null",
+                            r###"The realm's document wrapper for every node except the document itself,
+which reports `null`. There is one document per realm in this layer, so a
+detached node still reports it."###,
+                        ),
                         ro_prop("parentNode", "Node | null", ""),
                         ro_prop("parentElement", "Element | null", ""),
                         ro_prop(
@@ -3951,6 +3987,14 @@ when empty); on a text/comment node it reads or replaces its data."###,
                     &[
                         ro_prop("tagName", "string", "The tag name in uppercase (`DIV`)."),
                         ro_prop("localName", "string", "The tag name in lowercase (`div`)."),
+                        ro_prop(
+                            "namespaceURI",
+                            "string | null",
+                            r###"The namespace recorded at creation: `http://www.w3.org/1999/xhtml` for
+`document.createElement` and `createElementNS` with a string namespace, `null` for
+`createElementNS(null, ...)`. SVG/MathML element names are lowercased like HTML
+names and are plain boxes: this layer has no SVG renderer."###,
+                        ),
                         prop("id", "string", "The `id` attribute (an empty string when absent)."),
                         prop(
                             "className",
@@ -4211,6 +4255,123 @@ is resynced into the host model)."###,
                     "A comment node.",
                 ),
                 interface(
+                    "Clipboard",
+                    "",
+                    &[],
+                    &[
+                        method(
+                            "readText",
+                            "",
+                            &[],
+                            "Promise<string>",
+                            "Read the host clipboard (empty string when it has no text).",
+                        ),
+                        method(
+                            "writeText",
+                            "",
+                            &[param("text", "string")],
+                            "Promise<void>",
+                            "Write to the host clipboard.",
+                        ),
+                    ],
+                    "`navigator.clipboard`: the host clipboard bridge (methods call the host lazily).",
+                ),
+                interface(
+                    "Navigator",
+                    "",
+                    &[],
+                    &[
+                        ro_prop(
+                            "userAgent",
+                            "string",
+                            r###"`"Korvid/<version>"` where `<version>` is the Korvid host version,
+injected into the prelude at compile time from the crate version so a module
+that reads it at top level compiles at build time (the same value at runtime)."###,
+                        ),
+                        ro_prop(
+                            "platform",
+                            "string",
+                            r###"`"Win32"`, `"MacIntel"` or `"Linux x86_64"` (empty otherwise), matching
+`process.platform`'s mapping. Injected at compile time as the crate's target OS
+constant; a compiled snapshot built by the CLI on another OS carries the build
+host's platform string."###,
+                        ),
+                        ro_prop("language", "string", "Always `\"en-US\"`."),
+                        ro_prop("languages", "readonly string[]", "Always `[\"en-US\"]`."),
+                        ro_prop("maxTouchPoints", "number", "Always `0`."),
+                        ro_prop("clipboard", "Clipboard", "The host clipboard bridge."),
+                    ],
+                    r###"The `navigator` global installed by the prelude. Everything except `clipboard`
+is static data (no host bridge call), so it is identical during host-free
+build-time module evaluation and at runtime."###,
+                ),
+                interface(
+                    "Performance",
+                    "",
+                    &[],
+                    &[
+                        method("now", "", &[], "number", "Monotonic milliseconds since the first read."),
+                        ro_prop(
+                            "timeOrigin",
+                            "number",
+                            "Wall-clock milliseconds matching `now() === 0`.",
+                        ),
+                    ],
+                    "The `performance` global installed by the prelude.",
+                ),
+                interface(
+                    "Crypto",
+                    "",
+                    &[],
+                    &[
+                        method(
+                            "getRandomValues",
+                            "",
+                            &[param("array", "Uint8Array")],
+                            "Uint8Array",
+                            "Fill the array with host random bytes (at most 65536 bytes).",
+                        ),
+                        method("randomUUID", "", &[], "string", "A random version 4 UUID."),
+                    ],
+                    "The `crypto` global installed by the prelude (`subtle` exists at runtime as well).",
+                ),
+                interface(
+                    "DocumentFragment",
+                    "",
+                    &["Node"],
+                    &[
+                        method(
+                            "querySelector",
+                            "",
+                            &[param("selector", "string")],
+                            "Element | null",
+                            "First matching descendant of the fragment.",
+                        ),
+                        method(
+                            "querySelectorAll",
+                            "",
+                            &[param("selector", "string")],
+                            "NodeList",
+                            "Every matching descendant of the fragment in tree order.",
+                        ),
+                        method(
+                            "getElementById",
+                            "",
+                            &[param("id", "string")],
+                            "Element | null",
+                            "First descendant element with the `id` attribute (walks the fragment's subtree).",
+                        ),
+                    ],
+                    r###"A detached container of nodes returned by `document.createDocumentFragment()`.
+`nodeType` is 11 and `nodeName` is `#document-fragment`. Inserting a fragment into
+a node moves its children in order at that position and leaves the fragment empty;
+a fragment is never a child of another node (`parentNode` is always `null` and
+`isConnected` is always `false` for it; its children report the fragment as
+`parentNode` until moved). A fragment accepts elements, text and comments, never a
+document; `textContent` reads and replaces its children like an element; inserting a
+fragment into itself or one of its own descendants is a `HierarchyRequestError`."###,
+                ),
+                interface(
                     "DomWindow",
                     "",
                     &["DomEventTarget"],
@@ -4218,6 +4379,110 @@ is resynced into the host model)."###,
                         ro_prop("document", "Document", "The realm's document."),
                         ro_prop("innerWidth", "number", "Viewport width in px (`setViewport`)."),
                         ro_prop("innerHeight", "number", "Viewport height in px (`setViewport`)."),
+                        ro_prop(
+                            "devicePixelRatio",
+                            "number",
+                            "Always `1`: the DOM viewport is 1:1 CSS px (no DPI conversion).",
+                        ),
+                        ro_prop("window", "DomWindow", "The window itself (`window.window === window`)."),
+                        ro_prop("self", "DomWindow", "The window itself."),
+                        ro_prop("parent", "DomWindow", "The window itself (no frame hierarchy)."),
+                        ro_prop("top", "DomWindow", "The window itself (no frame hierarchy)."),
+                        ro_prop("frames", "DomWindow", "The window itself (no frames)."),
+                        ro_prop(
+                            "requestAnimationFrame",
+                            "(callback: (time: number) => void) => number",
+                            "The prelude's `requestAnimationFrame` global.",
+                        ),
+                        ro_prop(
+                            "cancelAnimationFrame",
+                            "(handle: number) => void",
+                            "The prelude's `cancelAnimationFrame` global.",
+                        ),
+                        ro_prop(
+                            "setTimeout",
+                            "(callback: () => void, delay?: number) => number",
+                            "The realm's `setTimeout` global.",
+                        ),
+                        ro_prop(
+                            "clearTimeout",
+                            "(handle: number) => void",
+                            "The realm's `clearTimeout` global.",
+                        ),
+                        ro_prop(
+                            "setInterval",
+                            "(callback: () => void, delay?: number) => number",
+                            "The realm's `setInterval` global.",
+                        ),
+                        ro_prop(
+                            "clearInterval",
+                            "(handle: number) => void",
+                            "The realm's `clearInterval` global.",
+                        ),
+                        ro_prop(
+                            "queueMicrotask",
+                            "(callback: () => void) => void",
+                            "The realm's `queueMicrotask` global.",
+                        ),
+                        ro_prop("navigator", "Navigator", "The realm's `navigator` global."),
+                        ro_prop("performance", "Performance", "The prelude's `performance` global."),
+                        ro_prop("crypto", "Crypto", "The prelude's `crypto` global."),
+                        ro_prop(
+                            "ResizeObserver",
+                            "new (callback: (entries: ResizeObserverEntry[], observer: ResizeObserver) => void) => ResizeObserver",
+                            "The `ResizeObserver` constructor installed by this module.",
+                        ),
+                        ro_prop(
+                            "MutationObserver",
+                            "new (callback: (records: MutationRecord[], observer: MutationObserver) => void) => MutationObserver",
+                            "The `MutationObserver` constructor installed by this module.",
+                        ),
+                        ro_prop("Node", "{ prototype: Node }", "The `Node` constructor."),
+                        ro_prop("Element", "{ prototype: Element }", "The `Element` constructor."),
+                        ro_prop(
+                            "HTMLElement",
+                            "{ prototype: Element }",
+                            "The `HTMLElement` constructor (alias of `Element`).",
+                        ),
+                        ro_prop("Text", "{ prototype: Text }", "The `Text` constructor."),
+                        ro_prop("Comment", "{ prototype: Comment }", "The `Comment` constructor."),
+                        ro_prop("Document", "{ prototype: Document }", "The `Document` constructor."),
+                        ro_prop(
+                            "DocumentFragment",
+                            "{ prototype: DocumentFragment }",
+                            "The `DocumentFragment` constructor.",
+                        ),
+                        ro_prop(
+                            "DOMException",
+                            "{ prototype: DOMException }",
+                            "The `DOMException` constructor.",
+                        ),
+                        ro_prop("NodeList", "{ prototype: NodeList }", "The `NodeList` constructor."),
+                        ro_prop(
+                            "HTMLCollection",
+                            "{ prototype: HTMLCollection }",
+                            "The `HTMLCollection` constructor.",
+                        ),
+                        ro_prop(
+                            "DOMRect",
+                            "({ prototype: DOMRect } | undefined)",
+                            "Not provided by this layer: reads `undefined`.",
+                        ),
+                        ro_prop(
+                            "Event",
+                            "new (type: string, init?: { bubbles?: boolean; cancelable?: boolean; composed?: boolean }) => DomEvent",
+                            "The prelude's `Event` constructor.",
+                        ),
+                        ro_prop(
+                            "CustomEvent",
+                            r###"new (type: string, init?: { bubbles?: boolean; cancelable?: boolean; composed?: boolean; detail?: unknown }) => DomEvent"###,
+                            "The prelude's `CustomEvent` constructor.",
+                        ),
+                        ro_prop(
+                            "EventTarget",
+                            "new () => DomEventTarget",
+                            "The prelude's `EventTarget` constructor.",
+                        ),
                         method(
                             "getComputedStyle",
                             "",
@@ -4228,7 +4493,11 @@ is resynced into the host model)."###,
                     ],
                     r###"The DOM window object installed as `globalThis.window` (not the Korvid
 `Window` handle returned by `app.openWindow`). It is a plain event target; no
-`resize` event is dispatched yet in phase 1."###,
+`resize` event is dispatched yet in phase 1. Web APIs the realm provides
+globally are delegated by resolving `globalThis[name]` on read (so a
+late-installed global and hot reload keep working); a name the realm does not
+provide (`matchMedia`, `IntersectionObserver`, `getSelection`, `localStorage`,
+`DOMRect`, ...) reads `undefined` rather than a stub."###,
                 ),
                 interface(
                     "Document",
@@ -4239,6 +4508,31 @@ is resynced into the host model)."###,
                         ro_prop("head", "Element", "The `<head>` element."),
                         ro_prop("body", "Element", "The `<body>` element."),
                         ro_prop("defaultView", "DomWindow", "The DOM window object."),
+                        ro_prop(
+                            "readyState",
+                            r###""complete""###,
+                            r###"Always `"complete"`: the document is evaluated after load in this layer."###,
+                        ),
+                        ro_prop(
+                            "visibilityState",
+                            r###""visible""###,
+                            r###"Always `"visible"` (no document visibility changes are tracked)."###,
+                        ),
+                        ro_prop("hidden", r###"false"###, "Always `false`."),
+                        ro_prop(
+                            "currentScript",
+                            r###"null"###,
+                            r###"Always `null` (there is no script loader in this layer)."###,
+                        ),
+                        method(
+                            "hasFocus",
+                            "",
+                            &[],
+                            "boolean",
+                            r###"Whether the document's window is focused: true when at least one GPUI
+window that has rendered this document's `domView()` root is the app's active
+window. A headless host registers no DOM window and returns `false`."###,
+                        ),
                         ro_prop(
                             "activeElement",
                             "Element",
@@ -4252,6 +4546,34 @@ Moved by `Element.focus()`/`blur()` and by a `mousedown` on an element inside a
                             "The text of the first `<title>` element; setting it creates one in `head`.",
                         ),
                         method("createElement", "", &[param("tag", "string")], "Element", ""),
+                        method(
+                            "createElementNS",
+                            "",
+                            &[param("namespace", "string | null"), param("qualifiedName", "string")],
+                            "Element",
+                            r###"Both arguments are validated (`namespace` must be a string or
+`null`/`undefined`, `qualifiedName` a string; other values throw `TypeError`). The
+qualified name is ASCII-lowercased and stored as a plain element tag in every
+namespace, and the namespace is recorded for `Element.namespaceURI`; SVG/MathML
+elements are plain boxes with no SVG rendering."###,
+                        ),
+                        method(
+                            "createDocumentFragment",
+                            "",
+                            &[],
+                            "DocumentFragment",
+                            "Create an empty detached document fragment.",
+                        ),
+                        method(
+                            "createEvent",
+                            "",
+                            &[param("interfaceName", "string")],
+                            "DomEvent",
+                            r###"Create an uninitialized event for `"Event"` (a prelude `Event`, initialized
+with `initEvent`) or `"CustomEvent"` (a prelude `CustomEvent`, initialized with
+`initCustomEvent`); any other interface name throws `DOMException` with name
+`NotSupportedError`."###,
+                        ),
                         method("createTextNode", "", &[param("text", "string")], "Text", ""),
                         method("createComment", "", &[param("text", "string")], "Comment", ""),
                         method("getElementById", "", &[param("id", "string")], "Element | null", ""),

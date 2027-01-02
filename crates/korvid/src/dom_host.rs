@@ -703,6 +703,24 @@ impl DomHost {
         Ok(json!({ "id": handle }))
     }
 
+    /// `domCreateElementNS(tag, namespace | null)`: creates an element with an
+    /// explicit namespace recorded for `Element.namespaceURI` (the tag is
+    /// lowercased like `createElement`; SVG/MathML names are plain boxes).
+    pub(crate) fn create_element_ns(&mut self, tag: &str, namespace: Option<&str>) -> DomHostResult {
+        let id = self.dom.create_element_ns(tag, namespace);
+        let handle = self.register(id);
+        self.layout.mark_dirty(self.dom.document());
+        Ok(json!({ "id": handle }))
+    }
+
+    /// `domCreateDocumentFragment()`: creates an empty detached fragment.
+    /// Fragments never enter layout, so no layout dirtiness is marked.
+    pub(crate) fn create_document_fragment(&mut self) -> DomHostResult {
+        let id = self.dom.create_document_fragment();
+        let handle = self.register(id);
+        Ok(json!({ "id": handle }))
+    }
+
     pub(crate) fn create_text(&mut self, data: &str) -> DomHostResult {
         let id = self.dom.create_text(data);
         let handle = self.register(id);
@@ -897,7 +915,7 @@ impl DomHost {
             NodeKind::Text { .. } | NodeKind::Comment { .. } => {
                 self.dom.set_text_data(id, text).map_err(DomHostError::dom)?;
             }
-            NodeKind::Element { .. } => {
+            NodeKind::Element { .. } | NodeKind::DocumentFragment => {
                 let children: Vec<DomId> = self.dom.children(id).to_vec();
                 for child in children {
                     self.dom.remove_child(id, child).map_err(DomHostError::dom)?;
@@ -969,8 +987,13 @@ impl DomHost {
             NodeKind::Element { tag } => ("element", Json::String(tag.clone())),
             NodeKind::Text { .. } => ("text", Json::Null),
             NodeKind::Comment { .. } => ("comment", Json::Null),
+            NodeKind::DocumentFragment => ("fragment", Json::Null),
         };
-        Ok(json!({ "kind": kind, "tag": tag }))
+        let namespace = match node_ref.namespace_uri() {
+            Some(uri) => Json::String(uri.to_owned()),
+            None => Json::Null,
+        };
+        Ok(json!({ "kind": kind, "tag": tag, "namespace": namespace }))
     }
 
     pub(crate) fn is_connected(&self, node: &str) -> DomHostResult {
@@ -980,6 +1003,17 @@ impl DomHost {
 
     pub(crate) fn find_by_id(&self, id: &str) -> DomHostResult {
         let found = match self.dom.find_by_id(id) {
+            Some(node) => Json::String(self.require_js_id(node)?),
+            None => Json::Null,
+        };
+        Ok(json!({ "id": found }))
+    }
+
+    /// `domFindByIdIn(root, id)`: first matching descendant element of `root`
+    /// (used by `DocumentFragment.getElementById`).
+    pub(crate) fn find_by_id_in(&self, root: &str, id: &str) -> DomHostResult {
+        let root_id = self.js_to_id(root)?;
+        let found = match self.dom.find_by_id_in(root_id, id) {
             Some(node) => Json::String(self.require_js_id(node)?),
             None => Json::Null,
         };
@@ -1316,7 +1350,7 @@ impl DomHost {
                     }
                 }
                 Some(NodeKind::Document) => return None,
-                Some(NodeKind::Text { .. } | NodeKind::Comment { .. }) => {}
+                Some(NodeKind::Text { .. } | NodeKind::Comment { .. } | NodeKind::DocumentFragment) => {}
                 None => return None,
             }
             current = self.dom.parent(id);

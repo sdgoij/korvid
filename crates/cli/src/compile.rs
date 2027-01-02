@@ -13,7 +13,6 @@ use crate::packages;
 use crate::paths;
 use crate::project::{FileKind, Project, ProjectError};
 
-const PRELUDE_SOURCE: &str = include_str!("../../korvid/src/prelude.js");
 const TEST_MODULE_SOURCE: &str = include_str!("../../korvid/src/test_module.js");
 const REACT_MODULE_SOURCE: &str = include_str!("../../korvid/src/react_module.js");
 const KIT_MODULE_SOURCE: &str = include_str!("../../korvid/src/kit_module.js");
@@ -197,6 +196,8 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     ipcRef: "process.channel",
     domDocument: "the DOM layer (korvid/dom)",
     domCreateElement: "the DOM layer (korvid/dom)",
+    domCreateElementNS: "the DOM layer (korvid/dom)",
+    domCreateDocumentFragment: "the DOM layer (korvid/dom)",
     domCreateText: "the DOM layer (korvid/dom)",
     domCreateComment: "the DOM layer (korvid/dom)",
     domAppendChild: "the DOM layer (korvid/dom)",
@@ -217,6 +218,8 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     domKind: "the DOM layer (korvid/dom)",
     domIsConnected: "the DOM layer (korvid/dom)",
     domFindById: "the DOM layer (korvid/dom)",
+    domFindByIdIn: "the DOM layer (korvid/dom)",
+    domHasFocus: "the DOM layer (korvid/dom)",
     domQuerySelector: "the DOM layer (korvid/dom)",
     domQuerySelectorAll: "the DOM layer (korvid/dom)",
     domMatches: "the DOM layer (korvid/dom)",
@@ -483,23 +486,24 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     for (specifier, source) in NODE_MODULE_SOURCES {
         context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
     }
+    let prelude_source = korvid::prelude_source();
     let prelude = context
-        .compile_module("korvid", Some("korvid"), PRELUDE_SOURCE)
+        .compile_module("korvid", Some("korvid"), prelude_source)
         .map_err(|error| CompileError::Module {
             path: "korvid".to_owned(),
-            message: describe_js_error(&mut context, &error, Some(PRELUDE_SOURCE), None),
+            message: describe_js_error(&mut context, &error, Some(prelude_source), None),
         })?;
     context
         .register_module("korvid", &prelude)
         .map_err(|error| CompileError::Module {
             path: "korvid".to_owned(),
-            message: describe_js_error(&mut context, &error, Some(PRELUDE_SOURCE), None),
+            message: describe_js_error(&mut context, &error, Some(prelude_source), None),
         })?;
     context
         .instantiate_module(&prelude)
         .map_err(|error| CompileError::Module {
             path: "korvid".to_owned(),
-            message: describe_js_error(&mut context, &error, Some(PRELUDE_SOURCE), None),
+            message: describe_js_error(&mut context, &error, Some(prelude_source), None),
         })?;
     evaluate_module(&mut context, &prelude, "korvid")?;
     context.add_module_source("korvid/test", TEST_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);

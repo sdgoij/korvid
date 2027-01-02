@@ -3084,6 +3084,25 @@ declare module "korvid/dom" {
      * Stop the remaining listeners and further propagation.
      */
     stopImmediatePropagation(): void;
+
+    /**
+     * Re-initialize an event created with `document.createEvent("Event")` (or a
+     * plain `Event`); a no-op while the event is being dispatched. The prelude's
+     * `Event` implements this legacy initializer.
+     */
+    initEvent(
+      type: string,
+      bubbles?: boolean,
+      cancelable?: boolean,
+    ): void;
+
+    /**
+     * Present on `CustomEvent` instances (including the result of
+     * `document.createEvent("CustomEvent")`): re-initializes the event fields and
+     * `detail` (a no-op while the event is being dispatched); `undefined` on a plain
+     * `Event`.
+     */
+    initCustomEvent?: (type: string, bubbles?: boolean, cancelable?: boolean, detail?: unknown) => void;
   }
 
   /**
@@ -3633,14 +3652,21 @@ declare module "korvid/dom" {
    */
   export interface Node extends DomEventTarget {
     /**
-     * 1 element, 3 text, 8 comment, 9 document.
+     * 1 element, 3 text, 8 comment, 9 document, 11 document fragment.
      */
     readonly nodeType: number;
 
     /**
-     * `#document`/`#text`/`#comment` or the tag name.
+     * `#document`/`#text`/`#comment`/`#document-fragment` or the tag name.
      */
     readonly nodeName: string;
+
+    /**
+     * The realm's document wrapper for every node except the document itself,
+     * which reports `null`. There is one document per realm in this layer, so a
+     * detached node still reports it.
+     */
+    readonly ownerDocument: Document | null;
     readonly parentNode: Node | null;
     readonly parentElement: Element | null;
 
@@ -3706,6 +3732,14 @@ declare module "korvid/dom" {
      * The tag name in lowercase (`div`).
      */
     readonly localName: string;
+
+    /**
+     * The namespace recorded at creation: `http://www.w3.org/1999/xhtml` for
+     * `document.createElement` and `createElementNS` with a string namespace, `null` for
+     * `createElementNS(null, ...)`. SVG/MathML element names are lowercased like HTML
+     * names and are plain boxes: this layer has no SVG renderer.
+     */
+    readonly namespaceURI: string | null;
 
     /**
      * The `id` attribute (an empty string when absent).
@@ -3944,9 +3978,127 @@ declare module "korvid/dom" {
   }
 
   /**
+   * `navigator.clipboard`: the host clipboard bridge (methods call the host lazily).
+   */
+  export interface Clipboard {
+    /**
+     * Read the host clipboard (empty string when it has no text).
+     */
+    readText(): Promise<string>;
+
+    /**
+     * Write to the host clipboard.
+     */
+    writeText(text: string): Promise<void>;
+  }
+
+  /**
+   * The `navigator` global installed by the prelude. Everything except `clipboard`
+   * is static data (no host bridge call), so it is identical during host-free
+   * build-time module evaluation and at runtime.
+   */
+  export interface Navigator {
+    /**
+     * `"Korvid/<version>"` where `<version>` is the Korvid host version,
+     * injected into the prelude at compile time from the crate version so a module
+     * that reads it at top level compiles at build time (the same value at runtime).
+     */
+    readonly userAgent: string;
+
+    /**
+     * `"Win32"`, `"MacIntel"` or `"Linux x86_64"` (empty otherwise), matching
+     * `process.platform`'s mapping. Injected at compile time as the crate's target OS
+     * constant; a compiled snapshot built by the CLI on another OS carries the build
+     * host's platform string.
+     */
+    readonly platform: string;
+
+    /**
+     * Always `"en-US"`.
+     */
+    readonly language: string;
+
+    /**
+     * Always `["en-US"]`.
+     */
+    readonly languages: readonly string[];
+
+    /**
+     * Always `0`.
+     */
+    readonly maxTouchPoints: number;
+
+    /**
+     * The host clipboard bridge.
+     */
+    readonly clipboard: Clipboard;
+  }
+
+  /**
+   * The `performance` global installed by the prelude.
+   */
+  export interface Performance {
+    /**
+     * Monotonic milliseconds since the first read.
+     */
+    now(): number;
+
+    /**
+     * Wall-clock milliseconds matching `now() === 0`.
+     */
+    readonly timeOrigin: number;
+  }
+
+  /**
+   * The `crypto` global installed by the prelude (`subtle` exists at runtime as well).
+   */
+  export interface Crypto {
+    /**
+     * Fill the array with host random bytes (at most 65536 bytes).
+     */
+    getRandomValues(array: Uint8Array): Uint8Array;
+
+    /**
+     * A random version 4 UUID.
+     */
+    randomUUID(): string;
+  }
+
+  /**
+   * A detached container of nodes returned by `document.createDocumentFragment()`.
+   * `nodeType` is 11 and `nodeName` is `#document-fragment`. Inserting a fragment into
+   * a node moves its children in order at that position and leaves the fragment empty;
+   * a fragment is never a child of another node (`parentNode` is always `null` and
+   * `isConnected` is always `false` for it; its children report the fragment as
+   * `parentNode` until moved). A fragment accepts elements, text and comments, never a
+   * document; `textContent` reads and replaces its children like an element; inserting a
+   * fragment into itself or one of its own descendants is a `HierarchyRequestError`.
+   */
+  export interface DocumentFragment extends Node {
+    /**
+     * First matching descendant of the fragment.
+     */
+    querySelector(selector: string): Element | null;
+
+    /**
+     * Every matching descendant of the fragment in tree order.
+     */
+    querySelectorAll(selector: string): NodeList;
+
+    /**
+     * First descendant element with the `id` attribute (walks the fragment's subtree).
+     */
+    getElementById(id: string): Element | null;
+  }
+
+  /**
    * The DOM window object installed as `globalThis.window` (not the Korvid
    * `Window` handle returned by `app.openWindow`). It is a plain event target; no
-   * `resize` event is dispatched yet in phase 1.
+   * `resize` event is dispatched yet in phase 1. Web APIs the realm provides
+   * globally are delegated by resolving `globalThis[name]` on read (so a
+   * late-installed global and hot reload keep working); a name the realm does not
+   * provide (`matchMedia`, `IntersectionObserver`, `getSelection`, `localStorage`,
+   * `DOMRect`, ...) reads `undefined` rather than a stub.
    */
   export interface DomWindow extends DomEventTarget {
     /**
@@ -3963,6 +4115,166 @@ declare module "korvid/dom" {
      * Viewport height in px (`setViewport`).
      */
     readonly innerHeight: number;
+
+    /**
+     * Always `1`: the DOM viewport is 1:1 CSS px (no DPI conversion).
+     */
+    readonly devicePixelRatio: number;
+
+    /**
+     * The window itself (`window.window === window`).
+     */
+    readonly window: DomWindow;
+
+    /**
+     * The window itself.
+     */
+    readonly self: DomWindow;
+
+    /**
+     * The window itself (no frame hierarchy).
+     */
+    readonly parent: DomWindow;
+
+    /**
+     * The window itself (no frame hierarchy).
+     */
+    readonly top: DomWindow;
+
+    /**
+     * The window itself (no frames).
+     */
+    readonly frames: DomWindow;
+
+    /**
+     * The prelude's `requestAnimationFrame` global.
+     */
+    readonly requestAnimationFrame: (callback: (time: number) => void) => number;
+
+    /**
+     * The prelude's `cancelAnimationFrame` global.
+     */
+    readonly cancelAnimationFrame: (handle: number) => void;
+
+    /**
+     * The realm's `setTimeout` global.
+     */
+    readonly setTimeout: (callback: () => void, delay?: number) => number;
+
+    /**
+     * The realm's `clearTimeout` global.
+     */
+    readonly clearTimeout: (handle: number) => void;
+
+    /**
+     * The realm's `setInterval` global.
+     */
+    readonly setInterval: (callback: () => void, delay?: number) => number;
+
+    /**
+     * The realm's `clearInterval` global.
+     */
+    readonly clearInterval: (handle: number) => void;
+
+    /**
+     * The realm's `queueMicrotask` global.
+     */
+    readonly queueMicrotask: (callback: () => void) => void;
+
+    /**
+     * The realm's `navigator` global.
+     */
+    readonly navigator: Navigator;
+
+    /**
+     * The prelude's `performance` global.
+     */
+    readonly performance: Performance;
+
+    /**
+     * The prelude's `crypto` global.
+     */
+    readonly crypto: Crypto;
+
+    /**
+     * The `ResizeObserver` constructor installed by this module.
+     */
+    readonly ResizeObserver: new (callback: (entries: ResizeObserverEntry[], observer: ResizeObserver) => void) => ResizeObserver;
+
+    /**
+     * The `MutationObserver` constructor installed by this module.
+     */
+    readonly MutationObserver: new (callback: (records: MutationRecord[], observer: MutationObserver) => void) => MutationObserver;
+
+    /**
+     * The `Node` constructor.
+     */
+    readonly Node: { prototype: Node };
+
+    /**
+     * The `Element` constructor.
+     */
+    readonly Element: { prototype: Element };
+
+    /**
+     * The `HTMLElement` constructor (alias of `Element`).
+     */
+    readonly HTMLElement: { prototype: Element };
+
+    /**
+     * The `Text` constructor.
+     */
+    readonly Text: { prototype: Text };
+
+    /**
+     * The `Comment` constructor.
+     */
+    readonly Comment: { prototype: Comment };
+
+    /**
+     * The `Document` constructor.
+     */
+    readonly Document: { prototype: Document };
+
+    /**
+     * The `DocumentFragment` constructor.
+     */
+    readonly DocumentFragment: { prototype: DocumentFragment };
+
+    /**
+     * The `DOMException` constructor.
+     */
+    readonly DOMException: { prototype: DOMException };
+
+    /**
+     * The `NodeList` constructor.
+     */
+    readonly NodeList: { prototype: NodeList };
+
+    /**
+     * The `HTMLCollection` constructor.
+     */
+    readonly HTMLCollection: { prototype: HTMLCollection };
+
+    /**
+     * Not provided by this layer: reads `undefined`.
+     */
+    readonly DOMRect: ({ prototype: DOMRect } | undefined);
+
+    /**
+     * The prelude's `Event` constructor.
+     */
+    readonly Event: new (type: string, init?: { bubbles?: boolean; cancelable?: boolean; composed?: boolean }) => DomEvent;
+
+    /**
+     * The prelude's `CustomEvent` constructor.
+     */
+    readonly CustomEvent: new (type: string, init?: { bubbles?: boolean; cancelable?: boolean; composed?: boolean; detail?: unknown }) => DomEvent;
+
+    /**
+     * The prelude's `EventTarget` constructor.
+     */
+    readonly EventTarget: new () => DomEventTarget;
 
     /**
      * The same function as the `getComputedStyle` global.
@@ -3996,6 +4308,33 @@ declare module "korvid/dom" {
     readonly defaultView: DomWindow;
 
     /**
+     * Always `"complete"`: the document is evaluated after load in this layer.
+     */
+    readonly readyState: "complete";
+
+    /**
+     * Always `"visible"` (no document visibility changes are tracked).
+     */
+    readonly visibilityState: "visible";
+
+    /**
+     * Always `false`.
+     */
+    readonly hidden: false;
+
+    /**
+     * Always `null` (there is no script loader in this layer).
+     */
+    readonly currentScript: null;
+
+    /**
+     * Whether the document's window is focused: true when at least one GPUI
+     * window that has rendered this document's `domView()` root is the app's active
+     * window. A headless host registers no DOM window and returns `false`.
+     */
+    hasFocus(): boolean;
+
+    /**
      * The focused element, or `<body>` when nothing is focused (the default).
      * Moved by `Element.focus()`/`blur()` and by a `mousedown` on an element inside a
      * `tabindex` ancestor (otherwise back to `<body>`).
@@ -4007,6 +4346,28 @@ declare module "korvid/dom" {
      */
     title: string;
     createElement(tag: string): Element;
+
+    /**
+     * Both arguments are validated (`namespace` must be a string or
+     * `null`/`undefined`, `qualifiedName` a string; other values throw `TypeError`). The
+     * qualified name is ASCII-lowercased and stored as a plain element tag in every
+     * namespace, and the namespace is recorded for `Element.namespaceURI`; SVG/MathML
+     * elements are plain boxes with no SVG rendering.
+     */
+    createElementNS(namespace: string | null, qualifiedName: string): Element;
+
+    /**
+     * Create an empty detached document fragment.
+     */
+    createDocumentFragment(): DocumentFragment;
+
+    /**
+     * Create an uninitialized event for `"Event"` (a prelude `Event`, initialized
+     * with `initEvent`) or `"CustomEvent"` (a prelude `CustomEvent`, initialized with
+     * `initCustomEvent`); any other interface name throws `DOMException` with name
+     * `NotSupportedError`.
+     */
+    createEvent(interfaceName: string): DomEvent;
     createTextNode(text: string): Text;
     createComment(text: string): Comment;
     getElementById(id: string): Element | null;

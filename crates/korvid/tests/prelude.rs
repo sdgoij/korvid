@@ -8,7 +8,11 @@ use std::error::Error;
 use serde_json::Value;
 use slag::{Context, JsError, JsValue, ModuleNamespacePhase, ModuleSourceKind};
 
-const PRELUDE: &str = include_str!("../src/prelude.js");
+/// The prelude source with the injected `navigator` constants (the same source
+/// the runtime host and the CLI compile path use).
+fn prelude() -> &'static str {
+    korvid::prelude_source()
+}
 const CONVERT: &str = include_str!("../src/convert.rs");
 const DTS: &str = include_str!("../../../types/korvid.d.ts");
 
@@ -247,7 +251,7 @@ fn add_node_modules(context: &mut Context) {
 fn context() -> Result<Context, Box<dyn Error>> {
     let mut context = Context::new()?;
     context.eval(FAKE_BRIDGE)?;
-    context.add_module_source("korvid", PRELUDE.as_bytes(), ModuleSourceKind::Js);
+    context.add_module_source("korvid", prelude().as_bytes(), ModuleSourceKind::Js);
     context.add_module_source(
         "korvid/react",
         include_str!("../src/react_module.js").as_bytes(),
@@ -1201,12 +1205,13 @@ fn schema_style_methods() -> BTreeSet<String> {
 }
 
 fn prelude_style_methods() -> BTreeSet<String> {
+    let source = prelude();
     let marker = "const styleMethods = {";
-    let start = match PRELUDE.find(marker) {
+    let start = match source.find(marker) {
         Some(index) => index + marker.len(),
         None => panic!("prelude has no styleMethods table"),
     };
-    let rest = &PRELUDE[start..];
+    let rest = &source[start..];
     let end = match rest.find("\n};") {
         Some(index) => index,
         None => panic!("styleMethods table is unterminated"),
@@ -4282,6 +4287,59 @@ write.then(() => navigator.clipboard.readText()).then((text) => {
 }
 
 #[test]
+fn navigator_fields_are_static_data_with_the_injected_build_constants() -> Result<(), Box<dyn Error>> {
+    // The prelude source injects the host version and platform so module
+    // evaluation is host-free (ADR 017); the same values are seen at build
+    // time and at runtime.
+    let source = prelude();
+    assert!(
+        !source.contains("__KORVID_PRELUDE"),
+        "prelude still has an uninjected token"
+    );
+    let mut context = context()?;
+    let probe = r#"
+import "korvid";
+
+const descriptors = ["userAgent", "platform", "language", "languages", "maxTouchPoints"];
+globalThis.__navigator_probe = {
+  userAgent: navigator.userAgent,
+  platform: navigator.platform,
+  language: navigator.language,
+  languages: Array.from(navigator.languages),
+  maxTouchPoints: navigator.maxTouchPoints,
+  getters: descriptors.filter((name) => typeof Object.getOwnPropertyDescriptor(navigator, name).get === "function"),
+};
+"#;
+    evaluate(&mut context, "probe.js", probe)?;
+    let probe = global_json(&mut context, "globalThis.__navigator_probe")?;
+    assert_eq!(
+        probe["userAgent"],
+        serde_json::json!(format!("Korvid/{}", korvid::prelude_source::HOST_VERSION))
+    );
+    assert_eq!(
+        probe["platform"],
+        serde_json::json!(korvid::prelude_source::NAVIGATOR_PLATFORM)
+    );
+    assert_eq!(probe["language"], serde_json::json!("en-US"));
+    assert_eq!(probe["languages"], serde_json::json!(["en-US"]));
+    assert_eq!(probe["maxTouchPoints"], serde_json::json!(0));
+    assert_eq!(probe["getters"], serde_json::json!([]));
+    assert!(
+        source.contains(&format!(
+            "userAgent: \"Korvid/{}\"",
+            korvid::prelude_source::HOST_VERSION
+        )),
+        "the prelude must carry the injected userAgent constant"
+    );
+    assert!(
+        source.contains(&format!("platform: \"{}\"", korvid::prelude_source::NAVIGATOR_PLATFORM)),
+        "the prelude must carry the injected platform constant"
+    );
+    assert!(!source.contains("function navigatorPlatform()"));
+    Ok(())
+}
+
+#[test]
 fn web_core_objects_support_urls_events_and_structured_clone() -> Result<(), Box<dyn Error>> {
     let mut context = context()?;
     let probe = r##"
@@ -5045,7 +5103,7 @@ fn node_fs_wraps_the_manifest_gated_fs_global() -> Result<(), Box<dyn Error>> {
     let mut context = Context::new()?;
     context.eval(FAKE_BRIDGE)?;
     context.install_fs_in(Some(dir.path()))?;
-    context.add_module_source("korvid", PRELUDE.as_bytes(), ModuleSourceKind::Js);
+    context.add_module_source("korvid", prelude().as_bytes(), ModuleSourceKind::Js);
     add_node_modules(&mut context);
     let probe = r##"
 import "korvid";

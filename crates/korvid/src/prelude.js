@@ -2069,6 +2069,14 @@ class CustomEvent extends Event {
   get detail() {
     return this._detail;
   }
+
+  initCustomEvent(type, bubbles = false, cancelable = false, detail = null) {
+    if (this._dispatching) {
+      return;
+    }
+    this.initEvent(type, bubbles, cancelable);
+    this._detail = detail;
+  }
 }
 
 function listenerRecord(type, callback, options) {
@@ -3037,26 +3045,16 @@ function fetch(input, init = undefined) {
   });
 }
 
-function navigatorPlatform() {
-  switch (bridge().processPlatform()) {
-    case "win32":
-      return "Win32";
-    case "darwin":
-      return "MacIntel";
-    case "linux":
-      return "Linux x86_64";
-    default:
-      return "";
-  }
-}
-
+// The version and platform tokens are substituted by `prelude_source()` from
+// the korvid crate (`HOST_VERSION`/`NAVIGATOR_PLATFORM`) so the prelude is
+// host-free during build-time module evaluation (ADR 017) and the values are
+// identical at build time and at runtime.
 const navigatorObject = {
-  get userAgent() {
-    return "Korvid/" + bridge().processVersion();
-  },
-  get platform() {
-    return navigatorPlatform();
-  },
+  userAgent: "Korvid/__KORVID_PRELUDE_VERSION__",
+  platform: "__KORVID_PRELUDE_PLATFORM__",
+  language: "en-US",
+  languages: ["en-US"],
+  maxTouchPoints: 0,
   clipboard: {
     readText() {
       try {
