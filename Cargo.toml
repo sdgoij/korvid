@@ -21,7 +21,7 @@ publish = false
 # feature keeps Slag's `SharedBuffer` `Send + Sync` (Arc-backed, real atomics)
 # so a `SharedArrayBuffer` block can be shared across worker-realm threads
 # (ADR 032).
-slag = { git = "https://github.com/sdgoij/slag", rev = "d434323a8ffaff7854acd58897f2a4d9a341bf8b", features = ["fs", "jit", "workers"] }
+slag = { git = "https://github.com/sdgoij/slag", rev = "15260b56e7ade252aaaf84dca83a1bea47c76d9c", features = ["fs", "jit", "workers"] }
 
 # Workspace crates, consumed by the runner and the CLI tests.
 korvid = { path = "crates/korvid" }
