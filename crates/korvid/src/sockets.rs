@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::ops::{Deref, DerefMut};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
@@ -19,8 +20,8 @@ use rustls::pki_types::{
 };
 use rustls::server::WebPkiClientVerifier;
 use rustls::{
-    ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, RootCertStore, ServerConfig,
-    ServerConnection, SignatureScheme, StreamOwned,
+    ClientConfig, ClientConnection, ConnectionCommon, DigitallySignedStruct, Error as TlsError, RootCertStore,
+    ServerConfig, ServerConnection, SideData, SignatureScheme, StreamOwned,
 };
 
 use crate::base64;
@@ -487,6 +488,31 @@ fn push_server_error(events: &Arc<Mutex<VecDeque<SocketEvent>>>, id: u64, error:
     );
 }
 
+/// Whether `error` is a poll outcome the socket worker retries rather than a
+/// connection failure: the read/write timeouts of the 10 ms polling loop, an
+/// interruption, or the Windows `ERROR_IO_PENDING` (997) a blocking socket
+/// with `SO_RCVTIMEO` can report while an operation is still in flight.
+/// Treating those as fatal closed healthy connections mid-transfer.
+fn is_retryable_io(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+    ) {
+        return true;
+    }
+    // `ERROR_IO_PENDING`: a blocking Windows socket with `SO_RCVTIMEO` can
+    // report it while a timed-out operation is still in flight; nothing
+    // completed, so retrying is the correct response.
+    #[cfg(windows)]
+    {
+        error.raw_os_error() == Some(997)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn error_code(kind: ErrorKind) -> &'static str {
     match kind {
         ErrorKind::ConnectionRefused => "ECONNREFUSED",
@@ -667,7 +693,7 @@ fn run_server(
                     );
                 }
             }
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+            Err(error) if is_retryable_io(&error) => {
                 thread::sleep(ACCEPT_POLL_INTERVAL);
             }
             Err(error) => {
@@ -709,12 +735,7 @@ fn run_server_tls_io(
                     return;
                 }
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) =>
-            {
+            Err(error) if is_retryable_io(&error) => {
                 thread::sleep(READ_POLL_INTERVAL);
             }
             Err(error) => {
@@ -803,11 +824,7 @@ fn establish_tls(
                     return None;
                 }
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) => {}
+            Err(error) if is_retryable_io(&error) => {}
             Err(error) => {
                 let message = format!("tls: {error}");
                 let code = if error.kind() == ErrorKind::InvalidData {
@@ -994,17 +1011,57 @@ impl SocketIo for TcpStream {
 impl SocketIo for StreamOwned<ClientConnection, TcpStream> {
     fn shutdown_write(&mut self) {
         self.conn.send_close_notify();
-        let _ = self.conn.complete_io(&mut self.sock);
-        let _ = self.sock.shutdown(Shutdown::Write);
+        flush_tls_before_shutdown(&mut self.conn, &mut self.sock);
     }
 }
 
 impl SocketIo for StreamOwned<ServerConnection, TcpStream> {
     fn shutdown_write(&mut self) {
         self.conn.send_close_notify();
-        let _ = self.conn.complete_io(&mut self.sock);
-        let _ = self.sock.shutdown(Shutdown::Write);
+        flush_tls_before_shutdown(&mut self.conn, &mut self.sock);
     }
+}
+
+/// Flush queued TLS records (including a close_notify) to the socket before the
+/// TCP write side is shut down. A rustls peer reports a FIN that arrives
+/// without a close_notify as an unexpected EOF, so the record must reach the
+/// wire first. The 10 ms socket timeouts make a write come back `WouldBlock` /
+/// `TimedOut` (or Windows `ERROR_IO_PENDING`) while the send buffer is full,
+/// so retry briefly instead of dropping the close notice.
+fn flush_tls_before_shutdown<C, S>(conn: &mut C, sock: &mut TcpStream)
+where
+    C: DerefMut + Deref<Target = ConnectionCommon<S>>,
+    S: SideData,
+{
+    for _ in 0..100 {
+        if !conn.wants_write() {
+            break;
+        }
+        match conn.write_tls(sock) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if is_retryable_io(&error) => thread::sleep(Duration::from_millis(1)),
+            Err(_) => break,
+        }
+    }
+    let _ = sock.flush();
+    let _ = sock.shutdown(Shutdown::Write);
+}
+
+/// Write queued application bytes to the socket until the queue is empty or a
+/// retryable poll outcome is reported (send buffer full under the 10 ms socket
+/// timeouts, or Windows `ERROR_IO_PENDING`). The caller decides whether the
+/// returned error is fatal; on success the pending buffer has been fully
+/// written and cleared.
+fn drain_pending<S: Write>(stream: &mut S, pending: &mut [u8], offset: &mut usize) -> std::io::Result<()> {
+    while *offset < pending.len() {
+        match stream.write(&pending[*offset..]) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(written) => *offset += written,
+            Err(error) => return Err(error),
+        }
+    }
+    stream.flush()
 }
 
 fn run_io<S: SocketIo>(
@@ -1015,27 +1072,44 @@ fn run_io<S: SocketIo>(
 ) -> IoOutcome<S> {
     let mut stream = stream;
     let mut buffer = vec![0u8; READ_BUFFER_SIZE];
+    let mut pending: Vec<u8> = Vec::new();
+    let mut pending_offset = 0usize;
+    let mut end_requested = false;
     let mut write_closed = false;
     loop {
         loop {
             match commands.try_recv() {
                 Ok(SocketCommand::Write(bytes)) => {
-                    if !bytes.is_empty()
-                        && let Err(error) = stream.write_all(&bytes).and_then(|()| stream.flush())
-                    {
-                        push_error(&events, id, &error);
-                        push_event(&events, SocketEvent::Closed { id, had_error: true });
-                        return IoOutcome::Closed;
+                    if !bytes.is_empty() {
+                        pending.extend_from_slice(&bytes);
                     }
+                    // A write is accepted into the worker's queue and pushed to
+                    // the socket below, between reads, so a full send buffer
+                    // cannot stop the worker from reading in the other
+                    // direction.
                     push_event(&events, SocketEvent::Writable { id });
                 }
-                Ok(SocketCommand::End) => {
-                    if !write_closed {
-                        stream.shutdown_write();
-                        write_closed = true;
+                Ok(SocketCommand::End) => end_requested = true,
+                Ok(SocketCommand::StartTls(options)) => {
+                    // The CONNECT request that preceded the upgrade must reach
+                    // the socket before the TLS handshake takes over.
+                    let mut spins = 0usize;
+                    loop {
+                        match drain_pending(&mut stream, &mut pending, &mut pending_offset) {
+                            Ok(()) => break,
+                            Err(error) if is_retryable_io(&error) && spins < 100 => {
+                                spins += 1;
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(error) => {
+                                push_error(&events, id, &error);
+                                push_event(&events, SocketEvent::Closed { id, had_error: true });
+                                return IoOutcome::Closed;
+                            }
+                        }
                     }
+                    return IoOutcome::StartTls(stream, *options);
                 }
-                Ok(SocketCommand::StartTls(options)) => return IoOutcome::StartTls(stream, *options),
                 Ok(SocketCommand::Close) => {
                     push_event(&events, SocketEvent::Closed { id, had_error: false });
                     return IoOutcome::Closed;
@@ -1047,10 +1121,29 @@ fn run_io<S: SocketIo>(
                 }
             }
         }
+        match drain_pending(&mut stream, &mut pending, &mut pending_offset) {
+            Ok(()) => {
+                pending.clear();
+                pending_offset = 0;
+            }
+            Err(error) if is_retryable_io(&error) => {}
+            Err(error) => {
+                push_error(&events, id, &error);
+                push_event(&events, SocketEvent::Closed { id, had_error: true });
+                return IoOutcome::Closed;
+            }
+        }
+        if end_requested && pending.is_empty() && !write_closed {
+            stream.shutdown_write();
+            write_closed = true;
+        }
         match stream.read(&mut buffer) {
             Ok(0) => {
                 // Echo a clean close back so a TLS peer sees a close_notify
                 // rather than an unexpected EOF when the worker drops.
+                if !pending.is_empty() {
+                    let _ = drain_pending(&mut stream, &mut pending, &mut pending_offset);
+                }
                 stream.shutdown_write();
                 push_event(&events, SocketEvent::End { id });
                 push_event(&events, SocketEvent::Closed { id, had_error: false });
@@ -1065,17 +1158,40 @@ fn run_io<S: SocketIo>(
                     },
                 );
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) => {}
+            Err(error) if is_retryable_io(&error) => {}
             Err(error) => {
                 push_error(&events, id, &error);
                 push_event(&events, SocketEvent::Closed { id, had_error: true });
                 return IoOutcome::Closed;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn retryable_poll_outcomes_are_not_socket_failures() {
+        for error in [
+            std::io::Error::from(ErrorKind::WouldBlock),
+            std::io::Error::from(ErrorKind::TimedOut),
+            std::io::Error::from(ErrorKind::Interrupted),
+        ] {
+            assert!(is_retryable_io(&error), "{error:?} should be retryable");
+        }
+        for error in [
+            std::io::Error::from(ErrorKind::ConnectionReset),
+            std::io::Error::from(ErrorKind::BrokenPipe),
+        ] {
+            assert!(!is_retryable_io(&error), "{error:?} is a real failure");
+        }
+        #[cfg(windows)]
+        assert!(
+            is_retryable_io(&std::io::Error::from_raw_os_error(997)),
+            "ERROR_IO_PENDING is a pending operation, not a failure"
+        );
     }
 }
 
