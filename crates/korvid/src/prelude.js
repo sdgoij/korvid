@@ -1557,7 +1557,13 @@ function cloneStructuredValue(value, seen) {
     return seen.get(value);
   }
   if (isSharedArrayBufferValue(value)) {
-    throw webApiError("DataCloneError", "structuredClone: SharedArrayBuffer is not supported");
+    if (globalThis.__korvid && typeof globalThis.__korvid.sharedBufferRewrap === "function") {
+      const out = globalThis.__korvid.sharedBufferRewrap(value);
+      seen.set(value, out);
+      return out;
+    }
+    seen.set(value, value);
+    return value;
   }
   if (value instanceof Date) {
     const out = new Date(value.getTime());
@@ -1580,9 +1586,6 @@ function cloneStructuredValue(value, seen) {
     return out;
   }
   if (ArrayBuffer.isView(value)) {
-    if (isSharedArrayBufferValue(value.buffer)) {
-      throw webApiError("DataCloneError", "structuredClone: SharedArrayBuffer is not supported");
-    }
     if (value.buffer !== null && value.buffer !== undefined && value.buffer.detached === true) {
       throw webApiError("DataCloneError", "structuredClone: ArrayBuffer is detached and could not be cloned");
     }

@@ -89,7 +89,7 @@ const TYPED_ARRAYS = {
   DataView: typeof DataView === "function" ? DataView : undefined,
 };
 
-function encodeClone(value, transfers, seen) {
+function encodeClone(value, transfers, seen, shared) {
   if (value === undefined) {
     return ["u"];
   }
@@ -124,15 +124,20 @@ function encodeClone(value, transfers, seen) {
     }
     return ["p", value._portId];
   }
-  if (isSharedArrayBufferValue(value)) {
-    throw dataCloneError("SharedArrayBuffer is not supported");
-  }
   const existing = seen.get(value);
   if (existing !== undefined) {
     return ["x", existing];
   }
   const id = seen.size;
   seen.set(value, id);
+  if (isSharedArrayBufferValue(value)) {
+    let index = shared.indexOf(value);
+    if (index === -1) {
+      index = shared.length;
+      shared.push(value);
+    }
+    return ["S", index];
+  }
   if (value instanceof ArrayBuffer) {
     if (value.detached === true) {
       throw dataCloneError("ArrayBuffer is detached and could not be cloned");
@@ -141,7 +146,11 @@ function encodeClone(value, transfers, seen) {
   }
   if (ArrayBuffer.isView(value)) {
     if (isSharedArrayBufferValue(value.buffer)) {
-      throw dataCloneError("SharedArrayBuffer is not supported");
+      const name =
+        value.constructor !== undefined && typeof value.constructor.name === "string"
+          ? value.constructor.name
+          : "Uint8Array";
+      return ["W", name, encodeClone(value.buffer, transfers, seen, shared), value.byteOffset, value.byteLength];
     }
     if (value.buffer !== null && value.buffer !== undefined && value.buffer.detached === true) {
       throw dataCloneError("ArrayBuffer is detached and could not be cloned");
@@ -163,39 +172,39 @@ function encodeClone(value, transfers, seen) {
   if (value instanceof Error) {
     const encoded = ["e", value.name, value.message, typeof value.stack === "string" ? value.stack : ""];
     if ("cause" in value) {
-      encoded.push(encodeClone(value.cause, transfers, seen));
+      encoded.push(encodeClone(value.cause, transfers, seen, shared));
     }
     return encoded;
   }
   if (Array.isArray(value)) {
     const items = [];
     for (const item of value) {
-      items.push(encodeClone(item, transfers, seen));
+      items.push(encodeClone(item, transfers, seen, shared));
     }
     return ["a", items];
   }
   if (value instanceof Map) {
     const entries = [];
     for (const [key, item] of value) {
-      entries.push([encodeClone(key, transfers, seen), encodeClone(item, transfers, seen)]);
+      entries.push([encodeClone(key, transfers, seen, shared), encodeClone(item, transfers, seen, shared)]);
     }
     return ["m", entries];
   }
   if (value instanceof Set) {
     const items = [];
     for (const item of value) {
-      items.push(encodeClone(item, transfers, seen));
+      items.push(encodeClone(item, transfers, seen, shared));
     }
     return ["s", items];
   }
   const entries = [];
   for (const key of Object.keys(value)) {
-    entries.push([key, encodeClone(value[key], transfers, seen)]);
+    entries.push([key, encodeClone(value[key], transfers, seen, shared)]);
   }
   return ["o", entries];
 }
 
-function decodeClone(encoded, nodes = []) {
+function decodeClone(encoded, nodes = [], shared = []) {
   if (encoded === null) {
     return null;
   }
@@ -214,6 +223,32 @@ function decodeClone(encoded, nodes = []) {
       return nodes[encoded[1]];
     case "p":
       return ensurePort(encoded[1]);
+    case "S": {
+      const buffer = shared[encoded[1]];
+      nodes.push(buffer);
+      return buffer;
+    }
+    case "W": {
+      // The encoder registered the view before encoding its buffer, so reserve
+      // the view's node slot before decoding the buffer to keep ids aligned.
+      const slot = nodes.length;
+      nodes.push(null);
+      const buffer = decodeClone(encoded[2], nodes, shared);
+      const name = encoded[1];
+      const offset = encoded[3];
+      const byteLength = encoded[4];
+      const Constructor = TYPED_ARRAYS[name];
+      let view;
+      if (name === "DataView" && typeof DataView === "function") {
+        view = new DataView(buffer, offset, byteLength);
+      } else if (typeof Constructor === "function" && Constructor !== DataView) {
+        view = new Constructor(buffer, offset, byteLength / Constructor.BYTES_PER_ELEMENT);
+      } else {
+        view = new Uint8Array(buffer, offset, byteLength);
+      }
+      nodes[slot] = view;
+      return view;
+    }
     case "b": {
       const bytes = decodeBytes(encoded[1]);
       nodes.push(bytes);
@@ -260,7 +295,7 @@ function decodeClone(encoded, nodes = []) {
         }
       }
       if (encoded.length > 4) {
-        error.cause = decodeClone(encoded[4], nodes);
+        error.cause = decodeClone(encoded[4], nodes, shared);
       }
       return error;
     }
@@ -268,7 +303,7 @@ function decodeClone(encoded, nodes = []) {
       const items = [];
       nodes.push(items);
       for (const item of encoded[1]) {
-        items.push(decodeClone(item, nodes));
+        items.push(decodeClone(item, nodes, shared));
       }
       return items;
     }
@@ -276,7 +311,7 @@ function decodeClone(encoded, nodes = []) {
       const map = new Map();
       nodes.push(map);
       for (const [key, item] of encoded[1]) {
-        map.set(decodeClone(key, nodes), decodeClone(item, nodes));
+        map.set(decodeClone(key, nodes, shared), decodeClone(item, nodes, shared));
       }
       return map;
     }
@@ -284,7 +319,7 @@ function decodeClone(encoded, nodes = []) {
       const set = new Set();
       nodes.push(set);
       for (const item of encoded[1]) {
-        set.add(decodeClone(item, nodes));
+        set.add(decodeClone(item, nodes, shared));
       }
       return set;
     }
@@ -292,7 +327,7 @@ function decodeClone(encoded, nodes = []) {
       const object = {};
       nodes.push(object);
       for (const [key, item] of encoded[1]) {
-        object[key] = decodeClone(item, nodes);
+        object[key] = decodeClone(item, nodes, shared);
       }
       return object;
     }
@@ -464,9 +499,10 @@ export class MessagePort extends EventEmitter {
         }
       }
     }
-    const data = JSON.stringify(encodeClone(value, transfers, new Map()));
+    const shared = [];
+    const data = JSON.stringify(encodeClone(value, transfers, new Map(), shared));
     const transferIds = transfers.map((port) => port._portId);
-    bridge().portPost(this._portId, data, JSON.stringify(transferIds));
+    bridge().portPost(this._portId, data, JSON.stringify(transferIds), ...shared);
     for (const buffer of buffers) {
       buffer.transfer();
     }
@@ -622,7 +658,8 @@ export class Worker extends EventEmitter {
         maxYoungGenerationSizeMb = value;
       }
     }
-    const encodedData = encodeClone(normalized.workerData, [], new Map());
+    const shared = [];
+    const encodedData = encodeClone(normalized.workerData, [], new Map(), shared);
     const payload = JSON.stringify({
       workerData: JSON.stringify(encodedData),
       name: typeof normalized.name === "string" ? normalized.name : undefined,
@@ -631,7 +668,7 @@ export class Worker extends EventEmitter {
       maxOldGenerationSizeMb: maxOldGenerationSizeMb,
       maxYoungGenerationSizeMb: maxYoungGenerationSizeMb,
     });
-    const info = JSON.parse(bridge().workerSpawn(source, payload));
+    const info = JSON.parse(bridge().workerSpawn(source, payload, ...shared));
     this._id = info.id;
     this.threadId = info.threadId;
     this._asyncContext = _currentContextId();
@@ -731,7 +768,7 @@ export class Worker extends EventEmitter {
   }
 }
 
-globalThis.__korvid_worker_event = function (eventsJson) {
+globalThis.__korvid_worker_event = function (eventsJson, sharedValues) {
   let events;
   try {
     events = JSON.parse(eventsJson);
@@ -753,9 +790,13 @@ globalThis.__korvid_worker_event = function (eventsJson) {
           ensurePort(portId);
         }
       }
+      const shared =
+        Array.isArray(event.shared) && Array.isArray(sharedValues)
+          ? sharedValues.slice(event.shared[0], event.shared[0] + event.shared[1])
+          : [];
       let value;
       try {
-        value = decodeClone(JSON.parse(event.data));
+        value = decodeClone(JSON.parse(event.data), [], shared);
       } catch (error) {
         void error;
         continue;
@@ -781,7 +822,11 @@ export let isMainThread = workerId === undefined || workerId === null;
 export let parentPort = isMainThread ? null : ensurePort(globalThis.__korvid_worker_parent_port);
 export let workerData = isMainThread
   ? null
-  : decodeClone(JSON.parse(globalThis.__korvid_worker_data_json));
+  : decodeClone(
+      JSON.parse(globalThis.__korvid_worker_data_json),
+      [],
+      globalThis.__korvid_worker_data_shared || [],
+    );
 export let threadId = isMainThread ? 0 : workerId;
 
 // A compiled snapshot evaluates this module in the main realm at build time;
@@ -793,7 +838,11 @@ globalThis.__korvid_worker_threads_refresh = function () {
   parentPort = isMainThread ? null : ensurePort(globalThis.__korvid_worker_parent_port);
   workerData = isMainThread
     ? null
-    : decodeClone(JSON.parse(globalThis.__korvid_worker_data_json));
+    : decodeClone(
+        JSON.parse(globalThis.__korvid_worker_data_json),
+        [],
+        globalThis.__korvid_worker_data_shared || [],
+      );
   threadId = isMainThread ? 0 : workerId;
 };
 

@@ -45,7 +45,7 @@ use crate::sockets::{SocketManager, TlsClientOptions};
 use crate::stdin::StdinReader;
 use crate::storage::{StorageArea, StorageState};
 use crate::view::JsView;
-use crate::workers::WorkerManager;
+use crate::workers::{SharedAttachment, WorkerManager};
 
 pub(crate) const PRELUDE_SOURCE: &str = include_str!("prelude.js");
 
@@ -1173,6 +1173,15 @@ impl Shared {
         engine.set_max_young_space(bytes);
     }
 
+    /// Set this realm's `[[CanBlock]]`: whether `Atomics.wait` may suspend it
+    /// on a shared buffer. Worker realms run on their own OS thread and may
+    /// block; the main realm may not (ADR 032).
+    pub(crate) fn set_can_block(&self, can_block: bool) {
+        let engine_rc = self.engine();
+        let mut engine = engine_rc.borrow_mut();
+        engine.set_can_block(can_block);
+    }
+
     /// Give a worker realm its own manager over the process-wide port hub.
     pub(crate) fn set_worker_manager(&self, manager: WorkerManager) {
         self.state().borrow_mut().workers = manager;
@@ -1249,6 +1258,15 @@ impl Shared {
   Object.defineProperty(processObject, "send", {
     value: function send(message, sendHandle, options, callback) {
       const cb = typeof sendHandle === "function" ? sendHandle : typeof options === "function" ? options : typeof callback === "function" ? callback : null;
+      if (sendHandle !== undefined && sendHandle !== null) {
+        const error = new Error("Sending handles (net.Socket/net.Server) over fork IPC is not supported");
+        error.code = "ERR_INVALID_HANDLE_TYPE";
+        if (cb !== null) {
+          Promise.resolve().then(function () { cb(error); });
+          return false;
+        }
+        throw error;
+      }
       let encoded;
       try {
         encoded = JSON.stringify(globalThis.__korvid_clone_encode(message, []));
@@ -1386,6 +1404,7 @@ impl Shared {
         worker_id: u64,
         parent_port_id: u64,
         worker_data_json: &str,
+        shared_attachments: &[SharedAttachment],
     ) -> Result<(), String> {
         let data_literal = serde_json::to_string(worker_data_json)
             .map_err(|error| format!("workerData: cannot encode value: {error}"))?;
@@ -1394,6 +1413,23 @@ impl Shared {
         );
         let engine_rc = self.engine();
         let mut engine = engine_rc.borrow_mut();
+        // The shared buffers must be installed before the script runs: the
+        // refresh it calls decodes `workerData` right away, resolving its
+        // `["S", i]` tags against this array. Always set it (empty when there
+        // are no attachments) so JS can rely on its presence.
+        let mut values = Vec::with_capacity(shared_attachments.len());
+        for attachment in shared_attachments {
+            let value = engine
+                .shared_array_buffer_from_shared(attachment.block.clone(), attachment.byte_length)
+                .map_err(|error| format!("workerData: {}", describe_js_error(&mut engine, &error)))?;
+            values.push(value);
+        }
+        let shared_array = engine
+            .create_array(&values)
+            .map_err(|error| format!("workerData: {}", describe_js_error(&mut engine, &error)))?;
+        engine
+            .set_global("__korvid_worker_data_shared", shared_array)
+            .map_err(|error| format!("workerData: {}", describe_js_error(&mut engine, &error)))?;
         engine
             .eval(&script)
             .map(|_| ())
@@ -2121,15 +2157,32 @@ impl Shared {
     /// Deliver queued worker-thread events to JS. Returns `Ok(false)` when
     /// there was nothing to deliver.
     fn deliver_worker_events(&self) -> Result<bool, String> {
-        let payload = {
+        let (payload, attachments) = {
             let state_rc = self.state();
             let state = state_rc.borrow();
-            state.workers.take_events_json()
+            state.workers.take_events()
         };
         if payload.is_empty() {
             return Ok(false);
         }
-        self.call_global("__korvid_worker_event", &[JsValue::string(payload)])
+        // Build the JS attachment array in a scoped borrow: `call_global`
+        // borrows the engine itself. No JS runs between creation and the call,
+        // so the array cannot be collected before it is passed.
+        let shared = {
+            let engine_rc = self.engine();
+            let mut engine = engine_rc.borrow_mut();
+            let mut values = Vec::with_capacity(attachments.len());
+            for attachment in &attachments {
+                let value = engine
+                    .shared_array_buffer_from_shared(attachment.block.clone(), attachment.byte_length)
+                    .map_err(|error| format!("worker event: {}", describe_js_error(&mut engine, &error)))?;
+                values.push(value);
+            }
+            engine
+                .create_array(&values)
+                .map_err(|error| format!("worker event: {}", describe_js_error(&mut engine, &error)))?
+        };
+        self.call_global("__korvid_worker_event", &[JsValue::string(payload), shared])
             .map_err(|error| format!("worker event: {error}"))?;
         Ok(true)
     }
@@ -3932,6 +3985,23 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
     let notify_shared = shared.clone();
     let notify = context.create_function("notify", 1, Box::new(move |call| native_notify(call, &notify_shared)))?;
     bridge.set("notify", notify)?;
+
+    let shared_buffer_rewrap = context.create_function(
+        "sharedBufferRewrap",
+        1,
+        Box::new(|call| {
+            let message = "sharedBufferRewrap: expected a SharedArrayBuffer";
+            let value = call.arg(0).ok_or_else(|| type_error(message))?;
+            let Some(info) = slag::buffer_info(&value) else {
+                return Err(type_error(message));
+            };
+            if !info.is_shared {
+                return Err(type_error(message));
+            }
+            call.shared_array_buffer_from_shared(info.block, info.byte_length)
+        }),
+    )?;
+    bridge.set("sharedBufferRewrap", shared_buffer_rewrap)?;
 
     let stop_shared = shared.clone();
     let stop_propagation = context.create_function(
@@ -6521,6 +6591,27 @@ fn resolve_worker_entry(
     resolve_bundle_module(bundle, requested, "Worker", compiled_modules)
 }
 
+/// The shared-buffer attachments passed as extra positional arguments after the
+/// bridge function's fixed arguments (ADR 032): each must be a
+/// `SharedArrayBuffer`, and its block travels out-of-band with the message.
+fn shared_attachments(call: &FunctionCall<'_>, from: usize) -> Result<Vec<SharedAttachment>, JsError> {
+    let message = "Worker: shared buffer attachments must be SharedArrayBuffers";
+    let mut attachments = Vec::new();
+    for value in call.args().iter().skip(from) {
+        let Some(info) = slag::buffer_info(value) else {
+            return Err(type_error(message));
+        };
+        if !info.is_shared {
+            return Err(type_error(message));
+        }
+        attachments.push(SharedAttachment {
+            block: info.block,
+            byte_length: info.byte_length,
+        });
+    }
+    Ok(attachments)
+}
+
 fn native_worker_spawn(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let requested = call
         .arg(0)
@@ -6532,6 +6623,7 @@ fn native_worker_spawn(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVal
     } else {
         serde_json::from_str(&options_json).map_err(|error| type_error(format!("Worker: invalid options: {error}")))?
     };
+    let attachments = shared_attachments(call, 2)?;
     let WorkerSpawnOptions {
         worker_data,
         code,
@@ -6563,6 +6655,7 @@ fn native_worker_spawn(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVal
         .spawn(
             bundle,
             worker_data_json,
+            attachments,
             stack_size,
             max_old_generation,
             max_young_generation,
@@ -6618,11 +6711,12 @@ fn native_port_post(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue,
         serde_json::from_str(&transfers_json)
             .map_err(|error| type_error(format!("portPost: invalid transfer list: {error}")))?
     };
+    let shared_attachments = shared_attachments(call, 3)?;
     let state_rc = shared.state();
     state_rc
         .borrow()
         .workers
-        .post(id, data, &transfers)
+        .post(id, data, &transfers, shared_attachments)
         .map_err(type_error)?;
     Ok(JsValue::boolean(true))
 }

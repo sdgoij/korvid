@@ -172,9 +172,9 @@ The relevant current capabilities, from the Korvid design documents:
   (worker core: `Worker`, `MessageChannel`/`MessagePort`, `parentPort`,
   `workerData`, `terminate`, `ref`/`unref`, `receiveMessageOnPort`, nested and
   compiled-snapshot workers, `eval`/data-URL entries, port/`ArrayBuffer`
-  transfer, `resourceLimits.stackSizeMb`, the heap ceiling via
-  `maxOldGenerationSizeMb` and the young-generation ceiling via
-  `maxYoungGenerationSizeMb`), `vm` (`Script`, sandbox contexts
+  transfer, `SharedArrayBuffer` sharing across worker realms,
+  `resourceLimits.stackSizeMb`, the heap ceiling via `maxOldGenerationSizeMb`
+  and the young-generation ceiling via `maxYoungGenerationSizeMb`), `vm` (`Script`, sandbox contexts
   and `compileFunction` over global `eval`/`Function`; not separate realms and
   no timeout), `v8` (`serialize`/`deserialize` over the structured-clone
   encoding, `getHeapStatistics`; minimal space/code statistics), `zlib`;
@@ -1133,7 +1133,8 @@ builds, not snapshot size, and is the lowest-priority item below.
    `child_process`/`fork`/IPC, `[capabilities] process`): worker threads,
    child processes, source-bundle fork IPC, sync spawn/exec variants, Unix
    signal listeners, process-tree teardown, Windows job objects, Windows
-   named-pipe IPC and worker young-generation limits have landed;
-   `SharedArrayBuffer` sharing and handle passing remain.
+   named-pipe IPC, worker young-generation limits and `SharedArrayBuffer`
+   sharing across worker realms have landed; handle passing over fork IPC is
+   an explicit `ERR_INVALID_HANDLE_TYPE` error.
 5. Start the P0 Node stdlib work using real package acceptance cases; this work
    is shared by options C and D.

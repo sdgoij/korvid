@@ -17,8 +17,11 @@ publish = false
 # The JS engine pin (ADR 009). The `fs` feature backs the manifest's `fs`
 # capability (docs/cli.md): Slag leaves host filesystem globals off by default.
 # The `jit` feature is Slag's Cranelift JIT hook (docs/cli.md: the runner
-# enables it); the runner installs it on its context at startup.
-slag = { git = "https://github.com/sdgoij/slag", rev = "d434323a8ffaff7854acd58897f2a4d9a341bf8b", features = ["fs", "jit"] }
+# enables it); the runner installs it on its context at startup. The `workers`
+# feature keeps Slag's `SharedBuffer` `Send + Sync` (Arc-backed, real atomics)
+# so a `SharedArrayBuffer` block can be shared across worker-realm threads
+# (ADR 032).
+slag = { git = "https://github.com/sdgoij/slag", rev = "d434323a8ffaff7854acd58897f2a4d9a341bf8b", features = ["fs", "jit", "workers"] }
 
 # Workspace crates, consumed by the runner and the CLI tests.
 korvid = { path = "crates/korvid" }

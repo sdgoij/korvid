@@ -859,6 +859,16 @@ fn fork_runs_a_bundled_module_and_exchanges_ipc_messages() {
     write_file(
         &project.join("tests/child.js"),
         r#"process.on("message", (message) => {
+  if (message === "handle-check") {
+    let code = "none";
+    try {
+      process.send("payload", {});
+    } catch (error) {
+      code = error.code;
+    }
+    process.send({ handleCode: code });
+    return;
+  }
   process.send({
     echo: message,
     args: process.argv.slice(2).join(","),
@@ -982,6 +992,52 @@ test("fork exchanges messages over IPC", async () => {
   expect(closeCode).toBe(3);
 });
 
+test("fork IPC rejects sendHandle and SharedArrayBuffer", async () => {
+  const child = fork("tests/child.js", ["alpha", "beta"]);
+  await new Promise((resolve) => child.once("spawn", resolve));
+  let accepted = null;
+  const handleError = await new Promise((resolve) => {
+    accepted = child.send({ nope: 1 }, {}, (error) => resolve(error));
+  });
+  expect(accepted).toBe(false);
+  expect(handleError.code).toBe("ERR_INVALID_HANDLE_TYPE");
+  expect(handleError.message).toBe(
+    "Sending handles (net.Socket/net.Server) over fork IPC is not supported",
+  );
+  let cloneError = "none";
+  try {
+    child.send({ sab: new SharedArrayBuffer(4) });
+  } catch (error) {
+    cloneError = error.name;
+  }
+  expect(cloneError).toBe("DataCloneError");
+  const childHandle = await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.on("message", (message) => {
+      if (message !== null && typeof message === "object" && message.handleCode !== undefined) {
+        resolve(message.handleCode);
+      }
+    });
+    child.send("handle-check");
+  });
+  expect(childHandle).toBe("ERR_INVALID_HANDLE_TYPE");
+  const reply = await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.on("message", (message) => {
+      if (message !== null && typeof message === "object" && message.echo !== undefined) {
+        resolve(message);
+      }
+    });
+    child.send("still-alive");
+  });
+  expect(reply.echo).toBe("still-alive");
+  const code = await new Promise((resolve) => {
+    child.once("close", (exitCode) => resolve(exitCode));
+    child.disconnect();
+  });
+  expect(code).toBe(3);
+});
+
 test("fork child can exit with a code", async () => {
   const child = fork("tests/child-exit.js");
   const messages = [];
@@ -1086,6 +1142,10 @@ test("fork child can change its working directory", async () => {
     let text = stdout(&run);
     assert!(
         text.contains("PASS tests/fork.test.js > fork exchanges messages over IPC"),
+        "{text}"
+    );
+    assert!(
+        text.contains("PASS tests/fork.test.js > fork IPC rejects sendHandle and SharedArrayBuffer"),
         "{text}"
     );
     assert!(

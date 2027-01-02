@@ -344,6 +344,17 @@ export class ChildProcess extends EventEmitter {
     if (typeof cb !== "function") {
       cb = undefined;
     }
+    if (sendHandle !== undefined && sendHandle !== null) {
+      const error = new Error("Sending handles (net.Socket/net.Server) over fork IPC is not supported");
+      error.code = "ERR_INVALID_HANDLE_TYPE";
+      if (cb !== undefined) {
+        defer(function () {
+          cb(error);
+        });
+        return false;
+      }
+      throw error;
+    }
     if (!this.connected) {
       const error = new Error("channel closed");
       if (cb !== undefined) {

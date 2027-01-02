@@ -28,6 +28,10 @@ fn launch(main: &str, worker: &str) -> Result<Headless, RunnerError> {
     )
 }
 
+fn launch_main(main: &str) -> Result<Headless, RunnerError> {
+    Headless::launch(&Bundle::new("src/main.js").add_source("src/main.js", main))
+}
+
 fn wait_for(app: &Headless, expected: &str) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -757,4 +761,233 @@ export default async function main(app) {
 fn worker_messages_preserve_dataviews_and_error_causes() -> Result<(), String> {
     let app = launch(DATAVIEW_MAIN, CYCLIC_WORKER).map_err(|error| error.to_string())?;
     wait_for(&app, "view=4,5,6|error=boom|cause=7|causeSelf=true")
+}
+
+const SHARED_TO_WORKER_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const sab = new SharedArrayBuffer(8);
+  const view = new Int32Array(sab);
+  const worker = new Worker("src/worker.js");
+  worker.on("message", (message) => {
+    out = message + "|main=" + Atomics.load(view, 0) + "," + Atomics.load(view, 1);
+  });
+  worker.on("error", (error) => {
+    out = "error:" + error.message;
+  });
+  worker.postMessage({ sab: sab, view: view });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+const SHARED_TO_WORKER_WORKER: &str = r#"
+import { parentPort } from "node:worker_threads";
+
+parentPort.on("message", (message) => {
+  const sab = message.sab;
+  const view = message.view;
+  const same = view.buffer === sab;
+  const isSab = sab instanceof SharedArrayBuffer;
+  const isView = view instanceof Int32Array;
+  view[0] = 41;
+  Atomics.add(view, 0, 1);
+  Atomics.store(view, 1, 7);
+  parentPort.postMessage(
+    "same=" +
+      same +
+      "|sab=" +
+      isSab +
+      "|view=" +
+      isView +
+      "|worker=" +
+      Atomics.load(view, 0) +
+      "," +
+      Atomics.load(view, 1),
+  );
+});
+"#;
+
+#[test]
+fn shared_array_buffer_sent_to_a_worker_shares_memory() -> Result<(), String> {
+    let app = launch(SHARED_TO_WORKER_MAIN, SHARED_TO_WORKER_WORKER).map_err(|error| error.to_string())?;
+    wait_for(&app, "same=true|sab=true|view=true|worker=42,7|main=42,7")
+}
+
+const SHARED_FROM_WORKER_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const worker = new Worker("src/worker.js");
+  worker.on("message", (message) => {
+    if (typeof message === "object" && message !== null && message.sab !== undefined) {
+      const view = new Int32Array(message.sab);
+      Atomics.store(view, 1, 9);
+      out = "got=" + (message.sab instanceof SharedArrayBuffer);
+      worker.postMessage({ sab: message.sab });
+    } else {
+      out = "got=true|read=" + message;
+    }
+  });
+  worker.on("error", (error) => {
+    out = "error:" + error.message;
+  });
+  worker.postMessage("start");
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+const SHARED_FROM_WORKER_WORKER: &str = r#"
+import { parentPort } from "node:worker_threads";
+
+parentPort.on("message", (message) => {
+  if (message === "start") {
+    const sab = new SharedArrayBuffer(8);
+    const view = new Int32Array(sab);
+    view[0] = 5;
+    parentPort.postMessage({ sab: sab });
+    return;
+  }
+  const back = new Int32Array(message.sab);
+  parentPort.postMessage(
+    "same=" +
+      (Atomics.load(back, 0) === 5) +
+      "|main=" +
+      Atomics.load(back, 1) +
+      "|sab=" +
+      (message.sab instanceof SharedArrayBuffer),
+  );
+});
+"#;
+
+#[test]
+fn shared_array_buffer_sent_from_a_worker_shares_memory() -> Result<(), String> {
+    let app = launch(SHARED_FROM_WORKER_MAIN, SHARED_FROM_WORKER_WORKER).map_err(|error| error.to_string())?;
+    wait_for(&app, "got=true|read=same=true|main=9|sab=true")
+}
+
+const WAIT_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const sab = new SharedArrayBuffer(4);
+  const view = new Int32Array(sab);
+  const worker = new Worker("src/worker.js");
+  worker.on("message", (message) => {
+    if (message === "waiting") {
+      Atomics.store(view, 0, 1);
+      Atomics.notify(view, 0);
+      return;
+    }
+    out = String(message);
+  });
+  worker.on("error", (error) => {
+    out = "error:" + error.message;
+  });
+  worker.postMessage({ sab: sab });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+const WAIT_WORKER: &str = r#"
+import { parentPort } from "node:worker_threads";
+
+parentPort.on("message", (message) => {
+  const view = new Int32Array(message.sab);
+  parentPort.postMessage("waiting");
+  let result = "not-waited";
+  while (Atomics.load(view, 0) === 0) {
+    result = Atomics.wait(view, 0, 0, 3000);
+  }
+  const woke = result === "ok" || result === "not-waited" ? "ok" : result;
+  parentPort.postMessage("done|wait=" + woke + "|value=" + Atomics.load(view, 0));
+});
+"#;
+
+#[test]
+fn worker_realms_can_wait_on_a_shared_array_buffer() -> Result<(), String> {
+    let app = launch(WAIT_MAIN, WAIT_WORKER).map_err(|error| error.to_string())?;
+    wait_for(&app, "done|wait=ok|value=1")
+}
+
+const SHARED_WORKER_DATA_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const sab = new SharedArrayBuffer(4);
+  const view = new Int32Array(sab);
+  const worker = new Worker("src/worker.js", { workerData: { sab: sab, view: view } });
+  worker.on("message", (message) => {
+    out = message + "|main=" + Atomics.load(view, 0);
+  });
+  worker.on("error", (error) => {
+    out = "error:" + error.message;
+  });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+const SHARED_WORKER_DATA_WORKER: &str = r#"
+import { parentPort, workerData } from "node:worker_threads";
+
+const same = workerData.view.buffer === workerData.sab;
+const isSab = workerData.sab instanceof SharedArrayBuffer;
+Atomics.store(workerData.view, 0, 13);
+parentPort.postMessage("same=" + same + "|sab=" + isSab);
+"#;
+
+#[test]
+fn shared_array_buffer_in_worker_data_shares_memory() -> Result<(), String> {
+    let app = launch(SHARED_WORKER_DATA_MAIN, SHARED_WORKER_DATA_WORKER).map_err(|error| error.to_string())?;
+    wait_for(&app, "same=true|sab=true|main=13")
+}
+
+const STRUCTURED_CLONE_SHARED_MAIN: &str = r#"
+import { div } from "korvid";
+
+export default async function main(app) {
+  const sab = new SharedArrayBuffer(8);
+  const copy = structuredClone(sab);
+  const view = new Int32Array(sab);
+  const viewCopy = structuredClone(view);
+  viewCopy[1] = 11;
+  let out =
+    "sab=" +
+    (copy instanceof SharedArrayBuffer) +
+    "|distinct=" +
+    (copy !== sab) +
+    "|viewShared=" +
+    (viewCopy !== view && viewCopy.buffer !== sab && viewCopy.buffer instanceof SharedArrayBuffer) +
+    "|memory=" +
+    (new Int32Array(copy)[1] === 11 && view[1] === 11);
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[test]
+fn structured_clone_of_a_shared_array_buffer_shares_memory() -> Result<(), String> {
+    let app = launch_main(STRUCTURED_CLONE_SHARED_MAIN).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let tree = parse(&app.render(1)?);
+        let current = texts(&tree).join("|");
+        if !current.is_empty() && current != "pending" {
+            if current != "sab=true|distinct=true|viewShared=true|memory=true" {
+                return Err(format!("unexpected structuredClone result: `{current}`"));
+            }
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("structuredClone test did not settle: got `{current}`"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

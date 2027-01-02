@@ -31,6 +31,16 @@ pub(crate) enum RealmId {
     Worker(u64),
 }
 
+/// A `SharedArrayBuffer` attachment riding with a queued message or worker
+/// data (ADR 032). A JS `SharedArrayBuffer` cannot be represented in the JSON
+/// message, so the sender's block is carried out-of-band and rewrapped as a
+/// new JS `SharedArrayBuffer` over the same storage in the receiving realm.
+#[derive(Clone)]
+pub(crate) struct SharedAttachment {
+    pub block: slag::SharedBuffer,
+    pub byte_length: usize,
+}
+
 /// One event in a realm's queue. Port messages are delivered to the JS global
 /// event handler for that realm; worker error/exit events are delivered to the
 /// parent realm that spawned the worker.
@@ -39,6 +49,7 @@ pub(crate) enum WorkerEvent {
         port_id: u64,
         data: String,
         ports: Vec<u64>,
+        shared: Vec<SharedAttachment>,
     },
     WorkerError {
         worker_id: u64,
@@ -51,15 +62,26 @@ pub(crate) enum WorkerEvent {
 }
 
 impl WorkerEvent {
-    fn to_json(&self) -> String {
+    /// `shared_span` is `(offset, count)` into the batch's attachment array when
+    /// this event carries shared buffers.
+    fn to_json(&self, shared_span: Option<(usize, usize)>) -> String {
         match self {
-            Self::PortMessage { port_id, data, ports } => serde_json::json!({
-                "type": "portMessage",
-                "portId": port_id,
-                "data": data,
-                "ports": ports,
-            })
-            .to_string(),
+            Self::PortMessage {
+                port_id, data, ports, ..
+            } => {
+                let mut event = serde_json::json!({
+                    "type": "portMessage",
+                    "portId": port_id,
+                    "data": data,
+                    "ports": ports,
+                });
+                if let Some((offset, count)) = shared_span
+                    && let Some(object) = event.as_object_mut()
+                {
+                    object.insert("shared".to_owned(), serde_json::json!([offset, count]));
+                }
+                event.to_string()
+            }
             Self::WorkerError { worker_id, message } => serde_json::json!({
                 "type": "workerError",
                 "workerId": worker_id,
@@ -218,7 +240,13 @@ impl PortHub {
         (first, second)
     }
 
-    fn post(&mut self, from: u64, data: String, transfers: &[u64]) -> Result<(), String> {
+    fn post(
+        &mut self,
+        from: u64,
+        data: String,
+        transfers: &[u64],
+        shared: Vec<SharedAttachment>,
+    ) -> Result<(), String> {
         let Some(source) = self.ports.get(&from) else {
             return Err("MessagePort is closed".to_owned());
         };
@@ -254,6 +282,7 @@ impl PortHub {
             port_id: peer,
             data,
             ports: transfers.to_vec(),
+            shared,
         });
         Ok(())
     }
@@ -421,10 +450,12 @@ impl WorkerManager {
             .is_ok_and(|registry| registry.handles.values().any(|handle| handle.refed))
     }
 
-    pub(crate) fn take_events_json(&self) -> String {
+    /// Drain this realm's queued events: the JSON event batch plus the shared
+    /// attachments the batch's `shared` spans index into.
+    pub(crate) fn take_events(&self) -> (String, Vec<SharedAttachment>) {
         let events = self.shared.events.pop_all();
         if events.is_empty() {
-            return String::new();
+            return (String::new(), Vec::new());
         }
         let mut exited = Vec::new();
         for event in &events {
@@ -450,8 +481,23 @@ impl WorkerManager {
                 Err(_) => eprintln!("korvid: worker thread panicked"),
             }
         }
-        let encoded = events.iter().map(WorkerEvent::to_json).collect::<Vec<_>>().join(",");
-        format!("[{encoded}]")
+        let mut attachments = Vec::new();
+        let encoded = events
+            .iter()
+            .map(|event| {
+                let span = match event {
+                    WorkerEvent::PortMessage { shared, .. } if !shared.is_empty() => {
+                        let offset = attachments.len();
+                        attachments.extend(shared.iter().cloned());
+                        Some((offset, shared.len()))
+                    }
+                    _ => None,
+                };
+                event.to_json(span)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        (format!("[{encoded}]"), attachments)
     }
 
     pub(crate) fn create_channel(&self) -> (u64, u64) {
@@ -461,12 +507,18 @@ impl WorkerManager {
         }
     }
 
-    pub(crate) fn post(&self, from: u64, data: String, transfers: &[u64]) -> Result<(), String> {
+    pub(crate) fn post(
+        &self,
+        from: u64,
+        data: String,
+        transfers: &[u64],
+        shared: Vec<SharedAttachment>,
+    ) -> Result<(), String> {
         let mut hub = match self.shared.hub.lock() {
             Ok(hub) => hub,
             Err(_) => return Err("message port registry is unavailable".to_owned()),
         };
-        hub.post(from, data, transfers)
+        hub.post(from, data, transfers, shared)
     }
 
     pub(crate) fn close_port(&self, id: u64) {
@@ -486,6 +538,7 @@ impl WorkerManager {
         &self,
         bundle: Bundle,
         worker_data_json: String,
+        shared_attachments: Vec<SharedAttachment>,
         stack_size: usize,
         max_old_generation_bytes: Option<usize>,
         max_young_generation_bytes: Option<usize>,
@@ -515,6 +568,7 @@ impl WorkerManager {
                     bundle,
                     worker_port_id: worker_port,
                     worker_data_json,
+                    shared_attachments,
                     hub,
                     events,
                     parent_events,
@@ -589,6 +643,7 @@ struct WorkerThread {
     bundle: Bundle,
     worker_port_id: u64,
     worker_data_json: String,
+    shared_attachments: Vec<SharedAttachment>,
     hub: Arc<Mutex<PortHub>>,
     events: Arc<EventQueue>,
     parent_events: Arc<EventQueue>,
@@ -633,6 +688,9 @@ fn run_worker_realm(thread: &WorkerThread) -> WorkerOutcome {
         Ok(prepared) => prepared,
         Err(error) => return WorkerOutcome::Error(error.to_string()),
     };
+    // A worker realm runs on its own OS thread, so it may suspend in
+    // `Atomics.wait` (the main realm keeps the default: it may not block).
+    shared.set_can_block(true);
     if let Some(bytes) = thread.max_old_generation_bytes {
         shared.set_heap_limit(bytes);
     }
@@ -644,7 +702,12 @@ fn run_worker_realm(thread: &WorkerThread) -> WorkerOutcome {
         thread.hub.clone(),
         thread.events.clone(),
     ));
-    if let Err(message) = shared.install_worker_globals(thread.id, thread.worker_port_id, &thread.worker_data_json) {
+    if let Err(message) = shared.install_worker_globals(
+        thread.id,
+        thread.worker_port_id,
+        &thread.worker_data_json,
+        &thread.shared_attachments,
+    ) {
         shared.teardown_native();
         return WorkerOutcome::Error(message);
     }

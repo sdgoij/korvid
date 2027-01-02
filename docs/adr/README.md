@@ -37,7 +37,7 @@ and what was rejected.
 | [029](0029-gpui-kit-layers.md) | gpui-kit is adopted through the `gpui-base`/`gpui-component`/`gpui-kit-assets` layers behind a default-on `kit` feature; no facade crate, windows wrapped in `gpui_base::Root`, composite icon assets |
 | [030](0030-dom-css-compatibility-layer.md) | An opt-in host-owned DOM/CSS compatibility layer over GPUI for a scoped browser-oriented target; no web engine embed, existing capabilities stay authoritative, Node/extension host is separate |
 | [031](0031-commonjs-named-imports.md) | CommonJS modules remain default-only; named imports are mediated by explicit wrappers/adapters, with no static named-export synthesis |
-| [032](0032-process-worker-model-and-ipc.md) | Child processes (`child_process`, `fork` + IPC) and worker threads (`worker_threads`, `MessageChannel`) share one copy-based message transport; spawn is gated by `[capabilities] process`; `SharedArrayBuffer` sharing and `sendHandle` remain open |
+| [032](0032-process-worker-model-and-ipc.md) | Child processes (`child_process`, `fork` + IPC) and worker threads (`worker_threads`, `MessageChannel`) share one copy-based message transport; spawn is gated by `[capabilities] process`; `SharedArrayBuffer` shares memory across worker realms (fork IPC rejects it) and `sendHandle` throws `ERR_INVALID_HANDLE_TYPE` |
 
 A superseded ADR stays in the tree with its status changed; the replacement
 names it. Do not silently edit an accepted decision: write the new one and link

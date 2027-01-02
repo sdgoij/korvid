@@ -1,9 +1,9 @@
 # ADR 032 — Process and worker model with IPC
 
-- Status: Accepted; phases 1–4 landed (phases 1–3 and the sync/kill/lifecycle
-  part of phase 4 plus Windows job objects, named-pipe IPC and worker
-  young-generation limits); `SharedArrayBuffer` sharing and `sendHandle`
-  remain open
+- Status: Accepted; all phases landed (worker threads, child processes, fork
+  IPC, sync/kill/lifecycle, Windows job objects and named-pipe IPC,
+  `SharedArrayBuffer` sharing across worker realms, explicit `sendHandle`
+  rejection)
 - Date: 2026-12-31
 - Related: ADR 015 (host plugins), ADR 016 (disk execution and live reload),
   ADR 019 (state-preserving reload), ADR 021 (network capability), ADR 023
@@ -31,8 +31,11 @@ This ADR defines two execution mechanisms and one shared message transport:
    own `HostState` and the built-in Node bridge, but no GPUI windows.
 3. **Messaging** — `MessageChannel`/`MessagePort`/`postMessage` and
    `process.send` use one courier over Rust channels or OS pipes. Messages are
-   copied, length-prefixed frames; transferables and `SharedArrayBuffer` are
-   explicitly out of the first iteration.
+   copied, length-prefixed frames; transferables and `SharedArrayBuffer` were
+   out of the first iteration. `SharedArrayBuffer` now shares memory across
+   worker realms in the same process (attachments ride with the message); fork
+   IPC and `v8.serialize` still reject it, and `sendHandle` is an explicit
+   `ERR_INVALID_HANDLE_TYPE` error.
 
 Processes and workers are realm-scoped resources like sockets: dev reload and
 app shutdown terminate them, `unref()` lets the app exit without them, and
@@ -157,7 +160,10 @@ All cross-realm traffic is asynchronous and copy-based:
   structured-clone subset the prelude already uses for host values, extended
   with buffers as base64 in v1. `Map`/`Set`/typed arrays/`Error` serialization
   is added in phase 4; transferables and `SharedArrayBuffer` are rejected with
-  `DataCloneError` until Slag exposes transfer-safe memory.
+  `DataCloneError` until Slag exposes transfer-safe memory. (Implemented:
+  transferables are supported; `SharedArrayBuffer` shares memory across worker
+  realms of the same process and is still rejected for fork IPC and
+  `v8.serialize`.)
 - `MessagePort` is a pair of endpoints. `postMessage(value)` enqueues to the
   peer; `onmessage`/`on('message')`, `start()`, `close()`, `ref()`/`unref()`
   follow Node/WHATWG semantics. A port pair can be sent through another port
@@ -341,10 +347,10 @@ payloads).
 
 | Surface | First slice | Later |
 |---|---|---|
-| `node:worker_threads` | `Worker`, `parentPort`, `workerData`, `postMessage`/`on('message')`, `terminate`, `ref`/`unref`, `exit`/`error`/`message` events, `MessageChannel`, `MessagePort`, `isMainThread` | nested workers, `receiveMessageOnPort`, `eval`/`data:` entries, worker `resourceLimits` |
-| `node:child_process` | `spawn`, `execFile`, `fork`, `exec`, `ChildProcess` streams/events, `kill` | `spawnSync`/`execFileSync`/`execSync`, `send` handles, shell quoting helpers, detached/process groups |
+| `node:worker_threads` | `Worker`, `parentPort`, `workerData`, `postMessage`/`on('message')`, `terminate`, `ref`/`unref`, `exit`/`error`/`message` events, `MessageChannel`, `MessagePort`, `isMainThread` | nested workers, `receiveMessageOnPort`, `eval`/`data:` entries, worker `resourceLimits`, `SharedArrayBuffer` sharing |
+| `node:child_process` | `spawn`, `execFile`, `fork`, `exec`, `ChildProcess` streams/events, `kill` | `spawnSync`/`execFileSync`/`execSync`, `send` handles (`ERR_INVALID_HANDLE_TYPE`), shell quoting helpers, detached/process groups |
 | `process` | `pid`/`ppid`/`argv0`/`execPath`, `send`/`disconnect`/`connected`, `exit`/`exitCode`, `kill`, `stdin` stream | `process.env` inheritance policy |
-| bridge | `processSpawn`/`processWrite`/`processEnd`/`processKill`/`processSend`/`pollProcessEvents`, `workerSpawn`/`workerSend`/`workerTerminate`/`pollWorkerEvents`, `portCreate`/`portPost`/`portClose` | handle passing, transferables |
+| bridge | `processSpawn`/`processWrite`/`processEnd`/`processKill`/`processSend`/`pollProcessEvents`, `workerSpawn`/`workerSend`/`workerTerminate`/`pollWorkerEvents`, `portCreate`/`portPost`/`portClose`, `sharedBufferRewrap` | handle passing, transferables |
 | capabilities | `[capabilities] process` | worker limits, shell allowlist semantics refinement |
 
 ## Alternatives considered
@@ -391,9 +397,15 @@ payloads).
   (with `cause`) and transferable `ArrayBuffer`s are covered; `ArrayBuffer`
   transfer detaches the sender through `ArrayBuffer.prototype.transfer` while
   the bytes cross as base64, and `structuredClone` supports the same transfer
-  list. Cycles and shared references are preserved. `SharedArrayBuffer` is
-  rejected with `DataCloneError` (true cross-realm shared memory is not
-  exposed), and `sendHandle` remains for a later phase.
+  list. Cycles and shared references are preserved. `SharedArrayBuffer` shares
+  memory across worker realms of the same process (the message carries the
+  sender's block out-of-band and the receiver gets a new JS SAB over the same
+  storage; `structuredClone` shares memory too). Fork IPC (`child.send` /
+  `process.send`) and `v8.serialize` still reject `SharedArrayBuffer` with
+  `DataCloneError`, because those frames are JSON over an OS pipe and
+  cross-process shared memory is out of scope. `sendHandle` (passing
+  `net.Socket`/`net.Server` handles) is an explicit error:
+  `ERR_INVALID_HANDLE_TYPE`.
 - **Windows process and IPC primitives.** Named pipes, handle inheritance and
   process-tree termination live in `crates/korvid/src/win32.rs` (an audited
   FFI module). Job objects terminate a child's whole tree (realm teardown,
@@ -454,8 +466,15 @@ and `resourceLimits.maxYoungGenerationSizeMb` the young-generation byte ceiling
 (`codeRangeSizeMb` is accepted but not enforced). Messages use a JSON clone subset
 (primitives, arrays, plain objects, Date/RegExp/Error with `cause`, Map/Set,
 `DataView` and binary views as base64, with shared references and cycles
-preserved through reference tags; `SharedArrayBuffer` is rejected with
-`DataCloneError`); ports and `ArrayBuffer`s can be transferred (ports move
+preserved through reference tags; `SharedArrayBuffer` shares memory across
+worker realms: the encoder tags a SAB as `["S", i]` and passes the attachment
+objects to the bridge as extra positional arguments, the host reads them with
+`slag::buffer_info` (requiring `is_shared`) and the receiving realm rewraps the
+`SharedBuffer` block as a new JS `SharedArrayBuffer` through
+`Context::shared_array_buffer_from_shared`; typed-array/`DataView` views over
+a SAB cross by constructor, offset and length so `view.buffer === sab` within a
+message; fork IPC and `v8.serialize` still reject SAB with `DataCloneError`);
+ports and `ArrayBuffer`s can be transferred (ports move
 their endpoint id; transferring a buffer copies its bytes into the frame and
 detaches the sender's buffer through `ArrayBuffer.prototype.transfer`, and
 detached buffers are rejected with `DataCloneError`). Dev reload drops the old
@@ -494,8 +513,11 @@ preserved) are available. On Unix the IPC transport is a mode-0600 Unix
 domain socket in the temp directory (falling back to `/tmp` when the temp path
 is too long), authenticated with the same random token handshake; Windows uses
 a named pipe (`\\.\pipe\korvid-ipc-<random>`, overlapped I/O, the same token
-handshake) and other platforms a loopback TCP listener. Transfer lists and
-`sendHandle` are rejected or ignored.
+handshake) and other platforms a loopback TCP listener. Fork IPC has no
+transfer lists (the sender's buffers are copied as base64 and `ArrayBuffer`
+transfer entries are rejected), `SharedArrayBuffer` is rejected with
+`DataCloneError`, and `sendHandle` throws `ERR_INVALID_HANDLE_TYPE` on both
+`child.send` and `process.send`.
 
 Phase 4 (sync APIs) has started: `spawnSync`, `execFileSync` and `execSync` run
 a child to completion on the calling realm's thread with the same capability
@@ -534,8 +556,34 @@ realm with a signal listener counts as active work. Windows job objects kill
 the child's tree on `kill` with `tree` and on realm teardown, and
 `worker_threads` `resourceLimits.maxYoungGenerationSizeMb` sets the realm's
 young-generation byte ceiling through Slag's `set_max_young_space`
-(`young_generation_limit`). `SharedArrayBuffer` sharing and `sendHandle`
-remain open.
+(`young_generation_limit`).
+
+Phase 5's remaining items have landed: `SharedArrayBuffer` is shared across
+worker realms in the same process. The JS encoder assigns each distinct SAB in
+a message a local index into an attachments array (tagged `["S", i]`) and the
+JS passes the attachment objects to the bridge as extra positional arguments
+(`portPost(portId, data, transfersJson, ...attachments)` and
+`workerSpawn(source, payload, ...attachments)`); the host reads them via
+`slag::buffer_info`, requires `is_shared`, and carries `(SharedBuffer,
+byte_length)` attachments out-of-band with the queued message or worker data.
+The receiving realm rewraps the block as a new JS `SharedArrayBuffer` via
+`Context::shared_array_buffer_from_shared`: for port events the batch encodes
+per-event `shared: [offset, count]` spans, and `install_worker_globals` installs
+`__korvid_worker_data_shared` before the refresh decodes `workerData`. Views
+over a SAB cross by constructor, offset and length, so `view.buffer === sab`
+holds within a message; `structuredClone` shares SAB memory through the
+`sharedBufferRewrap` bridge function. Root `Cargo.toml` enables Slag's `workers`
+feature, which makes `SharedBuffer` `Arc`-based (`Send + Sync`, real atomics, a
+stable `block_id()`), so the process-wide Atomics wait/notify registry works
+across realms on different threads. Worker realms set `[[CanBlock]]`
+(`Context::set_can_block(true)`) so `Atomics.wait` works there, while the main
+realm keeps the default (`false`) and `Atomics.notify` from it wakes a worker.
+Fork IPC and `v8.serialize` still reject `SharedArrayBuffer` with
+`DataCloneError` (cross-process shared memory is out of scope). `sendHandle`
+now throws an error with `code = "ERR_INVALID_HANDLE_TYPE"` and message
+`Sending handles (net.Socket/net.Server) over fork IPC is not supported`
+(callback-deferred when a callback is given, otherwise thrown) on `child.send`
+and `process.send`.
 
 ## Files likely touched
 

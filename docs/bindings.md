@@ -772,8 +772,12 @@ through the host pump; workers are realm-scoped, run from source or compiled
 snapshot bundles, may spawn nested workers (worker ids are process-global in
 the shared port hub) and are terminated on dev reload. Port messages copy the
 structured-clone subset, can transfer `MessagePort`s and `ArrayBuffer`s (the
-sender's buffer is detached via `ArrayBuffer.prototype.transfer`), and
-`receiveMessageOnPort` dequeues a pending message synchronously. Worker
+sender's buffer is detached via `ArrayBuffer.prototype.transfer`), share
+`SharedArrayBuffer` memory across worker realms in the same process (the
+sender's block rides with the message and the receiver gets a new JS SAB over
+the same storage, so `Atomics` and `structuredClone` share memory; worker
+realms may block in `Atomics.wait`), and `receiveMessageOnPort` dequeues a
+pending message synchronously. Worker
 entries may be bundle modules, `data:` URLs or `eval: true` inline sources
 (compiled builds compile the inline source into the restored realm), and
 `resourceLimits.stackSizeMb` sizes the worker thread stack,
@@ -792,8 +796,9 @@ module, and pumps its IPC queue in a headless loop until the channel closes or
 no referenced work remains; its structured clone subset covers primitives,
 arrays, plain objects, Date/RegExp/Error with `cause`, Map/Set and binary
 views (including `DataView`) as base64, preserving shared references and
-cycles; `SharedArrayBuffer` is rejected with `DataCloneError` (no
-transferables for fork IPC). Async `exec`/`execFile`
+cycles; `SharedArrayBuffer` is rejected with `DataCloneError` and `sendHandle`
+throws `ERR_INVALID_HANDLE_TYPE` (no transferables for fork IPC). Async
+`exec`/`execFile`
 honor `maxBuffer`, `timeout`, `killSignal`, `encoding` and an `AbortSignal`;
 a timeout, `maxBuffer` overflow or abort signals the child's process group on
 Unix (on Windows the child's job object), so a command the shell forked

@@ -1088,8 +1088,9 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   packaged build; `options.execPath` runs that executable's own snapshot.
   IPC uses a mode-0600 Unix domain socket in the temp directory on Unix, and a
   named pipe on Windows (`\\.\pipe\korvid-ipc-<random>`), with a random token
-  handshake (no transfer lists or `sendHandle`; the structured-clone subset
-  preserves shared references and cycles).
+  handshake (no transfer lists; `sendHandle` throws `ERR_INVALID_HANDLE_TYPE`;
+  `SharedArrayBuffer` is rejected with `DataCloneError` over fork IPC; the
+  structured-clone subset preserves shared references and cycles).
   `spawnSync`/`execFileSync`/`execSync` are available and block the calling
   realm's thread until the child exits (in the main UI realm that blocks the
   window/event loop; use them from tests, fork children or with care). Async

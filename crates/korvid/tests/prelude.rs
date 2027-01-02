@@ -4320,15 +4320,10 @@ for (const value of [() => {}, Symbol("x")]) {
   }
 }
 const sharedBuffer = new SharedArrayBuffer(4);
-const sharedErrors = [];
-for (const value of [sharedBuffer, new Uint8Array(sharedBuffer)]) {
-  try {
-    structuredClone(value);
-    sharedErrors.push("none");
-  } catch (error) {
-    sharedErrors.push(error.name);
-  }
-}
+const sharedCopy = structuredClone(sharedBuffer);
+const sharedView = new Uint8Array(sharedBuffer);
+const sharedViewCopy = structuredClone(sharedView);
+sharedViewCopy[1] = 7;
 
 const target = new EventTarget();
 const order = [];
@@ -4452,7 +4447,12 @@ globalThis.__core_probe = {
     structuredClone(10n) === 10n,
   ],
   cloneErrors: cloneErrors,
-  sharedErrors: sharedErrors.join(","),
+  shared: [
+    sharedCopy instanceof SharedArrayBuffer,
+    sharedCopy === sharedBuffer,
+    sharedViewCopy !== sharedView && sharedViewCopy.buffer === sharedView.buffer,
+    new Uint8Array(sharedCopy)[1] === 7 && sharedView[1] === 7,
+  ],
   cloneTransfer: [
     transferBuffer.byteLength,
     transferBuffer.detached,
@@ -4546,7 +4546,7 @@ globalThis.__core_probe = {
         probe["cloneErrors"],
         serde_json::json!(["DataCloneError", "DataCloneError"])
     );
-    assert_eq!(probe["sharedErrors"], "DataCloneError,DataCloneError");
+    assert_eq!(probe["shared"], serde_json::json!([true, true, true, true]));
     assert_eq!(
         probe["cloneTransfer"],
         serde_json::json!([0, true, 4, "5,6,7,8", "DataCloneError,DataCloneError,DataCloneError"])

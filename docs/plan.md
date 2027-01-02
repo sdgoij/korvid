@@ -282,5 +282,6 @@ Process-tree teardown on Unix is implemented; worker `eval`/data-URL entries
 (including compiled builds), `resourceLimits.stackSizeMb`,
 `resourceLimits.maxOldGenerationSizeMb` and
 `resourceLimits.maxYoungGenerationSizeMb` are supported. Windows job objects
-and named-pipe IPC are implemented. `SharedArrayBuffer` sharing and `sendHandle`
-remain open.
+and named-pipe IPC are implemented. `SharedArrayBuffer` memory is shared across
+worker realms in the same process (not over fork IPC), and `sendHandle` throws
+`ERR_INVALID_HANDLE_TYPE`.
