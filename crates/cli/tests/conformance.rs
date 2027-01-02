@@ -678,7 +678,7 @@ fn module_top_level_navigator_reads_compile_and_match_runtime() -> Result<(), St
         dir.path(),
         "src/main.js",
         br##"import { div } from "korvid";
-import { userAgent, platform, language, touchPoints } from "./probe.js";
+import { userAgent, platform, language, touchPoints, processPlatform, processArch, processVersion, processKorvid } from "./probe.js";
 
 export default async function main(app) {
   await app.openWindow({ title: "nav", width: 400, height: 300 }, () =>
@@ -686,7 +686,11 @@ export default async function main(app) {
       .child("ua=" + userAgent)
       .child("platform=" + platform)
       .child("language=" + language)
-      .child("touch=" + touchPoints),
+      .child("touch=" + touchPoints)
+      .child("nodePlatform=" + processPlatform)
+      .child("nodeArch=" + processArch)
+      .child("nodeVersion=" + processVersion)
+      .child("nodeKorvid=" + processKorvid),
   );
 }
 "##,
@@ -694,11 +698,15 @@ export default async function main(app) {
     write(
         dir.path(),
         "src/probe.js",
-        br##"// Top-level navigator reads evaluate at build time (host-free, ADR 017).
+        br##"// Top-level navigator/process reads evaluate at build time (host-free, ADR 017).
 export const userAgent = navigator.userAgent;
 export const platform = navigator.platform;
 export const language = navigator.language.toLowerCase();
 export const touchPoints = navigator.maxTouchPoints;
+export const processPlatform = process.platform;
+export const processArch = process.arch;
+export const processVersion = process.version;
+export const processKorvid = process.versions.korvid;
 "##,
     );
     check::check(dir.path()).map_err(|error| format!("check failed: {error}"))?;
@@ -722,6 +730,14 @@ export const touchPoints = navigator.maxTouchPoints;
     assert!(tree.contains(&platform), "{tree}");
     assert!(tree.contains("language=en-us"), "{tree}");
     assert!(tree.contains("touch=0"), "{tree}");
+    let node_platform = format!("nodePlatform={}", korvid::prelude_source::PROCESS_PLATFORM);
+    let node_arch = format!("nodeArch={}", korvid::prelude_source::PROCESS_ARCH);
+    let node_version = format!("nodeVersion=v{}", korvid::prelude_source::HOST_VERSION);
+    let node_korvid = format!("nodeKorvid={}", korvid::prelude_source::HOST_VERSION);
+    assert!(tree.contains(&node_platform), "{tree}");
+    assert!(tree.contains(&node_arch), "{tree}");
+    assert!(tree.contains(&node_version), "{tree}");
+    assert!(tree.contains(&node_korvid), "{tree}");
     Ok(())
 }
 

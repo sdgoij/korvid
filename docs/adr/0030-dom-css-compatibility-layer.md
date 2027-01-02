@@ -560,9 +560,15 @@ flowchart LR
     platform (`Win32`/`MacIntel`/`Linux x86_64`, matching `processPlatform()`)
     into the prelude source, and both the runtime host and the CLI compile path
     use it; a cross-target snapshot carries the build host's platform string.
-    `navigator.clipboard` keeps its lazy host bridge; `process.versions` stays a
-    runtime-only getter and is the next build-time host call the xterm probe
-    hits.
+    `navigator.clipboard` keeps its lazy host bridge. `process.platform`,
+    `process.arch`, `process.version` and `process.versions.korvid` are static
+    data from the same injected constants (`PROCESS_PLATFORM`/`PROCESS_ARCH`,
+    Node's names, matching `processPlatform()`/`processArch()`);
+    `process.versions` is a cached object that adds `napi` when the bridge is
+    installed (the host-free build-time read sees only `korvid`). The other
+    `process` getters (`pid`/`ppid`, `cwd`, …) remain runtime-only
+    bridge calls and are the next build-time hazard if a package reads them at
+    module top level.
   - **`DomWindow` delegation.** `DomWindow` keeps its own members and exposes
     the realm's web APIs through getters resolving `globalThis[name]` on read
     (`requestAnimationFrame`, timers, `queueMicrotask`, `navigator`,

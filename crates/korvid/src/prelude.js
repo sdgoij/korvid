@@ -7400,6 +7400,10 @@ function installProcessBasics() {
     }
   }
   const processListeners = new Map();
+  // Built lazily so `process.versions` is host-free during build-time module
+  // evaluation (the injected constants carry the same values at build time and
+  // at runtime); the N-API field is only reported when the bridge is installed.
+  let processVersions = null;
   function addProcessListener(event, listener, once) {
     if (typeof listener !== "function") {
       throw new TypeError("process.on: listener is not a function");
@@ -7670,34 +7674,39 @@ function installProcessBasics() {
     configurable: true,
   });
   defineIfAbsent("platform", {
-    get() {
-      return bridge().processPlatform();
-    },
+    value: "__KORVID_PRELUDE_PROCESS_PLATFORM__",
+    writable: true,
     enumerable: true,
     configurable: true,
   });
   defineIfAbsent("arch", {
-    get() {
-      return bridge().processArch();
-    },
+    value: "__KORVID_PRELUDE_PROCESS_ARCH__",
+    writable: true,
     enumerable: true,
     configurable: true,
   });
   defineIfAbsent("version", {
-    get() {
-      return "v" + bridge().processVersion();
-    },
+    value: "v__KORVID_PRELUDE_VERSION__",
+    writable: true,
     enumerable: true,
     configurable: true,
   });
   defineIfAbsent("versions", {
     get() {
-      const versions = { korvid: bridge().processVersion() };
-      const napi = bridge().processNapiVersion();
-      if (napi !== null && napi !== undefined) {
-        versions.napi = napi;
+      if (processVersions === null) {
+        processVersions = { korvid: "__KORVID_PRELUDE_VERSION__" };
+        try {
+          const napi = bridge().processNapiVersion();
+          if (napi !== null && napi !== undefined) {
+            processVersions.napi = napi;
+          }
+        } catch (error) {
+          // Host-free build-time evaluation has no N-API bridge; the runtime
+          // adds the field on its first read.
+          void error;
+        }
       }
-      return versions;
+      return processVersions;
     },
     enumerable: true,
     configurable: true,

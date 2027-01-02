@@ -4340,6 +4340,56 @@ globalThis.__navigator_probe = {
 }
 
 #[test]
+fn process_fields_are_static_data_with_the_injected_build_constants() -> Result<(), Box<dyn Error>> {
+    // `process.platform`/`arch`/`version`/`versions` are read at top level by
+    // packages (xterm's Node detection), so they must not reach the bridge
+    // during build-time module evaluation (ADR 017).
+    let source = prelude();
+    assert!(
+        !source.contains("__KORVID_PRELUDE"),
+        "prelude still has an uninjected token"
+    );
+    let mut context = context()?;
+    let probe = r#"
+import "korvid";
+
+const names = ["platform", "arch", "version"];
+globalThis.__process_probe = {
+  platform: process.platform,
+  arch: process.arch,
+  version: process.version,
+  korvid: process.versions.korvid,
+  versionsSame: process.versions === process.versions,
+  getters: names.filter((name) => typeof Object.getOwnPropertyDescriptor(process, name).get === "function"),
+};
+"#;
+    evaluate(&mut context, "probe.js", probe)?;
+    let probe = global_json(&mut context, "globalThis.__process_probe")?;
+    assert_eq!(
+        probe["platform"],
+        serde_json::json!(korvid::prelude_source::PROCESS_PLATFORM)
+    );
+    assert_eq!(probe["arch"], serde_json::json!(korvid::prelude_source::PROCESS_ARCH));
+    assert_eq!(
+        probe["version"],
+        serde_json::json!(format!("v{}", korvid::prelude_source::HOST_VERSION))
+    );
+    assert_eq!(probe["korvid"], serde_json::json!(korvid::prelude_source::HOST_VERSION));
+    assert_eq!(probe["versionsSame"], serde_json::json!(true));
+    assert_eq!(probe["getters"], serde_json::json!([]));
+    assert!(
+        source.contains(&format!("value: \"{}\"", korvid::prelude_source::PROCESS_PLATFORM)),
+        "the prelude must carry the injected process.platform constant"
+    );
+    assert!(
+        source.contains(&format!("value: \"{}\"", korvid::prelude_source::PROCESS_ARCH)),
+        "the prelude must carry the injected process.arch constant"
+    );
+    let _ = source;
+    Ok(())
+}
+
+#[test]
 fn web_core_objects_support_urls_events_and_structured_clone() -> Result<(), Box<dyn Error>> {
     let mut context = context()?;
     let probe = r##"
@@ -4849,6 +4899,11 @@ globalThis.__node_probe = {
 "##;
     evaluate(&mut context, "probe.js", probe)?;
     let probe = global_json(&mut context, "globalThis.__node_probe")?;
+    let sep = if korvid::prelude_source::PROCESS_PLATFORM == "win32" {
+        "\\"
+    } else {
+        "/"
+    };
     assert_eq!(
         probe["path"],
         serde_json::json!([
@@ -4871,7 +4926,7 @@ globalThis.__node_probe = {
             ".txt",
             true,
             false,
-            "/"
+            sep
         ])
     );
     assert_eq!(
@@ -4879,12 +4934,12 @@ globalThis.__node_probe = {
         serde_json::json!([
             true,
             "app.js,--x",
-            "linux",
-            "x64",
+            korvid::prelude_source::PROCESS_PLATFORM,
+            korvid::prelude_source::PROCESS_ARCH,
             "/work",
             "/work",
-            "v0.1.0",
-            "0.1.0",
+            format!("v{}", korvid::prelude_source::HOST_VERSION),
+            korvid::prelude_source::HOST_VERSION,
             1234,
             "1",
             "function"
@@ -4929,6 +4984,11 @@ globalThis.__node_probe = {
             "function"
         ])
     );
+    let file_path = if korvid::prelude_source::PROCESS_PLATFORM == "win32" {
+        "\\tmp\\a b"
+    } else {
+        "/tmp/a b"
+    };
     assert_eq!(
         probe["url"],
         serde_json::json!([
@@ -4937,7 +4997,7 @@ globalThis.__node_probe = {
             "1,2",
             "https://example.com/a?b=1",
             "https://example.com/c",
-            "/tmp/a b",
+            file_path,
             "file:///tmp/a%20b"
         ])
     );

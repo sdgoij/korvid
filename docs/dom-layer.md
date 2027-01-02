@@ -916,8 +916,11 @@ slice the [`dom-probe.md`](dom-probe.md) probe observed first for
   build time, so a cross-target build (CLI on one OS, runner for another)
   carries the build host's platform string; the payload itself stays
   target-independent. `navigator.clipboard` is unchanged (its methods call the
-  host lazily); `process.versions`/`process.platform` remain runtime-only bridge
-  getters and still fail as named build-time host calls.
+  host lazily). `process.platform`, `process.arch`, `process.version` and
+  `process.versions.korvid` are static data from the same injected constants
+  (`PROCESS_PLATFORM`/`PROCESS_ARCH`, Node's names); `process.versions` is a
+  cached object that adds `napi` when the bridge is installed. The other
+  `process` getters (`pid`/`ppid`, `cwd`, …) remain runtime-only bridge calls.
 - **`window` as a view of the realm's globals.** `DomWindow` keeps its own
   members (`document`, `innerWidth`/`innerHeight`, `getComputedStyle`,
   `addEventListener`/`removeEventListener`/`dispatchEvent`) and adds getters

@@ -297,15 +297,33 @@ error: evaluating `src/main.js`: Error: korvid: process.versions is not availabl
 ```
 
 Observed: the build-time `navigator.userAgent` failure is gone (`xterm.mjs`
-line 45 now reads the static constant); the next build-time host call is the
+line 45 now reads the static constant); the next build-time host call was the
 prelude's `process.versions` getter (prelude line 7695). Reading `xterm.mjs`
 line 45 shows the only `process?.versions` read there is xterm's Node
 environment detection (`typeof process<"u"&&typeof process?.versions?.node=="string"`
 around character 3509; the reported stack column 3012 is the compiled span for
-the surrounding statement). **Remaining blocker (observed):** `process.versions`
-(and `process.platform`) are still runtime-only bridge getters; a build-time
-safe `process.versions`/`process.platform` would unblock the next `check` step
-but was outside this batch's navigator scope.
+the surrounding statement).
+
+**Follow-up (same day): `process.platform`/`arch`/`version`/`versions` made
+build-time-safe.** The prelude source now injects the target platform
+(`win32`/`darwin`/`linux`), architecture (`x64`/`arm64`/`ia32`) and version
+constants alongside the navigator ones (`crates/korvid/src/prelude_source.rs`),
+so those four `process` fields are plain data (same values at build time and at
+runtime); `process.versions` is a cached object with `korvid` and, when the
+bridge is installed, `napi`. `korvid check` then gets past xterm's module
+evaluation and fails later, in the compiled-snapshot encoder:
+
+```
+error: cannot compile the project into a snapshot: a data view (a data view's
+buffer and geometry are not carried yet, and an ordinary object is not what it
+is)
+```
+
+**Remaining blocker (observed, Slag):** the compiled snapshot cannot carry a
+`DataView` (xterm keeps a `DataView` in module-level state); Slag's snapshot
+encoder refuses it at `crates/runtime/src/snapshot.rs:2754-2759`. Carrying a
+DataView (buffer + byte offset + byte length, like a typed array's buffer) in
+the Slag snapshot is the next step before `korvid check` can compile xterm.
 
 `korvid test` (exit 0, 4 test files, 4 passed):
 
