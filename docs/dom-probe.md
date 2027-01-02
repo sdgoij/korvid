@@ -325,6 +325,25 @@ encoder refuses it at `crates/runtime/src/snapshot.rs:2754-2759`. Carrying a
 DataView (buffer + byte offset + byte length, like a typed array's buffer) in
 the Slag snapshot is the next step before `korvid check` can compile xterm.
 
+**Follow-up (same day): Slag snapshot carries `DataView`.** Slag commit
+`15260b56` (`feat(snapshot): carry DataView in the compiled snapshot`, local
+until pushed; snapshot format version 4) writes a `DataView` as its own record
+(buffer serial, byte offset, fixed byte length or the auto-length flag, plus
+the object part) and restores it through a prototype-direct helper. With a
+debug CLI built against that Slag revision, `korvid check` in the xterm probe
+now succeeds (exit 0):
+
+```
+ok: dom-probe-xterm (2 files, snapshot payload 4776655 bytes, 4 test files)
+```
+
+The snapshot-payload `DataView` blocker is gone. Headless `korvid test`
+behaviour is unchanged (the disk runner compiles modules directly, not via the
+snapshot): `open(container)` still stops at `DprMonitor._updateDpr` → missing
+`window.matchMedia` (observed above). Monaco's `korvid check` still fails
+earlier, at module classification (`esm/vs/index.js: Cannot use import
+statement outside a module`), unrelated to the snapshot.
+
 `korvid test` (exit 0, 4 test files, 4 passed):
 
 ```
@@ -363,10 +382,10 @@ mean `open()` succeeded.
 
 Next batch candidates (ordered): `window.matchMedia`/`MediaQueryList` and its
 change events (the observed `open()` blocker, also needed by
-`@xterm/addon-fit` indirectly through layout reads), a build-time-safe
-`process.versions`/`process.platform` (the observed `korvid check` blocker),
-then `getSelection`/`Selection`/`Range` and CSS features as in the recommended
-order above. `document.queryCommandSupported` remains a soft, guarded gap.
+`@xterm/addon-fit` indirectly through layout reads), then `getSelection`/
+`Selection`/`Range` and CSS features as in the recommended order above.
+`document.queryCommandSupported` remains a soft, guarded gap; the Monaco ESM
+module-classification slice remains open (see the recommended order).
 
 ## Global conflict: `ResizeObserver` (observed, fixed)
 
@@ -538,6 +557,9 @@ Cross-referenced to the limitations already recorded in
    take a real `@xterm/xterm` from `korvid check` through `Terminal.open()` to
    its first paint decisions. Re-probe `open`/`write` in
    `scratch/dom-probe/xterm` after each step and record the next blocker.
+   Status: `korvid check` now passes (Slag `15260b56` carries `DataView` in the
+   snapshot); the remaining observed `open()` blocker is
+   `window.matchMedia` (item 3).
 2. **Module-model slice (CLI/deps, not DOM).** Classify ESM `.js` files reached
    through `exports` import conditions as ESM even without `"type": "module"`
    (Monaco unblocks `korvid check` here). This is a build-time rule, distinct
