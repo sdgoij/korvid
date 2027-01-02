@@ -465,7 +465,11 @@ Package resolution follows an npm-compatible subset, evaluated once by
    `[npm].conditions`, then `default`. `"types"` is not a runtime condition.
    The active module condition follows the referrer: app and package ESM
    imports and literal `import()` use `import`, while CommonJS `require()`
-   edges use `require` (with `main`/`module` fallback per mode).
+   edges use `require` (with `main`/`module` fallback per mode). Targets
+   selected by the `import` condition (and `.mjs` targets) compile as ESM even
+   when the package has no `"type": "module"`, and their relative `.js`/`.jsx`
+   imports inherit ESM; `require`-condition and plain string targets stay under
+   the package `type` rule.
 5. Without `exports`, fall back to `main` (and `module` as an opt-in bundler
    convention before `main` if needed), then `index.js`; extensionless and
    directory-index resolution follow npm rules for package files.

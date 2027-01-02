@@ -23,7 +23,7 @@ use thiserror::Error;
 pub use crate::dependency_spec::DependencySpec;
 pub use crate::exports::{
     ExportKind, resolve_package_specifier, resolve_package_specifier_for, resolve_package_subpath,
-    resolve_package_subpath_for, split_package_specifier, uses_module_field,
+    resolve_package_subpath_for, split_package_specifier, uses_esm_export, uses_module_field,
 };
 pub use crate::integrity::{
     HashAlgorithm, Integrity, VerifiedIntegrity, hash_hex, parse_integrity, sha1_hex, sha512_hex, sri_sha1, sri_sha512,

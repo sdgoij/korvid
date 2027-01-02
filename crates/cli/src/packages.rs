@@ -53,7 +53,8 @@ pub struct PackageRoot {
     pub package_type: Option<String>,
     /// Selected package-relative files compiled as ESM even though
     /// `package_type` is not `"module"` (resolved through the bundler-style
-    /// `module` field), sorted.
+    /// `module` field or an `exports` `import`/`module` condition, and their
+    /// relative `.js`/`.jsx` imports), sorted.
     pub esm_files: Vec<String>,
 }
 
@@ -614,7 +615,7 @@ impl<'a> GraphBuilder<'a> {
             specifier: specifier.to_owned(),
             message: error.to_string(),
         })?;
-        self.mark_module_field_esm(&key, &relative, ExportKind::Import, specifier, &name);
+        self.mark_esm_override(&key, &relative, ExportKind::Import, specifier, &name);
         Ok(Some(self.include_entry_file(&key, &relative)?))
     }
 
@@ -875,13 +876,18 @@ impl<'a> GraphBuilder<'a> {
         is_common_js(virtual_path, instance.package_json.package_type.as_deref())
     }
 
-    fn mark_module_field_esm(&mut self, key: &str, relative: &str, kind: ExportKind, specifier: &str, name: &str) {
+    /// Record `relative` as ESM-only when the resolution reaches it through a
+    /// non-standard ESM branch: the bundler-style `module` field or an
+    /// `exports` `import`/`module` condition target (or a `.mjs` target).
+    fn mark_esm_override(&mut self, key: &str, relative: &str, kind: ExportKind, specifier: &str, name: &str) {
         let esm = {
             let Some(instance) = self.instances.get(key) else {
                 return;
             };
             let exists = |path: &str| package_file_exists(&instance.file_set, path);
-            deps::uses_module_field(kind, &instance.package_json, name, specifier, &self.conditions, &exists)
+            let package = &instance.package_json;
+            deps::uses_module_field(kind, package, name, specifier, &self.conditions, &exists)
+                || deps::uses_esm_export(kind, package, name, specifier, &self.conditions, &exists)
         };
         if esm {
             self.esm_files
@@ -922,7 +928,7 @@ impl<'a> GraphBuilder<'a> {
         for import in &scan.imports {
             if is_relative_specifier(&import.specifier) {
                 let target = self.resolve_relative_import(key, virtual_path, &import.specifier)?;
-                if self.package_file_uses_module_field(key, virtual_path) {
+                if self.package_file_is_esm_override(key, virtual_path) {
                     self.propagate_esm_to_relative(key, &target);
                 }
             } else {
@@ -935,9 +941,10 @@ impl<'a> GraphBuilder<'a> {
         Ok(())
     }
 
-    /// Whether `virtual_path` is ESM only because it was reached through a
-    /// package's `module` field (the package itself is not `type: module`).
-    fn package_file_uses_module_field(&self, key: &str, virtual_path: &str) -> bool {
+    /// Whether `virtual_path` is ESM only because it was reached through an
+    /// ESM override (`module` field or an `exports` `import`/`module`
+    /// condition; the package itself is not `type: module`).
+    fn package_file_is_esm_override(&self, key: &str, virtual_path: &str) -> bool {
         let Some(instance) = self.instances.get(key) else {
             return false;
         };
@@ -945,9 +952,9 @@ impl<'a> GraphBuilder<'a> {
         self.esm_files.get(key).is_some_and(|files| files.contains(relative))
     }
 
-    /// Files that the `module` field entry imports are part of the same ESM
-    /// tree: a `.js`/`.jsx` relative import of an ESM-override file is ESM too,
-    /// even though the package has no `"type": "module"`.
+    /// Files that an ESM-override entry imports are part of the same ESM tree:
+    /// a `.js`/`.jsx` relative import of an ESM-override file is ESM too, even
+    /// though the package has no `"type": "module"`.
     fn propagate_esm_to_relative(&mut self, key: &str, virtual_path: &str) {
         let Some(instance) = self.instances.get(key) else {
             return;
@@ -1188,7 +1195,7 @@ impl<'a> GraphBuilder<'a> {
             specifier: specifier.to_owned(),
             message: error.to_string(),
         })?;
-        self.mark_module_field_esm(&target_key, &relative, kind, specifier, &name);
+        self.mark_esm_override(&target_key, &relative, kind, specifier, &name);
         self.include_entry_file(&target_key, &relative)
     }
 
@@ -3732,5 +3739,164 @@ node_api = true
         let message = error.to_string();
         assert!(message.contains("install, postinstall"), "{message}");
         assert!(message.contains("does not run package scripts"), "{message}");
+    }
+
+    #[test]
+    fn exports_import_condition_marks_esm_files_and_require_targets_stay_commonjs() {
+        let (_dir, root, store, manifest) = root_with_manifest(
+            r#"[package]
+name = "demo"
+
+[dependencies]
+monaco-editor = "0.58.0"
+cjs-wrapper = "^1.0.0"
+"#,
+        );
+        write_lockfile(
+            &root,
+            &[("monaco-editor", "0.58.0"), ("cjs-wrapper", "^1.0.0")],
+            &[],
+            vec![
+                locked_package("monaco-editor", "0.58.0", &[]),
+                locked_package("cjs-wrapper", "1.0.0", &[("monaco-editor", "0.58.0")]),
+            ],
+        );
+        write_package(
+            &store,
+            "monaco-editor",
+            "0.58.0",
+            &[
+                (
+                    "package.json",
+                    br#"{
+                        "name": "monaco-editor",
+                        "version": "0.58.0",
+                        "main": "./min/vs/editor/editor.main.js",
+                        "module": "./esm/vs/editor/editor.main.js",
+                        "exports": {
+                            ".": { "types": "./esm/vs/index.d.ts", "import": "./esm/vs/index.js", "require": "./min/vs/index.js" },
+                            "./*.js": "./esm/vs/*.js",
+                            "./*": "./esm/vs/*.js"
+                        }
+                    }"#,
+                ),
+                (
+                    "esm/vs/index.js",
+                    b"import { editor } from './editor/editor.main.js';\nexport { editor };\n",
+                ),
+                (
+                    "esm/vs/editor/editor.main.js",
+                    b"import { api } from './editor.api.js';\nexport const editor = api;\n",
+                ),
+                ("esm/vs/editor/editor.api.js", b"export const api = {};\n"),
+                (
+                    "min/vs/index.js",
+                    b"module.exports = require('./editor/editor.main.js');\n",
+                ),
+                ("min/vs/editor/editor.main.js", b"module.exports = {};\n"),
+            ],
+        );
+        write_package(
+            &store,
+            "cjs-wrapper",
+            "1.0.0",
+            &[
+                (
+                    "package.json",
+                    br#"{"name":"cjs-wrapper","version":"1.0.0","main":"index.cjs","dependencies":{"monaco-editor":"0.58.0"}}"#,
+                ),
+                ("index.cjs", b"module.exports = require(\"monaco-editor\");\n"),
+            ],
+        );
+        let app_files = vec![file_entry(
+            "src/main.js",
+            "import * as monaco from 'monaco-editor';\nimport 'monaco-editor/editor/editor.main.js';\nimport 'cjs-wrapper';\nconsole.log(monaco);\n",
+        )];
+        let graph = must(
+            build_package_graph(&root, &manifest, &app_files, &[], &store, ts::NodeEnv::Development),
+            "build graph",
+        );
+        let key = "monaco-editor@0.58.0";
+        let prefix = package_prefix(key, "monaco-editor");
+        assert_eq!(
+            graph.resolved_imports.root.get("monaco-editor").map(String::as_str),
+            Some(virtual_path(key, "monaco-editor", "esm/vs/index.js").as_str())
+        );
+        assert_eq!(
+            graph
+                .resolved_imports
+                .root
+                .get("monaco-editor/editor/editor.main.js")
+                .map(String::as_str),
+            Some(virtual_path(key, "monaco-editor", "esm/vs/editor/editor.main.js").as_str())
+        );
+        let monaco_root = match graph.roots.iter().find(|root| root.prefix == prefix) {
+            Some(root) => root,
+            None => panic!("monaco-editor package root should be selected"),
+        };
+        assert_eq!(
+            monaco_root.files,
+            vec![
+                "esm/vs/editor/editor.api.js".to_owned(),
+                "esm/vs/editor/editor.main.js".to_owned(),
+                "esm/vs/index.js".to_owned(),
+                "min/vs/editor/editor.main.js".to_owned(),
+                "min/vs/index.js".to_owned(),
+            ]
+        );
+        assert_eq!(monaco_root.package_type, None);
+        assert_eq!(
+            monaco_root.esm_files,
+            vec![
+                "esm/vs/editor/editor.api.js".to_owned(),
+                "esm/vs/editor/editor.main.js".to_owned(),
+                "esm/vs/index.js".to_owned(),
+            ]
+        );
+        let project = crate::project::Project {
+            root: root.clone(),
+            manifest: manifest.clone(),
+            files: Vec::new(),
+            resolved_imports: graph.resolved_imports.clone(),
+            package_roots: graph.roots.clone(),
+            store: Some(store.clone()),
+            native_assets: Vec::new(),
+            node_env: ts::NodeEnv::Development,
+        };
+        for esm_file in [
+            "esm/vs/index.js",
+            "esm/vs/editor/editor.main.js",
+            "esm/vs/editor/editor.api.js",
+        ] {
+            assert!(
+                !project.file_is_common_js(&virtual_path(key, "monaco-editor", esm_file)),
+                "{esm_file} should compile as ESM"
+            );
+        }
+        for cjs_file in ["min/vs/index.js", "min/vs/editor/editor.main.js"] {
+            assert!(
+                project.file_is_common_js(&virtual_path(key, "monaco-editor", cjs_file)),
+                "{cjs_file} should stay CommonJS"
+            );
+        }
+        assert_eq!(
+            graph.resolved_imports.packages,
+            vec![
+                korvid::ResolvedPackageImports {
+                    prefix: package_prefix("cjs-wrapper@1.0.0", "cjs-wrapper"),
+                    imports: BTreeMap::from([(
+                        "monaco-editor".to_owned(),
+                        virtual_path(key, "monaco-editor", "min/vs/index.js"),
+                    )]),
+                },
+                korvid::ResolvedPackageImports {
+                    prefix: package_prefix(key, "monaco-editor"),
+                    imports: BTreeMap::from([(
+                        "./editor/editor.main.js".to_owned(),
+                        virtual_path(key, "monaco-editor", "min/vs/editor/editor.main.js"),
+                    )]),
+                },
+            ]
+        );
     }
 }

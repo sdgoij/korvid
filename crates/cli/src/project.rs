@@ -428,8 +428,9 @@ impl Project {
     ///
     /// Package files follow Node rules from the owning package's `package.json`
     /// `type` (`ts::is_common_js_file`), except that a file resolved through a
-    /// package's `module` field is always ESM; app files are ESM unless they
-    /// use the explicit `.cjs` extension.
+    /// package's `module` field or an `exports` `import`/`module` condition (and
+    /// the relative `.js`/`.jsx` imports of such a file) is always ESM; app
+    /// files are ESM unless they use the explicit `.cjs` extension.
     pub fn file_is_common_js(&self, path: &str) -> bool {
         if path.starts_with(packages::VIRTUAL_ROOT) {
             let root = self

@@ -340,9 +340,28 @@ ok: dom-probe-xterm (2 files, snapshot payload 4776655 bytes, 4 test files)
 The snapshot-payload `DataView` blocker is gone. Headless `korvid test`
 behaviour is unchanged (the disk runner compiles modules directly, not via the
 snapshot): `open(container)` still stops at `DprMonitor._updateDpr` → missing
-`window.matchMedia` (observed above). Monaco's `korvid check` still fails
-earlier, at module classification (`esm/vs/index.js: Cannot use import
-statement outside a module`), unrelated to the snapshot.
+`window.matchMedia` (observed above). Monaco's `korvid check` failed earlier,
+at module classification (`esm/vs/index.js: Cannot use import statement
+outside a module`), unrelated to the snapshot.
+
+**Follow-up (same day): module-model slice — `exports` import conditions.**
+The package graph now marks files resolved through a package's `exports`
+under an `import`/`module` condition as ESM even without `"type": "module"`
+(the `module`-field override's sibling in `crates/deps/src/exports.rs`
+`uses_esm_export` / `crates/cli/src/packages.rs` `mark_esm_override`), and
+their relative `.js`/`.jsx` imports inherit ESM; `require`-condition targets
+and plain string targets stay under the package `type` rule. With the rebuilt
+debug CLI, `korvid check` in `scratch/dom-probe/monaco` gets past compilation
+and now fails during build-time module evaluation:
+
+```
+error: evaluating `src/main.js`: TypeError: Cannot read properties of null
+```
+
+The `esm/vs/index.js` classification blocker is gone (observed); this next
+error is left for the next slice (inferred: monaco reads a null
+`document.currentScript` or similar during module evaluation — not yet
+traced). xterm `korvid check` is unchanged and still passes.
 
 `korvid test` (exit 0, 4 test files, 4 passed):
 
@@ -567,6 +586,10 @@ Cross-referenced to the limitations already recorded in
    likely an ADR amendment or a new ADR with tests): plain `import './x.css'`
    needs a defined result (style injection/asset) before Monaco can compile.
    Do not attempt AMD/`min/` loading here.
+   Status: the `exports` import-condition classification is done (see "After
+   batch 1" follow-up); Monaco's observed `korvid check` error is now
+   `evaluating src/main.js: TypeError: Cannot read properties of null`
+   at build-time module evaluation. CSS imports remain open.
 3. **Selection + matchMedia slice.** `getSelection()`/`Selection`/`Range` and
    `selectionchange` backed by the host selection model, plus
    `matchMedia`/`MediaQueryList` and `@media` in the cascade. Both xterm and

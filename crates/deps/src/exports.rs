@@ -42,6 +42,8 @@
 //! - A non-root subpath resolves directly under the package root with the same
 //!   candidate search.
 
+use std::cell::Cell;
+
 use serde_json::{Map, Value};
 
 use crate::DepError;
@@ -264,6 +266,54 @@ pub fn uses_module_field(
     )
 }
 
+/// Whether an `Import`-mode resolution of `specifier` against `package` goes
+/// through a non-null `exports` map to an ES module target.
+///
+/// The `import` condition (and an explicit `module` condition) names an ES
+/// module branch even when the package declares no `"type": "module"`, so a
+/// target selected under one is marked ESM. A `.mjs` target is ESM by
+/// extension whichever branch selected it; a `.cjs` target always stays
+/// CommonJS. A plain string target (including `"./*": "./esm/vs/*.js"`
+/// subpath patterns) is selected by `require` as well, so it is only marked
+/// ESM when it resolves to `.mjs`; `.js` files in that tree are covered by
+/// relative-import propagation from an ESM override entry instead. `Require`
+/// lookups, `"type": "module"` packages (already classified by `type`),
+/// packages without `exports`, unknown packages and failed resolutions report
+/// `false`.
+pub fn uses_esm_export(
+    kind: ExportKind,
+    package: &PackageJson,
+    package_name: &str,
+    specifier: &str,
+    conditions: &[String],
+    exists: &dyn Fn(&str) -> bool,
+) -> bool {
+    if !matches!(kind, ExportKind::Import) {
+        return false;
+    }
+    if package.package_type.as_deref() == Some("module") {
+        return false;
+    }
+    let Some(exports) = package.exports.as_ref().filter(|exports| !exports.is_null()) else {
+        return false;
+    };
+    let Ok((name, subpath)) = split_package_specifier_detailed(specifier) else {
+        return false;
+    };
+    if name != package_name {
+        return false;
+    }
+    let resolver = Resolver::new(kind, package, package_name, conditions, exists);
+    let Ok(resolved) = resolver.resolve_exports(exports, &subpath) else {
+        return false;
+    };
+    let lower = resolved.to_ascii_lowercase();
+    if lower.ends_with(".cjs") {
+        return false;
+    }
+    lower.ends_with(".mjs") || resolver.used_esm_condition()
+}
+
 fn validate_name_segment(segment: &str) -> Result<(), String> {
     if segment.is_empty() {
         return Err("package name segment is empty".to_owned());
@@ -387,6 +437,9 @@ struct Resolver<'a> {
     package_name: &'a str,
     conditions: Vec<String>,
     exists: &'a dyn Fn(&str) -> bool,
+    /// Set when the successful resolution passed through an `import` or
+    /// `module` condition key.
+    esm_condition: Cell<bool>,
 }
 
 impl<'a> Resolver<'a> {
@@ -403,7 +456,12 @@ impl<'a> Resolver<'a> {
             package_name,
             conditions: active_conditions(kind, conditions),
             exists,
+            esm_condition: Cell::new(false),
         }
+    }
+
+    fn used_esm_condition(&self) -> bool {
+        self.esm_condition.get()
     }
 
     fn not_exported(&self, subpath: &str) -> DepError {
@@ -548,7 +606,12 @@ impl<'a> Resolver<'a> {
             }
             match self.evaluate_target(value, wildcard) {
                 Outcome::NoMatch => continue,
-                outcome => return outcome,
+                outcome => {
+                    if matches!(&outcome, Outcome::Found(_)) && matches!(key.as_str(), "import" | "module") {
+                        self.esm_condition.set(true);
+                    }
+                    return outcome;
+                }
             }
         }
         Outcome::NoMatch
@@ -1654,6 +1717,103 @@ mod tests {
             "pkg/sub",
             &conditions,
             &exists
+        ));
+    }
+
+    #[test]
+    fn uses_esm_export_reports_import_condition_and_mjs_targets() {
+        let esm_for = |kind: ExportKind, json: &str, specifier: &str, extra: &[&str], files: &[&str]| {
+            let package = package_from(json);
+            let conditions = condition_list(extra);
+            let available = file_set(files);
+            let exists = |path: &str| available.contains(path);
+            uses_esm_export(kind, &package, "pkg", specifier, &conditions, &exists)
+        };
+
+        // Conditional root: `import` selects ESM, `require` stays CommonJS.
+        let json = r#"{"exports": {".": {"import": "./esm/index.js", "require": "./min/index.js"}}}"#;
+        let files = ["esm/index.js", "min/index.js"];
+        assert!(esm_for(ExportKind::Import, json, "pkg", &[], &files));
+        assert!(!esm_for(ExportKind::Require, json, "pkg", &[], &files));
+
+        // JSON key order puts `require` first but Import mode still picks `import`.
+        let json = r#"{"exports": {".": {"require": "./min/index.js", "import": "./esm/index.js"}}}"#;
+        assert!(esm_for(ExportKind::Import, json, "pkg", &[], &files));
+        assert!(!esm_for(ExportKind::Require, json, "pkg", &[], &files));
+
+        // A plain string target is also resolvable through `require`, so it is
+        // not marked ESM even for an Import lookup.
+        let json = r#"{"exports": {".": "./esm/index.js"}}"#;
+        assert!(!esm_for(ExportKind::Import, json, "pkg", &[], &files));
+
+        // Exact subpath and wildcard pattern condition objects.
+        let json = r#"{"exports": {"./sub": {"import": "./esm/sub.js", "require": "./min/sub.js"}}}"#;
+        let files = ["esm/sub.js", "min/sub.js"];
+        assert!(esm_for(ExportKind::Import, json, "pkg/sub", &[], &files));
+        assert!(!esm_for(ExportKind::Require, json, "pkg/sub", &[], &files));
+
+        let json = r#"{"exports": {"./*": {"import": "./esm/*.js", "require": "./min/*.js"}}}"#;
+        let files = ["esm/feature.js", "min/feature.js"];
+        assert!(esm_for(ExportKind::Import, json, "pkg/feature", &[], &files));
+        assert!(!esm_for(ExportKind::Require, json, "pkg/feature", &[], &files));
+
+        // Monaco-shaped string-target patterns stay CommonJS unless the target
+        // is `.mjs`; `.js` files are covered by relative-import propagation.
+        let json = r#"{"exports": {"./*.js": "./esm/vs/*.js", "./*": "./esm/vs/*.js"}}"#;
+        let files = ["esm/vs/editor/editor.main.js"];
+        assert!(!esm_for(
+            ExportKind::Import,
+            json,
+            "pkg/editor/editor.main.js",
+            &[],
+            &files
+        ));
+
+        let json = r#"{"exports": {"./*": "./esm/*.mjs"}}"#;
+        let files = ["esm/feature.mjs"];
+        assert!(esm_for(ExportKind::Import, json, "pkg/feature", &[], &files));
+        assert!(!esm_for(ExportKind::Require, json, "pkg/feature", &[], &files));
+
+        // Nested conditions: the outer `import` key still selects ESM.
+        let json = r#"{"exports": {".": {"import": {"browser": "./esm/browser.js", "default": "./esm/default.js"}}}}"#;
+        let files = ["esm/browser.js", "esm/default.js"];
+        assert!(esm_for(ExportKind::Import, json, "pkg", &["browser"], &files));
+
+        // A `.mjs` target is ESM whichever condition or string selected it.
+        let json = r#"{"exports": {".": {"default": "./dist/index.mjs"}}}"#;
+        assert!(esm_for(ExportKind::Import, json, "pkg", &[], &["dist/index.mjs"]));
+        assert!(!esm_for(ExportKind::Require, json, "pkg", &[], &["dist/index.mjs"]));
+
+        // A `.cjs` target stays CommonJS even under the `import` condition.
+        let json = r#"{"exports": {".": {"import": "./index.cjs"}}}"#;
+        assert!(!esm_for(ExportKind::Import, json, "pkg", &[], &["index.cjs"]));
+
+        // `type: "module"` packages already classify by `type`, so no
+        // override is reported for them.
+        let json = r#"{"type": "module", "exports": {".": {"import": "./esm/index.js", "require": "./min/index.js"}}}"#;
+        let files = ["esm/index.js", "min/index.js"];
+        assert!(!esm_for(ExportKind::Import, json, "pkg", &[], &files));
+        assert!(!esm_for(ExportKind::Require, json, "pkg", &[], &files));
+
+        let json = r#"{"type": "module", "exports": "./index.js"}"#;
+        assert!(!esm_for(ExportKind::Import, json, "pkg", &[], &["index.js"]));
+
+        // Packages without a usable `exports` field report false.
+        let json = r#"{"main": "./index.js", "module": "./esm/index.js"}"#;
+        assert!(!esm_for(ExportKind::Import, json, "pkg", &[], &["esm/index.js"]));
+        let json = r#"{"exports": null, "main": "./index.js"}"#;
+        assert!(!esm_for(ExportKind::Import, json, "pkg", &[], &["index.js"]));
+
+        // Mismatched package name and failed resolutions report false.
+        let json = r#"{"exports": {".": {"import": "./esm/index.js"}}}"#;
+        assert!(!esm_for(ExportKind::Import, json, "other", &[], &["esm/index.js"]));
+        assert!(!esm_for(ExportKind::Import, json, "pkg", &[], &["missing.js"]));
+        assert!(!esm_for(
+            ExportKind::Import,
+            json,
+            "not a specifier",
+            &[],
+            &["esm/index.js"]
         ));
     }
 }
