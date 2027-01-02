@@ -1,4 +1,4 @@
-# DOM/CSS compatibility layer: phase 1 plan, phase 2 progress and phase 3 canvas prototype
+# DOM/CSS compatibility layer: phase 1 plan, phase 2 progress and phase 3 prototypes
 
 [ADR 030](adr/0030-dom-css-compatibility-layer.md) accepts an opt-in,
 host-owned DOM/CSS layer over GPUI and names five delivery phases. This note
@@ -77,8 +77,12 @@ joins them.
   over GPUI.
 - Phase 3 slice 1 (the `<canvas>` element with a 2D context prototype) is
   implemented; see "Phase 3" below for the supported subset and the recorded
-  approximations. Text editing/IME (`contenteditable`, multi-line selection,
-  caret) is the next slice and is not started.
+  approximations.
+- Phase 3 slice 2 (the multi-line text-editing/IME prototype: `TextEditModel`,
+  `<textarea>` and `contenteditable`, host-owned caret/selection/composition,
+  JS-applied DOM edits with `beforeinput`/`input`, GPUI `EntityInputHandler`)
+  is implemented; see "Phase 3" below for the exact supported keys, edits and
+  events and the documented omissions.
 
 **Phase-1 limitations recorded while implementing task 3:**
 
@@ -583,8 +587,12 @@ phase 3 landed as "Phase 3" below; text editing/IME is next.
 ADR 030's phase 3 is "text editing and canvas". Slice 1 lands the `<canvas>`
 element with a 2D context prototype: a browser-oriented app can create a
 canvas, call `getContext("2d")` and draw, and the DOM window paints the
-recorded display list. Text editing/IME (`contenteditable`, selection, caret,
-composition) is the next slice and is not implemented.
+recorded display list. Slice 2 lands the multi-line text-editing/IME prototype
+(`<textarea>` and `contenteditable`): a host-owned edit model, JS-applied DOM
+mutations with `beforeinput`/`input`, GPUI typing/IME through
+`EntityInputHandler`, and caret/selection/composition painting. See "Phase 3
+slice 2" below for its architecture, the exact supported keys/edits/events and
+the recorded omissions.
 
 - **Intrinsic size.** `<canvas>` is a replaced element whose intrinsic content
   size is the bitmap size: the `width`/`height` attributes parsed as
@@ -720,6 +728,145 @@ composition) is the next slice and is not implemented.
   the bitmap), and the `domPaintList` canvas ops are the record of what was
   drawn, not a rasterized result.
 
+### Phase 3 slice 2: text editing and IME prototype
+
+The edit model is pure Rust (`crates/web/src/text_edit.rs`): `TextEditModel`
+holds the text (only `\n` line breaks; `\r` is stripped), the selection
+(`anchor`/`caret` byte offsets) and the IME composition range (`marked`). It
+implements `insert_text`/`insert_line_break`/`delete_backward`/
+`delete_forward`/`delete_word_backward`/`delete_selection`/`select_all`/
+`set_selection(_utf16)`/`replace_utf16_range`/`replace_and_mark_utf16`/
+`unmark`/`set_text` and `move_caret(Left|Right|Up|Down|LineStart|LineEnd|
+DocStart|DocEnd|WordLeft|WordRight, extend)`; offsets crossing GPUI or JS are
+UTF-16 code units converted with the same snapping rules as the single-line
+input model. Up/Down follow **visual** lines (re-wrapped against the editing
+element's content width) keeping the x offset when a boundary has it (nearest
+boundary wins, ties prefer the earlier one; there is no stored goal column);
+Home/End go to the visual line start/end before any `\n`; WordLeft/WordRight
+skip to the previous/next word boundary (word chars are alphanumeric or `_`).
+`lay_out(width, measure)` takes a whitespace-preserving per-character measure
+(the host passes `TextMeasure::measure_preformatted`) and returns visual lines
+with byte ranges and x offsets; greedy wrapping breaks after the last space
+before an overflow else before the overflowing character. Geometry is derived
+from that layout: `caret_rect()`, `selection_rects()` and `marked_rects()` in
+text-content coordinates, with the `\n` byte contributing one `cell_width`
+cell so a selection that includes a line break is visible.
+
+**Text storage and layout.** A `contenteditable` host's text is its
+`textContent`; a `<textarea>`'s live value is stored the same way (one text
+node, or none when empty) instead of a separate dirty-value flag, so
+`value === defaultValue` always holds and `defaultValue` is an alias of
+`value`. Editable elements are `<textarea>` and any element whose nearest
+ancestor-or-self carrying a `contenteditable` attribute has `""`, `"true"` or
+`"plaintext-only"` (`"false"` is a non-editable island that also covers its
+descendants; `"inherit"`/unknown keeps walking). `<input>` and rich
+`contenteditable` are out of this prototype. `white-space` gained `pre` and
+`pre-wrap`; `TextMeasure::measure_preformatted`, the Taffy text leaf and the
+painter preserve spaces and hard newlines for them (drawn with GPUI
+`shape_text`, one shaped line per hard break plus wrapping), and the UA
+stylesheet gives `<textarea>` browser-like minimal defaults: `display: block`,
+`white-space: pre-wrap`, `font-family: monospace` (generic families still map
+to the platform UI font in the painter), a 1px solid `#888` border, 2px
+padding and a 300×48 content-box default size (author CSS wins per property;
+there is no `cols`/`rows` sizing). A `contenteditable` editing host defaults to
+`white-space: pre-wrap` at UA-normal weight, so author CSS overrides it.
+
+**Architecture: host model, JS mutation.** `DomHost` owns `editor: Option<
+DomEditor { node, model }>`. `DomHost::is_editable(node)` returns the editing
+element for a node; focusing an editable element (or a node inside one)
+attaches an editor over the DOM text with the caret at the end, and leaving
+focus (or detaching/removing the attribute) drops it (refocusing attaches a
+fresh caret-at-end model; the prototype keeps no selection across blur). The
+existing mousedown focus rule now also focuses the nearest `<textarea>` or
+`contenteditable` host (else `tabindex`, else `<body>`). The host mutates the
+model, then calls the JS global `__korvid_dom_editor_apply({ handle, text,
+inputType, data, selectionStart, selectionEnd })`: JS dispatches a bubbling
+cancelable `beforeinput` on the editing element, and unless `preventDefault()`
+was called sets the element's text through the wrapper (`textContent`, so
+`MutationObserver` records and dirty marking are the normal wrapper path),
+dispatches a bubbling `input`, and replies `{ applied, text, selectionStart,
+selectionEnd }` read from the DOM afterwards. The host resyncs the model from
+that reply (an `input` listener that rewrote the text or selection wins; the
+next keystroke edits the rewritten text). A prevented `beforeinput` restores
+the pre-edit model (text and selection) and fires no `input`. No `HostState`
+borrow is held while JS runs; `process_effects_app` schedules the repaint.
+`inputType` values: `insertText`, `insertLineBreak`, `insertCompositionText`,
+`deleteContentBackward`, `deleteContentForward`, `deleteWordBackward`,
+`insertFromPaste`, `deleteByCut`; `data` is the inserted text or `null`;
+`input.isComposing` is `true` for `insertCompositionText`.
+
+**Keys, typing and IME.** After a non-prevented DOM `keydown` targeted at (or
+inside) the editing element the host applies the default action: Backspace
+(`deleteContentBackward`; Ctrl/Cmd+Backspace `deleteWordBackward`), Delete
+(`deleteContentForward`), Enter (`insertLineBreak`, a `\n` on both `<textarea>`
+and `contenteditable`; there is no form submission), Left/Right by char (with
+Ctrl/Cmd or Alt: word movement), Up/Down by visual line, Home/End to the visual
+line start/end (Ctrl/Cmd: document start/end), all with Shift extending the
+selection, Ctrl/Cmd+A select all, Ctrl/Cmd+C copy, Ctrl/Cmd+X cut,
+Ctrl/Cmd+V paste from the GPUI clipboard. Consumed keys and prevented
+keydowns stop GPUI propagation so the key is not delivered twice. Printable
+text and IME composition arrive through GPUI's `EntityInputHandler`:
+`DomEditorInput` (a cached entity per window created by `domView()`) forwards
+`text_for_range`, `selected_text_range`, `marked_text_range`, `unmark_text`,
+`set_selected_text_range`, `text_length_utf16`, `accepts_text_input`,
+`replace_text_in_range` (typing → `insertText`) and
+`replace_and_mark_text_in_range` (composition → `insertCompositionText`, the
+marked range tracks the inserted composition text and the final commit is a
+`replace_text_in_range` that unmarks) to the host model. `DomView` raises
+`window.handle_input` only while an editor is attached, with the editing
+element's content box as the input bounds; `bounds_for_range` maps a UTF-16
+range to caret/selection rectangles one line high and
+`character_index_for_point` maps a window point to a UTF-16 offset through the
+layout.
+
+**Painting.** `DomView` prepaint returns the display list plus an
+`EditorOverlay` computed from the model layout against the editing element's
+content box (laid-out border box plus ancestor scroll offsets; transforms on
+or above the editable element are ignored by the overlay — a recorded
+prototype limitation): translucent blue selection quads, a 1px underline under
+the IME composition range and a static 1px caret (no blink timer), all clipped
+to the content box.
+
+**JS API.** `Element.contentEditable` (getter keywords `"true"`/`"false"`/
+`"plaintext-only"`/`"inherit"`; setter writes the attribute, `"inherit"`
+removes it, unknown values are ignored) and `Element.isContentEditable` (walks
+ancestors); `Element.value`/`defaultValue` (getter = `textContent`, setter
+replaces the children and, while focused, resets the caret to the end);
+`Element.selectionStart`/`selectionEnd`/`selectionDirection` (UTF-16 offsets,
+clamped; they report `0`/`0`/`"none"` and ignore assignments while the element
+is not the focused editor, and maintain the selection on the host model only
+while focused). New bridge functions: `domEditorSelection(node)` (returns
+`{ active, start, end, backward, length }`), `domEditorSetSelection(node,
+start, end, backward)` (clamped; no-op when not the editing node) and
+`domEditorTextChanged(node)` (resyncs the model from the DOM text and moves
+the caret to the end after a JS `value`/`defaultValue` write).
+
+**How IME is tested.** GPUI `test-support` cannot drive the platform text
+protocol, so `dom_view.rs` drives the cached `DomEditorInput` entity directly
+inside a `VisualTestContext` window: `replace_and_mark_text_in_range(Some(0..0),
+"にほん", Some(3..3))` asserts the composition text in the DOM, the
+`insertCompositionText` `beforeinput`/`input` events (with `isComposing: true`),
+the `marked_text_range`/`selected_text_range`/`text_length_utf16` replies,
+`replace_text_in_range(Some(0..3), "日本")` commits and unmarks, and
+`bounds_for_range`/`character_index_for_point` return the expected geometry.
+Typing, keys, clipboard, paste, `beforeinput` cancellation, contenteditable
+edits, listener rewrites and repaint are driven through
+`simulate_input`/`simulate_keystrokes` and JS state readback.
+
+**Phase-3 limitations (text editing slice 2).** No undo/redo, no rich
+`contenteditable` (the model is plain text and every edit replaces the
+editing element's children with one text node), no `<input>` editing, no form
+submission, no `selectionchange` event or `Selection`/`Range` API, no drag
+selection, mouse caret placement inside the editable element (a click focuses
+the element; it does not place the caret at the click point), no caret blink
+(static caret), no dead keys beyond GPUI's own IME handling, no accessibility,
+no caret-into-view scrolling, no `cols`/`rows` textarea sizing and no separate
+textarea dirty-value flag (`value === defaultValue`), and the overlay/paint
+geometry ignores transforms on the editable element and its ancestors. Direct
+script mutations of a focused editable element's DOM text through
+`textContent` (not `value`) are not pushed into the host model until the next
+focus or `input`-listener resync.
+
 ## Task order
 
 1. `crates/web`: `dom`, `css`/`style`, `layout`, `paint` with unit tests
@@ -738,10 +885,11 @@ composition) is the next slice and is not implemented.
 
 ## What phase 1 deliberately does not do
 
-- No text editing/IME/`contenteditable`, no 2D canvas, no transforms or
-  stacking contexts beyond document order (phase 2 slice 3 adds axis-aligned
-  transforms and a simplified `z-index` stacking order, phase 3 slice 1 adds the
-  `<canvas>` 2D context prototype), no `innerHTML` parser
+- No text editing/IME/`contenteditable` in phase 1, no 2D canvas, no
+  transforms or stacking contexts beyond document order (phase 2 slice 3 adds
+  axis-aligned transforms and a simplified `z-index` stacking order, phase 3
+  slice 1 adds the `<canvas>` 2D context prototype, phase 3 slice 2 adds the
+  multi-line text-editing/IME prototype), no `innerHTML` parser
   (the HTML parser is its own slice; DOM construction is programmatic in
   phase 1).
 - No observers, scroll state or wheel events in phase 1; no CSS custom

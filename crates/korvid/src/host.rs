@@ -23,6 +23,7 @@ use slag::{
 use crate::assets::Assets;
 use crate::dgram::DgramManager;
 use crate::disk::{self, DiskConfig};
+use crate::dom_editor::DomEditorInput;
 use crate::fs_watch::WatchManager;
 use crate::host_builder::{HostBuilder, HostFactory, LaunchHook, NativeAssetsHook};
 use crate::hot;
@@ -295,6 +296,12 @@ struct HostState {
     /// The `"korvid/dom"` layer's retained tree (ADR 030): created by the
     /// first `dom*` bridge call, `None` for apps that never opt in.
     dom: Option<crate::dom_host::DomHost>,
+    /// The GPUI input-handler entity of each window's DOM root, created
+    /// lazily by `domView()` and reused across frames.
+    dom_editor_inputs: HashMap<u64, Entity<DomEditorInput>>,
+    /// The window-space origin of each window's DOM root (viewport coordinates
+    /// are relative to it), updated on every prepaint.
+    dom_view_origins: HashMap<u64, (f32, f32)>,
 }
 
 struct WindowSlot {
@@ -2103,25 +2110,370 @@ impl Shared {
 
     /// Prepaint work for a DOM root element: register the window for repaint,
     /// feed the element's bounds into the DOM viewport, flush styles/layout and
-    /// return the display list to paint. Pending `ResizeObserver` entries are
-    /// delivered right after the flush, before painting.
+    /// return the display list plus the editor overlay to paint. Pending
+    /// `ResizeObserver` entries are delivered right after the flush, before
+    /// painting.
     pub(crate) fn dom_prepaint(
         &self,
         window_id: u64,
-        size: gpui::Size<gpui::Pixels>,
+        bounds: gpui::Bounds<gpui::Pixels>,
         cx: &mut App,
-    ) -> Option<web::PaintList> {
+    ) -> Option<crate::dom_host::DomFrame> {
         self.install_dom_text_system(cx);
-        let paint = {
+        {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            state
+                .dom_view_origins
+                .insert(window_id, (f32::from(bounds.origin.x), f32::from(bounds.origin.y)));
+        }
+        let frame = {
             let state_rc = self.state();
             let mut state = state_rc.borrow_mut();
             let host = state.dom.as_mut()?;
             host.register_window(window_id);
-            host.set_window_viewport(f32::from(size.width), f32::from(size.height));
+            host.set_window_viewport(f32::from(bounds.size.width), f32::from(bounds.size.height));
             host.prepare_paint()
         };
         self.deliver_dom_resize_observers(cx);
-        Some(paint)
+        Some(frame)
+    }
+
+    /// The cached GPUI input entity for a window's DOM root, created on first
+    /// use so re-renders reuse it.
+    pub(crate) fn dom_editor_input_entity(&self, window_id: u64, cx: &mut App) -> Entity<DomEditorInput> {
+        {
+            let state_rc = self.state();
+            let state = state_rc.borrow();
+            if let Some(entity) = state.dom_editor_inputs.get(&window_id) {
+                return entity.clone();
+            }
+        }
+        let shared = self.clone();
+        let entity = cx.new(|_cx| DomEditorInput::new(shared, window_id));
+        self.state()
+            .borrow_mut()
+            .dom_editor_inputs
+            .insert(window_id, entity.clone());
+        entity
+    }
+
+    /// The window-space origin of a window's DOM root element.
+    pub(crate) fn dom_window_origin(&self, window_id: u64) -> Option<(f32, f32)> {
+        self.state().borrow().dom_view_origins.get(&window_id).copied()
+    }
+
+    /// Runs `action` against the DOM host and marks every window painting it
+    /// dirty when the host's dirty generation changed.
+    fn dom_host_action<T>(&self, action: impl FnOnce(&mut crate::dom_host::DomHost) -> T) -> Option<T> {
+        let state_rc = self.state();
+        let mut state = state_rc.borrow_mut();
+        let host = state.dom.as_mut()?;
+        let before = host.dirty_generation();
+        let value = action(host);
+        let windows = if host.dirty_generation() != before {
+            host.window_ids()
+        } else {
+            Vec::new()
+        };
+        state.dirty.extend(windows);
+        Some(value)
+    }
+
+    pub(crate) fn dom_editor_state(&self) -> Option<crate::dom_host::DomEditorState> {
+        self.dom_host_action(|host| host.editor_state()).flatten()
+    }
+
+    pub(crate) fn dom_editor_geometry(&self) -> Option<crate::dom_host::DomEditorGeometry> {
+        self.dom_host_action(|host| host.editor_geometry()).flatten()
+    }
+
+    /// Applies an edit to the attached DOM editor: mutates the host model,
+    /// calls the JS global `__korvid_dom_editor_apply` (which dispatches
+    /// `beforeinput`, sets the DOM text and dispatches `input`) and resyncs the
+    /// model from what the DOM then holds. No `HostState` borrow is held while
+    /// JS runs. Returns whether the model operation changed something.
+    pub(crate) fn dom_editor_edit(
+        &self,
+        input_type: &str,
+        data: Option<&str>,
+        cx: &mut App,
+        edit: impl FnOnce(&mut web::TextEditModel) -> bool,
+    ) -> bool {
+        let Some(snapshot) = self
+            .dom_host_action(|host| host.editor_apply(input_type, data, edit))
+            .flatten()
+        else {
+            return false;
+        };
+        let payload = serde_json::json!({
+            "handle": snapshot.handle,
+            "text": snapshot.text,
+            "inputType": snapshot.input_type,
+            "data": snapshot.data,
+            "selectionStart": snapshot.selection.0,
+            "selectionEnd": snapshot.selection.1,
+        })
+        .to_string();
+        let reply = match self.call_global("__korvid_dom_editor_apply", &[JsValue::string(payload)]) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("korvid: error applying DOM edit: {error}");
+                // The DOM was not updated; restore the model so it does not
+                // drift away from the element's text.
+                let previous = snapshot.previous.clone();
+                self.dom_host_action(|host| host.editor_revert(&previous));
+                self.process_effects_app(cx);
+                return false;
+            }
+        };
+        let reply = reply
+            .as_string()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+        let (applied, dom_text, selection) = match reply {
+            Some(reply) => (
+                reply
+                    .get("applied")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                reply
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(snapshot.text.as_str())
+                    .to_owned(),
+                (
+                    reply
+                        .get("selectionStart")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(snapshot.selection.0 as u64) as usize,
+                    reply
+                        .get("selectionEnd")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(snapshot.selection.1 as u64) as usize,
+                ),
+            ),
+            None => (false, snapshot.text.clone(), snapshot.selection),
+        };
+        let previous = snapshot.previous.clone();
+        self.dom_host_action(|host| host.editor_finish_apply(applied, &dom_text, selection, &previous));
+        self.process_effects_app(cx);
+        true
+    }
+
+    pub(crate) fn dom_editor_replace_text(
+        &self,
+        range: Option<std::ops::Range<usize>>,
+        text: &str,
+        cx: &mut App,
+    ) -> bool {
+        self.dom_editor_edit("insertText", Some(text), cx, |model| {
+            model.replace_utf16_range(range, text).1
+        })
+    }
+
+    pub(crate) fn dom_editor_replace_and_mark(
+        &self,
+        range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<std::ops::Range<usize>>,
+        cx: &mut App,
+    ) -> bool {
+        self.dom_editor_edit("insertCompositionText", Some(new_text), cx, |model| {
+            model.replace_and_mark_utf16(range, new_text, new_selected_range)
+        })
+    }
+
+    pub(crate) fn dom_editor_unmark(&self, cx: &mut App) -> bool {
+        let changed = self.dom_host_action(|host| host.editor_unmark()).unwrap_or(false);
+        if changed {
+            self.process_effects_app(cx);
+        }
+        changed
+    }
+
+    pub(crate) fn dom_editor_move(&self, movement: web::TextMovement, extend: bool, cx: &mut App) -> bool {
+        let changed = self
+            .dom_host_action(|host| host.editor_move(movement, extend))
+            .unwrap_or(false);
+        if changed {
+            self.process_effects_app(cx);
+        }
+        changed
+    }
+
+    pub(crate) fn dom_editor_select_all(&self, cx: &mut App) -> bool {
+        let changed = self.dom_host_action(|host| host.editor_select_all()).unwrap_or(false);
+        if changed {
+            self.process_effects_app(cx);
+        }
+        changed
+    }
+
+    pub(crate) fn dom_editor_select(&self, range: std::ops::Range<usize>, cx: &mut App) -> bool {
+        let changed = self
+            .dom_host_action(|host| host.editor_set_selection_utf16(range, false))
+            .unwrap_or(false);
+        if changed {
+            self.process_effects_app(cx);
+        }
+        changed
+    }
+
+    fn dom_editor_copy(&self, cx: &mut App) -> bool {
+        let Some(text) = self.dom_host_action(|host| host.editor_selection_text()).flatten() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+
+    fn dom_editor_cut(&self, cx: &mut App) -> bool {
+        let copied = self.dom_editor_copy(cx);
+        self.dom_editor_edit("deleteByCut", None, cx, |model| model.delete_selection());
+        copied
+    }
+
+    fn dom_editor_paste(&self, cx: &mut App) -> bool {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.dom_editor_edit("insertFromPaste", Some(&text), cx, |model| model.insert_text(&text));
+        }
+        true
+    }
+
+    /// Whether a non-prevented keydown should be applied as an editing default
+    /// action on the attached DOM editor. Returns whether the key was consumed
+    /// (the GPUI key handler then stops propagation so the key is not also fed
+    /// to the input handler or key bindings).
+    fn apply_dom_editor_key(&self, payload: &serde_json::Value, cx: &mut App) -> bool {
+        if self.dom_editor_state().is_none() {
+            return false;
+        }
+        let modifiers = payload.get("modifiers");
+        let flag = |name: &str| {
+            modifiers
+                .and_then(|value| value.get(name))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        };
+        let gpui_modifiers = gpui::Modifiers {
+            control: flag("control"),
+            alt: flag("alt"),
+            shift: flag("shift"),
+            platform: flag("platform"),
+            function: flag("function"),
+        };
+        let secondary = gpui_modifiers.secondary(cx);
+        let alt = gpui_modifiers.alt;
+        let extend = gpui_modifiers.shift;
+        let key = payload
+            .get("key")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if secondary && !alt {
+            match key.as_str() {
+                "a" => {
+                    self.dom_editor_select_all(cx);
+                    return true;
+                }
+                "c" => {
+                    self.dom_editor_copy(cx);
+                    return true;
+                }
+                "x" => {
+                    self.dom_editor_cut(cx);
+                    return true;
+                }
+                "v" => {
+                    self.dom_editor_paste(cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        match key.as_str() {
+            "backspace" => {
+                if secondary {
+                    self.dom_editor_edit("deleteWordBackward", None, cx, |model| model.delete_word_backward());
+                } else {
+                    self.dom_editor_edit("deleteContentBackward", None, cx, |model| model.delete_backward());
+                }
+                true
+            }
+            "delete" => {
+                self.dom_editor_edit("deleteContentForward", None, cx, |model| model.delete_forward());
+                true
+            }
+            "enter" => {
+                self.dom_editor_edit("insertLineBreak", Some("\n"), cx, |model| model.insert_line_break());
+                true
+            }
+            "left" | "right" | "up" | "down" | "home" | "end" => {
+                let movement = match key.as_str() {
+                    "left" => {
+                        if secondary || alt {
+                            web::TextMovement::WordLeft
+                        } else {
+                            web::TextMovement::Left
+                        }
+                    }
+                    "right" => {
+                        if secondary || alt {
+                            web::TextMovement::WordRight
+                        } else {
+                            web::TextMovement::Right
+                        }
+                    }
+                    "up" => web::TextMovement::Up,
+                    "down" => web::TextMovement::Down,
+                    "home" => {
+                        if secondary {
+                            web::TextMovement::DocStart
+                        } else {
+                            web::TextMovement::LineStart
+                        }
+                    }
+                    _ => {
+                        if secondary {
+                            web::TextMovement::DocEnd
+                        } else {
+                            web::TextMovement::LineEnd
+                        }
+                    }
+                };
+                self.dom_editor_move(movement, extend, cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Routes a GPUI keydown to the DOM `activeElement`, then applies the DOM
+    /// editor's default editing action when JS did not call `preventDefault`.
+    /// Returns whether GPUI should stop propagation of the key (so character
+    /// input is not delivered twice and a cancelled default action stays
+    /// cancelled).
+    pub(crate) fn dispatch_dom_key_down(&self, _window_id: u64, payload_json: &str, cx: &mut App) -> bool {
+        let prevented = match self.resolve_dom_target("keydown", payload_json) {
+            Some(json) => match self.call_global("__korvid_dom_dispatch", &[JsValue::string(json)]) {
+                Ok(value) => value
+                    .as_string()
+                    .and_then(|reply| serde_json::from_str::<serde_json::Value>(&reply).ok())
+                    .and_then(|reply| reply.get("prevented").and_then(serde_json::Value::as_bool))
+                    .unwrap_or(false),
+                Err(error) => {
+                    eprintln!("korvid: error in DOM event handler: {error}");
+                    false
+                }
+            },
+            None => false,
+        };
+        let mut stop = prevented;
+        if !prevented && let Ok(payload) = serde_json::from_str::<serde_json::Value>(payload_json) {
+            stop |= self.apply_dom_editor_key(&payload, cx);
+        }
+        self.process_effects_app(cx);
+        stop
     }
 
     /// Delivers pending `ResizeObserver` entries after the prepaint flush. The
@@ -2853,6 +3205,8 @@ impl Shared {
             state.element_bounds.remove(&window_id);
             state.element_bounds_used.remove(&window_id);
             state.measure_pending.remove(&window_id);
+            state.dom_editor_inputs.remove(&window_id);
+            state.dom_view_origins.remove(&window_id);
         }
         self.sync_app_state(cx);
         if let Err(error) = self.call_global(
@@ -2999,6 +3353,8 @@ impl Shared {
             state.element_bounds.remove(&window_id);
             state.element_bounds_used.remove(&window_id);
             state.measure_pending.remove(&window_id);
+            state.dom_editor_inputs.remove(&window_id);
+            state.dom_view_origins.remove(&window_id);
             if let Some(host) = state.dom.as_mut() {
                 host.unregister_window(window_id);
             }
@@ -3044,6 +3400,8 @@ impl Shared {
                 }
                 state.list_scroll.remove(&id);
                 state.scroll.remove(&id);
+                state.dom_editor_inputs.remove(&id);
+                state.dom_view_origins.remove(&id);
                 if let Some(host) = state.dom.as_mut() {
                     host.unregister_window(id);
                 }
@@ -4104,6 +4462,8 @@ impl Shared {
             state.element_bounds.remove(&window_id);
             state.element_bounds_used.remove(&window_id);
             state.measure_pending.remove(&window_id);
+            state.dom_editor_inputs.remove(&window_id);
+            state.dom_view_origins.remove(&window_id);
             if was_active {
                 let next = state.windows.keys().min().copied();
                 if let Some(next) = next
@@ -5416,6 +5776,30 @@ fn install_dom_bridge(context: &mut JsContext, bridge: &JsObject, shared: &Share
         native_dom_canvas_measure_text,
     )?;
     register_dom_fn(context, bridge, "domCanvasColor", 2, shared, native_dom_canvas_color)?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domEditorSelection",
+        1,
+        shared,
+        native_dom_editor_selection,
+    )?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domEditorSetSelection",
+        4,
+        shared,
+        native_dom_editor_set_selection,
+    )?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domEditorTextChanged",
+        1,
+        shared,
+        native_dom_editor_text_changed,
+    )?;
     Ok(())
 }
 
@@ -5763,6 +6147,24 @@ fn native_dom_canvas_color(call: &FunctionCall<'_>, shared: &Shared) -> Result<J
     let canvas = dom_arg(call, 0, "domCanvasColor")?;
     let text = dom_arg(call, 1, "domCanvasColor")?;
     with_dom_host(shared, |host| host.canvas_color(&canvas, &text))
+}
+
+fn native_dom_editor_selection(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domEditorSelection")?;
+    with_dom_host(shared, |host| host.editor_selection(&node))
+}
+
+fn native_dom_editor_set_selection(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domEditorSetSelection")?;
+    let start = dom_arg_u64(call, 1, "domEditorSetSelection")?;
+    let end = dom_arg_u64(call, 2, "domEditorSetSelection")?;
+    let backward = call.arg(3).and_then(|value| value.as_boolean()).unwrap_or(false);
+    with_dom_host(shared, |host| host.editor_set_selection(&node, start, end, backward))
+}
+
+fn native_dom_editor_text_changed(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domEditorTextChanged")?;
+    with_dom_host(shared, |host| host.editor_text_changed(&node))
 }
 
 fn type_error(message: impl Into<String>) -> JsError {

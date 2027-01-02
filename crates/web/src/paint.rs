@@ -80,11 +80,14 @@ pub enum PaintItem {
         clip: Option<Rect>,
     },
     /// A text run laid out in `rect` with the element's computed text style.
+    /// `preserve_whitespace` is true for `white-space: pre`/`pre-wrap` text
+    /// (the renderer keeps spaces and newlines instead of collapsing runs).
     Text {
         rect: Rect,
         text: String,
         style: TextStyle,
         color: Rgba,
+        preserve_whitespace: bool,
         clip: Option<Rect>,
     },
     /// A `<canvas>` element's recorded 2D display list. `rect` is the canvas
@@ -340,6 +343,10 @@ impl Walker<'_> {
             };
             let color = style.color;
             let mut text_style = TextStyle::from_computed(style);
+            let preserve_whitespace = matches!(
+                style.white_space,
+                crate::style::WhiteSpace::Pre | crate::style::WhiteSpace::PreWrap
+            );
             // GPUI cannot stretch glyphs horizontally, so the font size follows
             // the vertical scale factor and the painted box follows both axes.
             let scale_y = plan.transform.scale_y.abs();
@@ -350,6 +357,7 @@ impl Walker<'_> {
                 text: text.clone(),
                 style: text_style,
                 color,
+                preserve_whitespace,
                 clip: plan.clip,
             }));
             return;
@@ -745,8 +753,10 @@ mod tests {
                 text: content,
                 style,
                 color,
+                preserve_whitespace,
                 clip,
             } => {
+                assert!(!preserve_whitespace);
                 assert_eq!(content, "hi");
                 assert_rect(*text_rect, rect(4.0, 44.0, 192.0, 24.0), "text rect");
                 assert_approx(style.font_size, 20.0, "text font size");

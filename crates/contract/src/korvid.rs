@@ -3221,6 +3221,23 @@ change while the mode is system). Returns an unsubscribe function."###,
                             "string",
                             "Key events: the key name (`a`, `enter`, `escape`, `left`, ...).",
                         ),
+                        opt_prop(
+                            "inputType",
+                            "string",
+                            r###"Input events: the edit type (`insertText`, `insertLineBreak`,
+`insertCompositionText`, `deleteContentBackward`, `deleteContentForward`,
+`deleteWordBackward`, `insertFromPaste` or `deleteByCut`)."###,
+                        ),
+                        opt_prop(
+                            "data",
+                            "string | null",
+                            "Input events: the inserted text, or `null` for deletions and line breaks.",
+                        ),
+                        opt_prop(
+                            "isComposing",
+                            "boolean",
+                            "Input events: `true` while an IME composition is active (`insertCompositionText`).",
+                        ),
                         opt_prop("shiftKey", "boolean", "Input events: Shift held."),
                         opt_prop("ctrlKey", "boolean", "Input events: Control held."),
                         opt_prop("altKey", "boolean", "Input events: Alt held."),
@@ -3940,6 +3957,61 @@ when empty); on a text/comment node it reads or replaces its data."###,
                         ro_prop("classList", "ClassList", ""),
                         ro_prop("style", "CSSStyleDeclaration", ""),
                         prop(
+                            "contentEditable",
+                            r###""true" | "false" | "plaintext-only" | "inherit""###,
+                            r###"The `contenteditable` attribute as a keyword: absent or an unknown value
+reads `"inherit"`, `""`/`"true"` reads `"true"`, `"false"` reads `"false"`, and
+`"plaintext-only"` reads `"plaintext-only"`. Setting `"true"` (or `""`),
+`"false"` or `"plaintext-only"` writes the attribute; `"inherit"` removes it; any other
+assignment is ignored. See `isContentEditable` for the effective rule."###,
+                        ),
+                        ro_prop(
+                            "isContentEditable",
+                            "boolean",
+                            r###"Whether the element is editable: walks self and ancestors to the nearest
+`contenteditable` attribute — `""`/`"true"`/`"plaintext-only"` (ASCII case-insensitive)
+is editable, `"false"` is a non-editable island that also covers its descendants. A
+`<textarea>` is editable through the editing model but is not a contenteditable host
+(this getter is `false` for it)."###,
+                        ),
+                        prop(
+                            "value",
+                            "string",
+                            r###"The element's plain-text editing value: in this prototype a `<textarea>`'s live
+value is stored in its DOM text like a contenteditable host (one text node, or none
+when empty), so the getter returns `textContent` and the setter replaces the children
+and, when the element is the focused editor, moves the caret to the end. Meaningful for
+`<textarea>` and `contenteditable` elements; on other elements it mirrors their text."###,
+                        ),
+                        prop(
+                            "defaultValue",
+                            "string",
+                            r###"An alias of `value` in this prototype: the textarea value model has no separate
+dirty-value flag, so `defaultValue` reads and writes the element's text content and
+`value === defaultValue` always holds (a browser keeps the initial defaultValue apart
+from the live value)."###,
+                        ),
+                        prop(
+                            "selectionStart",
+                            "number",
+                            r###"The selection start as a UTF-16 code-unit offset of the focused editing
+element. While the element is not the focused editor it reads `0` and assignments are
+ignored; assignments clamp to `0..text length` (a start past the end collapses the
+selection at the end). Set on `<textarea>` and `contenteditable` hosts."###,
+                        ),
+                        prop(
+                            "selectionEnd",
+                            "number",
+                            "The selection end as a UTF-16 code-unit offset; same focus and clamping rules as `selectionStart`.",
+                        ),
+                        prop(
+                            "selectionDirection",
+                            r###""forward" | "backward" | "none""###,
+                            r###"`"forward"`/`"backward"` while the element is the focused editor (backward
+when the caret is before the anchor), `"none"` when unfocused. Assigning `"forward"` or
+`"backward"` flips the selection direction while focused; other values are ignored."###,
+                        ),
+                        prop(
                             "width",
                             "number",
                             r###"The canvas `width` attribute as an unsigned integer (HTML default `300` for
@@ -4101,7 +4173,12 @@ fire `blur` on this element; otherwise a no-op."###,
                     ],
                     r###"An element node. `HTMLElement` is an alias of this class at runtime and in
 the declaration. `<canvas>` elements are this class too; their bitmap size is the
-`width`/`height` attributes and `getContext("2d")` returns the recorded 2D context."###,
+`width`/`height` attributes and `getContext("2d")` returns the recorded 2D context.
+`<textarea>` and `contenteditable` hosts share the plain-text editing model:
+`value`/`defaultValue`/`selectionStart`/`selectionEnd`/`selectionDirection`,
+`contentEditable`/`isContentEditable`, and bubbling cancelable `beforeinput` followed by
+bubbling `input` on each host-applied edit (an `input` listener that rewrites the text
+is resynced into the host model)."###,
                 ),
                 type_alias(
                     "HTMLElement",

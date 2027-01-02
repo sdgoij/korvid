@@ -489,6 +489,12 @@ pub enum TextAlign {
 pub enum WhiteSpace {
     Normal,
     NoWrap,
+    /// Whitespace and line breaks are preserved; lines break only at hard
+    /// newlines (no space collapsing, no wrapping).
+    Pre,
+    /// Whitespace and line breaks are preserved and lines wrap at the
+    /// available width (the `<textarea>` and editing-host default).
+    PreWrap,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -689,9 +695,24 @@ fn ua(property: Property, value: Value) -> Declaration {
     }
 }
 
+/// The textarea's default content-box size when no CSS size is given
+/// (browser-like: about 20 columns by 2 rows, approximated as fixed px).
+pub const TEXTAREA_DEFAULT_WIDTH_PX: f32 = 300.0;
+pub const TEXTAREA_DEFAULT_HEIGHT_PX: f32 = 48.0;
+
+/// Whether a `contenteditable` attribute value makes the element an editing
+/// host (`""`, `"true"` or `"plaintext-only"`, ASCII case-insensitive).
+/// `"false"` and other values are not an editing host.
+pub fn contenteditable_value_is_editable(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "" | "true" | "plaintext-only")
+}
+
 /// The user-agent defaults for an element tag: block-level boxes, inline
 /// boxes, non-rendered document metadata (`display: none`), the `body` 8px
-/// margin and the heading font sizes/weights.
+/// margin, the heading font sizes/weights and the `<textarea>` control
+/// defaults (block box, `white-space: pre-wrap`, monospace family, a 1px
+/// `#888` border, 2px padding and a 300×48 content-box default size).
 pub fn user_agent_style(tag: &str) -> Vec<Declaration> {
     let tag = tag.to_ascii_lowercase();
     let tag = tag.as_str();
@@ -709,6 +730,39 @@ pub fn user_agent_style(tag: &str) -> Vec<Declaration> {
             declarations.push(ua(Property::MarginRight, Value::Size(SizeValue::Px(8.0))));
             declarations.push(ua(Property::MarginBottom, Value::Size(SizeValue::Px(8.0))));
             declarations.push(ua(Property::MarginLeft, Value::Size(SizeValue::Px(8.0))));
+        }
+        "textarea" => {
+            let grey = Rgba::from_rgba8([0x88, 0x88, 0x88, 255]);
+            declarations.push(ua(Property::Display, Value::Display(Display::Block)));
+            declarations.push(ua(Property::WhiteSpace, Value::WhiteSpace(WhiteSpace::PreWrap)));
+            declarations.push(ua(
+                Property::FontFamily,
+                Value::FontFamily(Some("monospace".to_owned())),
+            ));
+            declarations.push(ua(
+                Property::Width,
+                Value::Size(SizeValue::Px(TEXTAREA_DEFAULT_WIDTH_PX)),
+            ));
+            declarations.push(ua(
+                Property::Height,
+                Value::Size(SizeValue::Px(TEXTAREA_DEFAULT_HEIGHT_PX)),
+            ));
+            declarations.push(ua(Property::PaddingTop, Value::Length(LengthValue::Px(2.0))));
+            declarations.push(ua(Property::PaddingRight, Value::Length(LengthValue::Px(2.0))));
+            declarations.push(ua(Property::PaddingBottom, Value::Length(LengthValue::Px(2.0))));
+            declarations.push(ua(Property::PaddingLeft, Value::Length(LengthValue::Px(2.0))));
+            declarations.push(ua(Property::BorderTopWidth, Value::BorderWidth(1.0)));
+            declarations.push(ua(Property::BorderRightWidth, Value::BorderWidth(1.0)));
+            declarations.push(ua(Property::BorderBottomWidth, Value::BorderWidth(1.0)));
+            declarations.push(ua(Property::BorderLeftWidth, Value::BorderWidth(1.0)));
+            declarations.push(ua(Property::BorderTopStyle, Value::BorderStyle(BorderStyle::Solid)));
+            declarations.push(ua(Property::BorderRightStyle, Value::BorderStyle(BorderStyle::Solid)));
+            declarations.push(ua(Property::BorderBottomStyle, Value::BorderStyle(BorderStyle::Solid)));
+            declarations.push(ua(Property::BorderLeftStyle, Value::BorderStyle(BorderStyle::Solid)));
+            declarations.push(ua(Property::BorderTopColor, Value::Color(grey)));
+            declarations.push(ua(Property::BorderRightColor, Value::Color(grey)));
+            declarations.push(ua(Property::BorderBottomColor, Value::Color(grey)));
+            declarations.push(ua(Property::BorderLeftColor, Value::Color(grey)));
         }
         "h1" => {
             declarations.push(ua(Property::FontSize, Value::FontSize(FontSizeValue::Em(2.0))));
@@ -1408,6 +1462,23 @@ fn compute_style(
                 order = order.saturating_add(1);
             }
         }
+        // A contenteditable editing host preserves whitespace and line breaks
+        // like a browser's `[contenteditable] { white-space: pre-wrap; }`.
+        if dom_node
+            .attribute("contenteditable")
+            .is_some_and(contenteditable_value_is_editable)
+        {
+            let declaration = ua(Property::WhiteSpace, Value::WhiteSpace(WhiteSpace::PreWrap));
+            if let Some(target) = cascade_target(&declaration) {
+                candidates.push(Candidate {
+                    target,
+                    tier: TIER_UA_NORMAL,
+                    specificity: crate::css::Specificity::default(),
+                    order,
+                });
+                order = order.saturating_add(1);
+            }
+        }
         for rule in rules {
             let Some(specificity) = rule.selector.matching_specificity(dom, node) else {
                 continue;
@@ -1704,6 +1775,7 @@ impl Default for StyleEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::css::parse_stylesheet;
 
     fn approx(actual: f32, expected: f32) -> bool {
         (actual - expected).abs() < 0.001
@@ -1829,6 +1901,105 @@ mod tests {
         assert_eq!(user_agent_style("meta")[0].value, Value::Display(Display::None));
         assert_eq!(user_agent_style("link")[0].value, Value::Display(Display::None));
         assert_eq!(user_agent_style("template")[0].value, Value::Display(Display::None));
+    }
+
+    #[test]
+    fn textarea_defaults_and_contenteditable_white_space() {
+        assert!(contenteditable_value_is_editable(""));
+        assert!(contenteditable_value_is_editable("true"));
+        assert!(contenteditable_value_is_editable("TRUE"));
+        assert!(contenteditable_value_is_editable("plaintext-only"));
+        assert!(!contenteditable_value_is_editable("false"));
+        assert!(!contenteditable_value_is_editable("inherit"));
+
+        let mut dom = Dom::new();
+        let document = dom.document();
+        let html = dom.create_element("html");
+        let body = dom.create_element("body");
+        let textarea = dom.create_element("textarea");
+        let editable = dom.create_element("div");
+        let plain = dom.create_element("div");
+        let overridden = dom.create_element("div");
+        for (parent, child) in [
+            (document, html),
+            (html, body),
+            (body, textarea),
+            (body, editable),
+            (body, plain),
+            (body, overridden),
+        ] {
+            if let Err(error) = dom.append_child(parent, child) {
+                panic!("attach failed: {error}");
+            }
+        }
+        for (node, value) in [
+            (textarea, ""),
+            (editable, "true"),
+            (plain, "false"),
+            (overridden, "plaintext-only"),
+        ] {
+            if let Err(error) = dom.set_attribute(node, "contenteditable", value) {
+                panic!("set attribute failed: {error}");
+            }
+        }
+        let mut engine = StyleEngine::new();
+        let sheet = parse_stylesheet("div { white-space: normal; } #none { color: red; }");
+        engine.set_stylesheet(sheet);
+        // The `div { white-space: normal; }` rule overrides the UA pre-wrap
+        // default for editing hosts (author normal beats UA normal).
+        let textarea_style = style_of(&mut engine, &dom, textarea);
+        assert_eq!(textarea_style.display, Display::Block);
+        assert_eq!(textarea_style.white_space, WhiteSpace::PreWrap);
+        assert_eq!(textarea_style.font_family.as_deref(), Some("monospace"));
+        assert_eq!(textarea_style.width, SizeValue::Px(TEXTAREA_DEFAULT_WIDTH_PX));
+        assert_eq!(textarea_style.height, SizeValue::Px(TEXTAREA_DEFAULT_HEIGHT_PX));
+        assert_eq!(textarea_style.padding, Edges::all(LengthValue::Px(2.0)));
+        assert_eq!(textarea_style.border_width, Edges::all(1.0));
+        assert_eq!(
+            textarea_style.border_color,
+            Edges::all(Rgba::from_rgba8([0x88, 0x88, 0x88, 255]))
+        );
+        assert_eq!(
+            style_of(&mut engine, &dom, editable).white_space,
+            WhiteSpace::Normal,
+            "the author rule wins over the UA editing-host default"
+        );
+        assert_eq!(
+            style_of(&mut engine, &dom, plain).white_space,
+            WhiteSpace::Normal,
+            "contenteditable=false is not an editing host"
+        );
+        let title_attr = user_agent_style("textarea");
+        assert!(
+            title_attr
+                .iter()
+                .any(|declaration| declaration.value == Value::WhiteSpace(WhiteSpace::PreWrap)),
+            "the UA textarea style declares pre-wrap"
+        );
+    }
+
+    #[test]
+    fn editing_host_defaults_to_pre_wrap_when_author_does_not_set_white_space() {
+        let mut dom = Dom::new();
+        let document = dom.document();
+        let html = dom.create_element("html");
+        let body = dom.create_element("body");
+        let editable = dom.create_element("div");
+        let bracketed = dom.create_element("div");
+        for (parent, child) in [(document, html), (html, body), (body, editable), (body, bracketed)] {
+            if let Err(error) = dom.append_child(parent, child) {
+                panic!("attach failed: {error}");
+            }
+        }
+        if let Err(error) = dom.set_attribute(editable, "contenteditable", "plaintext-only") {
+            panic!("set attribute failed: {error}");
+        }
+        if let Err(error) = dom.set_attribute(bracketed, "contenteditable", "false") {
+            panic!("set attribute failed: {error}");
+        }
+        let mut engine = StyleEngine::new();
+        assert_eq!(style_of(&mut engine, &dom, editable).white_space, WhiteSpace::PreWrap);
+        assert_eq!(style_of(&mut engine, &dom, bracketed).white_space, WhiteSpace::Normal);
     }
 
     #[test]

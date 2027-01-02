@@ -757,6 +757,132 @@ class Element extends Node {
     dispatchFocusChange(previous, wrap(result.id), false, result.previousFocused === true);
   }
 
+  // --- Text editing (phase 3 slice 2) --------------------------------------
+  // Plain-text editing model for <textarea> and contenteditable hosts: the
+  // host owns the caret/selection/IME state and JS owns the DOM text and the
+  // beforeinput/input events (`__korvid_dom_editor_apply`).
+
+  get contentEditable() {
+    const attribute = this.getAttribute("contenteditable");
+    if (attribute === null) {
+      return "inherit";
+    }
+    const lower = String(attribute).trim().toLowerCase();
+    if (lower === "" || lower === "true") {
+      return "true";
+    }
+    if (lower === "false") {
+      return "false";
+    }
+    if (lower === "plaintext-only") {
+      return "plaintext-only";
+    }
+    return "inherit";
+  }
+
+  set contentEditable(value) {
+    const lower = String(value).trim().toLowerCase();
+    if (lower === "" || lower === "true") {
+      this.setAttribute("contenteditable", "true");
+    } else if (lower === "false") {
+      this.setAttribute("contenteditable", "false");
+    } else if (lower === "plaintext-only") {
+      this.setAttribute("contenteditable", "plaintext-only");
+    } else if (lower === "inherit") {
+      this.removeAttribute("contenteditable");
+    }
+  }
+
+  get isContentEditable() {
+    let current = this;
+    while (current !== null && current.nodeType === 1) {
+      const attribute = current.getAttribute("contenteditable");
+      if (attribute !== null) {
+        const lower = String(attribute).trim().toLowerCase();
+        if (lower === "false") {
+          return false;
+        }
+        if (lower === "" || lower === "true" || lower === "plaintext-only") {
+          return true;
+        }
+      }
+      current = current.parentElement;
+    }
+    return false;
+  }
+
+  // The prototype stores a <textarea>'s live value in its DOM text (one text
+  // node) like a contenteditable host instead of a separate dirty-value flag,
+  // so `value` and `defaultValue` are both the element's text content and
+  // `value === defaultValue` always holds.
+  get value() {
+    return this.textContent ?? "";
+  }
+
+  set value(text) {
+    this.textContent = text === null || text === undefined ? "" : String(text);
+    call("domEditorTextChanged", this._handle());
+  }
+
+  get defaultValue() {
+    return this.textContent ?? "";
+  }
+
+  set defaultValue(text) {
+    this.textContent = text === null || text === undefined ? "" : String(text);
+    call("domEditorTextChanged", this._handle());
+  }
+
+  get selectionStart() {
+    const state = call("domEditorSelection", this._handle());
+    return state.active === true ? state.start : 0;
+  }
+
+  set selectionStart(value) {
+    const state = call("domEditorSelection", this._handle());
+    if (state.active !== true) {
+      return;
+    }
+    const start = clampUtf16Offset(value, state.length);
+    const end = Math.max(start, state.end);
+    call("domEditorSetSelection", this._handle(), start, end, false);
+  }
+
+  get selectionEnd() {
+    const state = call("domEditorSelection", this._handle());
+    return state.active === true ? state.end : 0;
+  }
+
+  set selectionEnd(value) {
+    const state = call("domEditorSelection", this._handle());
+    if (state.active !== true) {
+      return;
+    }
+    const end = clampUtf16Offset(value, state.length);
+    const start = Math.min(end, state.start);
+    call("domEditorSetSelection", this._handle(), start, end, end < state.start);
+  }
+
+  get selectionDirection() {
+    const state = call("domEditorSelection", this._handle());
+    if (state.active !== true) {
+      return "none";
+    }
+    return state.backward === true ? "backward" : "forward";
+  }
+
+  set selectionDirection(value) {
+    const direction = String(value).toLowerCase();
+    if (direction !== "forward" && direction !== "backward") {
+      return;
+    }
+    const state = call("domEditorSelection", this._handle());
+    if (state.active !== true) {
+      return;
+    }
+    call("domEditorSetSelection", this._handle(), state.start, state.end, direction === "backward");
+  }
+
   getBoundingClientRect() {
     const bounds = call("domBounds", this._handle()).bounds;
     scheduleResizeDrainIfObserved();
@@ -951,6 +1077,17 @@ class Element extends Node {
 const CANVAS_DEFAULT_WIDTH = 300;
 const CANVAS_DEFAULT_HEIGHT = 150;
 const CANVAS_MAX_DIMENSION = 4294967295;
+
+// Clamps a selection offset (UTF-16 code units) to `0..length`; non-finite or
+// negative values become 0.
+function clampUtf16Offset(value, length) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) {
+    return 0;
+  }
+  const limit = Number.isFinite(length) && length > 0 ? Math.trunc(length) : 0;
+  return Math.min(Math.trunc(number), limit);
+}
 
 function canvasDimension(value, fallback) {
   if (value === null || value === undefined) {
@@ -1910,17 +2047,62 @@ function moveFocus(candidate) {
   return current;
 }
 
-// Phase 1 focus rule: the nearest tabindex element (self or ancestor) is the
-// focus target of a mousedown; no tabindex anywhere returns null (<body>).
+// The focus target of a mousedown: the nearest self-or-ancestor that has a
+// `tabindex` attribute, is a <textarea> or is a contenteditable editing host;
+// none returns null (<body>).
 function focusableAncestor(node) {
   let current = node;
   while (current !== null && current.nodeType === 1) {
-    if (current.hasAttribute("tabindex")) {
+    if (current.hasAttribute("tabindex") || current.localName === "textarea" || current.isContentEditable) {
       return current;
     }
     current = current.parentElement;
   }
   return null;
+}
+
+// Installed as `__korvid_dom_editor_apply`: the host applied an edit to its
+// model and asks JS to mutate the DOM and run the events. A cancelable
+// bubbling `beforeinput` fires first; when it is not prevented the element's
+// text is set through the wrapper (one text node, or none when empty), a
+// bubbling `input` fires, and the reply reports the text and selection the DOM
+// holds afterwards (an `input` listener may have rewritten it).
+function domEditorApply(json) {
+  const payload = JSON.parse(String(json));
+  const element = wrap(payload.handle);
+  if (element === null || element === undefined) {
+    return JSON.stringify({ applied: false, text: "", selectionStart: 0, selectionEnd: 0 });
+  }
+  const inputType = payload.inputType === undefined || payload.inputType === null ? "" : String(payload.inputType);
+  const data = payload.data === undefined ? null : payload.data;
+  const before = makeDomEvent("beforeinput", true, true);
+  before.inputType = inputType;
+  before.data = data;
+  element.dispatchEvent(before);
+  if (before.defaultPrevented) {
+    return JSON.stringify({
+      applied: false,
+      text: element.textContent ?? "",
+      selectionStart: 0,
+      selectionEnd: 0,
+    });
+  }
+  const text = payload.text === undefined || payload.text === null ? "" : String(payload.text);
+  if ((element.textContent ?? "") !== text) {
+    element.textContent = text;
+  }
+  const input = makeDomEvent("input", true, false);
+  input.inputType = inputType;
+  input.data = data;
+  input.isComposing = inputType === "insertCompositionText";
+  element.dispatchEvent(input);
+  const currentText = element.textContent ?? "";
+  return JSON.stringify({
+    applied: true,
+    text: currentText,
+    selectionStart: clampUtf16Offset(payload.selectionStart, currentText.length),
+    selectionEnd: clampUtf16Offset(payload.selectionEnd, currentText.length),
+  });
 }
 
 // Host-dispatched input event (installed on globalThis by the module). The
@@ -2569,6 +2751,7 @@ function installGlobals() {
   defineGlobal("__korvid_dom_dispatch", dispatchHostDomEvent);
   defineGlobal("__korvid_dom_ensure_document", ensureDocument);
   defineGlobal("__korvid_dom_deliver_resize", deliverResizeEntriesFromHost);
+  defineGlobal("__korvid_dom_editor_apply", domEditorApply);
 }
 
 installGlobals();

@@ -1164,7 +1164,9 @@ fn parse_single_value(property: Property, value: &str) -> Result<Value, String> 
         Property::WhiteSpace => Ok(Value::WhiteSpace(match keyword {
             "normal" => WhiteSpace::Normal,
             "nowrap" => WhiteSpace::NoWrap,
-            _ => return Err(invalid(name, value, "expected normal or nowrap")),
+            "pre" => WhiteSpace::Pre,
+            "pre-wrap" => WhiteSpace::PreWrap,
+            _ => return Err(invalid(name, value, "expected normal, nowrap, pre or pre-wrap")),
         })),
         Property::Visibility => Ok(Value::Visibility(match keyword {
             "visible" => Visibility::Visible,
@@ -2934,5 +2936,18 @@ mod tests {
             DeclarationValue::Typed(Value::Transform(transform)) => assert_eq!(transform.css_string(), "none"),
             other => panic!("expected a transform, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn white_space_accepts_pre_and_pre_wrap() {
+        let parsed = parse_declarations("white-space: pre;");
+        assert!(parsed.warnings.is_empty(), "unexpected warnings: {:?}", parsed.warnings);
+        assert_eq!(parsed.declarations[0].value, Value::WhiteSpace(WhiteSpace::Pre));
+        let parsed = parse_declarations("white-space: pre-wrap;");
+        assert!(parsed.warnings.is_empty(), "unexpected warnings: {:?}", parsed.warnings);
+        assert_eq!(parsed.declarations[0].value, Value::WhiteSpace(WhiteSpace::PreWrap));
+        let invalid = parse_declarations("white-space: pre-line;");
+        assert!(invalid.declarations.is_empty());
+        assert_eq!(invalid.warnings.len(), 1);
     }
 }

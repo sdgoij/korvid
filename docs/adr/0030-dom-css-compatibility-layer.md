@@ -470,3 +470,64 @@ flowchart LR
       with quads, `PathBuilder` paths and one `shape_line` per text op; strokes
       and baseline anchoring are recorded approximations documented in
       `docs/dom-layer.md`.
+  - 2027-01-02: phase 3 slice 2 (`docs/dom-layer.md` "Phase 3") landed the
+    multi-line text-editing/IME prototype for `<textarea>` and plain-text
+    `contenteditable`. Decisions settled:
+    - **The edit model is pure Rust and host-owned.**
+      `crates/web/src/text_edit.rs` holds `TextEditModel` (text with `\n` line
+      breaks and `\r` stripped, `anchor`/`caret` byte offsets, `marked` IME
+      range) with all edit, movement, selection and composition operations,
+      UTF-16 conversion helpers shared with the single-line input discipline,
+      a visual-line `lay_out(width, measure)` over a whitespace-preserving
+      per-character measure, and caret/selection/marked geometry. Up/Down move
+      by visual line keeping the x offset (nearest boundary, no stored goal
+      column); Home/End are visual line ends and Ctrl+Home/End document ends;
+      the `\n` byte occupies one `cell_width` selection cell. `white-space`
+      gained `pre`/`pre-wrap`: `TextMeasure::measure_preformatted`, the Taffy
+      text leaf and the painter preserve spaces and hard newlines for them,
+      and the UA stylesheet gives `<textarea>` block display, `pre-wrap`,
+      `monospace`, a 1px `#888` border, 2px padding and a 300×48 content-box
+      default size (author CSS wins; no `cols`/`rows`); editing hosts default
+      to `pre-wrap` at UA-normal weight.
+    - **The host owns the caret/selection/IME model; JS owns the DOM mutation
+      and events.** `DomHost` attaches one `DomEditor { node, model }` when
+      focus moves to an editable element (or inside one) with the caret at
+      the end and drops it on blur; mousedown focus now also targets a
+      `<textarea>` or `contenteditable` host. `<textarea>` and
+      `contenteditable` text both live in the DOM text (`textContent`, one
+      text node or none), so a textarea's live value has no separate
+      dirty-value flag and `value === defaultValue`. Each host edit calls JS
+      `__korvid_dom_editor_apply({ handle, text, inputType, data,
+      selectionStart, selectionEnd })`: a bubbling cancelable `beforeinput`
+      fires first, the text is set through the wrapper (so `MutationObserver`
+      and dirty marking follow the normal path), a bubbling `input` fires and
+      the DOM state is returned for the host to resync (an `input` listener's
+      rewrite wins); a prevented `beforeinput` restores the pre-edit model and
+      fires no `input`. No `HostState` borrow is held across the JS call.
+    - **Typing and IME go through GPUI `EntityInputHandler`.** `DomEditorInput`
+      (one cached entity per window, created by `domView()`) forwards
+      `text_for_range`, selection/marked ranges, `replace_text_in_range`
+      (typing → `insertText`) and `replace_and_mark_text_in_range` (IME →
+      `insertCompositionText`, commit via `replace_text_in_range`) to the
+      host model; `DomView` raises `window.handle_input` only while an editor
+      is attached, with the editing element's content box, and implements
+      `bounds_for_range`/`character_index_for_point` from the model layout.
+      The GPUI key handler applies the editing default actions after a
+      non-prevented DOM keydown (Backspace/Delete/Enter/arrows/Home/End with
+      Shift and Ctrl/Cmd variants, Ctrl/Cmd+A/C/X/V with the GPUI clipboard)
+      and stops propagation for consumed or prevented keys; `inputType` values,
+      events and geometry are recorded in `docs/dom-layer.md`.
+    - **Painting and JS API.** `DomView` prepaint returns the paint list plus
+      an editor overlay (translucent selection quads, 1px composition
+      underline, static 1px caret) clipped to the editing element's content
+      box and shifted by ancestor scroll offsets (transforms ignored).
+      `Element.contentEditable`/`isContentEditable`, `value`/`defaultValue`,
+      `selectionStart`/`selectionEnd`/`selectionDirection` (focused-editor
+      only, clamped UTF-16) and `DomEvent.inputType`/`data`/`isComposing` are
+      in the contract; new bridge functions `domEditorSelection`,
+      `domEditorSetSelection` and `domEditorTextChanged`. Documented
+      omissions: no undo/redo, rich `contenteditable`, `<input>`, form
+      submission, `selectionchange`/`Selection` API, drag-select, click caret
+      placement, caret blink, caret-into-view scrolling or accessibility; IME
+      is tested by driving the entity's `EntityInputHandler` methods over a
+      `VisualTestContext` window.

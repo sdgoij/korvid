@@ -1158,8 +1158,26 @@ builds, not snapshot size, and is the lowest-priority item below.
    stroke/baseline/text-scaling rules) and the omitted surfaces (`rotate`,
    arcs, curves, images, gradients, `strokeText`, `HTMLCanvasElement`,
    WebGL) are recorded in [`dom-layer.md`](dom-layer.md) "Phase 3" and ADR 030
-   amendment log. Next: the text-editing/IME and `contenteditable` slice of
-   phase 3.
+   amendment log. Phase 3 slice 2 landed the multi-line text-editing/IME
+   prototype: the host-owned `web::TextEditModel` (selection, word/visual-line
+   movement, IME composition, visual layout and caret/selection geometry),
+   `<textarea>` and plain-text `contenteditable` editing where the host model
+   is applied to the DOM through JS (`beforeinput`/`input`, resync after an
+   `input` listener rewrite, `beforeinput` cancellation restores the model),
+   typing/IME through GPUI's `EntityInputHandler` (`DomEditorInput`),
+   editing-default key handling (Backspace/Delete/Enter/arrows/Home/End,
+   Shift selection, Ctrl/Cmd+A/C/X/V with the clipboard), caret/selection/
+   composition overlay painting, and the JS `contentEditable`/
+   `isContentEditable`/`value`/`defaultValue`/`selectionStart`/
+   `selectionEnd`/`selectionDirection` surface with textarea UA defaults
+   (`pre-wrap`, monospace, border/padding and a 300×48 default box). The
+   omissions (no undo/redo, rich `contenteditable`, `<input>`, form
+   submission, `selectionchange`/`Selection` API, drag-select, click caret
+   placement, caret blink, caret-into-view scrolling or accessibility) are
+   recorded in [`dom-layer.md`](dom-layer.md) "Phase 3" and the ADR 030
+   amendment log. Next: assess the layer against Monaco/xterm's text-editing
+   assumptions (IME, clipboard, selection model), then phase 4 browser
+   services/target run or hardening.
 4. Continue the process/worker work from
    [ADR 032](adr/0032-process-worker-model-and-ipc.md) (`worker_threads`,
    `child_process`/`fork`/IPC, `[capabilities] process`): worker threads,

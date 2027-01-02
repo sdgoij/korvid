@@ -82,6 +82,15 @@ impl TextStyle {
 /// constraint (a single line).
 pub trait TextMeasure {
     fn measure(&mut self, text: &str, style: &TextStyle, available_width: Option<f32>) -> (f32, f32);
+
+    /// Measures `text` without collapsing whitespace or turning line breaks
+    /// into spaces: every whitespace character advances, `\n` starts a hard
+    /// line break, and lines wrap at `available_width` when it is given. Used
+    /// by `white-space: pre`/`pre-wrap` text leaves and by the text-editing
+    /// model's layout. The default falls back to [`TextMeasure::measure`].
+    fn measure_preformatted(&mut self, text: &str, style: &TextStyle, available_width: Option<f32>) -> (f32, f32) {
+        self.measure(text, style, available_width)
+    }
 }
 
 /// A deterministic monospace measure for tests and headless runs.
@@ -170,6 +179,54 @@ impl TextMeasure for FixedWidthMeasure {
         }
         (widest, lines as f32 * line_height)
     }
+
+    fn measure_preformatted(&mut self, text: &str, style: &TextStyle, available_width: Option<f32>) -> (f32, f32) {
+        let char_width = style.font_size * self.char_width_em;
+        let line_height = style.line_height.unwrap_or(style.font_size * self.line_height_factor);
+        if char_width <= 0.0 || !char_width.is_finite() {
+            return (0.0, 0.0);
+        }
+        let max_chars = match available_width {
+            Some(width) if width.is_finite() && width > 0.0 => Some(((width / char_width).floor() as usize).max(1)),
+            Some(_) => Some(1),
+            None => None,
+        };
+        let mut lines = 0usize;
+        let mut widest = 0usize;
+        for paragraph in text.split('\n') {
+            let chars: Vec<char> = paragraph.chars().collect();
+            let Some(max) = max_chars else {
+                lines += 1;
+                widest = widest.max(chars.len());
+                continue;
+            };
+            // Same greedy rule as the text-editing layout: break after the
+            // last space before an overflow, else before the overflowing char.
+            let mut start = 0usize;
+            let mut index = 1usize;
+            let mut last_break: Option<usize> = None;
+            while index <= chars.len() {
+                if chars[index - 1] == ' ' {
+                    last_break = Some(index);
+                }
+                let width = index - start;
+                if width > max && index > start + 1 {
+                    let break_at = last_break.filter(|&position| position > start && position < index);
+                    let end = break_at.unwrap_or(index - 1).max(start + 1);
+                    lines += 1;
+                    widest = widest.max(end - start);
+                    start = end;
+                    last_break = None;
+                    index = start + 1;
+                    continue;
+                }
+                index += 1;
+            }
+            lines += 1;
+            widest = widest.max(chars.len() - start);
+        }
+        (widest as f32 * char_width, lines as f32 * line_height)
+    }
 }
 
 /// An axis-aligned rectangle in viewport coordinates (px).
@@ -204,6 +261,7 @@ struct TextLeaf {
     text: String,
     style: TextStyle,
     wrap: bool,
+    preformatted: bool,
 }
 
 /// The measure context a Taffy leaf carries: a text run or a replaced element
@@ -357,7 +415,8 @@ impl LayoutEngine {
                 NodeKind::Text { data } => Some(LeafContext::Text(TextLeaf {
                     text: data.clone(),
                     style: TextStyle::from_computed(style),
-                    wrap: style.white_space == WhiteSpace::Normal,
+                    wrap: matches!(style.white_space, WhiteSpace::Normal | WhiteSpace::PreWrap),
+                    preformatted: matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap),
                 })),
                 NodeKind::Element { .. } if is_canvas => {
                     let (width, height) = crate::canvas::bitmap_size(dom, node);
@@ -487,6 +546,7 @@ impl LayoutEngine {
                         let text = leaf.text.as_str();
                         let text_style = leaf.style.clone();
                         let wrap = leaf.wrap;
+                        let preformatted = leaf.preformatted;
                         taffy::compute_leaf_layout(
                             inputs,
                             style,
@@ -501,7 +561,11 @@ impl LayoutEngine {
                                     },
                                 };
                                 let available_width = if wrap { available_width } else { None };
-                                let (width, height) = measure.measure(text, &text_style, available_width);
+                                let (width, height) = if preformatted {
+                                    measure.measure_preformatted(text, &text_style, available_width)
+                                } else {
+                                    measure.measure(text, &text_style, available_width)
+                                };
                                 taffy::Size { width, height }
                             },
                         )
@@ -920,6 +984,119 @@ mod tests {
         let (width, height) = measure.measure("abc", &style, Some(0.0));
         assert!(approx(width, 5.0));
         assert!(approx(height, 36.0));
+    }
+
+    #[test]
+    fn fixed_width_measure_preformatted_keeps_spaces_and_newlines() {
+        let mut measure = FixedWidthMeasure::default();
+        let style = TextStyle {
+            font_size: 10.0,
+            ..TextStyle::default()
+        };
+        // char width = 5px, line height = 12px
+        let (width, height) = measure.measure_preformatted("a b", &style, None);
+        assert!(approx(width, 15.0), "spaces advance: {width}");
+        assert!(approx(height, 12.0));
+        let (width, _) = measure.measure_preformatted("  a", &style, None);
+        assert!(approx(width, 15.0), "leading spaces advance: {width}");
+        let (width, height) = measure.measure_preformatted("a\nbb", &style, None);
+        assert!(approx(width, 10.0), "the widest line: {width}");
+        assert!(approx(height, 24.0), "the newline starts a new line: {height}");
+        let (width, height) = measure.measure_preformatted("abcd", &style, Some(10.0));
+        assert!(approx(width, 10.0));
+        assert!(approx(height, 24.0), "two chars fit per 10px line: {height}");
+        let (width, height) = measure.measure_preformatted("a b c", &style, Some(10.0));
+        assert!(approx(width, 10.0), "the widest wrapped line: {width}");
+        assert!(approx(height, 36.0), "word wrapping mirrors the edit layout: {height}");
+        let (_, height) = measure.measure_preformatted("", &style, None);
+        assert!(approx(height, 12.0), "an empty string is still one line: {height}");
+    }
+
+    #[test]
+    fn textarea_defaults_give_a_non_zero_box_and_wrap_their_text_inside_it() {
+        let mut fixture = Fixture::new("body { margin: 0; }", 800.0, 600.0);
+        let document = fixture.dom.document();
+        let body = fixture.element(document, "body", None);
+        let textarea = fixture.element(body, "textarea", None);
+        let value = "a".repeat(40);
+        let text = fixture.dom.create_text(&value);
+        if let Err(error) = fixture.dom.append_child(textarea, text) {
+            panic!("append failed: {error}");
+        }
+        fixture.flush();
+        assert_rect(
+            fixture.bounds(textarea),
+            rect(0.0, 0.0, 306.0, 54.0),
+            "300x48 content box plus border and padding",
+        );
+        assert_rect(
+            fixture.bounds(text),
+            rect(3.0, 3.0, 300.0, 38.4),
+            "the wrapped text leaf fills the content box width and wraps to two lines",
+        );
+        let text_rect = fixture
+            .bounds(text)
+            .unwrap_or_else(|| panic!("the textarea's text node is laid out"));
+        assert!(
+            text_rect.width <= 300.0,
+            "the text wraps to the content width: {text_rect:?}"
+        );
+        assert!(
+            text_rect.height > 19.2,
+            "40 chars at 8px wrap to two lines: {text_rect:?}"
+        );
+        let style = fixture
+            .styles
+            .computed(&fixture.dom, textarea)
+            .cloned()
+            .unwrap_or_else(|| panic!("textarea style"));
+        assert_eq!(style.white_space, WhiteSpace::PreWrap);
+        assert_eq!(style.font_family.as_deref(), Some("monospace"));
+    }
+
+    #[test]
+    fn preformatted_text_leaf_keeps_newlines_and_author_sizes_override_textarea_defaults() {
+        let mut fixture = Fixture::new(
+            "body { margin: 0; } textarea { width: 100px; height: 20px; }",
+            800.0,
+            600.0,
+        );
+        let document = fixture.dom.document();
+        let body = fixture.element(document, "body", None);
+        let textarea = fixture.element(body, "textarea", None);
+        let text = fixture.dom.create_text("ab\ncd");
+        if let Err(error) = fixture.dom.append_child(textarea, text) {
+            panic!("append failed: {error}");
+        }
+        let edit = fixture.element(body, "div", Some("edit"));
+        if let Err(error) = fixture.dom.set_attribute(edit, "contenteditable", "") {
+            panic!("set contenteditable failed: {error}");
+        }
+        let edit_text = fixture.dom.create_text("x\ny");
+        if let Err(error) = fixture.dom.append_child(edit, edit_text) {
+            panic!("append failed: {error}");
+        }
+        fixture.flush();
+        assert_rect(
+            fixture.bounds(textarea),
+            rect(0.0, 0.0, 106.0, 26.0),
+            "author width/height win over the UA defaults",
+        );
+        // 100px content width at 8px/char holds 12 chars per line; "ab" and
+        // "cd" are two hard-broken lines.
+        let text_rect = fixture.bounds(text).unwrap_or_else(|| panic!("text laid out"));
+        assert!(approx(text_rect.height, 2.0 * 19.2), "two lines: {text_rect:?}");
+        assert!(
+            approx(text_rect.width, 100.0),
+            "the block text leaf spans the content box: {text_rect:?}"
+        );
+        let edit_text_rect = fixture
+            .bounds(edit_text)
+            .unwrap_or_else(|| panic!("contenteditable text laid out"));
+        assert!(
+            approx(edit_text_rect.height, 2.0 * 19.2),
+            "the contenteditable text keeps its newline: {edit_text_rect:?}"
+        );
     }
 
     #[test]

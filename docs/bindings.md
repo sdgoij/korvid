@@ -623,7 +623,11 @@ and `NodeList`/`HTMLCollection` with `item`. Phase 2 slice 2 adds
 `transform`/`transform-origin` (`translate*`/`scale*`), a simplified `z-index`
 stacking order and transformed `getBoundingClientRect`/hit testing, completing
 phase 2. Phase 3 slice 1 adds `<canvas>` with a 2D context prototype (display
-list, painted by the DOM window); text editing/IME is the next slice.
+list, painted by the DOM window). Phase 3 slice 2 adds the multi-line
+text-editing/IME prototype: a host-owned `TextEditModel`, `<textarea>` and
+plain-text `contenteditable` editing, JS-applied DOM mutations with
+`beforeinput`/`input`, GPUI typing/IME through `EntityInputHandler`, and
+caret/selection/composition painting.
 
 Phase-1/2 slice-1 supported subset (the first entry in the ADR 030
 compatibility matrix):
@@ -772,6 +776,39 @@ compatibility matrix):
   caps, miter joins), non-uniform scaling uses the smaller axis factor for
   stroke widths, and text is one whitespace-collapsed line whose font size
   scales by the vertical factor only.
+- **Text editing (`<textarea>` and `contenteditable`, prototype).** Editable
+elements are `<textarea>` and any element whose nearest ancestor-or-self with
+a `contenteditable` attribute has `""`/`"true"`/`"plaintext-only"`
+(`"false"` is a non-editable island). The pure-Rust `web::TextEditModel` owns
+the text (`\n` breaks, `\r` stripped), selection and IME composition range; a
+mousedown focuses a `<textarea>`/editing host like a `tabindex` element, a
+focused editing element attaches an editor with the caret at the end and blur
+drops it. Edits mutate the model, then JS sets the element's text through the
+wrapper (`textContent`) and dispatches a bubbling cancelable `beforeinput`
+first and a bubbling `input` after (an `input` listener's rewrite resyncs the
+model; a prevented `beforeinput` restores the pre-edit model and fires no
+`input`). `inputType` values: `insertText`, `insertLineBreak`,
+`insertCompositionText`, `deleteContentBackward`, `deleteContentForward`,
+`deleteWordBackward`, `insertFromPaste`, `deleteByCut`; `data` is the inserted
+text or `null`; `input.isComposing` is `true` for composition. Keys:
+Backspace (Ctrl/Cmd+Backspace deletes a word), Delete, Enter (inserts `\n` on
+both control kinds; no form submission), arrows (Up/Down by visual line,
+Ctrl/Cmd or Alt + Left/Right word movement), Home/End (visual line; Ctrl/Cmd
+document), Shift extends, Ctrl/Cmd+A/C/X/V via the GPUI clipboard. Typing and
+IME go through GPUI's `EntityInputHandler` (`DomEditorInput`, registered by
+`DomView` while an editor is attached); the caret, selection and composition
+underline are painted as an overlay clipped to the editing element's content
+box (static caret, transforms ignored). JS surface: `Element.contentEditable`/
+`isContentEditable`, `value`/`defaultValue` (both `textContent`; a textarea has
+no separate dirty-value flag), `selectionStart`/`selectionEnd`/
+`selectionDirection` (UTF-16, clamped, reporting `0`/`0`/`"none"` while not the
+focused editor) and `DomEvent.inputType`/`data`/`isComposing`. UA defaults for
+`<textarea>`: `display: block`, `white-space: pre-wrap`, `monospace`, 1px
+`#888` border, 2px padding, 300×48 content-box default size; `white-space`
+accepts `pre`/`pre-wrap` and editing hosts default to `pre-wrap`. Omitted:
+undo/redo, rich `contenteditable`, `<input>` editing, form submission,
+`selectionchange`/`Selection` API, drag-select, click caret placement, caret
+blink, caret-into-view scrolling, `cols`/`rows` sizing and accessibility.
 - **Synchronous layout readback and batching.** `setViewport(width, height)`
   and `window.innerWidth`/`innerHeight` read the host viewport. Any bounds or
   style read forces pending stylesheet and layout work to a coherent flush: N
@@ -806,10 +843,12 @@ Not supported yet (omitted rather than stubbed): `innerText`, `tabIndex`
 accessors, HTML parsing/`innerHTML`/`document.write`, CSSOM stylesheet
 mutation, `@media`/animations/`box-shadow`, `rotate`/`skew`/`matrix`/3D
 transforms, `perspective`, `position: fixed`, `opacity` application,
-scrollbar drawing, pointer capture, DPI scaling, `contenteditable`/IME, and the
-unlisted canvas surfaces (`rotate`, arcs, curves, `drawImage`, gradients,
-`strokeText`, `setTransform`, `globalCompositeOperation`, `HTMLCanvasElement`,
-WebGL).
+scrollbar drawing, pointer capture, DPI scaling, rich `contenteditable`
+(plain-text editing, IME and `selectionStart`/`selectionEnd` are supported;
+undo/redo, `Selection`/`Range`, `selectionchange`, drag-select, click caret
+placement and `<input>` editing are not), and the unlisted canvas surfaces
+(`rotate`, arcs, curves, `drawImage`, gradients, `strokeText`, `setTransform`,
+`globalCompositeOperation`, `HTMLCanvasElement`, WebGL).
 
 ### Host bridge surface
 
@@ -877,6 +916,7 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `domResizeObserve(node, observerId, box)` / `domResizeUnobserve(node, observerId)` / `domResizeClear(observerId)` / `domResizeTake()` | `ResizeObserver` watches (`box` is `"content-box"` or `"border-box"`; `observe` replies with `hostDriven` true when a GPUI window paints the DOM); `domResizeTake` flushes styles/layout, collects size changes and returns and clears the pending entries (`observer`, `target`, `contentRect`, `borderBoxSize`, `contentBoxSize`, at most one per `(observer, target)` with the latest sizes). |
 | `domCanvasOp(canvasHandle, opJson)` / `domCanvasReset(canvasHandle)` | Record one validated 2D canvas operation (`fillRect`/`strokeRect`/`clearRect`/`fillPath`/`strokePath`/`fillText`; `TypeError` for a bad colour, rect, number, path, text or font, `NotSupportedError` for an unknown op or a non-canvas node, `SyntaxError` for malformed JSON) or clear a canvas's display list; both bump the dirty generation so DOM windows repaint. |
 | `domCanvasColor(canvasHandle, text)` / `domCanvasMeasureText(canvasHandle, text, fontJson)` | Validate a canvas colour with the host parser and return its `[r, g, b, a]` channels (reads, no dirty bump), and measure text at the context font with the host text measure returning `{ width }`. |
+| `domEditorSelection(node)` / `domEditorSetSelection(node, start, end, backward)` / `domEditorTextChanged(node)` | The focused editing element's selection (`{ active, start, end, backward, length }`, UTF-16 offsets; other nodes report `active: false`, `0..0` and their text length), a clamped selection assignment (`active: false` no-op when `node` is not the editing element; a change bumps the dirty generation) and the model resync after JS wrote `value`/`defaultValue` (takes the DOM text, caret at the end). The host also calls the JS global `__korvid_dom_editor_apply(payloadJson)` per edit (see the text-editing bullet). |
 
 Every `dom*` function returns the JSON envelope `{"ok": true, ...}` on success
 and `{"ok": false, "error": {"name": "...", "message": "..."}}` on failure;

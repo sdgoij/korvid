@@ -2969,3 +2969,243 @@ export default async function main(app) {
         );
     }
 }
+
+#[test]
+fn content_editable_and_textarea_properties_round_trip() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  const host = document.createElement("div");
+  host.id = "host";
+  const child = document.createElement("span");
+  host.appendChild(child);
+  eq("attrAbsent", host.contentEditable, "inherit");
+  eq("isFalseByDefault", host.isContentEditable, false);
+  host.contentEditable = "true";
+  eq("attrTrue", host.contentEditable, "true");
+  eq("getAttrTrue", host.getAttribute("contenteditable"), "true");
+  eq("isHost", host.isContentEditable, true);
+  eq("childInherits", child.isContentEditable, true);
+  host.setAttribute("contenteditable", "");
+  eq("attrEmptyReadsTrue", host.contentEditable, "true");
+  host.contentEditable = "";
+  eq("setEmptyWritesTrue", host.getAttribute("contenteditable"), "true");
+  host.setAttribute("contenteditable", "plaintext-only");
+  eq("attrPlain", host.contentEditable, "plaintext-only");
+  host.setAttribute("contenteditable", "false");
+  eq("attrFalse", host.contentEditable, "false");
+  eq("falseOverride", host.isContentEditable, false);
+  eq("childFalseWhenHostFalse", child.isContentEditable, false);
+  host.setAttribute("contenteditable", "true");
+  const island = document.createElement("div");
+  island.setAttribute("contenteditable", "false");
+  const islandChild = document.createElement("em");
+  island.appendChild(islandChild);
+  host.appendChild(island);
+  eq("islandIsFalse", island.isContentEditable, false);
+  eq("islandChildIsFalse", islandChild.isContentEditable, false);
+  eq("hostStillTrue", host.isContentEditable, true);
+  host.contentEditable = "inherit";
+  eq("inheritRemovesAttribute", host.hasAttribute("contenteditable"), false);
+  eq("inheritReads", host.contentEditable, "inherit");
+  const unknown = document.createElement("div");
+  unknown.setAttribute("contenteditable", "bogus");
+  eq("unknownReadsInherit", unknown.contentEditable, "inherit");
+
+  const textarea = document.createElement("textarea");
+  eq("valueEmpty", textarea.value, "");
+  eq("defaultEmpty", textarea.defaultValue, "");
+  textarea.value = "hello";
+  eq("valueSet", textarea.value, "hello");
+  eq("textNode", textarea.childNodes.length + ":" + textarea.firstChild.nodeType, "1:3");
+  eq("defaultMirrors", textarea.defaultValue, "hello");
+  eq("valueEqualsDefault", textarea.value === textarea.defaultValue, true);
+  textarea.value = "";
+  eq("valueCleared", textarea.value, "");
+  eq("childrenCleared", textarea.childNodes.length, 0);
+  textarea.defaultValue = "a😀b";
+  eq("defaultSet", textarea.defaultValue, "a\u{1F600}b");
+  eq("utf16Length", textarea.value.length, 4);
+  eq(
+    "unfocusedSelection",
+    textarea.selectionStart + ":" + textarea.selectionEnd + ":" + textarea.selectionDirection,
+    "0:0:none",
+  );
+  document.body.appendChild(textarea);
+  textarea.focus();
+  eq("activeTextarea", document.activeElement === textarea, true);
+  eq("caretAtEnd", textarea.selectionStart + ":" + textarea.selectionEnd, "4:4");
+  eq("directionForward", textarea.selectionDirection, "forward");
+  textarea.selectionStart = 1;
+  eq("startSetKeepsEnd", textarea.selectionStart + ":" + textarea.selectionEnd, "1:4");
+  textarea.selectionEnd = 3;
+  eq("endSet", textarea.selectionStart + ":" + textarea.selectionEnd, "1:3");
+  textarea.selectionDirection = "backward";
+  eq("directionBackward", textarea.selectionDirection, "backward");
+  textarea.selectionStart = 99;
+  eq("startClamped", textarea.selectionStart + ":" + textarea.selectionEnd, "4:4");
+  eq("directionResetForward", textarea.selectionDirection, "forward");
+  textarea.value = "xy";
+  eq("valueSetResetsCaret", textarea.selectionStart + ":" + textarea.selectionEnd, "2:2");
+  const other = document.createElement("div");
+  other.setAttribute("tabindex", "0");
+  document.body.appendChild(other);
+  other.focus();
+  eq("blurredSelection", textarea.selectionStart + ":" + textarea.selectionEnd + ":" + textarea.selectionDirection, "0:0:none");
+  eq("otherActive", document.activeElement === other, true);
+
+  const editor = document.createElement("div");
+  editor.contentEditable = "true";
+  editor.textContent = "abc";
+  document.body.appendChild(editor);
+  editor.focus();
+  eq("ceCaretAtEnd", editor.selectionStart + ":" + editor.selectionEnd, "3:3");
+  editor.selectionStart = 0;
+  editor.selectionEnd = 2;
+  eq("ceRange", editor.selectionStart + ":" + editor.selectionEnd, "0:2");
+  editor.blur();
+  eq("ceBlurred", editor.selectionStart + ":" + editor.selectionEnd + ":" + editor.selectionDirection, "0:0:none");
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const view = div();
+    for (const line of out) view.child(line);
+    return view;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "text editing API test failed: {out:#?}"
+    );
+    for expected in [
+        "attrAbsent",
+        "attrTrue",
+        "attrEmptyReadsTrue",
+        "setEmptyWritesTrue",
+        "attrPlain",
+        "falseOverride",
+        "childFalseWhenHostFalse",
+        "islandChildIsFalse",
+        "inheritRemovesAttribute",
+        "valueSet",
+        "valueEqualsDefault",
+        "childrenCleared",
+        "caretAtEnd",
+        "endSet",
+        "directionBackward",
+        "startClamped",
+        "valueSetResetsCaret",
+        "blurredSelection",
+        "ceRange",
+        "ceBlurred",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn textarea_has_browser_like_defaults_wraps_its_text_and_accepts_input_listeners() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  const textarea = document.createElement("textarea");
+  textarea.value = "a".repeat(40);
+  document.body.appendChild(textarea);
+  const style = getComputedStyle(textarea);
+  eq("display", style.display, "block");
+  eq("whiteSpace", style.whiteSpace, "pre-wrap");
+  eq("fontFamily", style.fontFamily, "monospace");
+  eq("width", style.width, "300px");
+  eq("height", style.height, "48px");
+  eq("padding", style.paddingTop + ":" + style.paddingLeft, "2px:2px");
+  eq("borderWidth", style.borderTopWidth + ":" + style.borderLeftWidth, "1px:1px");
+  eq("borderStyle", style.borderTopStyle, "solid");
+  eq("borderColor", style.borderTopColor, "rgb(136, 136, 136)");
+  const rect = textarea.getBoundingClientRect();
+  eq("rectX", rect.x, 8);
+  eq("rectY", rect.y, 8);
+  eq("rectWidth", rect.width, 306);
+  eq("rectHeight", rect.height, 54);
+  const paint = JSON.parse(globalThis.__korvid.domPaintList());
+  const textItem = paint.items.find((item) => item.kind === "text");
+  eq("textItemPresent", textItem !== undefined, true);
+  if (textItem !== undefined) {
+    eq("textPreservesWhitespace", textItem.preserveWhitespace, true);
+    eq("textOrigin", textItem.rect[0] + ":" + textItem.rect[1], "11:11");
+    eq("textWidth", textItem.rect[2], 300);
+    eq("textWrappedToTwoLines", textItem.rect[3] > 19.2, true);
+  }
+  const wrapped = document.createElement("div");
+  wrapped.setAttribute("contenteditable", "true");
+  wrapped.textContent = "a\nb";
+  document.body.appendChild(wrapped);
+  const wrappedStyle = getComputedStyle(wrapped);
+  eq("editingHostWhiteSpace", wrappedStyle.whiteSpace, "pre-wrap");
+  const events = [];
+  textarea.addEventListener("beforeinput", (event) => events.push("beforeinput:" + event.inputType + ":" + event.data));
+  textarea.addEventListener("input", (event) =>
+    events.push("input:" + event.inputType + ":" + event.data + ":" + event.isComposing),
+  );
+  const synthetic = new Event("beforeinput", { bubbles: true, cancelable: true });
+  synthetic.inputType = "insertText";
+  synthetic.data = "x";
+  textarea.dispatchEvent(synthetic);
+  const inputEvent = new Event("input", { bubbles: false, cancelable: false });
+  inputEvent.inputType = "insertText";
+  inputEvent.data = "x";
+  inputEvent.isComposing = false;
+  textarea.dispatchEvent(inputEvent);
+  eq("listeners", events.join("|"), "beforeinput:insertText:x|input:insertText:x:false");
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const view = div();
+    for (const line of out) view.child(line);
+    return view;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "textarea defaults test failed: {out:#?}"
+    );
+    for expected in [
+        "display",
+        "whiteSpace",
+        "fontFamily",
+        "width",
+        "height",
+        "borderColor",
+        "rectWidth",
+        "rectHeight",
+        "textItemPresent",
+        "textPreservesWhitespace",
+        "textOrigin",
+        "textWrappedToTwoLines",
+        "editingHostWhiteSpace",
+        "listeners",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}

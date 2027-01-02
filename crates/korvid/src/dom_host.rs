@@ -40,6 +40,7 @@
 //! none (`LayoutEngine::layout_passes()` counts them).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde_json::{Map, Value as Json, json};
@@ -47,8 +48,8 @@ use web::{
     AlignItems, AlignSelf, BorderStyle, BoxSizing, CanvasOp, CanvasState, CanvasTextBaseline, ComputedStyle, Display,
     Dom, DomError, DomId, Edges, FlexDirection, FlexWrap, JustifyContent, LayoutEngine, LengthValue, LineHeight,
     NodeKind, Overflow, PaintItem, PathOp, Position, Rgba, ScrollMetrics, ScrollState, SizeValue, StyleEngine,
-    TextAlign, TextMeasure, TextStyle, Visibility, WhiteSpace, build_paint_list, content_box, hit_test,
-    parse_selector_list, parse_stylesheet,
+    TextAlign, TextEditModel, TextLayout, TextMeasure, TextMovement, TextStyle, Visibility, WhiteSpace,
+    build_paint_list, content_box, hit_test, parse_selector_list, parse_stylesheet,
 };
 
 /// Viewport used until `domSetViewport` is called (headless and pre-window).
@@ -175,6 +176,65 @@ impl DomHostError {
 
 pub(crate) type DomHostResult = Result<Json, DomHostError>;
 
+/// The editing state of one focused editable element (`<textarea>` or a
+/// `contenteditable` editing host): the element and the model that owns its
+/// text, selection and IME composition range. The host owns the model; JS owns
+/// the DOM mutation and the `beforeinput`/`input` events (ADR 030 phase 3
+/// slice 2).
+struct DomEditor {
+    node: DomId,
+    model: TextEditModel,
+}
+
+/// A snapshot of the attached editor for the GPUI input entity.
+pub(crate) struct DomEditorState {
+    pub(crate) text: String,
+    pub(crate) selection: Range<usize>,
+    pub(crate) reversed: bool,
+    pub(crate) marked: Option<Range<usize>>,
+    pub(crate) length: usize,
+}
+
+/// The attached editor's model laid out against its element's content box,
+/// with coordinates relative to the DOM viewport.
+pub(crate) struct DomEditorGeometry {
+    pub(crate) text: String,
+    pub(crate) content: web::Rect,
+    pub(crate) layout: TextLayout,
+    pub(crate) color: Rgba,
+}
+
+/// The painting data for the attached editor's selection, IME composition and
+/// caret, in DOM viewport coordinates. The prototype assumes the editing
+/// element and its ancestors are untransformed: the content box is the
+/// laid-out box shifted by ancestor scroll offsets only.
+pub(crate) struct EditorOverlay {
+    pub(crate) content: web::Rect,
+    pub(crate) selection: Vec<web::Rect>,
+    pub(crate) marked: Vec<web::Rect>,
+    /// `(x, y, height)` of the caret.
+    pub(crate) caret: (f32, f32, f32),
+    pub(crate) color: Rgba,
+}
+
+/// One painted DOM frame: the display list plus the editor overlay.
+#[derive(Default)]
+pub(crate) struct DomFrame {
+    pub(crate) paint: web::PaintList,
+    pub(crate) editor: Option<EditorOverlay>,
+}
+
+/// What the host applied to the model before the JS `beforeinput`/`input`
+/// round trip, and what to restore when `beforeinput` prevented the edit.
+pub(crate) struct EditorEditSnapshot {
+    pub(crate) handle: String,
+    pub(crate) text: String,
+    pub(crate) input_type: String,
+    pub(crate) data: Option<String>,
+    pub(crate) selection: (usize, usize),
+    pub(crate) previous: TextEditModel,
+}
+
 /// Per-realm DOM host state (ADR 030, `docs/dom-layer.md` task 2).
 pub(crate) struct DomHost {
     dom: Dom,
@@ -207,6 +267,8 @@ pub(crate) struct DomHost {
     resize_observations: BTreeMap<DomId, ResizeObservation>,
     /// Queued resize entries, one per `(observer, target)` with the latest size.
     pending_resizes: Vec<PendingResize>,
+    /// The editing model attached to the focused editable element.
+    editor: Option<DomEditor>,
 }
 
 impl DomHost {
@@ -233,6 +295,7 @@ impl DomHost {
             paint_count: 0,
             resize_observations: BTreeMap::new(),
             pending_resizes: Vec::new(),
+            editor: None,
         };
         let document = host.dom.document();
         host.register(document);
@@ -294,19 +357,23 @@ impl DomHost {
         }
     }
 
-    /// Flushes styles and layout and returns the display list for painting.
-    pub(crate) fn prepare_paint(&mut self) -> web::PaintList {
+    /// Flushes styles and layout and returns the display list for painting
+    /// plus the attached editor's caret/selection overlay.
+    pub(crate) fn prepare_paint(&mut self) -> DomFrame {
         self.paint_count = self.paint_count.saturating_add(1);
         let _ = self.flush_style_and_layout();
+        self.prune_editor();
         let document = self.dom.document();
-        build_paint_list(
+        let paint = build_paint_list(
             &self.dom,
             &mut self.styles,
             &self.layout,
             &self.scroll,
             &self.canvas,
             document,
-        )
+        );
+        let editor = self.editor_overlay();
+        DomFrame { paint, editor }
     }
 
     /// Flushes styles and layout and returns the topmost element at `(x, y)`.
@@ -1210,6 +1277,9 @@ impl DomHost {
             }
             None => self.focused = None,
         }
+        if self.sync_editor_to_focus() {
+            self.mark_changed();
+        }
         let current = self.active_element_id();
         let previous = match previous {
             Some(id) => Json::String(self.require_js_id(id)?),
@@ -1220,6 +1290,382 @@ impl DomHost {
             None => Json::Null,
         };
         Ok(json!({ "previous": previous, "id": current, "previousFocused": previous_focused }))
+    }
+
+    /// The editing element for `node`: `<textarea>` or the nearest
+    /// ancestor-or-self carrying a `contenteditable` attribute with an editable
+    /// value (`""`, `"true"` or `"plaintext-only"`, ASCII case-insensitive).
+    /// The nearest `contenteditable` attribute decides: `"false"` returns
+    /// `None` even inside an editing host (a non-editable island), and
+    /// `"inherit"` or an unknown value keeps walking ancestors.
+    pub(crate) fn is_editable(&self, node: DomId) -> Option<DomId> {
+        let mut current = Some(node);
+        while let Some(id) = current {
+            match self.dom.kind(id) {
+                Some(NodeKind::Element { tag }) => {
+                    if tag == "textarea" {
+                        return Some(id);
+                    }
+                    if let Some(value) = self.dom.get_attribute(id, "contenteditable") {
+                        let lower = value.trim().to_ascii_lowercase();
+                        match lower.as_str() {
+                            "false" => return None,
+                            "" | "true" | "plaintext-only" => return Some(id),
+                            _ => {}
+                        }
+                    }
+                }
+                Some(NodeKind::Document) => return None,
+                Some(NodeKind::Text { .. } | NodeKind::Comment { .. }) => {}
+                None => return None,
+            }
+            current = self.dom.parent(id);
+        }
+        None
+    }
+
+    /// Attaches or drops the editing model for the focused node. A focus move
+    /// to an editable element (or inside one) attaches a model over its DOM
+    /// text with the caret at the end; leaving drops the model. Returns whether
+    /// the editor changed.
+    fn sync_editor_to_focus(&mut self) -> bool {
+        let target = self.active_element_id();
+        let editable = target.and_then(|id| self.is_editable(id));
+        match editable {
+            Some(node) => {
+                if self.editor.as_ref().is_some_and(|editor| editor.node == node) {
+                    return false;
+                }
+                let text = self.dom.text_content(node).unwrap_or_default();
+                self.editor = Some(DomEditor {
+                    node,
+                    model: TextEditModel::new(&text),
+                });
+                true
+            }
+            None => self.editor.take().is_some(),
+        }
+    }
+
+    /// Drops the editor when its element was detached or stopped being an
+    /// editable host.
+    fn prune_editor(&mut self) {
+        let keep = self.editor.as_ref().is_some_and(|editor| {
+            self.dom.is_connected(editor.node) && self.is_editable(editor.node) == Some(editor.node)
+        });
+        if !keep {
+            self.editor = None;
+        }
+    }
+
+    /// A snapshot of the attached editor for the GPUI `EntityInputHandler`.
+    pub(crate) fn editor_state(&self) -> Option<DomEditorState> {
+        let editor = self.editor.as_ref()?;
+        if !self.dom.is_connected(editor.node) {
+            return None;
+        }
+        let (selection, reversed) = editor.model.selection_utf16();
+        Some(DomEditorState {
+            text: editor.model.text().to_owned(),
+            selection,
+            reversed,
+            marked: editor.model.marked_utf16(),
+            length: editor.model.length_utf16(),
+        })
+    }
+
+    /// Lays the attached editor's model out against the editing element's
+    /// content box: `(content box, layout, text colour, text)`. Coordinates
+    /// are relative to the DOM viewport (ancestor scroll offsets applied,
+    /// transforms ignored).
+    fn editor_layout(&mut self) -> Option<(web::Rect, TextLayout, Rgba, String)> {
+        self.prune_editor();
+        let node = self.editor.as_ref()?.node;
+        let _ = self.flush_style_and_layout();
+        let layout_rect = self.layout.bounds(&self.dom, node)?;
+        let (dx, dy) = web::ancestor_scroll_translation(&self.dom, &mut self.styles, &self.layout, &self.scroll, node);
+        let style = self.styles.computed(&self.dom, node)?.clone();
+        let border = web::Rect {
+            x: layout_rect.x + dx,
+            y: layout_rect.y + dy,
+            ..layout_rect
+        };
+        let content = content_box(border, &style);
+        let text_style = TextStyle::from_computed(&style);
+        let measure = self.measure.as_mut();
+        let editor = self.editor.as_ref()?;
+        let mut measure_fn = |text: &str, _width: Option<f32>| measure.measure_preformatted(text, &text_style, None);
+        let layout = editor.model.lay_out(Some(content.width), &mut measure_fn);
+        Some((content, layout, style.color, editor.model.text().to_owned()))
+    }
+
+    /// `domEditorGeometry` for the GPUI entity: the model, its layout and the
+    /// element's content box.
+    pub(crate) fn editor_geometry(&mut self) -> Option<DomEditorGeometry> {
+        let (content, layout, color, text) = self.editor_layout()?;
+        Some(DomEditorGeometry {
+            text,
+            content,
+            layout,
+            color,
+        })
+    }
+
+    fn editor_overlay(&mut self) -> Option<EditorOverlay> {
+        let geometry = self.editor_geometry()?;
+        let origin_x = geometry.content.x;
+        let origin_y = geometry.content.y;
+        let shift = |rect: web::Rect| web::Rect {
+            x: rect.x + origin_x,
+            y: rect.y + origin_y,
+            ..rect
+        };
+        let editor = self.editor.as_ref()?;
+        let selection = editor
+            .model
+            .selection_rects(&geometry.layout)
+            .into_iter()
+            .map(shift)
+            .collect();
+        let marked = editor
+            .model
+            .marked_rects(&geometry.layout)
+            .into_iter()
+            .map(shift)
+            .collect();
+        let (x, y, height) = editor.model.caret_rect(&geometry.layout);
+        Some(EditorOverlay {
+            content: geometry.content,
+            selection,
+            marked,
+            caret: (origin_x + x, origin_y + y, height),
+            color: geometry.color,
+        })
+    }
+
+    /// Applies `edit` to the attached model and returns the payload for the JS
+    /// apply when it changed something, marking the host dirty. `None` means
+    /// no editor is attached or the edit was a no-op.
+    pub(crate) fn editor_apply<F>(
+        &mut self,
+        input_type: &str,
+        data: Option<&str>,
+        edit: F,
+    ) -> Option<EditorEditSnapshot>
+    where
+        F: FnOnce(&mut TextEditModel) -> bool,
+    {
+        self.prune_editor();
+        let node = self.editor.as_ref()?.node;
+        let handle = self.id_to_js(node)?;
+        let editor = self.editor.as_mut()?;
+        let previous = editor.model.clone();
+        if !edit(&mut editor.model) {
+            return None;
+        }
+        let text = editor.model.text().to_owned();
+        let selection = editor.model.selection_utf16().0;
+        let snapshot = EditorEditSnapshot {
+            handle,
+            text,
+            input_type: input_type.to_owned(),
+            data: data.map(str::to_owned),
+            selection: (selection.start, selection.end),
+            previous,
+        };
+        self.mark_changed();
+        Some(snapshot)
+    }
+
+    /// Restores the model to `previous` after a failed JS apply.
+    pub(crate) fn editor_revert(&mut self, previous: &TextEditModel) {
+        let changed = match self.editor.as_mut() {
+            Some(editor) if editor.model != *previous => {
+                editor.model = previous.clone();
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.mark_changed();
+        }
+    }
+
+    /// Resyncs the model after the JS apply: `dom_text` and `selection` are
+    /// what the DOM holds after `beforeinput`/`input` ran (an `input` listener
+    /// may have rewritten the text). When `applied` is false, `beforeinput`
+    /// cancelled the edit: the model is restored from `previous` (or from the
+    /// DOM text when it changed) with the pre-edit selection.
+    pub(crate) fn editor_finish_apply(
+        &mut self,
+        applied: bool,
+        dom_text: &str,
+        selection: (usize, usize),
+        previous: &TextEditModel,
+    ) -> bool {
+        let Some(editor) = self.editor.as_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        if !applied {
+            if dom_text == previous.text() {
+                if editor.model != *previous {
+                    editor.model = previous.clone();
+                    changed = true;
+                }
+            } else if editor.model.set_text(dom_text) {
+                changed = true;
+            } else {
+                let (range, reversed) = previous.selection_utf16();
+                changed |= editor.model.set_selection_utf16_directed(range, reversed);
+            }
+        } else {
+            if editor.model.text() != dom_text && editor.model.set_text(dom_text) {
+                changed = true;
+            }
+            if editor.model.selection_utf16().0 != (selection.0..selection.1)
+                && editor.model.set_selection_utf16(selection.0..selection.1)
+            {
+                changed = true;
+            }
+        }
+        if changed {
+            self.mark_changed();
+        }
+        changed
+    }
+
+    /// Moves the attached editor's caret; `layout` comes from the element's
+    /// content width so Up/Down/Home/End follow visual lines.
+    pub(crate) fn editor_move(&mut self, movement: TextMovement, extend: bool) -> bool {
+        let Some((_, layout, _, _)) = self.editor_layout() else {
+            return false;
+        };
+        let changed = match self.editor.as_mut() {
+            Some(editor) => editor.model.move_caret(movement, extend, &layout),
+            None => return false,
+        };
+        if changed {
+            self.mark_changed();
+        }
+        changed
+    }
+
+    pub(crate) fn editor_select_all(&mut self) -> bool {
+        let changed = match self.editor.as_mut() {
+            Some(editor) => editor.model.select_all(),
+            None => return false,
+        };
+        if changed {
+            self.mark_changed();
+        }
+        changed
+    }
+
+    pub(crate) fn editor_set_selection_utf16(&mut self, range: Range<usize>, backward: bool) -> bool {
+        let changed = match self.editor.as_mut() {
+            Some(editor) => editor.model.set_selection_utf16_directed(range, backward),
+            None => return false,
+        };
+        if changed {
+            self.mark_changed();
+        }
+        changed
+    }
+
+    pub(crate) fn editor_unmark(&mut self) -> bool {
+        let changed = match self.editor.as_mut() {
+            Some(editor) => editor.model.unmark(),
+            None => return false,
+        };
+        if changed {
+            self.mark_changed();
+        }
+        changed
+    }
+
+    /// The selected text, if a selection exists in the attached editor.
+    pub(crate) fn editor_selection_text(&self) -> Option<String> {
+        let editor = self.editor.as_ref()?;
+        let range = editor.model.selection();
+        if range.is_empty() {
+            return None;
+        }
+        Some(editor.model.text()[range].to_owned())
+    }
+
+    fn text_length_utf16_of(&self, id: DomId) -> usize {
+        self.dom
+            .text_content(id)
+            .map(|text| text.encode_utf16().count())
+            .unwrap_or(0)
+    }
+
+    /// `domEditorSelection(node)`: the host editor's selection in UTF-16 code
+    /// units when `node` is the editing element (`active: true`); any other
+    /// node reports `active: false`, `0..0` and its own text length.
+    pub(crate) fn editor_selection(&self, node: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        if let Some(editor) = self
+            .editor
+            .as_ref()
+            .filter(|editor| editor.node == id && self.dom.is_connected(id))
+        {
+            let (range, backward) = editor.model.selection_utf16();
+            return Ok(json!({
+                "active": true,
+                "start": range.start,
+                "end": range.end,
+                "backward": backward,
+                "length": editor.model.length_utf16(),
+            }));
+        }
+        Ok(json!({
+            "active": false,
+            "start": 0,
+            "end": 0,
+            "backward": false,
+            "length": self.text_length_utf16_of(id),
+        }))
+    }
+
+    /// `domEditorSetSelection(node, start, end, backward)`: moves the attached
+    /// editor's selection (UTF-16 offsets, clamped) when `node` is the editing
+    /// element; any other node is a no-op reporting `active: false`.
+    pub(crate) fn editor_set_selection(&mut self, node: &str, start: u64, end: u64, backward: bool) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        if !self.editor.as_ref().is_some_and(|editor| editor.node == id) {
+            return Ok(json!({ "changed": false, "active": false }));
+        }
+        let start = usize::try_from(start).unwrap_or(usize::MAX);
+        let end = usize::try_from(end).unwrap_or(usize::MAX).max(start);
+        let changed = self.editor_set_selection_utf16(start..end, backward);
+        Ok(json!({ "changed": changed, "active": true }))
+    }
+
+    /// `domEditorTextChanged(node)`: JS replaced the element's text (the
+    /// `value`/`defaultValue` setter). When `node` is the focused editor the
+    /// model takes the DOM text, the caret moves to the end and the marked
+    /// range clears.
+    pub(crate) fn editor_text_changed(&mut self, node: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        if !self.editor.as_ref().is_some_and(|editor| editor.node == id) {
+            return Ok(json!({ "active": false }));
+        }
+        let text = self.dom.text_content(id).unwrap_or_default();
+        let changed = match self.editor.as_mut() {
+            Some(editor) => {
+                let mut changed = editor.model.set_text(&text);
+                let end = editor.model.text().len();
+                changed |= editor.model.set_selection(end, end);
+                changed
+            }
+            None => return Ok(json!({ "active": false })),
+        };
+        if changed {
+            self.mark_changed();
+        }
+        Ok(json!({ "active": true }))
     }
 
     fn is_canvas(&self, node: DomId) -> bool {
@@ -1702,6 +2148,8 @@ fn computed_style_json(style: &ComputedStyle) -> Json {
         match style.white_space {
             WhiteSpace::Normal => "normal",
             WhiteSpace::NoWrap => "nowrap",
+            WhiteSpace::Pre => "pre",
+            WhiteSpace::PreWrap => "pre-wrap",
         }
         .to_owned(),
     );
@@ -1830,6 +2278,7 @@ fn paint_item_json(item: &PaintItem) -> Json {
             text,
             style,
             color,
+            preserve_whitespace,
             clip,
         } => json!({
             "kind": "text",
@@ -1837,6 +2286,7 @@ fn paint_item_json(item: &PaintItem) -> Json {
             "text": text,
             "color": color_array(*color),
             "style": text_style_json(style),
+            "preserveWhitespace": preserve_whitespace,
             "clip": clip_json(*clip),
         }),
         PaintItem::Canvas {

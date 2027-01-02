@@ -14,6 +14,8 @@
 //! - [`layout`]: DOM-to-Taffy mapping, dirty tracking and viewport bounds.
 //! - [`scroll`]: per-node scroll offsets, content extent and scroll classification.
 //! - [`transform`]: axis-aligned 2D transform resolution for paint/bounds.
+//! - [`text_edit`]: the multi-line plain-text edit model (selection, IME
+//!   composition, visual line layout and caret/selection geometry).
 //! - [`paint`]: the paint display list built from a flushed layout.
 
 pub mod canvas;
@@ -23,6 +25,7 @@ pub mod layout;
 pub mod paint;
 pub mod scroll;
 pub mod style;
+pub mod text_edit;
 pub mod transform;
 
 pub use crate::canvas::{CanvasOp, CanvasState, CanvasTextBaseline, PathOp};
@@ -44,5 +47,8 @@ pub use crate::style::{
     FontSizeValue, JustifyContent, LengthValue, LineHeight, Overflow, Position, ROOT_FONT_SIZE_PX, Rgba, RuleId,
     SizeValue, StyleEngine, TextAlign, Transform, TransformOp, TransformOrigin, Visibility, WhiteSpace,
     user_agent_style,
+};
+pub use crate::text_edit::{
+    TextEditModel, TextLayout, TextMovement, VisualLine, byte_to_utf16, snap_to_boundary, utf16_to_byte,
 };
 pub use crate::transform::{Affine2D, element_transform};

@@ -26,13 +26,16 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ContentMask, DefiniteLength, Element, ElementId, Font, FontWeight, GlobalElementId, Hsla,
-    InspectorElementId, LayoutId, Length, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder,
-    Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Style, TextAlign, TextRun, Window, div, fill, point, px,
+    AnyElement, App, Bounds, ContentMask, DefiniteLength, Element, ElementId, ElementInputHandler, Entity, FocusHandle,
+    Font, FontWeight, GlobalElementId, Hsla, InspectorElementId, LayoutId, Length, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Style, TextAlign,
+    TextRun, Window, div, fill, point, px,
 };
 use web::canvas::{CanvasOp, CanvasTextBaseline, PathOp};
 use web::{PaintItem, TextMeasure, TextStyle};
 
+use crate::dom_editor::DomEditorInput;
+use crate::dom_host::{DomFrame, EditorOverlay};
 use crate::host::Shared;
 
 /// Line height used when CSS `line-height` is `normal`: a 1.2 × font-size
@@ -45,7 +48,7 @@ pub(crate) const DOM_LINE_HEIGHT_FACTOR: f32 = 1.2;
 pub(crate) const WHEEL_LINE_PX: f32 = 20.0;
 
 /// The focus-handle slot the DOM root element uses in a window's focus map.
-const DOM_ROOT_FOCUS_ID: &str = "korvid:dom-root";
+pub(crate) const DOM_ROOT_FOCUS_ID: &str = "korvid:dom-root";
 
 /// The resolved line height in px for a text style. One helper for measuring
 /// and painting so the laid-out text height equals the painted line height.
@@ -181,6 +184,61 @@ impl TextMeasure for GpuiTextMeasure {
         let lines = boundaries.len() + 1;
         (widest.max(0.0), lines as f32 * line_height)
     }
+
+    fn measure_preformatted(&mut self, text: &str, style: &TextStyle, available_width: Option<f32>) -> (f32, f32) {
+        if text.is_empty() {
+            return (0.0, line_height_px(style).max(0.0));
+        }
+        if !style.font_size.is_finite() || style.font_size <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let line_height = line_height_px(style);
+        let font = gpui_font(style);
+        let font_id = self.text_system.resolve_font(&font);
+        let font_size = px(style.font_size);
+        let mut lines = 0usize;
+        let mut widest = 0.0f32;
+        for paragraph in text.split('\n') {
+            let mut total = 0.0f32;
+            let mut prefix: Vec<(usize, f32)> = Vec::with_capacity(paragraph.len() + 1);
+            prefix.push((0, 0.0));
+            for (offset, character) in paragraph.char_indices() {
+                total += f32::from(self.text_system.layout_width(font_id, font_size, character));
+                prefix.push((offset + character.len_utf8(), total));
+            }
+            let Some(max_width) = available_width.filter(|width| width.is_finite() && *width > 0.0) else {
+                lines += 1;
+                widest = widest.max(total);
+                continue;
+            };
+            if total <= max_width {
+                lines += 1;
+                widest = widest.max(total);
+                continue;
+            }
+            let width_at = |byte: usize| -> f32 {
+                match prefix.binary_search_by_key(&byte, |(offset, _)| *offset) {
+                    Ok(index) => prefix[index].1,
+                    Err(0) => 0.0,
+                    Err(index) => prefix[index - 1].1,
+                }
+            };
+            let mut wrapper = self.text_system.line_wrapper(font.clone(), font_size);
+            let fragments = [gpui::LineFragment::Text { text: paragraph }];
+            let boundaries: Vec<gpui::Boundary> = wrapper
+                .wrap_line(&fragments, px(max_width), gpui::IndentAdjustment::NoIndent)
+                .collect();
+            let mut start = 0usize;
+            for boundary in &boundaries {
+                let end = boundary.ix.clamp(start, paragraph.len());
+                widest = widest.max(width_at(end) - width_at(start));
+                start = end;
+            }
+            widest = widest.max(width_at(paragraph.len()) - width_at(start));
+            lines += boundaries.len() + 1;
+        }
+        (widest.max(0.0), lines as f32 * line_height)
+    }
 }
 
 fn to_gpui_rgba(color: web::Rgba) -> gpui::Rgba {
@@ -244,14 +302,19 @@ fn paint_item(item: &PaintItem, origin: Point<Pixels>, window: &mut Window, cx: 
             text,
             style,
             color,
+            preserve_whitespace,
             ..
         } => {
-            let normalized = normalize_whitespace(text);
-            if normalized.is_empty() || !style.font_size.is_finite() || style.font_size <= 0.0 {
+            let content = if *preserve_whitespace {
+                text.clone()
+            } else {
+                normalize_whitespace(text)
+            };
+            if content.is_empty() || !style.font_size.is_finite() || style.font_size <= 0.0 {
                 return;
             }
             let run = TextRun {
-                len: normalized.len(),
+                len: content.len(),
                 font: gpui_font(style),
                 color: to_hsla(*color),
                 background_color: None,
@@ -260,7 +323,7 @@ fn paint_item(item: &PaintItem, origin: Point<Pixels>, window: &mut Window, cx: 
             };
             let wrap_width = px(rect.width.max(0.0));
             let shaped = window.text_system().shape_text(
-                SharedString::from(normalized),
+                SharedString::from(content),
                 px(style.font_size),
                 &[run],
                 Some(wrap_width),
@@ -453,18 +516,21 @@ fn paint_canvas_text(
     }
 }
 
-/// The GPUI element that paints one document's display list.
+/// The GPUI element that paints one document's display list and the attached
+/// editor's caret/selection overlay, and registers the input handler.
 pub(crate) struct DomView {
     shared: Shared,
     window_id: u64,
     /// The element's window-space origin, read by the pointer listeners to
     /// turn window coordinates into DOM-local coordinates.
     origin: Rc<RefCell<Point<Pixels>>>,
+    focus_handle: FocusHandle,
+    editor_input: Entity<DomEditorInput>,
 }
 
 impl Element for DomView {
     type RequestLayoutState = ();
-    type PrepaintState = web::PaintList;
+    type PrepaintState = DomFrame;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -498,9 +564,7 @@ impl Element for DomView {
         cx: &mut App,
     ) -> Self::PrepaintState {
         *self.origin.borrow_mut() = bounds.origin;
-        self.shared
-            .dom_prepaint(self.window_id, bounds.size, cx)
-            .unwrap_or_default()
+        self.shared.dom_prepaint(self.window_id, bounds, cx).unwrap_or_default()
     }
 
     fn paint(
@@ -514,7 +578,7 @@ impl Element for DomView {
         cx: &mut App,
     ) {
         let origin = bounds.origin;
-        let items = &prepaint.items;
+        let items = &prepaint.paint.items;
         let mut index = 0;
         while index < items.len() {
             let clip = item_clip(&items[index]);
@@ -532,7 +596,59 @@ impl Element for DomView {
             });
             index = end;
         }
+        if let Some(editor) = &prepaint.editor {
+            paint_editor_overlay(editor, origin, window);
+            let input_bounds = translate_rect(editor.content, origin);
+            window.handle_input(
+                &self.focus_handle,
+                ElementInputHandler::new(input_bounds, self.editor_input.clone()),
+                cx,
+            );
+        }
     }
+}
+
+/// The selection highlight colour (matching the single-line input).
+fn editor_selection_color() -> Hsla {
+    Hsla {
+        h: 0.6,
+        s: 0.85,
+        l: 0.55,
+        a: 0.35,
+    }
+}
+
+/// Paints the attached editor's selection, IME composition underline and
+/// caret, clipped to the editing element's content box. Selection and marked
+/// rectangles are relative to the content box origin (`editor.caret` is in
+/// viewport coordinates, matching the selection rectangles).
+fn paint_editor_overlay(editor: &EditorOverlay, origin: Point<Pixels>, window: &mut Window) {
+    let clip = ContentMask {
+        bounds: translate_rect(editor.content, origin),
+    };
+    window.with_content_mask(Some(clip), |window| {
+        for rect in &editor.selection {
+            window.paint_quad(fill(translate_rect(*rect, origin), editor_selection_color()));
+        }
+        let underlined = to_hsla(editor.color);
+        for rect in &editor.marked {
+            let underline = web::Rect {
+                x: rect.x,
+                y: rect.bottom() - 1.0,
+                width: rect.width,
+                height: 1.0,
+            };
+            window.paint_quad(fill(translate_rect(underline, origin), underlined));
+        }
+        let (x, y, height) = editor.caret;
+        let caret = web::Rect {
+            x,
+            y,
+            width: 1.0,
+            height: height.max(1.0),
+        };
+        window.paint_quad(fill(translate_rect(caret, origin), to_hsla(editor.color)));
+    });
 }
 
 fn button_name(button: MouseButton) -> &'static str {
@@ -618,6 +734,7 @@ fn wheel_payload(
 /// DOM dispatch and paints the document through [`DomView`].
 pub(crate) fn build(shared: &Shared, window_id: u64, cx: &mut App) -> AnyElement {
     let focus_handle = shared.focus_handle_for(window_id, DOM_ROOT_FOCUS_ID, cx);
+    let editor_input = shared.dom_editor_input_entity(window_id, cx);
     let origin: Rc<RefCell<Point<Pixels>>> = Rc::new(RefCell::new(point(px(0.0), px(0.0))));
 
     let down_origin = origin.clone();
@@ -665,7 +782,9 @@ pub(crate) fn build(shared: &Shared, window_id: u64, cx: &mut App) -> AnyElement
     let key_down_shared = shared.clone();
     let key_down = move |event: &gpui::KeyDownEvent, _window: &mut Window, cx: &mut App| {
         let payload = key_payload("keydown", &event.keystroke);
-        key_down_shared.dispatch_dom_event(window_id, "keydown", &payload, cx);
+        if key_down_shared.dispatch_dom_key_down(window_id, &payload, cx) {
+            cx.stop_propagation();
+        }
     };
 
     let key_up_shared = shared.clone();
@@ -695,6 +814,8 @@ pub(crate) fn build(shared: &Shared, window_id: u64, cx: &mut App) -> AnyElement
         shared: shared.clone(),
         window_id,
         origin,
+        focus_handle,
+        editor_input,
     })
     .into_any_element()
 }
@@ -704,7 +825,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    use gpui::{Modifiers, TestAppContext, VisualTestContext, px, size};
+    use gpui::{EntityInputHandler, Modifiers, TestAppContext, VisualTestContext, px, size};
 
     use crate::dom_host::MAX_RESIZE_DELIVERY_ROUNDS;
     use crate::host::Shared;
@@ -1810,6 +1931,583 @@ export default async function main(app) {
             Some(4),
             "the ops survive the resize: {resized}"
         );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    const DOM_EDITOR_APP: &str = r##"
+import { domView } from "korvid/dom";
+
+function App() {
+  return domView();
+}
+
+export default async function main(app) {
+  const style = document.createElement("style");
+  style.textContent = [
+    "html, body { margin: 0; }",
+    "#ta { position: absolute; left: 0; top: 0; width: 100px; height: 80px; }",
+    "#ce { position: absolute; left: 0; top: 100px; width: 200px; height: 40px; }",
+  ].join("\n");
+  document.head.appendChild(style);
+  const ta = document.createElement("textarea");
+  ta.id = "ta";
+  const ce = document.createElement("div");
+  ce.id = "ce";
+  ce.contentEditable = "true";
+  document.body.appendChild(ta);
+  document.body.appendChild(ce);
+  const log = [];
+  globalThis.__editorLog = log;
+  const describe = (event) =>
+    event.type +
+    ":" +
+    event.inputType +
+    ":" +
+    (event.data === null || event.data === undefined ? "null" : event.data) +
+    ":" +
+    (event.isComposing === true ? "true" : "false");
+  for (const element of [ta, ce]) {
+    element.addEventListener("beforeinput", (event) => log.push("before:" + describe(event)));
+    element.addEventListener("input", (event) => log.push("input:" + describe(event)));
+  }
+  let blockBefore = false;
+  ta.addEventListener("beforeinput", (event) => {
+    if (blockBefore) {
+      event.preventDefault();
+    }
+  });
+  globalThis.__editorBlockBefore = (flag) => {
+    blockBefore = Boolean(flag);
+    return true;
+  };
+  let uppercaseInput = false;
+  ta.addEventListener("input", () => {
+    if (uppercaseInput && ta.value !== ta.value.toUpperCase()) {
+      ta.value = ta.value.toUpperCase();
+    }
+  });
+  globalThis.__editorUppercaseInput = (flag) => {
+    uppercaseInput = Boolean(flag);
+    return true;
+  };
+  globalThis.__editorState = () => {
+    const active = document.activeElement;
+    return JSON.stringify({
+      active: active === null ? "null" : active.id || active.tagName,
+      ta: ta.value,
+      ce: ce.textContent,
+      ceChildren: ce.childNodes.length,
+      ceSingleText: ce.firstChild !== null && ce.firstChild.nodeType === 3,
+      selection: [ta.selectionStart, ta.selectionEnd, ta.selectionDirection],
+      ceSelection: [ce.selectionStart, ce.selectionEnd],
+      log: log.slice(),
+    });
+  };
+  globalThis.__editorClearLog = () => {
+    log.length = 0;
+    return true;
+  };
+  globalThis.__editorFocus = (id) => {
+    const element = document.getElementById(id);
+    element.focus();
+    return document.activeElement === element;
+  };
+  globalThis.__editorSetValue = (id, text) => {
+    document.getElementById(id).value = text;
+    return true;
+  };
+  globalThis.__editorSetSelection = (id, start, end) => {
+    const element = document.getElementById(id);
+    element.selectionStart = start;
+    element.selectionEnd = end;
+    return true;
+  };
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, App);
+}
+"##;
+
+    fn editor_state(shared: &Shared) -> serde_json::Value {
+        let text = call_string(shared, "__editorState");
+        match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(error) => panic!("bad editor state JSON: {error}: {text}"),
+        }
+    }
+
+    fn call_with_string(shared: &Shared, name: &str, argument: &str) -> bool {
+        match shared.call_global(name, &[slag::JsValue::string(argument)]) {
+            Ok(value) => value.as_boolean().unwrap_or(false),
+            Err(error) => panic!("{name} failed: {error}"),
+        }
+    }
+
+    fn call_with_strings(shared: &Shared, name: &str, first: &str, second: &str) -> bool {
+        match shared.call_global(name, &[slag::JsValue::string(first), slag::JsValue::string(second)]) {
+            Ok(value) => value.as_boolean().unwrap_or(false),
+            Err(error) => panic!("{name} failed: {error}"),
+        }
+    }
+
+    fn call_with_three_strings(shared: &Shared, name: &str, first: &str, second: &str, third: &str) -> bool {
+        match shared.call_global(
+            name,
+            &[
+                slag::JsValue::string(first),
+                slag::JsValue::string(second),
+                slag::JsValue::string(third),
+            ],
+        ) {
+            Ok(value) => value.as_boolean().unwrap_or(false),
+            Err(error) => panic!("{name} failed: {error}"),
+        }
+    }
+
+    fn log_lines(state: &serde_json::Value) -> Vec<String> {
+        state["log"]
+            .as_array()
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn selection(state: &serde_json::Value) -> (u64, u64, String) {
+        let values = match state["selection"].as_array() {
+            Some(values) => values,
+            None => panic!("missing selection: {state}"),
+        };
+        (
+            values.first().and_then(serde_json::Value::as_u64).unwrap_or(999),
+            values.get(1).and_then(serde_json::Value::as_u64).unwrap_or(999),
+            values
+                .get(2)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("missing")
+                .to_owned(),
+        )
+    }
+
+    fn open_and_focus(cx: &mut TestAppContext, id: &str) -> (Shared, VisualTestContext) {
+        let (shared, mut visual) = open_app(cx, DOM_EDITOR_APP);
+        // Clicking an empty area gives the DOM root GPUI focus (which routes
+        // keys and lets the input handler register); DOM focus then selects
+        // the editing element.
+        visual.simulate_click(point(px(350.0), px(250.0)), Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        assert!(call_with_string(&shared, "__editorFocus", id), "focus {id}");
+        redraw(&mut visual);
+        (shared, visual)
+    }
+
+    fn draw(visual: &mut VisualTestContext, cx: &mut TestAppContext) {
+        cx.run_until_parked();
+        visual.run_until_parked();
+        redraw(visual);
+    }
+
+    #[gpui::test]
+    fn dom_window_types_into_a_textarea_records_events_and_repaints(cx: &mut TestAppContext) {
+        let (shared, mut visual) = open_and_focus(cx, "ta");
+        let initial = editor_state(&shared);
+        assert_eq!(initial["active"], "ta", "{initial}");
+        assert_eq!(initial["ta"], "", "{initial}");
+        assert_eq!(selection(&initial), (0, 0, "forward".to_owned()));
+        let dirty_before = shared.dom_dirty_generation();
+        let paints_before = shared.dom_paint_count();
+        visual.simulate_input("abc");
+        draw(&mut visual, cx);
+        let typed = editor_state(&shared);
+        assert_eq!(typed["ta"], "abc", "typing reached the DOM: {typed}");
+        assert_eq!(selection(&typed), (3, 3, "forward".to_owned()));
+        assert_eq!(
+            log_lines(&typed),
+            vec![
+                "before:beforeinput:insertText:a:false",
+                "input:input:insertText:a:false",
+                "before:beforeinput:insertText:b:false",
+                "input:input:insertText:b:false",
+                "before:beforeinput:insertText:c:false",
+                "input:input:insertText:c:false",
+            ],
+            "GPUI delivers one replace_text_in_range call per character and the host runs beforeinput first"
+        );
+        assert!(
+            shared.dom_dirty_generation() > dirty_before,
+            "an edit marks DOM windows dirty"
+        );
+        assert!(
+            shared.dom_paint_count() > paints_before,
+            "the edit repainted the window"
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn dom_window_beforeinput_prevent_default_blocks_the_edit_and_restores_the_selection(cx: &mut TestAppContext) {
+        let (shared, mut visual) = open_and_focus(cx, "ta");
+        visual.simulate_input("ab");
+        draw(&mut visual, cx);
+        assert!(call_with_three_strings(&shared, "__editorSetSelection", "ta", "1", "2"));
+        assert_eq!(selection(&editor_state(&shared)), (1, 2, "forward".to_owned()));
+        assert!(call_bool(&shared, "__editorClearLog"));
+        assert!(call_bool_with(&shared, "__editorBlockBefore", true));
+        visual.simulate_input("z");
+        draw(&mut visual, cx);
+        let blocked = editor_state(&shared);
+        assert_eq!(
+            blocked["ta"], "ab",
+            "beforeinput's preventDefault blocked the edit: {blocked}"
+        );
+        assert_eq!(
+            selection(&blocked),
+            (1, 2, "forward".to_owned()),
+            "the model reverted to the pre-edit selection: {blocked}"
+        );
+        assert_eq!(
+            log_lines(&blocked),
+            vec!["before:beforeinput:insertText:z:false"],
+            "no input event fires for a cancelled edit: {blocked}"
+        );
+        assert!(call_bool_with(&shared, "__editorBlockBefore", false));
+        visual.simulate_input("z");
+        draw(&mut visual, cx);
+        let applied = editor_state(&shared);
+        assert_eq!(
+            applied["ta"], "az",
+            "the next edit replaces the restored selection (`b`): {applied}"
+        );
+        assert_eq!(selection(&applied), (2, 2, "forward".to_owned()));
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn dom_window_editing_keys_move_select_copy_cut_and_paste(cx: &mut TestAppContext) {
+        let (shared, mut visual) = open_and_focus(cx, "ta");
+        visual.simulate_input("abc");
+        draw(&mut visual, cx);
+        visual.simulate_keystrokes("left left");
+        draw(&mut visual, cx);
+        assert_eq!(selection(&editor_state(&shared)), (1, 1, "forward".to_owned()));
+        visual.simulate_keystrokes("shift-right");
+        draw(&mut visual, cx);
+        assert_eq!(selection(&editor_state(&shared)), (1, 2, "forward".to_owned()));
+        visual.simulate_keystrokes("shift-left");
+        draw(&mut visual, cx);
+        assert_eq!(
+            selection(&editor_state(&shared)),
+            (1, 1, "forward".to_owned()),
+            "shift-left moves the active end back to the anchor"
+        );
+        visual.simulate_keystrokes("right shift-left");
+        draw(&mut visual, cx);
+        assert_eq!(
+            selection(&editor_state(&shared)),
+            (1, 2, "backward".to_owned()),
+            "shift-left extends the selection backwards"
+        );
+        visual.simulate_keystrokes("right");
+        draw(&mut visual, cx);
+        assert_eq!(
+            selection(&editor_state(&shared)),
+            (2, 2, "forward".to_owned()),
+            "right collapses a selection to its end"
+        );
+        visual.simulate_keystrokes("home");
+        draw(&mut visual, cx);
+        assert_eq!(selection(&editor_state(&shared)), (0, 0, "forward".to_owned()));
+        visual.simulate_keystrokes("end");
+        draw(&mut visual, cx);
+        assert_eq!(selection(&editor_state(&shared)), (3, 3, "forward".to_owned()));
+        visual.simulate_keystrokes("backspace");
+        draw(&mut visual, cx);
+        let deleted = editor_state(&shared);
+        assert_eq!(deleted["ta"], "ab", "{deleted}");
+        assert_eq!(selection(&deleted), (2, 2, "forward".to_owned()));
+        assert!(
+            log_lines(&deleted).contains(&"before:beforeinput:deleteContentBackward:null:false".to_owned()),
+            "backspace runs beforeinput with deleteContentBackward: {deleted}"
+        );
+        visual.simulate_keystrokes("left delete");
+        draw(&mut visual, cx);
+        let forward = editor_state(&shared);
+        assert_eq!(forward["ta"], "a", "{forward}");
+        assert_eq!(selection(&forward), (1, 1, "forward".to_owned()));
+        assert!(
+            log_lines(&forward).contains(&"before:beforeinput:deleteContentForward:null:false".to_owned()),
+            "delete runs beforeinput with deleteContentForward: {forward}"
+        );
+        visual.simulate_keystrokes("secondary-a");
+        draw(&mut visual, cx);
+        assert_eq!(
+            selection(&editor_state(&shared)),
+            (0, 1, "forward".to_owned()),
+            "ctrl+a selects all"
+        );
+        visual.simulate_keystrokes("secondary-c");
+        draw(&mut visual, cx);
+        let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("a"), "ctrl+c copied the selection");
+        visual.simulate_keystrokes("secondary-x");
+        draw(&mut visual, cx);
+        let cut = editor_state(&shared);
+        assert_eq!(cut["ta"], "", "ctrl+x cut the selection: {cut}");
+        assert!(
+            log_lines(&cut).contains(&"before:beforeinput:deleteByCut:null:false".to_owned()),
+            "cut runs beforeinput with deleteByCut: {cut}"
+        );
+        let cut_clipboard = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(cut_clipboard.as_deref(), Some("a"), "ctrl+x copied the selection");
+        visual.simulate_keystrokes("secondary-v");
+        draw(&mut visual, cx);
+        let pasted = editor_state(&shared);
+        assert_eq!(pasted["ta"], "a", "ctrl+v pasted the clipboard: {pasted}");
+        assert_eq!(selection(&pasted), (1, 1, "forward".to_owned()));
+        assert!(
+            log_lines(&pasted).contains(&"before:beforeinput:insertFromPaste:a:false".to_owned()),
+            "paste runs beforeinput with insertFromPaste: {pasted}"
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn dom_window_word_keys_multiline_and_wrapped_line_movement(cx: &mut TestAppContext) {
+        let (shared, mut visual) = open_and_focus(cx, "ta");
+        visual.simulate_input("foo bar");
+        draw(&mut visual, cx);
+        assert_eq!(editor_state(&shared)["ta"], "foo bar");
+        visual.simulate_keystrokes("secondary-left");
+        draw(&mut visual, cx);
+        assert_eq!(
+            selection(&editor_state(&shared)),
+            (4, 4, "forward".to_owned()),
+            "ctrl+left lands at the start of `bar`"
+        );
+        visual.simulate_keystrokes("secondary-backspace");
+        draw(&mut visual, cx);
+        let word_deleted = editor_state(&shared);
+        assert_eq!(
+            word_deleted["ta"], "bar",
+            "ctrl+backspace deleted the word: {word_deleted}"
+        );
+        assert_eq!(selection(&word_deleted), (0, 0, "forward".to_owned()));
+        assert!(
+            log_lines(&word_deleted).contains(&"before:beforeinput:deleteWordBackward:null:false".to_owned()),
+            "ctrl+backspace runs deleteWordBackward: {word_deleted}"
+        );
+
+        assert!(call_with_strings(&shared, "__editorSetValue", "ta", ""));
+        draw(&mut visual, cx);
+        visual.simulate_input("a");
+        visual.simulate_keystrokes("enter");
+        visual.simulate_input("b");
+        draw(&mut visual, cx);
+        let multiline = editor_state(&shared);
+        assert_eq!(multiline["ta"], "a\nb", "Enter inserts a line break: {multiline}");
+        assert_eq!(
+            selection(&multiline),
+            (3, 3, "forward".to_owned()),
+            "the caret is at the end of line 2: {multiline}"
+        );
+        assert!(
+            log_lines(&multiline).contains(&"before:beforeinput:insertLineBreak:\n:false".to_owned()),
+            "Enter runs beforeinput with insertLineBreak: {multiline}"
+        );
+        visual.simulate_keystrokes("up");
+        draw(&mut visual, cx);
+        assert_eq!(
+            selection(&editor_state(&shared)),
+            (1, 1, "forward".to_owned()),
+            "up from the end of `b` lands at the end of `a`"
+        );
+        visual.simulate_keystrokes("down");
+        draw(&mut visual, cx);
+        assert_eq!(
+            selection(&editor_state(&shared)),
+            (3, 3, "forward".to_owned()),
+            "down returns to the end of `b`"
+        );
+
+        assert!(call_with_strings(&shared, "__editorSetValue", "ta", "abcdefghijkl"));
+        draw(&mut visual, cx);
+        assert_eq!(selection(&editor_state(&shared)), (12, 12, "forward".to_owned()));
+        visual.simulate_keystrokes("up");
+        draw(&mut visual, cx);
+        assert_eq!(
+            selection(&editor_state(&shared)),
+            (2, 2, "forward".to_owned()),
+            "up across a wrapped line keeps the 2-char x offset"
+        );
+        visual.simulate_keystrokes("down");
+        draw(&mut visual, cx);
+        assert_eq!(
+            selection(&editor_state(&shared)),
+            (12, 12, "forward".to_owned()),
+            "down returns to the end of the wrapped text"
+        );
+        visual.simulate_keystrokes("home");
+        draw(&mut visual, cx);
+        assert_eq!(
+            selection(&editor_state(&shared)),
+            (10, 10, "forward".to_owned()),
+            "Home goes to the start of the visual line"
+        );
+        visual.simulate_keystrokes("end");
+        draw(&mut visual, cx);
+        assert_eq!(selection(&editor_state(&shared)), (12, 12, "forward".to_owned()));
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn dom_window_click_focuses_a_textarea_and_contenteditable_edits_its_text_node(cx: &mut TestAppContext) {
+        let (shared, mut visual) = open_app(cx, DOM_EDITOR_APP);
+        visual.simulate_click(point(px(50.0), px(40.0)), Modifiers::none());
+        draw(&mut visual, cx);
+        assert_eq!(
+            editor_state(&shared)["active"],
+            "ta",
+            "a click inside the textarea focuses it"
+        );
+        visual.simulate_input("hi");
+        draw(&mut visual, cx);
+        assert_eq!(editor_state(&shared)["ta"], "hi");
+
+        assert!(call_with_string(&shared, "__editorFocus", "ce"));
+        draw(&mut visual, cx);
+        visual.simulate_input("h");
+        visual.simulate_keystrokes("enter");
+        visual.simulate_input("y");
+        draw(&mut visual, cx);
+        let ce = editor_state(&shared);
+        assert_eq!(ce["active"], "ce", "{ce}");
+        assert_eq!(ce["ce"], "h\ny", "typing edits the div's textContent: {ce}");
+        assert_eq!(
+            ce["ceChildren"], 1,
+            "the edit replaces the children with one text node: {ce}"
+        );
+        assert_eq!(ce["ceSingleText"], true, "{ce}");
+        assert_eq!(
+            ce["ceSelection"],
+            serde_json::json!([3, 3]),
+            "the contenteditable selection getters mirror the host model: {ce}"
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn dom_window_ime_composition_marks_commits_and_reports_bounds(cx: &mut TestAppContext) {
+        let (shared, mut visual) = open_and_focus(cx, "ta");
+        let entity = cx.update(|cx| shared.dom_editor_input_entity(1, cx));
+        assert!(call_bool(&shared, "__editorClearLog"));
+        visual.update(|window, cx| {
+            entity.update(cx, |editor, cx| {
+                editor.replace_and_mark_text_in_range(Some(0..0), "にほん", Some(3..3), window, cx);
+            });
+        });
+        draw(&mut visual, cx);
+        let composing = editor_state(&shared);
+        assert_eq!(composing["ta"], "にほん", "composition text is in the DOM: {composing}");
+        assert_eq!(
+            log_lines(&composing),
+            vec![
+                "before:beforeinput:insertCompositionText:にほん:false",
+                "input:input:insertCompositionText:にほん:true",
+            ],
+            "composition dispatches insertCompositionText with isComposing: {composing}"
+        );
+        let (marked, selected, length) = visual.update(|window, cx| {
+            entity.update(cx, |editor, cx| {
+                (
+                    editor.marked_text_range(window, cx),
+                    editor
+                        .selected_text_range(true, window, cx)
+                        .map(|selection| selection.range),
+                    editor.text_length_utf16(window, cx),
+                )
+            })
+        });
+        assert_eq!(marked, Some(0..3), "the marked range covers the composition text");
+        assert_eq!(selected, Some(3..3), "new_selected_range positions the caret inside it");
+        assert_eq!(length, Some(3));
+        visual.update(|window, cx| {
+            entity.update(cx, |editor, cx| {
+                editor.replace_text_in_range(Some(0..3), "日本", window, cx);
+            });
+        });
+        draw(&mut visual, cx);
+        let committed = editor_state(&shared);
+        assert_eq!(
+            committed["ta"], "日本",
+            "the final commit replaces the marked range: {committed}"
+        );
+        assert_eq!(selection(&committed), (2, 2, "forward".to_owned()));
+        let (marked_after, bounds, index) = visual.update(|window, cx| {
+            entity.update(cx, |editor, cx| {
+                let marked = editor.marked_text_range(window, cx);
+                let bounds = editor.bounds_for_range(
+                    2..2,
+                    Bounds {
+                        origin: point(px(0.0), px(0.0)),
+                        size: gpui::size(px(100.0), px(80.0)),
+                    },
+                    window,
+                    cx,
+                );
+                let index = editor.character_index_for_point(point(px(3.0 + 19.2), px(3.0 + 5.0)), window, cx);
+                (marked, bounds, index)
+            })
+        });
+        assert_eq!(marked_after, None, "the commit unmarks the composition");
+        let bounds = bounds.unwrap_or_else(|| panic!("bounds_for_range returns the caret rect"));
+        assert!(
+            (f32::from(bounds.origin.x) - 19.2).abs() < 0.5,
+            "the caret sits 2 chars (2 * 9.6px) from the content origin: {bounds:?}"
+        );
+        assert!(
+            (f32::from(bounds.size.height) - 19.2).abs() < 0.5,
+            "the rect is one line tall: {bounds:?}"
+        );
+        assert_eq!(index, Some(2), "character_index_for_point maps window coordinates");
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn dom_window_input_listener_rewrite_resyncs_the_host_model(cx: &mut TestAppContext) {
+        let (shared, mut visual) = open_and_focus(cx, "ta");
+        visual.simulate_input("ab");
+        draw(&mut visual, cx);
+        assert!(call_bool_with(&shared, "__editorUppercaseInput", true));
+        visual.simulate_input("c");
+        draw(&mut visual, cx);
+        let rewritten = editor_state(&shared);
+        assert_eq!(
+            rewritten["ta"], "ABC",
+            "the input listener rewrote the DOM text: {rewritten}"
+        );
+        assert_eq!(selection(&rewritten), (3, 3, "forward".to_owned()));
+        visual.simulate_input("d");
+        draw(&mut visual, cx);
+        let next = editor_state(&shared);
+        assert_eq!(
+            next["ta"], "ABCD",
+            "a later keystroke inserts at the resynced caret: {next}"
+        );
+        assert_eq!(selection(&next), (4, 4, "forward".to_owned()));
+        assert!(call_bool_with(&shared, "__editorUppercaseInput", false));
+        visual.simulate_input("e");
+        draw(&mut visual, cx);
+        assert_eq!(editor_state(&shared)["ta"], "ABCDe");
         drop(visual);
         cx.run_until_parked();
     }
