@@ -1710,6 +1710,101 @@ export default async function main(app) {
         cx.run_until_parked();
     }
 
+    const DOM_MATCH_MEDIA_APP: &str = r##"
+import { domView } from "korvid/dom";
+
+function App() {
+  return domView();
+}
+
+export default async function main(app) {
+  const log = [];
+  globalThis.__mqlLogJson = () => JSON.stringify(log);
+  globalThis.__mqlInstall = () => {
+    const list = window.matchMedia("(min-width: 500px)");
+    list.addEventListener("change", (event) => {
+      log.push({
+        matches: event.matches,
+        media: event.media,
+        listMatches: list.matches,
+        isEvent: event instanceof Event,
+      });
+    });
+    globalThis.__mqlMatchesJson = () => JSON.stringify(list.matches);
+    return true;
+  };
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, App);
+}
+"##;
+
+    fn mql_log(shared: &Shared) -> Vec<serde_json::Value> {
+        let text = call_string(shared, "__mqlLogJson");
+        match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(error) => panic!("bad matchMedia log JSON: {error}: {text}"),
+        }
+    }
+
+    #[gpui::test]
+    fn dom_window_resize_flips_match_media_lists_and_delivers_change(cx: &mut TestAppContext) {
+        let (shared, mut visual) = open_app(cx, DOM_MATCH_MEDIA_APP);
+        let initial = visual.update(|window, _| window.viewport_size());
+        assert!(
+            f32::from(initial.width) < 500.0,
+            "the test window starts under the 500px list query: {initial:?}"
+        );
+        assert!(call_bool(&shared, "__mqlInstall"));
+        assert_eq!(
+            call_string(&shared, "__mqlMatchesJson"),
+            "false",
+            "a 400px window is under `(min-width: 500px)`"
+        );
+        assert!(
+            mql_log(&shared).is_empty(),
+            "creating a list does not dispatch a change event"
+        );
+        redraw(&mut visual);
+        assert!(
+            mql_log(&shared).is_empty(),
+            "a repaint with an unchanged viewport dispatches nothing: {:?}",
+            mql_log(&shared)
+        );
+
+        visual.simulate_resize(size(px(600.0), px(400.0)));
+        visual.run_until_parked();
+        cx.run_until_parked();
+        redraw(&mut visual);
+        let widened = mql_log(&shared);
+        assert_eq!(widened.len(), 1, "the resize flipped the list once: {widened:?}");
+        assert_eq!(widened[0]["matches"], serde_json::Value::Bool(true));
+        assert_eq!(
+            widened[0]["media"],
+            serde_json::Value::String("(min-width: 500px)".to_owned())
+        );
+        assert_eq!(widened[0]["listMatches"], serde_json::Value::Bool(true));
+        assert_eq!(widened[0]["isEvent"], serde_json::Value::Bool(true));
+        assert_eq!(call_string(&shared, "__mqlMatchesJson"), "true");
+
+        visual.simulate_resize(size(px(300.0), px(200.0)));
+        visual.run_until_parked();
+        cx.run_until_parked();
+        redraw(&mut visual);
+        let narrowed = mql_log(&shared);
+        assert_eq!(narrowed.len(), 2, "the second resize flipped it back: {narrowed:?}");
+        assert_eq!(narrowed[1]["matches"], serde_json::Value::Bool(false));
+        assert_eq!(call_string(&shared, "__mqlMatchesJson"), "false");
+
+        redraw(&mut visual);
+        assert_eq!(
+            mql_log(&shared).len(),
+            2,
+            "another repaint with no viewport change dispatches nothing: {:?}",
+            mql_log(&shared)
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
     #[gpui::test]
     fn dom_window_paints_transformed_scaled_text_through_the_host_paint_list(cx: &mut TestAppContext) {
         let source = r##"

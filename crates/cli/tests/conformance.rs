@@ -742,6 +742,70 @@ export const processKorvid = process.versions.korvid;
 }
 
 #[test]
+fn module_top_level_match_media_compiles_and_syncs_to_the_runtime_viewport() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    write(
+        dir.path(),
+        "korvid.toml",
+        b"[package]\nname = \"media-demo\"\nversion = \"0.1.0\"\nentry = \"src/main.js\"\n\n[build]\ninclude = [\"src/**\"]\n",
+    );
+    write(
+        dir.path(),
+        "src/main.js",
+        br##"import { div } from "korvid";
+import { setViewport } from "korvid/dom";
+import { list, changes } from "./probe.js";
+
+export default async function main(app) {
+  // The build-time list evaluated against the default 800x600 viewport;
+  // resizing to 400x300 flips (min-width: 600px) and dispatches change.
+  const before = list.matches;
+  setViewport(400, 300);
+  await app.openWindow({ title: "media", width: 400, height: 300 }, () =>
+    div()
+      .child("before=" + before)
+      .child("after=" + list.matches)
+      .child("media=" + list.media)
+      .child("changes=" + changes.length)
+      .child("changeMatches=" + (changes[0] && changes[0].matches)),
+  );
+}
+"##,
+    );
+    write(
+        dir.path(),
+        "src/probe.js",
+        br##"// Top-level matchMedia evaluates at build time against the default
+// 800x600 viewport (host-free, ADR 017) and is carried in the snapshot.
+export const list = window.matchMedia("(min-width: 600px)");
+export const changes = [];
+list.addListener((event) => changes.push({ matches: event.matches, media: event.media }));
+"##,
+    );
+    check::check(dir.path()).map_err(|error| format!("check failed: {error}"))?;
+    let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot = snapshot::encode_snapshot(&project, "x86_64-pc-windows-msvc", Some(&program))
+        .map_err(|error| error.to_string())?;
+    let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    let bundle = parsed.into_bundle(dir.path(), Vec::new());
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let window = app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the media project must open a window".to_owned())?;
+    let tree = app.render(window)?;
+    assert!(tree.contains("before=true"), "{tree}");
+    assert!(tree.contains("after=false"), "{tree}");
+    assert!(tree.contains("media=(min-width: 600px)"), "{tree}");
+    assert!(tree.contains("changes=1"), "{tree}");
+    assert!(tree.contains("changeMatches=false"), "{tree}");
+    Ok(())
+}
+
+#[test]
 fn compiled_errors_keep_project_relative_paths() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
     write(

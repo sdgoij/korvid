@@ -599,3 +599,52 @@ flowchart LR
     `currentScript` `null`. `document.hasFocus()` is true when a GPUI window
     that painted the DOM root is the app's active window and false on a
     headless host (no DOM window registered).
+- 2027-01-02: phase 4 batch 2 (`docs/dom-layer.md` "Phase 4") added
+  `window.matchMedia(query)` and `MediaQueryList`, the next observed
+  `@xterm/xterm` `open()` blocker (`DprMonitor._updateDpr`). Decisions settled:
+  - **`matchMedia` is a global delegated by `window`.** Importing `"korvid/dom"`
+    installs `globalThis.matchMedia`; `window.matchMedia` resolves it through
+    the existing delegate getters, so both are the same function (this
+    supersedes the batch 1 bullet's `matchMedia` mention in the
+    non-delegated list). The `MediaQueryList` class is not installed as a
+    global constructor (only `matchMedia` creates one); the contract declares
+    it as an interface. `media` echoes `String(query)` verbatim; a missing
+    argument or a non-coercible input throws `TypeError`.
+  - **`matches` is evaluated in JS against the host viewport.** The query
+    parser covers the subset browser-oriented packages use: comma-separated
+    query lists; optional `not`/`only` and `all`/`screen` media types (`print`
+    and unknown types never match); parenthesised `<feature>: <value>`
+    conditions joined by `and` (`width`/`min-width`/`max-width`,
+    `height`/`min-height`/`max-height` in px or unitless `0`, `orientation`,
+    `resolution`/`min-resolution`/`max-resolution` in `dppx`/`x`/`dpi`/`dpcm`,
+    the legacy `-webkit-*-device-pixel-ratio` number form, and
+    `prefers-color-scheme` with `light` true and `dark` false).
+    `devicePixelRatio` stays 1, so the device resolution is 1 dppx. An unknown
+    feature, a malformed condition or an unparsable query matches nothing
+    rather than throwing; boolean features and range syntax are not
+    supported. `@media` in the CSS cascade is deliberately not part of this
+    slice.
+  - **Change delivery is host-driven, like `ResizeObserver`.** A
+    `MediaQueryList` extends the prelude's `EventTarget`; a `change` event is
+    the prelude `Event` type `"change"` (neither bubbling nor cancelable)
+    carrying `matches` and `media`. `onchange` registers a `change` listener
+    through the same listener list, and `addListener`/`removeListener` are
+    aliases for `addEventListener`/`removeEventListener("change", ...)` that
+    ignore `null`/`undefined` listeners and deduplicate by function identity.
+    A `change` fires only when `matches` flips. Headless `setViewport`
+    re-evaluates synchronously after `domSetViewport`; a GPUI window is
+    notified from prepaint (`Shared::dom_prepaint` →
+    `__korvid_dom_sync_media_queries`) after the bounds were fed into the
+    viewport. The first `matchMedia` call raises the new `domMediaQueryWatch`
+    bridge function, which stamps the host viewport
+    (`DomHost::media_query_viewport`); prepaint calls into JS only while that
+    stamp differs from the window viewport, so a window that never uses
+    `matchMedia` makes no extra JS call. `process_effects_app` runs after the
+    call so a listener that mutates the DOM schedules the next frame. Lists
+    are retained for the realm's lifetime and released at realm teardown.
+    Covered by `window_match_media_evaluates_the_supported_query_subset`,
+    `media_query_list_dispatches_change_only_on_matches_flips`,
+    `media_query_list_is_an_event_target_with_legacy_and_onchange_edges`
+    (`crates/korvid/tests/dom.rs`) and
+    `dom_window_resize_flips_match_media_lists_and_delivers_change`
+    (`crates/korvid/src/dom_view.rs`).

@@ -226,6 +226,7 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     domElementsByTag: "the DOM layer (korvid/dom)",
     domSetViewport: "the DOM layer (korvid/dom)",
     domViewport: "the DOM layer (korvid/dom)",
+    domMediaQueryWatch: "the DOM layer (korvid/dom)",
     domFlushLayout: "the DOM layer (korvid/dom)",
     domBounds: "the DOM layer (korvid/dom)",
     domComputedStyle: "the DOM layer (korvid/dom)",

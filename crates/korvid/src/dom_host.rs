@@ -267,6 +267,12 @@ pub(crate) struct DomHost {
     resize_observations: BTreeMap<DomId, ResizeObservation>,
     /// Queued resize entries, one per `(observer, target)` with the latest size.
     pending_resizes: Vec<PendingResize>,
+    /// The viewport the JS `MediaQueryList`s were last evaluated against; `None`
+    /// until the first `window.matchMedia` call raises `domMediaQueryWatch`.
+    /// The prepaint path calls back into JS only while this stamp differs from
+    /// the window viewport, so a window that never uses `matchMedia` calls into
+    /// JS for media queries never.
+    media_query_viewport: Option<(f32, f32)>,
     /// The editing model attached to the focused editable element.
     editor: Option<DomEditor>,
 }
@@ -295,6 +301,7 @@ impl DomHost {
             paint_count: 0,
             resize_observations: BTreeMap::new(),
             pending_resizes: Vec::new(),
+            media_query_viewport: None,
             editor: None,
         };
         let document = host.dom.document();
@@ -1083,6 +1090,27 @@ impl DomHost {
 
     pub(crate) fn viewport(&self) -> DomHostResult {
         Ok(json!({ "width": self.viewport.0, "height": self.viewport.1 }))
+    }
+
+    /// `domMediaQueryWatch()`: JS created its first `MediaQueryList` and now
+    /// expects `__korvid_dom_sync_media_queries` when the viewport changes.
+    /// Stamps the viewport that list was evaluated against at creation.
+    pub(crate) fn watch_media_queries(&mut self) -> DomHostResult {
+        self.media_query_viewport = Some(self.viewport);
+        Ok(json!({}))
+    }
+
+    /// The viewport JS media query lists must be re-evaluated against, once
+    /// per change: `None` while no `MediaQueryList` exists or the viewport is
+    /// the one JS last evaluated against. Consuming the change keeps a repaint
+    /// with an unchanged viewport from calling into JS.
+    pub(crate) fn take_media_query_change(&mut self) -> Option<(f32, f32)> {
+        let evaluated = self.media_query_viewport?;
+        if evaluated == self.viewport {
+            return None;
+        }
+        self.media_query_viewport = Some(self.viewport);
+        Some(self.viewport)
     }
 
     pub(crate) fn flush_layout(&mut self) -> DomHostResult {
@@ -2504,5 +2532,32 @@ mod tests {
             .unwrap_or_else(|error| panic!("{error:?}"));
         let style_json = host.computed_style(&app_id).unwrap_or_else(|error| panic!("{error:?}"));
         assert_eq!(style_json["style"]["color"], "rgb(0, 0, 255)");
+    }
+
+    #[test]
+    fn media_query_watch_stamps_the_viewport_and_reports_each_change_once() {
+        let mut host = DomHost::new();
+        assert_eq!(
+            host.take_media_query_change(),
+            None,
+            "no MediaQueryList exists, so nothing is pushed to JS"
+        );
+        host.watch_media_queries().unwrap_or_else(|error| panic!("{error:?}"));
+        assert_eq!(
+            host.take_media_query_change(),
+            None,
+            "the viewport the first list was evaluated against is not a change"
+        );
+        host.set_window_viewport(640.0, 480.0);
+        assert_eq!(
+            host.take_media_query_change(),
+            Some((640.0, 480.0)),
+            "a resized window reports the new viewport"
+        );
+        assert_eq!(
+            host.take_media_query_change(),
+            None,
+            "the same viewport is reported once"
+        );
     }
 }

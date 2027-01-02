@@ -3366,6 +3366,7 @@ export default async function main(app) {
     "setInterval",
     "clearInterval",
     "queueMicrotask",
+    "matchMedia",
     "navigator",
     "performance",
     "crypto",
@@ -3392,13 +3393,14 @@ export default async function main(app) {
   eq("constructorsPresent", ["Node", "Element", "HTMLElement", "Text", "Comment", "Document", "DocumentFragment", "DOMException", "NodeList", "HTMLCollection", "Event", "CustomEvent", "EventTarget"].filter((name) => typeof window[name] !== "function").join(","), "");
   eq("timersPresent", ["requestAnimationFrame", "cancelAnimationFrame", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "queueMicrotask"].filter((name) => typeof window[name] !== "function").join(","), "");
   eq("observersPresent", typeof window.ResizeObserver === "function" && typeof window.MutationObserver === "function", true);
+  eq("matchMediaPresent", typeof window.matchMedia === "function" && window.matchMedia === globalThis.matchMedia, true);
   eq("globalsPresent", typeof window.performance === "object" && typeof window.crypto === "object", true);
   eq("domRectAbsent", window.DOMRect, undefined);
   eq("selfReferences", window.window === window && window.self === window && window.parent === window && window.top === window && window.frames === window, true);
   eq("devicePixelRatio", window.devicePixelRatio, 1);
   eq("windowDocument", window.document === document, true);
   eq("windowSpecific", typeof window.getComputedStyle === "function" && typeof window.innerWidth === "number" && typeof window.innerHeight === "number" && typeof window.addEventListener === "function" && typeof window.removeEventListener === "function" && typeof window.dispatchEvent === "function", true);
-  eq("absentGlobalsUndefined", ["getSelection", "matchMedia", "IntersectionObserver", "localStorage", "sessionStorage", "open", "postMessage", "location", "screen", "history", "visualViewport"].filter((name) => window[name] !== undefined).join(","), "");
+  eq("absentGlobalsUndefined", ["getSelection", "IntersectionObserver", "localStorage", "sessionStorage", "open", "postMessage", "location", "screen", "history", "visualViewport"].filter((name) => window[name] !== undefined).join(","), "");
   let heard = 0;
   const listener = () => { heard += 1; };
   window.addEventListener("probe", listener);
@@ -3426,6 +3428,7 @@ export default async function main(app) {
         "constructorsPresent",
         "timersPresent",
         "observersPresent",
+        "matchMediaPresent",
         "globalsPresent",
         "domRectAbsent",
         "selfReferences",
@@ -3840,6 +3843,344 @@ export default async function main(app) {
         "hasFocusHeadless",
         "windowHasFocusAbsent",
         "hasFocusAtRender",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn window_match_media_evaluates_the_supported_query_subset() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import { setViewport } from "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  const throwing = (fn) => {
+    try {
+      fn();
+      return "none";
+    } catch (error) {
+      return error instanceof TypeError ? "TypeError" : String(error);
+    }
+  };
+  eq("windowMatchMedia", typeof window.matchMedia, "function");
+  eq("globalMatchMedia", window.matchMedia === globalThis.matchMedia && typeof globalThis.matchMedia === "function", true);
+  eq("noGlobalConstructor", typeof globalThis.MediaQueryList, "undefined");
+  eq("noArgsThrows", throwing(() => window.matchMedia()), "TypeError");
+  eq("nonCoercibleThrows", throwing(() => window.matchMedia(Object.create(null))), "TypeError");
+  eq("coercedMedia", window.matchMedia(42).media, "42");
+  const xterm = window.matchMedia("screen and (resolution: 1dppx)");
+  eq("mediaEcho", xterm.media, "screen and (resolution: 1dppx)");
+  eq("matchesInitial", xterm.matches, true);
+  const matches = (query) => window.matchMedia(query).matches;
+  eq("defaultViewport", window.innerWidth + "x" + window.innerHeight, "800x600");
+  eq("widthEq", matches("(width: 800px)"), true);
+  eq("widthNe", matches("(width: 799px)"), false);
+  eq("minWidth", matches("(min-width: 800px)"), true);
+  eq("minWidthOver", matches("(min-width: 801px)"), false);
+  eq("maxWidth", matches("(max-width: 800px)"), true);
+  eq("maxWidthUnder", matches("(max-width: 799px)"), false);
+  eq("heightEq", matches("(height: 600px)"), true);
+  eq("minHeight", matches("(min-height: 600px)"), true);
+  eq("maxHeight", matches("(max-height: 599px)"), false);
+  eq("unitlessZero", matches("(min-width: 0)"), true);
+  eq("unitlessLength", matches("(min-width: 800)"), false);
+  eq("negativeLength", matches("(min-width: -10px)"), false);
+  eq("mediaTypes", [matches("all"), matches("screen"), matches("print"), matches("speech")].join(","), "true,true,false,false");
+  eq("onlyScreen", matches("only screen and (min-width: 800px)"), true);
+  eq("onlyScreenOver", matches("only screen and (min-width: 900px)"), false);
+  eq("notScreen", matches("not screen"), false);
+  eq("notPrint", matches("not print"), true);
+  eq("notCondition", matches("not (min-width: 900px)"), true);
+  eq("notConditionFalse", matches("not (min-width: 800px)"), false);
+  eq("andChain", matches("(min-width: 600px) and (max-width: 900px)"), true);
+  eq("andChainFalse", matches("(min-width: 900px) and (max-width: 1000px)"), false);
+  eq("commaList", matches("print, screen and (min-width: 800px)"), true);
+  eq("commaListFalse", matches("print, (max-width: 100px)"), false);
+  eq("resolutionUnits", [
+    matches("(resolution: 1x)"),
+    matches("(resolution: 96dpi)"),
+    matches("(resolution: 90dpi)"),
+    matches("(min-resolution: 37dpcm)"),
+    matches("(min-resolution: 0.9dppx)"),
+    matches("(max-resolution: 0.5dppx)"),
+  ].join(","), "true,true,false,true,true,false");
+  eq("webkitRatio", [
+    matches("(-webkit-min-device-pixel-ratio: 1)"),
+    matches("(-webkit-max-device-pixel-ratio: 2)"),
+    matches("(-webkit-device-pixel-ratio: 2)"),
+  ].join(","), "true,true,false");
+  eq("prefersColorScheme", [matches("(prefers-color-scheme: light)"), matches("(prefers-color-scheme: dark)")].join(","), "true,false");
+  eq("orientationLandscape", matches("(orientation: landscape)"), true);
+  eq("orientationPortrait", matches("(orientation: portrait)"), false);
+  eq("unknownFeature", matches("(color: 8)"), false);
+  eq("unknownName", matches("(min-frobnicate: 1px)"), false);
+  eq("booleanFeature", matches("(color)"), false);
+  eq("malformed", [
+    matches("screen and ("),
+    matches(""),
+    matches("not"),
+    matches("only (min-width: 1px)"),
+    matches("garbage !"),
+  ].join(","), "false,false,false,false,false");
+  setViewport(400, 600);
+  eq("resizedWidth", matches("(min-width: 500px)"), false);
+  eq("resizedHeight", matches("(min-height: 600px)"), true);
+  eq("resizedOrientation", [matches("(orientation: portrait)"), matches("(orientation: landscape)")].join(","), "true,false");
+  eq("liveListRefreshed", xterm.matches, true);
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "matchMedia evaluation test failed: {out:#?}"
+    );
+    for expected in [
+        "windowMatchMedia",
+        "globalMatchMedia",
+        "noGlobalConstructor",
+        "noArgsThrows",
+        "nonCoercibleThrows",
+        "coercedMedia",
+        "mediaEcho",
+        "matchesInitial",
+        "defaultViewport",
+        "unitlessZero",
+        "unitlessLength",
+        "mediaTypes",
+        "commaList",
+        "notCondition",
+        "resolutionUnits",
+        "webkitRatio",
+        "prefersColorScheme",
+        "orientationLandscape",
+        "unknownFeature",
+        "malformed",
+        "resizedWidth",
+        "resizedOrientation",
+        "liveListRefreshed",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn media_query_list_dispatches_change_only_on_matches_flips() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import { setViewport } from "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  setViewport(800, 600);
+  const query = "(min-width: 500px)";
+  const list = window.matchMedia(query);
+  eq("initialMatches", list.matches, true);
+  const events = [];
+  const handler = function (event) {
+    events.push([
+      "listener",
+      event.type,
+      event instanceof Event,
+      event.bubbles,
+      event.cancelable,
+      event.target === list,
+      this === list,
+      event.matches,
+      event.media,
+      list.matches,
+    ].join(":"));
+  };
+  const legacy = function (event) {
+    events.push(["legacy", event.matches, event.media].join(":"));
+  };
+  const onchange = function (event) {
+    events.push(["onchange", event.matches].join(":"));
+  };
+  list.addEventListener("change", handler);
+  list.addListener(legacy);
+  list.addListener(legacy);
+  list.onchange = onchange;
+  eq("noEventBeforeChange", events.length, 0);
+
+  setViewport(400, 600);
+  eq("flipped", list.matches, false);
+  eq("flipEvents", events.join("|"), [
+    "listener:change:true:false:false:true:true:false:(min-width: 500px):false",
+    "legacy:false:(min-width: 500px)",
+    "onchange:false",
+  ].join("|"));
+  setViewport(420, 600);
+  eq("unflippedQuiet", events.length, 3);
+
+  list.removeListener(legacy);
+  setViewport(800, 600);
+  eq("flippedBack", list.matches, true);
+  eq("afterRemoveLegacy", events.slice(3).join("|"), [
+    "listener:change:true:false:false:true:true:true:(min-width: 500px):true",
+    "onchange:true",
+  ].join("|"));
+
+  list.removeEventListener("change", handler);
+  setViewport(400, 600);
+  eq("afterRemoveListener", events.slice(5).join("|"), "onchange:false");
+
+  list.onchange = null;
+  setViewport(800, 600);
+  eq("afterClearOnchange", events.length, 6);
+
+  const narrow = window.matchMedia("(max-width: 300px)");
+  const wide = window.matchMedia("(min-width: 500px)");
+  const flips = [];
+  narrow.addEventListener("change", (event) => flips.push("narrow:" + event.matches));
+  wide.addEventListener("change", (event) => flips.push("wide:" + event.matches));
+  setViewport(400, 600);
+  eq("onlyFlippedListFires", flips.join("|"), "wide:false");
+  setViewport(250, 600);
+  eq("eachFlippedListFires", flips.join("|"), "wide:false|narrow:true");
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "matchMedia change dispatch test failed: {out:#?}"
+    );
+    for expected in [
+        "initialMatches",
+        "noEventBeforeChange",
+        "flipped",
+        "flipEvents",
+        "unflippedQuiet",
+        "flippedBack",
+        "afterRemoveLegacy",
+        "afterRemoveListener",
+        "afterClearOnchange",
+        "onlyFlippedListFires",
+        "eachFlippedListFires",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn media_query_list_is_an_event_target_with_legacy_and_onchange_edges() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import { setViewport } from "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  setViewport(400, 600);
+  const list = window.matchMedia("(min-width: 500px)");
+  eq("eventTarget", list instanceof EventTarget && typeof list.dispatchEvent === "function" && typeof list.addEventListener === "function" && typeof list.removeEventListener === "function", true);
+  eq("matchesBefore", list.matches, false);
+
+  let synthetic = 0;
+  const handler = () => {
+    synthetic += 1;
+  };
+  list.addListener(handler);
+  list.addListener(handler);
+  eq("dispatchReturn", list.dispatchEvent(new Event("change")), true);
+  eq("dispatchReachesAddListener", synthetic, 1);
+  list.removeListener(handler);
+  list.dispatchEvent(new Event("change"));
+  eq("removeListenerStops", synthetic, 1);
+
+  let throughOnchange = 0;
+  list.onchange = () => {
+    throughOnchange += 1;
+  };
+  eq("onchangeGetter", typeof list.onchange, "function");
+  list.dispatchEvent(new Event("change"));
+  eq("onchangeReachedByDispatchEvent", throughOnchange, 1);
+  list.onchange = 5;
+  eq("onchangeNonFunctionCleared", list.onchange, null);
+  list.dispatchEvent(new Event("change"));
+  eq("onchangeClearedQuiet", throughOnchange, 1);
+
+  let firstCalls = 0;
+  let secondCalls = 0;
+  const temp = window.matchMedia("(min-width: 500px)");
+  temp.onchange = () => {
+    firstCalls += 1;
+  };
+  temp.onchange = () => {
+    secondCalls += 1;
+  };
+  setViewport(800, 600);
+  eq("onchangeReplaced", temp.matches + ":" + firstCalls + ":" + secondCalls, "true:0:1");
+
+  let counted = 0;
+  const counter = () => {
+    counted += 1;
+  };
+  list.addListener(counter);
+  list.addListener(null);
+  list.addListener(undefined);
+  list.addListener(counter);
+  list.removeListener(null);
+  setViewport(400, 600);
+  eq("duplicateAndNullIgnored", counted, 1);
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "matchMedia event target test failed: {out:#?}"
+    );
+    for expected in [
+        "eventTarget",
+        "matchesBefore",
+        "dispatchReturn",
+        "dispatchReachesAddListener",
+        "removeListenerStops",
+        "onchangeGetter",
+        "onchangeReachedByDispatchEvent",
+        "onchangeNonFunctionCleared",
+        "onchangeClearedQuiet",
+        "onchangeReplaced",
+        "duplicateAndNullIgnored",
     ] {
         assert!(
             out.iter().any(|line| line.starts_with(&format!("{expected}="))),

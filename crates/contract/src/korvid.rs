@@ -3217,6 +3217,16 @@ change while the mode is system). Returns an unsubscribe function."###,
                         ),
                         opt_prop("deltaY", "number", "Wheel events: vertical delta in CSS pixels."),
                         opt_prop(
+                            "matches",
+                            "boolean",
+                            "`matchMedia` change events: the list's `matches` after the change.",
+                        ),
+                        opt_prop(
+                            "media",
+                            "string",
+                            "`matchMedia` change events: the list's `media` query string.",
+                        ),
+                        opt_prop(
                             "key",
                             "string",
                             "Key events: the key name (`a`, `enter`, `escape`, `left`, ...).",
@@ -4372,6 +4382,61 @@ document; `textContent` reads and replaces its children like an element; inserti
 fragment into itself or one of its own descendants is a `HierarchyRequestError`."###,
                 ),
                 interface(
+                    "MediaQueryList",
+                    "",
+                    &["DomEventTarget"],
+                    &[
+                        ro_prop(
+                            "media",
+                            "string",
+                            "The query string the list was created with (echoed verbatim).",
+                        ),
+                        ro_prop(
+                            "matches",
+                            "boolean",
+                            r###"Whether the query matches the current DOM viewport (`window.innerWidth`/
+`window.innerHeight`, `devicePixelRatio` 1). Re-evaluated when the viewport changes
+(`setViewport` or a GPUI window resize) and `change` is dispatched when it flips."###,
+                        ),
+                        prop(
+                            "onchange",
+                            "((event: DomEvent) => void) | null",
+                            r###"The `change` handler; assigning a non-function clears it to `null`. The
+handler is registered as a `change` listener, so `dispatchEvent(new Event("change"))`
+reaches it too."###,
+                        ),
+                        method(
+                            "addListener",
+                            "",
+                            &[param("listener", "EventListener")],
+                            "void",
+                            r###"Legacy alias for `addEventListener("change", listener)`: the same listener
+list, so a function registered either way is deduplicated and reached by either API; a
+`null`/`undefined` listener is ignored."###,
+                        ),
+                        method(
+                            "removeListener",
+                            "",
+                            &[param("listener", "EventListener")],
+                            "void",
+                            r###"Legacy alias for `removeEventListener("change", listener)`."###,
+                        ),
+                    ],
+                    r###"The object returned by `window.matchMedia(query)`: an event target whose
+`matches` is `query` evaluated against the DOM viewport. It is not installed as a
+global constructor (only `matchMedia` creates one). A `change` event is the prelude's
+`Event` (type `"change"`, not bubbling, not cancelable) carrying `matches` and
+`media`. Supported query subset: a comma-separated list, an optional `not`/`only`
+prefix and `all`/`screen` media types (other types do not match), and the
+parenthesised features `width`/`min-width`/`max-width`/`height`/`min-height`/
+`max-height` (px lengths or unitless `0`), `orientation`, `resolution`/
+`min-resolution`/`max-resolution` (`dppx`/`x`/`dpi`/`dpcm`), the legacy
+`-webkit-*-device-pixel-ratio` number form and `prefers-color-scheme` (`light`
+matches, `dark` does not), joined by `and`. An unknown feature, a malformed
+condition or an unparsable query matches nothing instead of throwing; `@media` in
+the CSS cascade is not implemented."###,
+                ),
+                interface(
                     "DomWindow",
                     "",
                     &["DomEventTarget"],
@@ -4490,13 +4555,22 @@ fragment into itself or one of its own descendants is a `HierarchyRequestError`.
                             "ComputedStyle",
                             "The same function as the `getComputedStyle` global.",
                         ),
+                        method(
+                            "matchMedia",
+                            "",
+                            &[param("query", "string")],
+                            "MediaQueryList",
+                            r###"Evaluate a media query against the DOM viewport and return a live
+`MediaQueryList`; the same function as the `matchMedia` global. A missing argument, or an
+input `String()` cannot convert, throws `TypeError`."###,
+                        ),
                     ],
                     r###"The DOM window object installed as `globalThis.window` (not the Korvid
 `Window` handle returned by `app.openWindow`). It is a plain event target; no
 `resize` event is dispatched yet in phase 1. Web APIs the realm provides
 globally are delegated by resolving `globalThis[name]` on read (so a
 late-installed global and hot reload keep working); a name the realm does not
-provide (`matchMedia`, `IntersectionObserver`, `getSelection`, `localStorage`,
+provide (`IntersectionObserver`, `getSelection`, `localStorage`,
 `DOMRect`, ...) reads `undefined` rather than a stub."###,
                 ),
                 interface(

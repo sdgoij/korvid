@@ -2110,8 +2110,9 @@ impl Shared {
     /// Prepaint work for a DOM root element: register the window for repaint,
     /// feed the element's bounds into the DOM viewport, flush styles/layout and
     /// return the display list plus the editor overlay to paint. Pending
-    /// `ResizeObserver` entries are delivered right after the flush, before
-    /// painting.
+    /// `ResizeObserver` entries are delivered right after the flush and
+    /// `MediaQueryList` `matches` are re-evaluated before painting, so
+    /// listeners that mutate the DOM schedule the next frame.
     pub(crate) fn dom_prepaint(
         &self,
         window_id: u64,
@@ -2135,6 +2136,7 @@ impl Shared {
             host.prepare_paint()
         };
         self.deliver_dom_resize_observers(cx);
+        self.sync_dom_media_queries(cx);
         Some(frame)
     }
 
@@ -2515,6 +2517,37 @@ impl Shared {
             rounds += 1;
             self.process_effects_app(cx);
         }
+    }
+
+    /// Re-evaluates the JS `MediaQueryList`s when the window viewport changed
+    /// since they were last evaluated, dispatching `change` for the flipped
+    /// ones. `__korvid_dom_sync_media_queries` is only called once
+    /// `domMediaQueryWatch` was raised (the first `window.matchMedia`), and
+    /// only for a viewport change, so a window without media queries never
+    /// calls into JS here. [`Shared::process_effects_app`] then schedules a
+    /// repaint for a listener that mutated the DOM (the rest of this frame is
+    /// already laid out, so the change is painted next frame). `HostState` is
+    /// never borrowed while calling into JS.
+    fn sync_dom_media_queries(&self, cx: &mut App) {
+        let change = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            state
+                .dom
+                .as_mut()
+                .and_then(crate::dom_host::DomHost::take_media_query_change)
+        };
+        let Some((width, height)) = change else {
+            return;
+        };
+        if let Err(error) = self.call_global(
+            "__korvid_dom_sync_media_queries",
+            &[JsValue::number(f64::from(width)), JsValue::number(f64::from(height))],
+        ) {
+            eprintln!("korvid: error in matchMedia change listener: {error}");
+            return;
+        }
+        self.process_effects_app(cx);
     }
 
     /// Dispatch a host-routed DOM input event (`mousedown`/`mouseup`/`mousemove`
@@ -5725,6 +5758,14 @@ fn install_dom_bridge(context: &mut JsContext, bridge: &JsObject, shared: &Share
     )?;
     register_dom_fn(context, bridge, "domSetViewport", 2, shared, native_dom_set_viewport)?;
     register_dom_fn(context, bridge, "domViewport", 0, shared, native_dom_viewport)?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domMediaQueryWatch",
+        0,
+        shared,
+        native_dom_media_query_watch,
+    )?;
     register_dom_fn(context, bridge, "domFlushLayout", 0, shared, native_dom_flush_layout)?;
     register_dom_fn(context, bridge, "domBounds", 1, shared, native_dom_bounds)?;
     register_dom_fn(context, bridge, "domLayoutBounds", 1, shared, native_dom_layout_bounds)?;
@@ -6101,6 +6142,10 @@ fn native_dom_set_viewport(call: &FunctionCall<'_>, shared: &Shared) -> Result<J
 
 fn native_dom_viewport(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     with_dom_host(shared, |host| host.viewport())
+}
+
+fn native_dom_media_query_watch(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    with_dom_host(shared, |host| host.watch_media_queries())
 }
 
 fn native_dom_flush_layout(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {

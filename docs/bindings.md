@@ -610,7 +610,8 @@ that never imports it has no `document`/`window` globals and its realm
 allocates no DOM host state. Evaluating the module installs `document`,
 `window`, `getComputedStyle`, `Node`, `Element`, `HTMLElement`, `Text`,
 `Comment`, `Document`, `DocumentFragment`, `DOMException`, `NodeList`,
-`HTMLCollection`, `MutationObserver` and `ResizeObserver` on `globalThis`; the
+`HTMLCollection`, `MutationObserver`, `ResizeObserver` and `matchMedia` on
+`globalThis`; the
 named exports are
 `document`, `window`, `Node`, `Element`, `Text`, `Comment`, `Document`,
 `setViewport` and `domView` (re-exported from `"korvid"`). Each realm owns one
@@ -638,9 +639,12 @@ DOM/window slice the xterm probe observed first: build-time-safe static
 `DocumentFragment`/`document.createDocumentFragment`, `document.createElementNS`
 with `Element.namespaceURI`, `document.createEvent` for `Event`/`CustomEvent`,
 `document.hasFocus` (host-backed active DOM window) and the `readyState`/
-`visibilityState`/`hidden`/`currentScript` constants. See
+`visibilityState`/`hidden`/`currentScript` constants. Phase 4 batch 2 adds
+`window.matchMedia(query)`/`MediaQueryList` with `matches`, `media`, the
+legacy `addListener`/`removeListener` and `change` events, evaluated against
+the DOM viewport (the xterm `DprMonitor` blocker). See
 [`dom-layer.md`](dom-layer.md) "Phase 4" for the fragment insertion/observer
-rules and the remaining approximations.
+rules, the supported media query subset and the remaining approximations.
 
 Phase-1/2 slice-1 supported subset (the first entry in the ADR 030
 compatibility matrix):
@@ -698,15 +702,38 @@ compatibility matrix):
 - **Window and `navigator`.** `window` keeps `document`/`innerWidth`/
   `innerHeight`/`getComputedStyle`/event methods and delegates
   `globalThis[name]` on read for the realm's web APIs (`requestAnimationFrame`,
-  timers, `queueMicrotask`, `navigator`, `performance`, `crypto`, observers,
-  the DOM constructors and `Event`/`CustomEvent`/`EventTarget`), with
+  timers, `queueMicrotask`, `matchMedia`, `navigator`, `performance`, `crypto`,
+  observers, the DOM constructors and `Event`/`CustomEvent`/`EventTarget`), with
   `window`/`self`/`parent`/`top`/`frames` returning the window itself and
-  `devicePixelRatio` 1; missing globals (`matchMedia`, `IntersectionObserver`,
+  `devicePixelRatio` 1; missing globals (`IntersectionObserver`,
   `getSelection`, `localStorage`, `DOMRect`, ...) stay `undefined`. `navigator`
   exposes static `userAgent`/`platform`/`language` (`"en-US"`)/`languages`
   (`["en-US"]`)/`maxTouchPoints` (`0`) with the version and platform injected
   at compile time so top-level reads compile host-free, plus the lazy host
   `clipboard` bridge.
+- **`matchMedia` and `MediaQueryList`.** `window.matchMedia(query)` (the same
+  function as the `matchMedia` global) returns a `MediaQueryList` (not a global
+  constructor) whose `media` echoes `String(query)` and whose `matches` is the
+  query evaluated in JS against `domViewport` with `devicePixelRatio` 1 (1 dppx).
+  Supported subset: comma-separated query lists; optional `not`/`only` and
+  `all`/`screen` media types (`print` and unknown types never match);
+  parenthesised `<feature>: <value>` conditions joined by `and` — `width`/
+  `min-width`/`max-width`, `height`/`min-height`/`max-height` (px or unitless
+  `0`), `orientation`, `resolution`/`min-resolution`/`max-resolution`
+  (`dppx`/`x`/`dpi`/`dpcm`), the legacy `-webkit-*-device-pixel-ratio` number
+  form and `prefers-color-scheme` (`light` true, `dark` false). An unknown
+  feature, a malformed condition or an unparsable query matches nothing rather
+  than throwing; boolean features, range syntax and `@media` in the CSS cascade
+  are not implemented. The list extends the prelude's `EventTarget`: `change` is
+  the prelude `Event` type `"change"` carrying `matches` and `media`, `onchange`
+  registers a `change` listener, and `addListener`/`removeListener` are aliases
+  for `addEventListener`/`removeEventListener("change", ...)` (duplicates
+  deduplicated, `null`/`undefined` ignored); `change` fires only on a `matches`
+  flip. Headless `setViewport` re-evaluates synchronously after
+  `domSetViewport`; a GPUI window is notified from prepaint
+  (`__korvid_dom_sync_media_queries`) only after the first `matchMedia` raised
+  `domMediaQueryWatch` and only when the window viewport changed. Lists are
+  retained for the realm's lifetime.
 - **CSS.** `<style>` elements drive the cascade: every connected `style`
   element's `text_content` is concatenated in document order and re-parsed
   with `parse_stylesheet` when a style element is connected, removed or its
@@ -950,6 +977,7 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `domParent(node)` / `domChildren(node)` / `domChildNodes(node)` / `domKind(node)` / `domIsConnected(node)` | Read tree links, the node kind (`document`/`element`/`text`/`comment`/`fragment`), tag, element namespace and connectivity. |
 | `domFindById(id)` / `domFindByIdIn(root, id)` / `domQuerySelector(root, selector)` / `domQuerySelectorAll(root, selector)` / `domMatches(node, selector)` / `domElementsByTag(root, tag)` | Selector queries against the host tree (invalid selectors raise `SyntaxError`); `domFindByIdIn` walks a fragment's subtree for `DocumentFragment.getElementById`. |
 | `domSetViewport(width, height)` / `domViewport()` | Set or read the layout viewport in px (`setViewport`, `window.innerWidth`/`innerHeight`). |
+| `domMediaQueryWatch()` | Raised by JS on the first `window.matchMedia` call; stamps the host viewport the first `MediaQueryList` was evaluated against so a GPUI window's prepaint path knows to call `__korvid_dom_sync_media_queries` once per viewport change. |
 | `domFlushLayout()` / `domBounds(node)` / `domComputedStyle(node)` / `domLayoutPasses()` / `domPaintList()` | Style/layout readback: flush, border-box bounds (with ancestor scroll offsets applied, matching paint), computed style map (including resolved `--name` custom properties), layout-pass counter and the paint display list (headless assertions). |
 | `domLayoutBounds(node)` / `domScrollTo(node, left, top)` / `domScrollMetrics(node)` / `domScrollIntoView(node)` | The un-scrolled layout box behind `offsetLeft`/`offsetTop`; clamped scrolling (returns `changed` and the clamped offsets, bumping the dirty generation); scroll/client metrics (`scrollWidth`/`scrollHeight`/`clientWidth`/`clientHeight`/`scrollLeft`/`scrollTop`); minimal scroll-into-view returning the scrolled ancestor handles. |
 | `domElementFromPoint(x, y)` / `domSetFocus(node \| null)` / `domActiveElement()` / `domHasFocus()` | Host hit testing with scroll translation and clipping (flushes style/layout) and the host focus slot behind `document.elementFromPoint`, `Element.focus()`/`blur()` and `document.activeElement`; `domSetFocus` returns the previous/current handles and whether the previous focus was explicit. `domHasFocus` reports `focused: true` when a GPUI window that rendered the DOM root is the app's active window (`false` headless). |

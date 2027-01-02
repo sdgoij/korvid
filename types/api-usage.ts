@@ -52,7 +52,9 @@ import type {
   ComputedStyle,
   DocumentFragment,
   DOMRect,
+  DomEvent,
   HTMLCollection,
+  MediaQueryList,
   MutationObserver,
   MutationObserverInit,
   MutationRecord,
@@ -654,6 +656,22 @@ function DomLayer(): void {
   windowCustomEvent.initCustomEvent?.("probe", true, false, 2);
   const windowEventTarget = new window.EventTarget();
   windowEventTarget.addEventListener("probe", () => {});
+  const mediaQuery: MediaQueryList = window.matchMedia("screen and (resolution: 1dppx)");
+  const mediaQueryMedia: string = mediaQuery.media;
+  const mediaQueryMatches: boolean = mediaQuery.matches;
+  const mediaQueryHandler = (event: DomEvent): void => {
+    void event.matches;
+    void event.media;
+    void event.type;
+  };
+  mediaQuery.addEventListener("change", mediaQueryHandler);
+  mediaQuery.removeEventListener("change", mediaQueryHandler);
+  mediaQuery.addListener(mediaQueryHandler);
+  mediaQuery.removeListener(mediaQueryHandler);
+  mediaQuery.onchange = mediaQueryHandler;
+  mediaQuery.onchange = null;
+  const mediaQueryDispatched: boolean = mediaQuery.dispatchEvent(new Event("change"));
+  const globalMatchMedia: (query: string) => MediaQueryList = window.matchMedia;
   void [
     ownerDocument,
     documentOwner,
@@ -698,6 +716,10 @@ function DomLayer(): void {
     windowDOMRect,
     windowEvent,
     windowCustomEvent,
+    mediaQueryMedia,
+    mediaQueryMatches,
+    mediaQueryDispatched,
+    globalMatchMedia,
   ];
   panel.addEventListener("click", (event) => {
     event.preventDefault();

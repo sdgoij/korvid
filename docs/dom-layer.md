@@ -92,9 +92,13 @@ joins them.
   `DocumentFragment`/`document.createDocumentFragment`, `createElementNS`/
   `namespaceURI`, `createEvent`, `document.hasFocus` and the document state
   constants) is implemented; see "Phase 4" below for the supported surface,
-  the documented approximations and the re-probe result. The larger phase-4
-  items (Selection/Range, `matchMedia`, `IntersectionObserver`, CSS features,
-  the module model) are not started.
+  the documented approximations and the re-probe result.
+- Phase 4 batch 2 (`window.matchMedia`/`MediaQueryList`, the next observed
+  `@xterm/xterm` `open()` blocker) is implemented; see "Phase 4" below for
+  the supported media query subset, the change delivery path and the
+  documented omissions. The remaining larger phase-4 items (Selection/Range,
+  `IntersectionObserver`, CSS features, the module model, `@media` in the CSS
+  cascade) are not started.
 
 **Phase-1 limitations recorded while implementing task 3:**
 
@@ -899,7 +903,7 @@ focus or `input`-listener resync.
 ADR 030's phase 4 takes real browser-oriented packages from `check` through a
 headless run, one probe-driven slice at a time. Batch 1 is the small DOM/window
 slice the [`dom-probe.md`](dom-probe.md) probe observed first for
-`@xterm/xterm`; Selection/Range, `matchMedia`/`MediaQueryList`,
+`@xterm/xterm`; batch 2 adds `matchMedia`/`MediaQueryList`. Selection/Range,
 `IntersectionObserver`, CSS features and the module model stay later slices.
 
 - **Build-time-safe `navigator`.** `navigator.userAgent`,
@@ -926,17 +930,18 @@ slice the [`dom-probe.md`](dom-probe.md) probe observed first for
   `addEventListener`/`removeEventListener`/`dispatchEvent`) and adds getters
   resolving `globalThis[name]` on read for `requestAnimationFrame`,
   `cancelAnimationFrame`, `setTimeout`, `clearTimeout`, `setInterval`,
-  `clearInterval`, `queueMicrotask`, `navigator`, `performance`, `crypto`,
-  `ResizeObserver`, `MutationObserver`, `Node`, `Element`, `HTMLElement`,
-  `Text`, `Comment`, `Document`, `DocumentFragment`, `DOMException`, `DOMRect`,
-  `NodeList`, `HTMLCollection`, `Event`, `CustomEvent` and `EventTarget`.
-  Reading on demand keeps a late-installed global and hot reload working. A
-  name the realm does not provide stays `undefined` (`DOMRect`, and the
-  deliberately non-delegated `matchMedia`, `IntersectionObserver`,
-  `getSelection`, `localStorage`, `sessionStorage`, `open`, `postMessage`,
-  `location`, `screen`, `history`, `visualViewport`); nothing is stubbed.
-  `window.window`/`self`/`parent`/`top`/`frames` return the window itself and
-  `devicePixelRatio` is `1` (the layer's viewport is 1:1 CSS px).
+  `clearInterval`, `queueMicrotask`, `matchMedia`, `navigator`, `performance`,
+  `crypto`, `ResizeObserver`, `MutationObserver`, `Node`, `Element`,
+  `HTMLElement`, `Text`, `Comment`, `Document`, `DocumentFragment`,
+  `DOMException`, `DOMRect`, `NodeList`, `HTMLCollection`, `Event`,
+  `CustomEvent` and `EventTarget`. Reading on demand keeps a late-installed
+  global and hot reload working. A name the realm does not provide stays
+  `undefined` (`DOMRect`, and the deliberately non-delegated
+  `IntersectionObserver`, `getSelection`, `localStorage`, `sessionStorage`,
+  `open`, `postMessage`, `location`, `screen`, `history`, `visualViewport`);
+  nothing is stubbed. `window.window`/`self`/`parent`/`top`/`frames` return
+  the window itself and `devicePixelRatio` is `1` (the layer's viewport is
+  1:1 CSS px).
 - **`Node.ownerDocument`.** Every node wrapper except the document itself
   reports the realm's `Document` wrapper (`el.ownerDocument === document`);
   `document.ownerDocument` is `null`. There is one document per realm, so a
@@ -988,6 +993,46 @@ slice the [`dom-probe.md`](dom-probe.md) probe observed first for
   `false` there; a GPUI `test-support` window is not active until
   `activate_window()` and then reports true (covered in `dom_view.rs`).
   `window` has no `hasFocus` member.
+- **`window.matchMedia(query)` and `MediaQueryList`.** Importing the module
+  installs `globalThis.matchMedia`; `window.matchMedia` resolves it through the
+  delegate getters, so both are the same function. `matchMedia` returns a
+  `MediaQueryList` (a value type, not a global constructor) whose `media`
+  echoes `String(query)` and whose `matches` is the query evaluated against the
+  host viewport (`domViewport`; `devicePixelRatio` is 1, so the device
+  resolution is 1 dppx). A missing argument, or an input `String()` cannot
+  convert, throws `TypeError`. **Supported query subset:** a comma-separated
+  list of queries (true when any matches); an optional `not` (negates the
+  query) or `only` prefix and a media type (`all` and `screen` match; `print`
+  and unknown types do not); parenthesised `<feature>: <value>` conditions
+  joined by `and`: `width`/`min-width`/`max-width` and `height`/`min-height`/
+  `max-height` (px lengths, or unitless `0`), `orientation` (`portrait` =
+  height >= width, `landscape` = width > height), `resolution`/
+  `min-resolution`/`max-resolution` (`dppx`/`x`, `dpi` = 96 per dppx, `dpcm`),
+  the legacy `-webkit-device-pixel-ratio`/`-webkit-min-`/`-webkit-max-`
+  number form and `prefers-color-scheme` (`light` matches, `dark` does not). An
+  unknown feature, a malformed condition or an unparsable query evaluates to
+  no match rather than throwing; boolean features such as `(color)`, range
+  syntax (`(width < 600px)`) and `@media` in the CSS cascade are not
+  implemented (no layout reacts to a media query). **Events:** a list is an
+  `EventTarget` (the prelude's) whose `change` event is the prelude's `Event`
+  type `"change"` (neither bubbling nor cancelable) carrying `matches` and
+  `media`; `onchange` registers a `change` listener in the same listener list,
+  and `addListener`/`removeListener` are aliases for
+  `addEventListener`/`removeEventListener("change", ...)` that ignore a
+  `null`/`undefined` listener. `change` fires only when `matches` flips.
+  **Delivery:** headless `setViewport` re-evaluates synchronously right after
+  `domSetViewport`; a GPUI window is notified from prepaint
+  (`Shared::dom_prepaint` → `__korvid_dom_sync_media_queries`) after the bounds
+  were fed into the viewport, and `process_effects_app` then schedules the next
+  frame for a listener that mutated the DOM. The first `matchMedia` call raises
+  `domMediaQueryWatch`, which stamps the host viewport
+  (`DomHost::media_query_viewport`); prepaint calls into JS only while that
+  stamp differs from the window viewport, so a window that never uses
+  `matchMedia` makes no extra JS call. Lists are retained for the realm's
+  lifetime (there is no remove/dispose API on a `MediaQueryList`); realm
+  teardown releases them. Covered headless in `crates/korvid/tests/dom.rs` and
+  over GPUI `test-support` in `dom_view.rs`
+  (`dom_window_resize_flips_match_media_lists_and_delivers_change`).
 
 ## Task order
 
