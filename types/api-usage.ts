@@ -47,6 +47,8 @@ import { dispatch, expect, render, test } from "korvid/test";
 import { getTheme, kit, onThemeChange, setTheme } from "korvid/kit";
 import { Comment, Document, Element, Node, Text, document, domView as domRoot, setViewport, window } from "korvid/dom";
 import type {
+  CanvasRenderingContext2D,
+  CanvasTextMetrics,
   ComputedStyle,
   DOMRect,
   HTMLCollection,
@@ -528,6 +530,44 @@ function DomLayer(): void {
   panel.focus();
   const focused: boolean = document.activeElement === panel;
   panel.blur();
+  const canvasElement = document.createElement("canvas");
+  const canvasContext: CanvasRenderingContext2D | null = canvasElement.getContext("2d");
+  const unsupportedContext: CanvasRenderingContext2D | null = canvasElement.getContext("webgl");
+  const bitmapWidth: number = canvasElement.width;
+  const bitmapHeight: number = canvasElement.height;
+  canvasElement.width = 320;
+  canvasElement.height = 240;
+  if (canvasContext !== null) {
+    canvasContext.fillStyle = "#ff0000";
+    canvasContext.strokeStyle = "rgba(0, 0, 0, 0.5)";
+    canvasContext.lineWidth = 2;
+    canvasContext.font = "bold 16px monospace";
+    const canvasAlign: "left" | "center" | "right" = canvasContext.textAlign;
+    canvasContext.textAlign = canvasAlign;
+    const canvasBaseline: "alphabetic" | "top" | "middle" = canvasContext.textBaseline;
+    canvasContext.textBaseline = canvasBaseline;
+    canvasContext.globalAlpha = 0.5;
+    canvasContext.save();
+    canvasContext.translate(10, 20);
+    canvasContext.scale(2, 2);
+    canvasContext.fillRect(0, 0, 10, 10);
+    canvasContext.strokeRect(0, 0, 10, 10);
+    canvasContext.clearRect(0, 0, 5, 5);
+    canvasContext.beginPath();
+    canvasContext.moveTo(0, 0);
+    canvasContext.lineTo(10, 10);
+    canvasContext.rect(1, 1, 2, 2);
+    canvasContext.closePath();
+    canvasContext.fill();
+    canvasContext.stroke();
+    canvasContext.fillText("hi", 1, 2);
+    canvasContext.fillText("hi", 1, 2, 10);
+    const metrics: CanvasTextMetrics = canvasContext.measureText("hi");
+    const measured: number = metrics.width;
+    void measured;
+    canvasContext.restore();
+  }
+  void [canvasElement, canvasContext, unsupportedContext, bitmapWidth, bitmapHeight];
   const rootView = domRoot();
   void rootView;
   domView();

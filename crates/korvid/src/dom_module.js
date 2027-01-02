@@ -626,6 +626,7 @@ class Element extends Node {
     this._tag = tag;
     this._classList = null;
     this._style = null;
+    this._context2d = null;
   }
 
   get nodeType() {
@@ -904,6 +905,476 @@ class Element extends Node {
   getElementsByTagName(tag) {
     return wrapList(call("domElementsByTag", this._handle(), String(tag)).ids, HTMLCollection);
   }
+
+  // `<canvas>` is the shared `Element` class: there is no separate
+  // `HTMLCanvasElement` (`instanceof HTMLCanvasElement` is not provided). On a
+  // non-canvas element `getContext` returns null where a browser throws
+  // TypeError, and an unsupported context id ("webgl", ...) returns null too.
+  getContext(contextId) {
+    if (this._tag !== "canvas" || String(contextId) !== "2d") {
+      return null;
+    }
+    if (this._context2d === null) {
+      this._context2d = new CanvasRenderingContext2D(this);
+    }
+    return this._context2d;
+  }
+
+  // `width`/`height` are the canvas bitmap size attributes. On any element the
+  // getter reflects the attribute (HTML defaults 300/150, invalid values fall
+  // back to the default); setting them converts per WebIDL `unsigned long` with
+  // the documented rule (negative and non-finite become 0) and, on a canvas,
+  // clears the recorded bitmap.
+  get width() {
+    return canvasDimension(this.getAttribute("width"), CANVAS_DEFAULT_WIDTH);
+  }
+
+  set width(value) {
+    this.setAttribute("width", String(toCanvasDimension(value)));
+    if (this._tag === "canvas") {
+      call("domCanvasReset", this._handle());
+    }
+  }
+
+  get height() {
+    return canvasDimension(this.getAttribute("height"), CANVAS_DEFAULT_HEIGHT);
+  }
+
+  set height(value) {
+    this.setAttribute("height", String(toCanvasDimension(value)));
+    if (this._tag === "canvas") {
+      call("domCanvasReset", this._handle());
+    }
+  }
+}
+
+const CANVAS_DEFAULT_WIDTH = 300;
+const CANVAS_DEFAULT_HEIGHT = 150;
+const CANVAS_MAX_DIMENSION = 4294967295;
+
+function canvasDimension(value, fallback) {
+  if (value === null || value === undefined) {
+    return fallback;
+  }
+  const text = String(value).trim();
+  if (text.length === 0 || !/^[0-9]+$/.test(text)) {
+    return fallback;
+  }
+  const number = Number(text);
+  if (!Number.isSafeInteger(number) || number > CANVAS_MAX_DIMENSION) {
+    return fallback;
+  }
+  return number;
+}
+
+// WebIDL `unsigned long` conversion with the documented prototype rule:
+// truncate toward zero, negative and non-finite values become 0.
+function toCanvasDimension(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) {
+    return 0;
+  }
+  return Math.min(Math.trunc(number), CANVAS_MAX_DIMENSION);
+}
+
+// The 2D context prototype (ADR 030 phase 3): it records a display list through
+// the host bridge instead of rasterizing. Every coordinate is transformed by
+// the context's own translate/scale before it is recorded, so the host stores
+// absolute bitmap-space coordinates and the painter only applies the
+// bitmap-to-content-box scale. `rotate`, arcs, curves, images, gradients,
+// `strokeText` and `globalCompositeOperation` are omitted, not stubbed: GPUI's
+// paint layer is axis-aligned (the same reason CSS `transform: rotate()` is
+// rejected). The class is not exported or installed as a global; it is reached
+// through `canvas.getContext("2d")`.
+class CanvasRenderingContext2D {
+  constructor(canvas) {
+    this._canvas = canvas;
+    this._stack = [];
+    this._path = [];
+    this._state = createCanvasState();
+  }
+
+  _handle() {
+    return this._canvas._handle();
+  }
+
+  _record(op) {
+    call("domCanvasOp", this._handle(), JSON.stringify(op));
+  }
+
+  _mapX(x) {
+    return x * this._state.scaleX + this._state.translateX;
+  }
+
+  _mapY(y) {
+    return y * this._state.scaleY + this._state.translateY;
+  }
+
+  // The transform paints the stroke in user space; a non-uniform scale is a
+  // recorded approximation (the smaller axis factor, like border radii).
+  _scaledLineWidth() {
+    const scale = Math.min(Math.abs(this._state.scaleX), Math.abs(this._state.scaleY));
+    return this._state.lineWidth * scale;
+  }
+
+  // `globalAlpha` is baked into the recorded colour so the host display list
+  // carries the final alpha (the host parses the sender's `rgba()`).
+  _colour(style) {
+    const alpha = style.a * this._state.globalAlpha;
+    return "rgba(" + style.r + ", " + style.g + ", " + style.b + ", " + alpha + ")";
+  }
+
+  _font() {
+    return {
+      fontSize: this._state.fontSize * Math.abs(this._state.scaleY),
+      fontWeight: this._state.fontWeight,
+      fontFamily: this._state.fontFamily,
+    };
+  }
+
+  _rect(x, y, width, height) {
+    const values = [Number(x), Number(y), Number(width), Number(height)];
+    for (const value of values) {
+      if (!Number.isFinite(value)) {
+        return null;
+      }
+    }
+    const [rx, ry, rw, rh] = values;
+    const x0 = this._mapX(Math.min(rx, rx + rw));
+    const x1 = this._mapX(Math.max(rx, rx + rw));
+    const y0 = this._mapY(Math.min(ry, ry + rh));
+    const y1 = this._mapY(Math.max(ry, ry + rh));
+    return [Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0)];
+  }
+
+  get fillStyle() {
+    return this._state.fillStyle.css;
+  }
+
+  set fillStyle(value) {
+    const colour = parseCanvasColor(this._canvas, value);
+    if (colour !== null) {
+      this._state.fillStyle = colour;
+    }
+  }
+
+  get strokeStyle() {
+    return this._state.strokeStyle.css;
+  }
+
+  set strokeStyle(value) {
+    const colour = parseCanvasColor(this._canvas, value);
+    if (colour !== null) {
+      this._state.strokeStyle = colour;
+    }
+  }
+
+  get lineWidth() {
+    return this._state.lineWidth;
+  }
+
+  set lineWidth(value) {
+    const number = Number(value);
+    if (Number.isFinite(number) && number > 0) {
+      this._state.lineWidth = number;
+    }
+  }
+
+  get font() {
+    const weight = this._state.fontWeight >= 700 ? "bold " : "";
+    const family = this._state.fontFamily === null ? "sans-serif" : this._state.fontFamily;
+    return weight + this._state.fontSize + "px " + family;
+  }
+
+  set font(value) {
+    const parsed = parseCanvasFont(value);
+    if (parsed !== null) {
+      this._state.fontSize = parsed.fontSize;
+      this._state.fontWeight = parsed.fontWeight;
+      this._state.fontFamily = parsed.fontFamily;
+    }
+  }
+
+  get textAlign() {
+    return this._state.textAlign;
+  }
+
+  set textAlign(value) {
+    const text = String(value);
+    if (text === "left" || text === "center" || text === "right") {
+      this._state.textAlign = text;
+    }
+  }
+
+  get textBaseline() {
+    return this._state.textBaseline;
+  }
+
+  set textBaseline(value) {
+    const text = String(value);
+    if (text === "alphabetic" || text === "top" || text === "middle") {
+      this._state.textBaseline = text;
+    }
+  }
+
+  get globalAlpha() {
+    return this._state.globalAlpha;
+  }
+
+  set globalAlpha(value) {
+    const number = Number(value);
+    if (Number.isFinite(number)) {
+      this._state.globalAlpha = Math.min(1, Math.max(0, number));
+    }
+  }
+
+  save() {
+    const state = this._state;
+    this._stack.push({
+      fillStyle: state.fillStyle,
+      strokeStyle: state.strokeStyle,
+      lineWidth: state.lineWidth,
+      fontSize: state.fontSize,
+      fontWeight: state.fontWeight,
+      fontFamily: state.fontFamily,
+      textAlign: state.textAlign,
+      textBaseline: state.textBaseline,
+      globalAlpha: state.globalAlpha,
+      translateX: state.translateX,
+      translateY: state.translateY,
+      scaleX: state.scaleX,
+      scaleY: state.scaleY,
+    });
+  }
+
+  restore() {
+    const saved = this._stack.pop();
+    if (saved !== undefined) {
+      this._state = saved;
+    }
+  }
+
+  translate(dx, dy) {
+    const x = Number(dx);
+    const y = Number(dy);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return;
+    }
+    const state = this._state;
+    state.translateX += state.scaleX * x;
+    state.translateY += state.scaleY * y;
+  }
+
+  scale(sx, sy) {
+    const x = Number(sx);
+    const y = Number(sy);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return;
+    }
+    this._state.scaleX *= x;
+    this._state.scaleY *= y;
+  }
+
+  fillRect(x, y, width, height) {
+    const rect = this._rect(x, y, width, height);
+    if (rect === null) {
+      return;
+    }
+    this._record({ op: "fillRect", rect, color: this._colour(this._state.fillStyle) });
+  }
+
+  strokeRect(x, y, width, height) {
+    const rect = this._rect(x, y, width, height);
+    if (rect === null) {
+      return;
+    }
+    this._record({
+      op: "strokeRect",
+      rect,
+      color: this._colour(this._state.strokeStyle),
+      lineWidth: this._scaledLineWidth(),
+    });
+  }
+
+  clearRect(x, y, width, height) {
+    const rect = this._rect(x, y, width, height);
+    if (rect === null) {
+      return;
+    }
+    this._record({ op: "clearRect", rect });
+  }
+
+  beginPath() {
+    this._path = [];
+  }
+
+  moveTo(x, y) {
+    this._pushPathPoint("M", x, y);
+  }
+
+  lineTo(x, y) {
+    this._pushPathPoint("L", x, y);
+  }
+
+  closePath() {
+    if (this._path.length > 0 && this._path[this._path.length - 1][0] !== "Z") {
+      this._path.push(["Z"]);
+    }
+  }
+
+  rect(x, y, width, height) {
+    const rect = this._rect(x, y, width, height);
+    if (rect === null) {
+      return;
+    }
+    const [left, top, widthPx, heightPx] = rect;
+    this._pushTransformed("M", left, top);
+    this._pushTransformed("L", left + widthPx, top);
+    this._pushTransformed("L", left + widthPx, top + heightPx);
+    this._pushTransformed("L", left, top + heightPx);
+    this.closePath();
+  }
+
+  _pushPathPoint(tag, x, y) {
+    const px = Number(x);
+    const py = Number(y);
+    if (!Number.isFinite(px) || !Number.isFinite(py)) {
+      return;
+    }
+    this._pushTransformed(tag, this._mapX(px), this._mapY(py));
+  }
+
+  // Path points are stored in bitmap space already transformed: a canvas path
+  // is transformed when its points are added, not when it is painted.
+  _pushTransformed(tag, x, y) {
+    this._path.push([tag, x, y]);
+  }
+
+  fill() {
+    if (this._path.length === 0) {
+      return;
+    }
+    this._record({ op: "fillPath", path: this._path.slice(), color: this._colour(this._state.fillStyle) });
+  }
+
+  stroke() {
+    if (this._path.length === 0) {
+      return;
+    }
+    this._record({
+      op: "strokePath",
+      path: this._path.slice(),
+      color: this._colour(this._state.strokeStyle),
+      lineWidth: this._scaledLineWidth(),
+    });
+  }
+
+  fillText(text, x, y, maxWidth) {
+    // `maxWidth` is ignored in the prototype.
+    void maxWidth;
+    const px = Number(x);
+    const py = Number(y);
+    if (!Number.isFinite(px) || !Number.isFinite(py)) {
+      return;
+    }
+    const content = String(text);
+    if (content.length === 0) {
+      return;
+    }
+    this._record({
+      op: "fillText",
+      x: this._mapX(px),
+      y: this._mapY(py),
+      text: content,
+      color: this._colour(this._state.fillStyle),
+      style: this._font(),
+      align: this._state.textAlign,
+      baseline: this._state.textBaseline,
+    });
+  }
+
+  // The width is measured by the host's text system at the context's current
+  // font size, in bitmap-space px: neither the context transform nor the
+  // bitmap-to-box scale is applied (as in a browser).
+  measureText(text) {
+    const reply = call("domCanvasMeasureText", this._handle(), String(text), JSON.stringify(this._font()));
+    return { width: reply.width };
+  }
+}
+
+function createCanvasState() {
+  const black = { css: "#000000", r: 0, g: 0, b: 0, a: 1 };
+  return {
+    fillStyle: black,
+    strokeStyle: black,
+    lineWidth: 1,
+    fontSize: 10,
+    fontWeight: 400,
+    fontFamily: null,
+    textAlign: "left",
+    textBaseline: "alphabetic",
+    globalAlpha: 1,
+    translateX: 0,
+    translateY: 0,
+    scaleX: 1,
+    scaleY: 1,
+  };
+}
+
+// Colour assignments are validated by the host parser (`web::Rgba::parse`);
+// an invalid value is ignored and keeps the previous colour.
+function parseCanvasColor(canvas, value) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const text = value.trim();
+  if (text.length === 0) {
+    return null;
+  }
+  let reply;
+  try {
+    reply = call("domCanvasColor", canvas._handle(), text);
+  } catch (error) {
+    return null;
+  }
+  const channels = reply.color;
+  if (!Array.isArray(channels) || channels.length !== 4) {
+    return null;
+  }
+  return { css: text, r: channels[0], g: channels[1], b: channels[2], a: channels[3] };
+}
+
+// The CSS font shorthand subset: `[normal|bold] <size>px <family...>`.
+function parseCanvasFont(value) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const tokens = value.trim().split(/\s+/).filter((token) => token.length > 0);
+  if (tokens.length < 3) {
+    return null;
+  }
+  let index = 0;
+  let fontWeight = 400;
+  const first = tokens[0].toLowerCase();
+  if (first === "normal") {
+    index = 1;
+  } else if (first === "bold") {
+    fontWeight = 700;
+    index = 1;
+  }
+  const match = /^([0-9]+(?:\.[0-9]+)?)px$/i.exec(tokens[index]);
+  if (match === null) {
+    return null;
+  }
+  const fontSize = Number(match[1]);
+  if (!Number.isFinite(fontSize) || fontSize <= 0) {
+    return null;
+  }
+  const fontFamily = tokens.slice(index + 1).join(" ").trim();
+  if (fontFamily.length === 0) {
+    return null;
+  }
+  return { fontSize, fontWeight, fontFamily };
 }
 
 class Text extends Node {

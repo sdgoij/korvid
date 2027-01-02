@@ -1146,7 +1146,20 @@ builds, not snapshot size, and is the lowest-priority item below.
    skew, matrix and 3D functions are rejected with a named parse warning because
    GPUI paints axis-aligned quads only), transformed paint/hit testing/bounds,
    and a simplified `z-index` stacking order shared by paint and hit testing.
-   Next: the early text-editing/IME + 2D-canvas prototype (phase 3).
+   Phase 3 slice 1 adds the `<canvas>` element and a 2D context prototype: the
+   element sizes from its `width`/`height` attributes (default 300×150,
+   CSS sizes win per axis), `getContext("2d")` records a display list
+   (`fillRect`/`strokeRect`/`clearRect`, `beginPath`/`moveTo`/`lineTo`/
+   `closePath`/`rect` + `fill`/`stroke`, `fillText`/`measureText`, with
+   `save`/`restore` and `translate`/`scale` state) through the
+   `domCanvasOp` bridge, and the DOM window paints it scaled onto the CSS
+   content box, clipped to it and listed in `domPaintList` as a `canvas` item.
+   The display-list approximations (`clearRect` drops fully contained ops,
+   stroke/baseline/text-scaling rules) and the omitted surfaces (`rotate`,
+   arcs, curves, images, gradients, `strokeText`, `HTMLCanvasElement`,
+   WebGL) are recorded in [`dom-layer.md`](dom-layer.md) "Phase 3" and ADR 030
+   amendment log. Next: the text-editing/IME and `contenteditable` slice of
+   phase 3.
 4. Continue the process/worker work from
    [ADR 032](adr/0032-process-worker-model-and-ipc.md) (`worker_threads`,
    `child_process`/`fork`/IPC, `[capabilities] process`): worker threads,

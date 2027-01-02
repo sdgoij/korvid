@@ -1,4 +1,4 @@
-# DOM/CSS compatibility layer: phase 1 implementation plan and phase 2 progress
+# DOM/CSS compatibility layer: phase 1 plan, phase 2 progress and phase 3 canvas prototype
 
 [ADR 030](adr/0030-dom-css-compatibility-layer.md) accepts an opt-in,
 host-owned DOM/CSS layer over GPUI and names five delivery phases. This note
@@ -68,14 +68,17 @@ joins them.
   `dom_view.rs`'s `test-support` tests cover GPUI prepaint delivery. See
   "Phase 2" below for the decisions and the remaining limitations.
 - Phase 2 slice 3 (axis-aligned `transform`/`transform-origin` and `z-index`
-  stacking order) is implemented and **phase 2 is complete**; the next work is
-  the early text-editing/IME + 2D-canvas prototype (phase 3). `crates/web`
+  stacking order) is implemented and **phase 2 is complete**; `crates/web`
   covers parsing, composition, paint, clips, hit testing, bounds and scrolling
   with transforms plus the stacking-order and hit-order cases;
   `crates/korvid/tests/dom.rs` covers the JS faces (`getComputedStyle`,
   `getBoundingClientRect` vs `offsetWidth`, `elementFromPoint`,
   `domPaintList`) and `dom_view.rs` paints a transformed, scaled-text window
   over GPUI.
+- Phase 3 slice 1 (the `<canvas>` element with a 2D context prototype) is
+  implemented; see "Phase 3" below for the supported subset and the recorded
+  approximations. Text editing/IME (`contenteditable`, multi-line selection,
+  caret) is the next slice and is not started.
 
 **Phase-1 limitations recorded while implementing task 3:**
 
@@ -342,8 +345,8 @@ ADR 030's phase 2 is "CSS and layout toward the target". Slice 1 is
 implemented and covers CSS custom properties, scrollable overflow and
 `NodeList`/`HTMLCollection`; slice 2 adds `MutationObserver` and
 `ResizeObserver`; slice 3 adds axis-aligned `transform`/`transform-origin` and
-a simplified `z-index` stacking order, completing phase 2. The next work is
-the text-editing/IME + 2D-canvas prototype (phase 3).
+a simplified `z-index` stacking order, completing phase 2. The canvas half of
+phase 3 landed as "Phase 3" below; text editing/IME is next.
 
 - **CSS custom properties.** Declarations whose name starts with `--` parse
   into raw token text with the name's case preserved and `!important` split
@@ -575,6 +578,148 @@ the text-editing/IME + 2D-canvas prototype (phase 3).
   transform while `offsetLeft`/`offsetTop`/`offsetWidth`/`offsetHeight` stay
   layout metrics.
 
+## Phase 3
+
+ADR 030's phase 3 is "text editing and canvas". Slice 1 lands the `<canvas>`
+element with a 2D context prototype: a browser-oriented app can create a
+canvas, call `getContext("2d")` and draw, and the DOM window paints the
+recorded display list. Text editing/IME (`contenteditable`, selection, caret,
+composition) is the next slice and is not implemented.
+
+- **Intrinsic size.** `<canvas>` is a replaced element whose intrinsic content
+  size is the bitmap size: the `width`/`height` attributes parsed as
+  non-negative integers, defaulting to 300×150 when absent, non-numeric or too
+  large for a `u32`. The Taffy leaf reports that size through its measure
+  function (`LeafContext::Intrinsic`) and sets `item_is_replaced` so an `auto`
+  width resolves to the intrinsic size instead of stretching to the container;
+  a flex item takes its intrinsic size like an image. CSS `width`/`height` win
+  per axis: a CSS width with an `auto` height keeps the attribute height, and
+  there is **no aspect-ratio scaling**. Canvas children are fallback content:
+  they are not mapped, laid out, painted or hit tested.
+- **The display list.** `web::canvas::CanvasState` holds one `Vec<CanvasOp>`
+  per canvas node (owned by `DomHost` beside `ScrollState`) and `paint::build`
+  emits `PaintItem::Canvas { rect, clip, bitmap_width, bitmap_height, ops }`
+  after the canvas's own background and border, in the normal paint order and
+  z-index stacking. `rect` is the canvas CSS content box (transformed and
+  scroll-adjusted); `clip` is that content box intersected with the ancestor
+  clips, so canvas content never draws outside its box; `bitmap_width`/
+  `bitmap_height` are the bitmap dimensions the operations' coordinates are in
+  (an addition to the planned item shape: the painter needs the bitmap size to
+  compute the bitmap-to-box scale). Paint, `elementFromPoint`/pointer routing
+  and `getBoundingClientRect` treat a canvas as a normal box; the bitmap → CSS
+  content-box scale is `content-box size / bitmap size`, computed at paint time,
+  so a resize or CSS size change rescales the drawing without touching the ops.
+  A zero-width or zero-height bitmap paints nothing.
+- **Operations.** `CanvasOp` is `FillRect { rect, color }`,
+  `StrokeRect { rect, color, line_width }`, `FillPath { ops, color }`,
+  `StrokePath { ops, color, line_width }` and
+  `FillText { x, y, text, style, color, align, baseline }` with
+  `CanvasTextBaseline::{Alphabetic, Top, Middle}` and
+  `PathOp::{MoveTo, LineTo, Close}`. All coordinates are in bitmap space: the
+  JS context applies its own `translate`/`scale` before sending an operation, so
+  the host records absolute coordinates and keeps the user-space transform only
+  in JS.
+- **`domPaintList` JSON.** A canvas item serialises as
+  `{"kind":"canvas","rect":[x,y,w,h],"clip":[...]|null,"bitmap":[w,h],
+  "ops":[...]}`; each op carries its `op` tag and fields (`rect`, `path` as
+  `["M",x,y]`/`["L",x,y]`/`["Z"]`, `x`/`y`/`text`, `color` as
+  `[r,g,b,a]` with 8-bit channels and alpha like the other paint items,
+  `lineWidth`, `style`, `align`, `baseline`).
+- **`clearRect` rule (display list, no raster).** There is no `Clear`
+  operation: `domCanvasOp` applies the rule when recording and
+  `CanvasState::clear_rect` drops every earlier op whose geometric bounds lie
+  inside the cleared rectangle (with a 0.0001 px tolerance), keeping the
+  remaining ops in order. Bounds are the rectangle for `FillRect`, the
+  rectangle expanded by half the line width for `StrokeRect`, the bounding box
+  of the path points (expanded by half the line width for strokes) for paths,
+  and the anchor point `(x, y)` for `FillText` (the display list has no text
+  measure at record time). A full-canvas clear therefore drops everything; an
+  op that only partially overlaps the cleared rectangle is left untouched, where
+  a raster canvas would erase the overlapping part.
+- **Context state and validation.** The JS `CanvasRenderingContext2D` keeps
+  `fillStyle`/`strokeStyle` (string colours validated by the host's
+  `web::Rgba::parse` through `domCanvasColor`), `lineWidth`, `font`,
+  `textAlign`, `textBaseline`, `globalAlpha` and a `save()`/`restore()` stack of
+  all of them plus the translate/scale transform. Invalid assignments are
+  ignored and keep the previous value: a non-colour `fillStyle`, a
+  non-positive or non-finite `lineWidth`, a non-finite `globalAlpha`, a `font`
+  outside the `[normal|bold] <size>px <family...>` subset, a `textAlign` other
+  than `left`/`center`/`right` and a `textBaseline` other than
+  `alphabetic`/`top`/`middle`. `globalAlpha` is clamped to `0..1` and baked into
+  each recorded colour (the JS context multiplies it into the `rgba()` string it
+  sends). `translate`/`scale` compose in canvas order and ignore non-finite
+  arguments. Path points are transformed when added, not when painted (canvas
+  semantics); `rect(x, y, w, h)` adds a closed subpath; an empty path makes
+  `fill()`/`stroke()` a no-op; `fillText` ignores `maxWidth`. `measureText`
+  returns `{ width }` from the host text measure (the GPUI measure in a window,
+  `FixedWidthMeasure` headless) at the current font size in bitmap-space px —
+  neither the context transform nor the bitmap-to-box scale applies.
+- **Element surface.** `<canvas>` wrappers stay the shared `Element` class:
+  `instanceof HTMLCanvasElement` is not provided. `Element.getContext(contextId)`
+  returns the cached 2D context for `"2d"` on a canvas, `null` for any other
+  id, and `null` on a non-canvas element (a browser throws `TypeError` there).
+  `Element.width`/`height` reflect the `width`/`height` attributes as unsigned
+  integers with the 300/150 defaults; setters convert with the documented rule
+  (truncate toward zero, negative and non-finite become `0`), write the
+  attribute and clear the bitmap through `domCanvasReset`. Setting or removing
+  the `width`/`height` attribute on a canvas (including through `setAttribute`)
+  clears the recorded ops host-side and marks style/layout dirty, so the
+  intrinsic size change is laid out on the next flush. A bitmap resize does not
+  reset the JS context's styles/transform (a browser resets the drawing state);
+  a detached canvas's ops are dropped when it is disconnected, so reattaching
+  it starts empty (a browser keeps the bitmap).
+- **Bridge.** `domCanvasOp(canvasHandle, opJson)` validates one operation
+  (`TypeError` for an invalid colour/rect/number/path/text/font,
+  `NotSupportedError` for an unknown op or a non-canvas element, `SyntaxError`
+  for malformed JSON, `NotFoundError` for a stale handle) and records it;
+  `domCanvasReset(canvasHandle)` clears one canvas; `domCanvasColor(handle,
+  text)` validates a colour and returns its `[r, g, b, a]` channels (8-bit r/g/b,
+  float alpha); `domCanvasMeasureText(canvasHandle, text, fontJson)` returns
+  `{ width }`. Successful mutating calls bump the dirty generation so DOM
+  windows repaint; measure and colour validation are reads.
+- **GPUI painting.** `DomView` paints `PaintItem::Canvas` inside the existing
+  `ContentMask` clip grouping: it scales bitmap coordinates by
+  `(rect.width / bitmap_width, rect.height / bitmap_height)` around
+  `rect.origin` and then paints each op — `FillRect` as a quad, `StrokeRect` as
+  a quad with border widths, paths as `gpui::Path` through `PathBuilder`
+  (`fill` uses the default even-odd rule, `stroke` expands the polyline with
+  `PathBuilder::stroke`), and text as one `shape_line` at
+  `font_size * scale_y`.
+
+**Phase-3 limitations (canvas slice 1):**
+
+- **Display list, not raster.** Only rectangle fills/strokes, line-only paths
+  and single-line text are recorded; `rotate`, arcs, curves (`bezierCurveTo`,
+  `quadraticCurveTo`), `drawImage`, gradients/patterns, `createLinearGradient`,
+  `strokeText`, `setTransform`/`resetTransform`, `globalCompositeOperation`,
+  shadows, clipping paths and hit regions are omitted, not stubbed (GPUI's paint
+  layer is axis-aligned — the same reason CSS `transform: rotate()` is
+  rejected).
+- **`clearRect`** follows the record-time bounds rule above; partially
+  overlapping ops are not clipped, and a text op counts as its anchor point.
+- **Strokes** draw `StrokeRect` as GPUI borders inside the rect (a browser
+  centres the stroke on the path); path strokes use GPUI's stroke outline
+  (butt caps, miter joins — no round caps/joins) and a non-uniform bitmap-to-box
+  scale uses `min(scale_x, scale_y)` for the stroke width. The context's own
+  `scale()` multiplies `lineWidth` by `min(|sx|, |sy|)` as a recorded
+  approximation.
+- **Text** is whitespace-collapsed to one line (the DOM measure's rule), the
+  font size scales by the vertical factor only (no horizontal glyph stretch),
+  `font` is the `[normal|bold] <size>px <family...>` subset (no italic, no
+  numeric weights other than bold), `textAlign` defaults to `left` (a browser's
+  `start`) and `measureText` reports the advance width without the transform.
+  `textBaseline: alphabetic` approximates the baseline from the shaped line's
+  ascent (GPUI paints the line at `top + (line_height - ascent - descent) / 2 +
+  ascent`); `top` and `middle` anchor the line box.
+- **Scaling** maps the bitmap onto the CSS content box with no aspect-ratio
+  preservation and a zero-sized bitmap paints nothing; the ops stay in bitmap
+  space so a resize only rescales the painted box.
+- **State.** The JS context keeps its styles and transform across a bitmap
+  resize (a browser resets the drawing state), a canvas's display list is
+  dropped when it disconnects so a reattached canvas is blank (a browser keeps
+  the bitmap), and the `domPaintList` canvas ops are the record of what was
+  drawn, not a rasterized result.
+
 ## Task order
 
 1. `crates/web`: `dom`, `css`/`style`, `layout`, `paint` with unit tests
@@ -595,7 +740,8 @@ the text-editing/IME + 2D-canvas prototype (phase 3).
 
 - No text editing/IME/`contenteditable`, no 2D canvas, no transforms or
   stacking contexts beyond document order (phase 2 slice 3 adds axis-aligned
-  transforms and a simplified `z-index` stacking order), no `innerHTML` parser
+  transforms and a simplified `z-index` stacking order, phase 3 slice 1 adds the
+  `<canvas>` 2D context prototype), no `innerHTML` parser
   (the HTML parser is its own slice; DOM construction is programmatic in
   phase 1).
 - No observers, scroll state or wheel events in phase 1; no CSS custom

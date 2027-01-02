@@ -8,6 +8,7 @@
 //! both only read the types exported here. Modules:
 //!
 //! - [`dom`]: generational node arena, tree mutation rules and DOM errors.
+//! - [`canvas`]: the per-canvas 2D display list and its intrinsic bitmap size.
 //! - [`css`]: selector, stylesheet and declaration parsing into typed values.
 //! - [`style`]: colours, computed styles, UA defaults and the cascade engine.
 //! - [`layout`]: DOM-to-Taffy mapping, dirty tracking and viewport bounds.
@@ -15,6 +16,7 @@
 //! - [`transform`]: axis-aligned 2D transform resolution for paint/bounds.
 //! - [`paint`]: the paint display list built from a flushed layout.
 
+pub mod canvas;
 pub mod css;
 pub mod dom;
 pub mod layout;
@@ -23,6 +25,7 @@ pub mod scroll;
 pub mod style;
 pub mod transform;
 
+pub use crate::canvas::{CanvasOp, CanvasState, CanvasTextBaseline, PathOp};
 pub use crate::css::{
     Combinator, CompoundSelector, Declaration, DeclarationValue, ParsedDeclarations, ParsedStylesheet, Property,
     PropertyName, Selector, SelectorError, SelectorList, Specificity, StyleParseWarning, StyleRule, Value,

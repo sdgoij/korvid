@@ -2649,3 +2649,323 @@ export default async function main(app) {
         );
     }
 }
+
+#[test]
+fn canvas_2d_context_records_display_list_and_paint_item() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import { setViewport } from "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  const canvasItem = () => {
+    const paint = JSON.parse(globalThis.__korvid.domPaintList());
+    return paint.items.find((item) => item.kind === "canvas") ?? null;
+  };
+  const ops = () => {
+    const item = canvasItem();
+    return item === null ? [] : item.ops;
+  };
+  const last = () => {
+    const list = ops();
+    return list.length === 0 ? {} : list[list.length - 1];
+  };
+  setViewport(400, 300);
+  const style = document.createElement("style");
+  style.textContent = "html, body { margin: 0; }";
+  document.head.appendChild(style);
+  const canvas = document.createElement("canvas");
+  document.body.appendChild(canvas);
+
+  eq("defaultWidth", canvas.width, 300);
+  eq("defaultHeight", canvas.height, 150);
+  eq("defaultBox", canvas.offsetWidth + "x" + canvas.offsetHeight, "300x150");
+  eq("emptyOps", ops().length, 0);
+  eq("defaultItemRect", canvasItem().rect.join(","), "0,0,300,150");
+  eq("defaultItemClip", canvasItem().clip.join(","), "0,0,300,150");
+  eq("defaultItemBitmap", canvasItem().bitmap.join(","), "300,150");
+
+  canvas.width = 160;
+  canvas.height = 80;
+  eq("attributeWidth", canvas.getAttribute("width"), "160");
+  eq("attributeHeight", canvas.getAttribute("height"), "80");
+  eq("layoutWidth", canvas.offsetWidth, 160);
+  eq("layoutHeight", canvas.offsetHeight, 80);
+  eq("bitmap", canvasItem().bitmap.join(","), "160,80");
+  canvas.width = -5;
+  eq("negativeWidth", canvas.width, 0);
+  canvas.width = 160;
+  canvas.height = 80;
+
+  const ctx = canvas.getContext("2d");
+  eq("contextIdentity", canvas.getContext("2d") === ctx, true);
+  eq("contextType", typeof ctx, "object");
+  eq("otherContextId", canvas.getContext("webgl"), null);
+  eq("otherCanvasContext", document.createElement("canvas").getContext("2d") === ctx, false);
+  eq("nonCanvasContext", document.createElement("div").getContext("2d"), null);
+  const plain = document.createElement("div");
+  plain.width = 5;
+  plain.height = 7.9;
+  eq("nonCanvasWidth", plain.width, 5);
+  eq("nonCanvasHeight", plain.height, 7);
+  eq("nonCanvasAttribute", plain.getAttribute("width"), "5");
+
+  ctx.fillStyle = "#ff0000";
+  eq("fillStyleHex", ctx.fillStyle, "#ff0000");
+  ctx.fillRect(0, 0, 10, 20);
+  eq("hexOpCount", ops().length, 1);
+  eq("hexRect", last().rect.join(","), "0,0,10,20");
+  eq("hexColor", last().color.join(","), "255,0,0,255");
+
+  ctx.fillStyle = "rgb(0, 128, 255)";
+  ctx.globalAlpha = 0.5;
+  ctx.fillRect(10, 0, 5, 5);
+  eq("alphaColor", last().color.join(","), "0,128,255,128");
+  eq("alphaGetter", ctx.globalAlpha, 0.5);
+  ctx.globalAlpha = 2;
+  eq("alphaClampHigh", ctx.globalAlpha, 1);
+  ctx.fillStyle = "blue";
+  ctx.fillRect(20, 0, 5, 5);
+  eq("namedColor", last().color.join(","), "0,0,255,255");
+
+  ctx.save();
+  ctx.fillStyle = "#00ff00";
+  ctx.translate(10, 20);
+  ctx.scale(2, 3);
+  ctx.fillRect(1, 2, 4, 5);
+  eq("transformedRect", last().rect.join(","), "12,26,8,15");
+  eq("transformedColor", last().color.join(","), "0,255,0,255");
+  ctx.restore();
+  eq("restoredStyle", ctx.fillStyle, "blue");
+  ctx.fillRect(0, 0, 1, 1);
+  eq("restoredTransform", last().rect.join(","), "0,0,1,1");
+  eq("restoredColor", last().color.join(","), "0,0,255,255");
+  ctx.restore();
+
+  ctx.strokeStyle = "#0000ff";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(30, 10, 20, 10);
+  eq("strokeOp", last().op, "strokeRect");
+  eq("strokeRectValue", last().rect.join(","), "30,10,20,10");
+  eq("strokeWidth", last().lineWidth, 2);
+  eq("strokeColor", last().color.join(","), "0,0,255,255");
+
+  const beforeEmpty = ops().length;
+  ctx.beginPath();
+  ctx.fill();
+  ctx.stroke();
+  eq("emptyPathNoop", ops().length, beforeEmpty);
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(10, 0);
+  ctx.lineTo(10, 10);
+  ctx.closePath();
+  ctx.fillStyle = "#ffffff";
+  ctx.fill();
+  eq("fillPathOp", last().op, "fillPath");
+  eq("fillPathCommands", JSON.stringify(last().path), JSON.stringify([["M", 0, 0], ["L", 10, 0], ["L", 10, 10], ["Z"]]));
+  eq("fillPathColor", last().color.join(","), "255,255,255,255");
+  ctx.stroke();
+  eq("strokePathOp", last().op, "strokePath");
+  eq("strokePathWidth", last().lineWidth, 2);
+  eq("strokePathColor", last().color.join(","), "0,0,255,255");
+  ctx.beginPath();
+  ctx.rect(5, 5, 10, 20);
+  ctx.fill();
+  eq("rectPathCommands", JSON.stringify(last().path), JSON.stringify([["M", 5, 5], ["L", 15, 5], ["L", 15, 25], ["L", 5, 25], ["Z"]]));
+
+  ctx.font = "bold 16px monospace";
+  ctx.fillStyle = "#ff0000";
+  eq("fontGetter", ctx.font, "bold 16px monospace");
+  eq("measureWidth", ctx.measureText("hello").width, 40);
+  ctx.fillText("hello", 10, 30);
+  eq("textOp", last().op, "fillText");
+  eq("textX", last().x, 10);
+  eq("textY", last().y, 30);
+  eq("textContent", last().text, "hello");
+  eq("textColor", last().color.join(","), "255,0,0,255");
+  eq("textFontSize", last().style.fontSize, 16);
+  eq("textFontWeight", last().style.fontWeight, 700);
+  eq("textFontFamily", last().style.fontFamily, "monospace");
+  eq("textAlignLeft", last().align, "left");
+  eq("textBaselineDefault", last().baseline, "alphabetic");
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("hi", 80, 40, 12);
+  eq("textAlignCenter", last().align, "center");
+  eq("textBaselineMiddle", last().baseline, "middle");
+  eq("textXCenter", last().x, 80);
+
+  ctx.fillStyle = "not-a-colour";
+  ctx.strokeStyle = 42;
+  ctx.lineWidth = -1;
+  ctx.globalAlpha = "x";
+  ctx.font = "12";
+  ctx.textAlign = "justify";
+  ctx.textBaseline = "bottom";
+  eq("invalidFillStyle", ctx.fillStyle, "#ff0000");
+  eq("invalidLineWidth", ctx.lineWidth, 2);
+  eq("invalidGlobalAlpha", ctx.globalAlpha, 1);
+  eq("invalidFont", ctx.font, "bold 16px monospace");
+  eq("invalidTextAlign", ctx.textAlign, "center");
+  eq("invalidTextBaseline", ctx.textBaseline, "middle");
+  eq("invalidStrokeStyle", ctx.strokeStyle, "#0000ff");
+
+  // A bitmap resize (same size included) clears the recorded ops.
+  canvas.width = 160;
+  eq("resizeClearsOps", ops().length, 0);
+  ctx.fillRect(0, 0, 20, 20);
+  ctx.fillRect(100, 0, 20, 20);
+  ctx.fillRect(40, 40, 10, 10);
+  eq("partialBefore", ops().length, 3);
+  ctx.clearRect(0, 0, 30, 30);
+  eq("partialDropped", ops().length, 2);
+  eq("partialKeepsOrder", ops()[0].rect.join(",") + ";" + ops()[1].rect.join(","), "100,0,20,20;40,40,10,10");
+  ctx.clearRect(0, 0, 160, 80);
+  eq("fullClearDropsAll", ops().length, 0);
+  ctx.fillStyle = "#00ff00";
+  ctx.fillRect(4, 4, 8, 8);
+  eq("drawnAfterClear", ops().length, 1);
+  eq("paintOps", canvasItem().ops.length, 1);
+  eq("paintOpKind", canvasItem().ops[0].op, "fillRect");
+  eq("paintItemRect", canvasItem().rect.join(","), "0,0,160,80");
+  eq("paintItemClip", canvasItem().clip.join(","), "0,0,160,80");
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "canvas test failed: {out:#?}"
+    );
+    for expected in [
+        "contextIdentity",
+        "hexRect",
+        "alphaColor",
+        "transformedRect",
+        "restoredTransform",
+        "strokeRectValue",
+        "fillPathCommands",
+        "rectPathCommands",
+        "measureWidth",
+        "textFontWeight",
+        "textAlignCenter",
+        "invalidFillStyle",
+        "resizeClearsOps",
+        "partialKeepsOrder",
+        "fullClearDropsAll",
+        "paintItemClip",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn canvas_ops_are_validated_and_disconnected_canvases_forget_them() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  const canvasItem = () => {
+    const paint = JSON.parse(globalThis.__korvid.domPaintList());
+    return paint.items.find((item) => item.kind === "canvas") ?? null;
+  };
+  const canvas = document.createElement("canvas");
+  document.body.appendChild(canvas);
+  const ctx = canvas.getContext("2d");
+  ctx.fillRect(0, 0, 5, 5);
+  eq("opsRecorded", canvasItem().ops.length, 1);
+  const handle = canvas._handle();
+
+  const badColor = JSON.parse(globalThis.__korvid.domCanvasOp(handle, JSON.stringify({ op: "fillRect", rect: [0, 0, 1, 1], color: "not-a-colour" })));
+  eq("badColorOk", badColor.ok, false);
+  eq("badColorName", badColor.error.name, "TypeError");
+  eq("badColorMessage", badColor.error.message.includes("not a supported colour"), true);
+  const badRect = JSON.parse(globalThis.__korvid.domCanvasOp(handle, JSON.stringify({ op: "fillRect", rect: [0, 0, -1, 1], color: "#f00" })));
+  eq("badRectOk", badRect.ok, false);
+  eq("badRectName", badRect.error.name, "TypeError");
+  const badWidth = JSON.parse(globalThis.__korvid.domCanvasOp(handle, JSON.stringify({ op: "strokeRect", rect: [0, 0, 1, 1], color: "#f00", lineWidth: 0 })));
+  eq("badWidthOk", badWidth.ok, false);
+  const badOp = JSON.parse(globalThis.__korvid.domCanvasOp(handle, JSON.stringify({ op: "drawImage" })));
+  eq("badOpOk", badOp.ok, false);
+  eq("badOpName", badOp.error.name, "NotSupportedError");
+  const badJson = JSON.parse(globalThis.__korvid.domCanvasOp(handle, "{"));
+  eq("badJsonOk", badJson.ok, false);
+  eq("badJsonName", badJson.error.name, "SyntaxError");
+  const notCanvas = JSON.parse(globalThis.__korvid.domCanvasOp(document.body._handle(), JSON.stringify({ op: "fillRect", rect: [0, 0, 1, 1], color: "#f00" })));
+  eq("notCanvasOk", notCanvas.ok, false);
+  eq("notCanvasName", notCanvas.error.name, "NotSupportedError");
+  const unknown = JSON.parse(globalThis.__korvid.domCanvasOp("bogus", JSON.stringify({ op: "fillRect", rect: [0, 0, 1, 1], color: "#f00" })));
+  eq("unknownOk", unknown.ok, false);
+  eq("unknownName", unknown.error.name, "NotFoundError");
+  eq("opsUnchangedByErrors", canvasItem().ops.length, 1);
+
+  // A disconnected canvas forgets its display list and paints nothing.
+  canvas.remove();
+  eq("removedFromPaint", canvasItem(), null);
+  document.body.appendChild(canvas);
+  eq("reattachedOpsCleared", canvasItem().ops.length, 0);
+
+  // The bridge reset clears the list too.
+  ctx.fillRect(0, 0, 2, 2);
+  eq("redrawn", canvasItem().ops.length, 1);
+  const reset = JSON.parse(globalThis.__korvid.domCanvasReset(canvas._handle()));
+  eq("resetOk", reset.ok, true);
+  eq("resetClears", canvasItem().ops.length, 0);
+  const measure = JSON.parse(globalThis.__korvid.domCanvasMeasureText(canvas._handle(), "abc", JSON.stringify({ fontSize: 20, fontWeight: 400, fontFamily: null })));
+  eq("measureOk", measure.ok, true);
+  eq("measureWidth", measure.width, 30);
+  const colour = JSON.parse(globalThis.__korvid.domCanvasColor(canvas._handle(), "#0080ff"));
+  eq("colorOk", colour.ok, true);
+  eq("colorChannels", colour.color.join(","), "0,128,255,1");
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "canvas bridge test failed: {out:#?}"
+    );
+    for expected in [
+        "badColorName",
+        "badRectOk",
+        "badWidthOk",
+        "badOpName",
+        "badJsonName",
+        "notCanvasName",
+        "unknownName",
+        "removedFromPaint",
+        "reattachedOpsCleared",
+        "resetClears",
+        "measureWidth",
+        "colorChannels",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}

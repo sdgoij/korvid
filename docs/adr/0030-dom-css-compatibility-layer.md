@@ -415,3 +415,58 @@ flowchart LR
     `transform` do not create stacking contexts in this layer (`opacity`
     remains unapplied); `position: fixed` does not exist; there are no
     transitions/animations.
+  - 2027-01-02: phase 3 slice 1 (`docs/dom-layer.md` "Phase 3") landed the
+    `<canvas>` element with a 2D context prototype recording a display list;
+    text editing/IME is the next slice. Decisions settled:
+    - **The canvas is a replaced leaf sized by its bitmap.** The intrinsic content
+      size comes from the `width`/`height` attributes (non-negative integers,
+      default 300×150); the Taffy leaf reports it from a measure context and sets
+      `item_is_replaced`, so an `auto` CSS size resolves to the intrinsic size (a
+      flex item included) while CSS `width`/`height` win per axis with no
+      aspect-ratio scaling. Canvas children are fallback content and are not
+      mapped, laid out, painted or hit tested.
+    - **A display list, not a raster.** `web::canvas::CanvasState` records
+      `CanvasOp::{FillRect, StrokeRect, FillPath, StrokePath, FillText}` per
+      `<canvas>` node in bitmap coordinates (the JS context bakes its own
+      `translate`/`scale` before sending), owned by `DomHost` beside
+      `ScrollState`. `paint::build` emits `PaintItem::Canvas { rect, clip,
+      bitmap_width, bitmap_height, ops }` after the element's background/border in
+      the normal stacking order: `rect` is the CSS content box, `clip` that box
+      intersected with ancestor clips, and the painter scales the bitmap onto
+      `rect` (`rect size / bitmap size`). Carrying the bitmap size on the item is
+      the one addition to the planned paint-item shape.
+    - **`clearRect` is resolved while recording.** `domCanvasOp` applies the rule
+      and `CanvasState::clear_rect` drops every earlier op whose geometric bounds
+      lie fully inside the cleared rectangle, in order; there is no `Clear` op in
+      the display list. A full-canvas clear drops everything; an op that only
+      partially overlaps is kept untouched (a recorded deviation from raster
+      `clearRect`), and a `FillText` op counts as its anchor point because the
+      list carries no text measure.
+    - **The JS context owns the user-space state.** `CanvasRenderingContext2D`
+      (not exported, not installed as a global) keeps `fillStyle`/`strokeStyle`
+      (validated by the host's `web::Rgba::parse` via `domCanvasColor`; invalid
+      assignments are ignored), `lineWidth`, `font` (the `[normal|bold] <size>px
+      <family...>` subset), `textAlign` (`left`/`center`/`right`),
+      `textBaseline` (`alphabetic`/`top`/`middle`), `globalAlpha` (0..1 clamped,
+      baked into each recorded `rgba()` colour) and a `save()`/`restore()` stack of
+      state plus the translate/scale transform. Only the listed subset exists:
+      `rotate`, arcs, curves, images, gradients, `strokeText`, `setTransform`,
+      `globalCompositeOperation` and clipping paths are omitted rather than
+      stubbed, because the GPUI paint layer is axis-aligned.
+    - **Element surface.** `<canvas>` wrappers stay the shared `Element` class
+      (`instanceof HTMLCanvasElement` is not provided); `Element.getContext(
+      "2d")` returns the cached context, any other id returns `null`, and
+      `getContext` on a non-canvas element returns `null` (a browser throws
+      `TypeError`). `Element.width`/`height` reflect and set the `width`/`height`
+      attributes (unsigned integers, negative and non-finite become 0); the
+      host clears a canvas's ops when those attributes change and the setters call
+      `domCanvasReset` too, while a disconnected canvas drops its ops
+      (recorded deviations: a browser keeps the bitmap across detachment and
+      resets the JS drawing state on a bitmap resize).
+    - **Bridge.** `domCanvasOp`, `domCanvasReset`, `domCanvasMeasureText` (host
+      text measure: GPUI in a window, `FixedWidthMeasure` headless) and
+      `domCanvasColor`; mutating calls bump the dirty generation so DOM windows
+      repaint. GPUI paints the item inside the existing `ContentMask` grouping
+      with quads, `PathBuilder` paths and one `shape_line` per text op; strokes
+      and baseline anchoring are recorded approximations documented in
+      `docs/dom-layer.md`.

@@ -44,10 +44,11 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value as Json, json};
 use web::{
-    AlignItems, AlignSelf, BorderStyle, BoxSizing, ComputedStyle, Display, Dom, DomError, DomId, Edges, FlexDirection,
-    FlexWrap, JustifyContent, LayoutEngine, LengthValue, LineHeight, NodeKind, Overflow, PaintItem, Position, Rgba,
-    ScrollMetrics, ScrollState, SizeValue, StyleEngine, TextAlign, TextMeasure, Visibility, WhiteSpace,
-    build_paint_list, content_box, hit_test, parse_selector_list, parse_stylesheet,
+    AlignItems, AlignSelf, BorderStyle, BoxSizing, CanvasOp, CanvasState, CanvasTextBaseline, ComputedStyle, Display,
+    Dom, DomError, DomId, Edges, FlexDirection, FlexWrap, JustifyContent, LayoutEngine, LengthValue, LineHeight,
+    NodeKind, Overflow, PaintItem, PathOp, Position, Rgba, ScrollMetrics, ScrollState, SizeValue, StyleEngine,
+    TextAlign, TextMeasure, TextStyle, Visibility, WhiteSpace, build_paint_list, content_box, hit_test,
+    parse_selector_list, parse_stylesheet,
 };
 
 /// Viewport used until `domSetViewport` is called (headless and pre-window).
@@ -180,6 +181,7 @@ pub(crate) struct DomHost {
     styles: StyleEngine,
     layout: LayoutEngine,
     scroll: ScrollState,
+    canvas: CanvasState,
     measure: Box<dyn TextMeasure>,
     gpui_measure: bool,
     viewport: (f32, f32),
@@ -217,6 +219,7 @@ impl DomHost {
             styles: StyleEngine::new(),
             layout,
             scroll: ScrollState::new(),
+            canvas: CanvasState::new(),
             measure: Box::new(web::FixedWidthMeasure::default()),
             gpui_measure: false,
             viewport: DEFAULT_VIEWPORT,
@@ -296,7 +299,14 @@ impl DomHost {
         self.paint_count = self.paint_count.saturating_add(1);
         let _ = self.flush_style_and_layout();
         let document = self.dom.document();
-        build_paint_list(&self.dom, &mut self.styles, &self.layout, &self.scroll, document)
+        build_paint_list(
+            &self.dom,
+            &mut self.styles,
+            &self.layout,
+            &self.scroll,
+            &self.canvas,
+            document,
+        )
     }
 
     /// Flushes styles and layout and returns the topmost element at `(x, y)`.
@@ -684,6 +694,7 @@ impl DomHost {
         let child_id = self.js_to_id(child)?;
         let style_dirty = self.involves_style(parent_id) || self.involves_style(child_id);
         let result = self.dom.remove_child(parent_id, child_id).map_err(DomHostError::dom)?;
+        self.forget_disconnected_canvas(child_id);
         self.styles.mark_dirty(child_id);
         self.layout.mark_dirty(child_id);
         self.layout.mark_dirty(parent_id);
@@ -703,6 +714,7 @@ impl DomHost {
             .dom
             .replace_child(parent_id, new_id, old_id)
             .map_err(DomHostError::dom)?;
+        self.forget_disconnected_canvas(old_id);
         self.styles.mark_dirty(new_id);
         self.styles.mark_dirty(old_id);
         self.layout.mark_dirty(new_id);
@@ -720,6 +732,7 @@ impl DomHost {
         let parent = self.dom.parent(id);
         let style_dirty = self.involves_style(id);
         self.dom.remove(id).map_err(DomHostError::dom)?;
+        self.forget_disconnected_canvas(id);
         self.styles.mark_dirty(id);
         self.layout.mark_dirty(id);
         if let Some(parent) = parent {
@@ -735,6 +748,7 @@ impl DomHost {
     pub(crate) fn set_attribute(&mut self, node: &str, name: &str, value: &str) -> DomHostResult {
         let id = self.js_to_id(node)?;
         self.dom.set_attribute(id, name, value).map_err(DomHostError::dom)?;
+        self.forget_canvas_bitmap(id, name);
         if self.involves_style(id) {
             self.stylesheet_dirty = true;
         }
@@ -746,6 +760,7 @@ impl DomHost {
     pub(crate) fn remove_attribute(&mut self, node: &str, name: &str) -> DomHostResult {
         let id = self.js_to_id(node)?;
         self.dom.remove_attribute(id, name).map_err(DomHostError::dom)?;
+        self.forget_canvas_bitmap(id, name);
         if self.involves_style(id) {
             self.stylesheet_dirty = true;
         }
@@ -819,6 +834,7 @@ impl DomHost {
                 let children: Vec<DomId> = self.dom.children(id).to_vec();
                 for child in children {
                     self.dom.remove_child(id, child).map_err(DomHostError::dom)?;
+                    self.forget_disconnected_canvas(child);
                     self.styles.mark_dirty(child);
                     self.layout.mark_dirty(child);
                 }
@@ -1134,7 +1150,14 @@ impl DomHost {
     pub(crate) fn paint_list(&mut self) -> DomHostResult {
         let _ = self.flush_style_and_layout();
         let document = self.dom.document();
-        let list = build_paint_list(&self.dom, &mut self.styles, &self.layout, &self.scroll, document);
+        let list = build_paint_list(
+            &self.dom,
+            &mut self.styles,
+            &self.layout,
+            &self.scroll,
+            &self.canvas,
+            document,
+        );
         let items: Vec<Json> = list.items.iter().map(paint_item_json).collect();
         Ok(json!({ "items": items }))
     }
@@ -1198,6 +1221,285 @@ impl DomHost {
         };
         Ok(json!({ "previous": previous, "id": current, "previousFocused": previous_focused }))
     }
+
+    fn is_canvas(&self, node: DomId) -> bool {
+        self.dom.tag_name(node) == Some("canvas")
+    }
+
+    /// Resolves a canvas handle for the 2D bridge calls: the node must exist and
+    /// be an element named `canvas`.
+    fn canvas_handle(&self, handle: &str) -> Result<DomId, DomHostError> {
+        let id = self.js_to_id(handle)?;
+        if self.dom.node(id).is_none() {
+            return Err(DomHostError::unknown_handle(handle));
+        }
+        if !self.is_canvas(id) {
+            return Err(DomHostError::new(
+                "NotSupportedError",
+                "only canvas elements have a 2D drawing surface",
+            ));
+        }
+        Ok(id)
+    }
+
+    /// Drops the display lists of a removed subtree: a disconnected canvas
+    /// forgets what it drew in this prototype.
+    fn forget_disconnected_canvas(&mut self, node: DomId) {
+        if !self.dom.is_connected(node) {
+            self.canvas.remove_subtree(&self.dom, node);
+        }
+    }
+
+    /// A canvas bitmap resize clears the canvas: setting or removing the
+    /// `width`/`height` attribute of a `<canvas>` drops its recorded ops.
+    fn forget_canvas_bitmap(&mut self, node: DomId, name: &str) {
+        if self.is_canvas(node) && (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height")) {
+            self.canvas.reset(node);
+        }
+    }
+
+    /// `domCanvasOp(canvasHandle, opJson)`: validates one 2D drawing operation
+    /// and records it on the canvas display list (or applies the `clearRect`
+    /// rule, which filters earlier ops instead of storing a clear operation).
+    /// A recorded operation bumps the dirty generation so DOM windows repaint.
+    pub(crate) fn canvas_op(&mut self, canvas: &str, op_json: &str) -> DomHostResult {
+        let id = self.canvas_handle(canvas)?;
+        let value: Json = serde_json::from_str(op_json).map_err(|error| {
+            DomHostError::new("SyntaxError", format!("canvas operation is not valid JSON: {error}"))
+        })?;
+        match decode_canvas_command(&value)? {
+            CanvasCommand::Draw(op) => self.canvas.push(id, op),
+            CanvasCommand::Clear(rect) => self.canvas.clear_rect(id, rect),
+        }
+        self.mark_changed();
+        Ok(json!({}))
+    }
+
+    /// `domCanvasReset(canvasHandle)`: clears a canvas display list (the
+    /// `width`/`height` property setters call this on a bitmap resize).
+    pub(crate) fn canvas_reset(&mut self, canvas: &str) -> DomHostResult {
+        let id = self.canvas_handle(canvas)?;
+        self.canvas.reset(id);
+        self.mark_changed();
+        Ok(json!({}))
+    }
+
+    /// `domCanvasMeasureText(canvasHandle, text, fontJson)`: measures `text`
+    /// with the host's text measure (the GPUI measure in a window, the fixed
+    /// width measure headless) at the context's current font. The reply is the
+    /// advance width in bitmap-space px, unaffected by the context transform.
+    pub(crate) fn canvas_measure_text(&mut self, canvas: &str, text: &str, font_json: &str) -> DomHostResult {
+        let _ = self.canvas_handle(canvas)?;
+        let value: Json = serde_json::from_str(font_json)
+            .map_err(|error| DomHostError::new("SyntaxError", format!("canvas font is not valid JSON: {error}")))?;
+        let style = decode_canvas_font(&value)
+            .map_err(|detail| DomHostError::new("TypeError", format!("canvas font: {detail}")))?;
+        let (width, _) = self.measure.measure(text, &style, None);
+        Ok(json!({ "width": width }))
+    }
+
+    /// `domCanvasColor(canvasHandle, text)`: validates a canvas colour string
+    /// with the host's parser (`web::Rgba::parse`) and returns its 8-bit
+    /// channels plus the alpha, so the JS context can reject invalid
+    /// assignments and bake `globalAlpha` into the colour it sends.
+    pub(crate) fn canvas_color(&self, canvas: &str, text: &str) -> DomHostResult {
+        let _ = self.canvas_handle(canvas)?;
+        let color = Rgba::parse(text)
+            .ok_or_else(|| DomHostError::new("TypeError", format!("`{text}` is not a colour this canvas supports")))?;
+        Ok(json!({ "color": [rgb8(color.r), rgb8(color.g), rgb8(color.b), color.a] }))
+    }
+}
+
+/// One decoded canvas bridge operation: a drawing op to append, or a cleared
+/// rectangle the host applies to the recorded ops.
+enum CanvasCommand {
+    Draw(CanvasOp),
+    Clear(web::Rect),
+}
+
+fn decode_canvas_command(value: &Json) -> Result<CanvasCommand, DomHostError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| DomHostError::new("TypeError", "a canvas operation must be a JSON object"))?;
+    let kind = object
+        .get("op")
+        .and_then(Json::as_str)
+        .ok_or_else(|| DomHostError::new("TypeError", "a canvas operation is missing `op`"))?;
+    let invalid = |detail: String| DomHostError::new("TypeError", format!("canvas operation `{kind}`: {detail}"));
+    match kind {
+        "fillRect" => Ok(CanvasCommand::Draw(CanvasOp::FillRect {
+            rect: decode_canvas_rect(object).map_err(invalid)?,
+            color: decode_canvas_color(object).map_err(invalid)?,
+        })),
+        "strokeRect" => Ok(CanvasCommand::Draw(CanvasOp::StrokeRect {
+            rect: decode_canvas_rect(object).map_err(invalid)?,
+            color: decode_canvas_color(object).map_err(invalid)?,
+            line_width: decode_canvas_line_width(object).map_err(invalid)?,
+        })),
+        "clearRect" => Ok(CanvasCommand::Clear(decode_canvas_rect(object).map_err(invalid)?)),
+        "fillPath" => Ok(CanvasCommand::Draw(CanvasOp::FillPath {
+            ops: decode_canvas_path(object).map_err(invalid)?,
+            color: decode_canvas_color(object).map_err(invalid)?,
+        })),
+        "strokePath" => Ok(CanvasCommand::Draw(CanvasOp::StrokePath {
+            ops: decode_canvas_path(object).map_err(invalid)?,
+            color: decode_canvas_color(object).map_err(invalid)?,
+            line_width: decode_canvas_line_width(object).map_err(invalid)?,
+        })),
+        "fillText" => Ok(CanvasCommand::Draw(decode_canvas_text(object).map_err(invalid)?)),
+        other => Err(DomHostError::new(
+            "NotSupportedError",
+            format!("unsupported canvas operation `{other}`"),
+        )),
+    }
+}
+
+fn decode_canvas_number(value: Option<&Json>, name: &str) -> Result<f32, String> {
+    let number = value
+        .and_then(Json::as_f64)
+        .ok_or_else(|| format!("`{name}` must be a number"))?;
+    if !number.is_finite() {
+        return Err(format!("`{name}` must be finite"));
+    }
+    Ok(number as f32)
+}
+
+fn decode_canvas_rect(object: &Map<String, Json>) -> Result<web::Rect, String> {
+    let values = object
+        .get("rect")
+        .and_then(Json::as_array)
+        .ok_or_else(|| "`rect` must be an array of four numbers".to_owned())?;
+    if values.len() != 4 {
+        return Err("`rect` must be an array of four numbers".to_owned());
+    }
+    let x = decode_canvas_number(values.first(), "rect[0]")?;
+    let y = decode_canvas_number(values.get(1), "rect[1]")?;
+    let width = decode_canvas_number(values.get(2), "rect[2]")?;
+    let height = decode_canvas_number(values.get(3), "rect[3]")?;
+    if width < 0.0 || height < 0.0 {
+        return Err("`rect` width and height must be non-negative".to_owned());
+    }
+    Ok(web::Rect { x, y, width, height })
+}
+
+fn decode_canvas_color(object: &Map<String, Json>) -> Result<Rgba, String> {
+    let text = object
+        .get("color")
+        .and_then(Json::as_str)
+        .ok_or_else(|| "`color` must be a string".to_owned())?;
+    Rgba::parse(text).ok_or_else(|| format!("`{text}` is not a supported colour"))
+}
+
+fn decode_canvas_line_width(object: &Map<String, Json>) -> Result<f32, String> {
+    let width = decode_canvas_number(object.get("lineWidth"), "lineWidth")?;
+    if width <= 0.0 {
+        return Err("`lineWidth` must be positive".to_owned());
+    }
+    Ok(width)
+}
+
+fn decode_canvas_path(object: &Map<String, Json>) -> Result<Vec<PathOp>, String> {
+    let commands = object
+        .get("path")
+        .and_then(Json::as_array)
+        .ok_or_else(|| "`path` must be an array of commands".to_owned())?;
+    let mut ops = Vec::with_capacity(commands.len());
+    let mut points = 0usize;
+    for command in commands {
+        let parts = command
+            .as_array()
+            .ok_or_else(|| "a path command must be an array".to_owned())?;
+        let Some(Json::String(tag)) = parts.first() else {
+            return Err("a path command is missing its tag".to_owned());
+        };
+        match tag.as_str() {
+            "M" | "L" => {
+                let x = decode_canvas_number(parts.get(1), "path point x")?;
+                let y = decode_canvas_number(parts.get(2), "path point y")?;
+                if tag == "M" {
+                    ops.push(PathOp::MoveTo { x, y });
+                } else {
+                    ops.push(PathOp::LineTo { x, y });
+                }
+                points += 1;
+            }
+            "Z" => ops.push(PathOp::Close),
+            other => return Err(format!("unknown path command `{other}`")),
+        }
+    }
+    if points == 0 {
+        return Err("the path has no points".to_owned());
+    }
+    Ok(ops)
+}
+
+fn decode_canvas_font(value: &Json) -> Result<TextStyle, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "the font must be a JSON object".to_owned())?;
+    let font_size = decode_canvas_number(object.get("fontSize"), "fontSize")?;
+    if font_size <= 0.0 {
+        return Err("`fontSize` must be positive".to_owned());
+    }
+    let font_weight = match object.get("fontWeight") {
+        None | Some(Json::Null) => 400,
+        Some(value) => {
+            let weight = decode_canvas_number(Some(value), "fontWeight")?;
+            if !(1.0..=1000.0).contains(&weight) {
+                return Err("`fontWeight` must be in 1..1000".to_owned());
+            }
+            weight.round() as u16
+        }
+    };
+    let font_family = match object.get("fontFamily") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(family)) => Some(family.clone()),
+        Some(_) => return Err("`fontFamily` must be a string or null".to_owned()),
+    };
+    Ok(TextStyle {
+        font_size,
+        font_weight,
+        font_family,
+        line_height: None,
+    })
+}
+
+fn decode_canvas_text(object: &Map<String, Json>) -> Result<CanvasOp, String> {
+    let text = object
+        .get("text")
+        .and_then(Json::as_str)
+        .ok_or_else(|| "`text` must be a string".to_owned())?;
+    if text.is_empty() {
+        return Err("`text` must not be empty".to_owned());
+    }
+    let x = decode_canvas_number(object.get("x"), "x")?;
+    let y = decode_canvas_number(object.get("y"), "y")?;
+    let style = decode_canvas_font(object.get("style").unwrap_or(&Json::Null))
+        .map_err(|detail| format!("`style`: {detail}"))?;
+    let align = match object.get("align").and_then(Json::as_str) {
+        Some("left") => TextAlign::Left,
+        Some("center") => TextAlign::Center,
+        Some("right") => TextAlign::Right,
+        Some(other) => return Err(format!("unsupported text alignment `{other}`")),
+        None => TextAlign::Left,
+    };
+    let baseline = match object.get("baseline").and_then(Json::as_str) {
+        Some("alphabetic") => CanvasTextBaseline::Alphabetic,
+        Some("top") => CanvasTextBaseline::Top,
+        Some("middle") => CanvasTextBaseline::Middle,
+        Some(other) => return Err(format!("unsupported text baseline `{other}`")),
+        None => CanvasTextBaseline::Alphabetic,
+    };
+    let color = decode_canvas_color(object)?;
+    Ok(CanvasOp::FillText {
+        x,
+        y,
+        text: text.to_owned(),
+        style,
+        color,
+        align,
+        baseline,
+    })
 }
 
 /// Serializes a computed style as a CSS property map. The phase-1 property
@@ -1534,15 +1836,102 @@ fn paint_item_json(item: &PaintItem) -> Json {
             "rect": rect_array(*rect),
             "text": text,
             "color": color_array(*color),
-            "style": {
-                "fontSize": style.font_size,
-                "fontWeight": style.font_weight,
-                "fontFamily": style.font_family,
-                "lineHeight": style.line_height,
-            },
+            "style": text_style_json(style),
             "clip": clip_json(*clip),
         }),
+        PaintItem::Canvas {
+            rect,
+            clip,
+            bitmap_width,
+            bitmap_height,
+            ops,
+        } => json!({
+            "kind": "canvas",
+            "rect": rect_array(*rect),
+            "clip": clip_json(*clip),
+            "bitmap": [bitmap_width, bitmap_height],
+            "ops": ops.iter().map(canvas_op_json).collect::<Vec<Json>>(),
+        }),
     }
+}
+
+fn text_style_json(style: &TextStyle) -> Json {
+    json!({
+        "fontSize": style.font_size,
+        "fontWeight": style.font_weight,
+        "fontFamily": style.font_family,
+        "lineHeight": style.line_height,
+    })
+}
+
+fn canvas_op_json(op: &CanvasOp) -> Json {
+    match op {
+        CanvasOp::FillRect { rect, color } => json!({
+            "op": "fillRect",
+            "rect": rect_array(*rect),
+            "color": color_array(*color),
+        }),
+        CanvasOp::StrokeRect {
+            rect,
+            color,
+            line_width,
+        } => json!({
+            "op": "strokeRect",
+            "rect": rect_array(*rect),
+            "color": color_array(*color),
+            "lineWidth": line_width,
+        }),
+        CanvasOp::FillPath { ops, color } => json!({
+            "op": "fillPath",
+            "path": path_json(ops),
+            "color": color_array(*color),
+        }),
+        CanvasOp::StrokePath { ops, color, line_width } => json!({
+            "op": "strokePath",
+            "path": path_json(ops),
+            "color": color_array(*color),
+            "lineWidth": line_width,
+        }),
+        CanvasOp::FillText {
+            x,
+            y,
+            text,
+            style,
+            color,
+            align,
+            baseline,
+        } => json!({
+            "op": "fillText",
+            "x": x,
+            "y": y,
+            "text": text,
+            "color": color_array(*color),
+            "style": text_style_json(style),
+            "align": match align {
+                TextAlign::Left => "left",
+                TextAlign::Center => "center",
+                TextAlign::Right => "right",
+                TextAlign::Justify => "justify",
+            },
+            "baseline": match baseline {
+                CanvasTextBaseline::Alphabetic => "alphabetic",
+                CanvasTextBaseline::Top => "top",
+                CanvasTextBaseline::Middle => "middle",
+            },
+        }),
+    }
+}
+
+fn path_json(ops: &[PathOp]) -> Json {
+    let commands: Vec<Json> = ops
+        .iter()
+        .map(|op| match op {
+            PathOp::MoveTo { x, y } => json!(["M", x, y]),
+            PathOp::LineTo { x, y } => json!(["L", x, y]),
+            PathOp::Close => json!(["Z"]),
+        })
+        .collect();
+    Json::Array(commands)
 }
 
 fn edge_array(edges: Edges<f32>) -> Json {

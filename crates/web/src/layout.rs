@@ -16,6 +16,12 @@
 //! - Taffy's layout rounding is disabled so bounds are exact floats.
 //! - `text-align` is parsed and inherited into `ComputedStyle` but is not
 //!   applied to the laid-out text rects in this slice.
+//! - `<canvas>` is a replaced leaf: its measure leaf reports the intrinsic
+//!   bitmap size (the `width`/`height` attributes, default 300×150) as its
+//!   content size, so a flex or block container sizes it like an image. CSS
+//!   `width`/`height` win per axis (a CSS width with an `auto` height keeps the
+//!   attribute height; there is no aspect-ratio scaling). Canvas children are
+//!   fallback content: they are not mapped, laid out or painted.
 //!
 //! `TaffyTree::layout(...).location` is relative to the parent's border box
 //! for in-flow nodes and to the containing block's border box for
@@ -193,11 +199,24 @@ impl Rect {
 
 type TaffyNode = taffy::NodeId;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct TextLeaf {
     text: String,
     style: TextStyle,
     wrap: bool,
+}
+
+/// The measure context a Taffy leaf carries: a text run or a replaced element
+/// (`<canvas>`) with an intrinsic content size.
+#[derive(Debug, Clone, PartialEq)]
+enum LeafContext {
+    Text(TextLeaf),
+    /// Intrinsic content size in px (paddings and borders are added by Taffy
+    /// around it, as for a replaced element).
+    Intrinsic {
+        width: f32,
+        height: f32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -205,13 +224,13 @@ struct Mapped {
     taffy: TaffyNode,
     version: u64,
     children: Vec<TaffyNode>,
-    text: Option<String>,
+    leaf: Option<LeafContext>,
     position: Position,
 }
 
 /// Maps the document subtree onto a `taffy::TaffyTree` and answers bounds.
 pub struct LayoutEngine {
-    taffy: taffy::TaffyTree<TextLeaf>,
+    taffy: taffy::TaffyTree<LeafContext>,
     nodes: HashMap<DomId, Mapped>,
     dirty: HashSet<DomId>,
     viewport_width: f32,
@@ -312,11 +331,12 @@ impl LayoutEngine {
         if matches!(dom_node.kind(), NodeKind::Comment { .. }) {
             return None;
         }
-        let (taffy_style, text_leaf, position) = {
+        let (taffy_style, leaf, position, is_canvas) = {
             let style = styles.computed(dom, node)?;
             if !is_document && style.display == Display::None {
                 return None;
             }
+            let is_canvas = dom.tag_name(node) == Some("canvas");
             let taffy_style = if is_document {
                 let mut base = taffy_style_from_computed(style);
                 base.display = taffy::Display::Block;
@@ -327,38 +347,48 @@ impl LayoutEngine {
                 };
                 base
             } else {
-                taffy_style_from_computed(style)
+                let mut base = taffy_style_from_computed(style);
+                // A canvas is a replaced leaf: an auto width resolves to its
+                // intrinsic size instead of stretching to the container.
+                base.item_is_replaced = is_canvas;
+                base
             };
-            let text_leaf = match dom_node.kind() {
-                NodeKind::Text { data } => Some(TextLeaf {
+            let leaf = match dom_node.kind() {
+                NodeKind::Text { data } => Some(LeafContext::Text(TextLeaf {
                     text: data.clone(),
                     style: TextStyle::from_computed(style),
                     wrap: style.white_space == WhiteSpace::Normal,
-                }),
+                })),
+                NodeKind::Element { .. } if is_canvas => {
+                    let (width, height) = crate::canvas::bitmap_size(dom, node);
+                    Some(LeafContext::Intrinsic {
+                        width: width as f32,
+                        height: height as f32,
+                    })
+                }
                 _ => None,
             };
-            (taffy_style, text_leaf, style.position)
+            (taffy_style, leaf, style.position, is_canvas)
         };
         let version = styles.style_version(node).unwrap_or(0);
         let force_here = forced.contains(&node) || (is_document && viewport_changed);
         let existing = self
             .nodes
             .get(&node)
-            .map(|mapped| (mapped.taffy, mapped.version, mapped.text.clone()));
+            .map(|mapped| (mapped.taffy, mapped.version, mapped.leaf.clone()));
         let taffy_node = match existing {
-            Some((taffy_node, old_version, old_text)) => {
+            Some((taffy_node, old_version, old_leaf)) => {
                 let style_changed = force_here || old_version != version;
                 if style_changed {
                     check_taffy(self.taffy.set_style(taffy_node, taffy_style));
                     *changed = true;
                 }
-                if let Some(leaf) = text_leaf {
-                    let text_changed = old_text.as_deref() != Some(leaf.text.as_str());
-                    if style_changed || text_changed {
-                        let stored_text = leaf.text.clone();
-                        check_taffy(self.taffy.set_node_context(taffy_node, Some(leaf)));
+                if let Some(leaf) = leaf {
+                    let leaf_changed = old_leaf.as_ref() != Some(&leaf);
+                    if style_changed || leaf_changed {
+                        check_taffy(self.taffy.set_node_context(taffy_node, Some(leaf.clone())));
                         if let Some(mapped) = self.nodes.get_mut(&node) {
-                            mapped.text = Some(stored_text);
+                            mapped.leaf = Some(leaf);
                         }
                         *changed = true;
                     }
@@ -370,9 +400,9 @@ impl LayoutEngine {
                 taffy_node
             }
             None => {
-                let taffy_node = match text_leaf {
+                let taffy_node = match leaf {
                     Some(leaf) => {
-                        let stored_text = leaf.text.clone();
+                        let stored_leaf = leaf.clone();
                         let Ok(created) = self.taffy.new_leaf_with_context(taffy_style, leaf) else {
                             return None;
                         };
@@ -382,7 +412,7 @@ impl LayoutEngine {
                                 taffy: created,
                                 version,
                                 children: Vec::new(),
-                                text: Some(stored_text),
+                                leaf: Some(stored_leaf),
                                 position,
                             },
                         );
@@ -398,7 +428,7 @@ impl LayoutEngine {
                                 taffy: created,
                                 version,
                                 children: Vec::new(),
-                                text: None,
+                                leaf: None,
                                 position,
                             },
                         );
@@ -410,7 +440,9 @@ impl LayoutEngine {
             }
         };
         let mut child_nodes = Vec::new();
-        if matches!(dom_node.kind(), NodeKind::Document | NodeKind::Element { .. }) {
+        // A canvas is a replaced leaf: its children are fallback content and
+        // are not mapped, laid out or painted.
+        if !is_canvas && matches!(dom_node.kind(), NodeKind::Document | NodeKind::Element { .. }) {
             for &child in dom_node.children() {
                 if let Some(child_node) = self.sync_node(dom, styles, child, forced, viewport_changed, live, changed) {
                     child_nodes.push(child_node);
@@ -449,9 +481,9 @@ impl LayoutEngine {
             height: taffy::AvailableSpace::Definite(self.viewport_height),
         };
         let mut measure_function =
-            |inputs: taffy::LayoutInput, _node: TaffyNode, context: Option<&mut TextLeaf>, style: &taffy::Style| {
+            |inputs: taffy::LayoutInput, _node: TaffyNode, context: Option<&mut LeafContext>, style: &taffy::Style| {
                 match context {
-                    Some(leaf) => {
+                    Some(LeafContext::Text(leaf)) => {
                         let text = leaf.text.as_str();
                         let text_style = leaf.style.clone();
                         let wrap = leaf.wrap;
@@ -473,6 +505,16 @@ impl LayoutEngine {
                                 taffy::Size { width, height }
                             },
                         )
+                    }
+                    Some(LeafContext::Intrinsic { width, height }) => {
+                        // A replaced leaf ignores the available space: its
+                        // intrinsic size is the content box, and CSS sizes win
+                        // for the axes they set (Taffy applies `node_size`).
+                        let intrinsic = taffy::Size {
+                            width: *width,
+                            height: *height,
+                        };
+                        taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| intrinsic)
                     }
                     None => taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| taffy::Size::ZERO),
                 }
@@ -1298,5 +1340,109 @@ mod tests {
         // No layout.mark_dirty: reconciliation sees the new child.
         assert!(fixture.flush());
         assert_rect(fixture.bounds(child), rect(0.0, 0.0, 30.0, 20.0), "child");
+    }
+
+    #[test]
+    fn canvas_defaults_to_300x150_and_attributes_override_the_intrinsic_size() {
+        let css = "html, body { margin: 0; }";
+        let mut fixture = Fixture::new(css, 720.0, 520.0);
+        let document = fixture.dom.document();
+        let html = fixture.element(document, "html", None);
+        let body = fixture.element(html, "body", None);
+        let canvas = fixture.element(body, "canvas", None);
+        assert!(fixture.flush());
+        assert_rect(fixture.bounds(canvas), rect(0.0, 0.0, 300.0, 150.0), "default canvas");
+
+        for (name, value) in [("width", "640"), ("height", "480")] {
+            if let Err(error) = fixture.dom.set_attribute(canvas, name, value) {
+                panic!("set {name} failed: {error}");
+            }
+        }
+        fixture.styles.mark_dirty(canvas);
+        fixture.layout.mark_dirty(canvas);
+        assert!(fixture.flush());
+        assert_rect(fixture.bounds(canvas), rect(0.0, 0.0, 640.0, 480.0), "attribute canvas");
+
+        // An invalid attribute falls back to the HTML default.
+        if let Err(error) = fixture.dom.set_attribute(canvas, "width", "wide") {
+            panic!("set width failed: {error}");
+        }
+        fixture.styles.mark_dirty(canvas);
+        fixture.layout.mark_dirty(canvas);
+        assert!(fixture.flush());
+        assert_rect(fixture.bounds(canvas), rect(0.0, 0.0, 300.0, 480.0), "invalid width");
+    }
+
+    #[test]
+    fn canvas_css_size_wins_per_axis_without_aspect_ratio_scaling() {
+        let css = "
+            html, body { margin: 0; }
+            #sized { width: 100px; }
+            #both { width: 80px; height: 40px; }
+        ";
+        let mut fixture = Fixture::new(css, 720.0, 520.0);
+        let document = fixture.dom.document();
+        let html = fixture.element(document, "html", None);
+        let body = fixture.element(html, "body", None);
+        let sized = fixture.element(body, "canvas", Some("sized"));
+        let both = fixture.element(body, "canvas", Some("both"));
+        if let Err(error) = fixture.dom.set_attribute(sized, "width", "200") {
+            panic!("set width failed: {error}");
+        }
+        if let Err(error) = fixture.dom.set_attribute(sized, "height", "100") {
+            panic!("set height failed: {error}");
+        }
+        if let Err(error) = fixture.dom.set_attribute(both, "width", "200") {
+            panic!("set width failed: {error}");
+        }
+        if let Err(error) = fixture.dom.set_attribute(both, "height", "100") {
+            panic!("set height failed: {error}");
+        }
+        assert!(fixture.flush());
+        // CSS width only: the height keeps the attribute value (100), with no
+        // aspect-ratio scaling.
+        assert_rect(fixture.bounds(sized), rect(0.0, 0.0, 100.0, 100.0), "css width only");
+        assert_rect(
+            fixture.bounds(both),
+            rect(0.0, 100.0, 80.0, 40.0),
+            "css width and height",
+        );
+    }
+
+    #[test]
+    fn canvas_in_a_flex_row_takes_its_intrinsic_size_and_percent_width_fills() {
+        let css = "
+            html, body { margin: 0; }
+            #row { width: 500px; height: 200px; display: flex; align-items: flex-start; }
+            #fill { width: 100%; }
+            #spacer { flex: 1; height: 20px; }
+        ";
+        let mut fixture = Fixture::new(css, 720.0, 520.0);
+        let document = fixture.dom.document();
+        let html = fixture.element(document, "html", None);
+        let body = fixture.element(html, "body", None);
+        let row = fixture.element(body, "div", Some("row"));
+        let canvas = fixture.element(row, "canvas", None);
+        let spacer = fixture.element(row, "div", Some("spacer"));
+        if let Err(error) = fixture.dom.set_attribute(canvas, "width", "120") {
+            panic!("set width failed: {error}");
+        }
+        assert!(fixture.flush());
+        // The flex item takes the intrinsic bitmap size (attribute width 120,
+        // default height 150); the spacer fills the remaining width.
+        assert_rect(fixture.bounds(canvas), rect(0.0, 0.0, 120.0, 150.0), "flex canvas");
+        assert_rect(fixture.bounds(spacer), rect(120.0, 0.0, 380.0, 20.0), "spacer");
+
+        // CSS `width: 100%` fills the row and keeps the attribute height.
+        let fill = fixture.element(body, "canvas", Some("fill"));
+        if let Err(error) = fixture.dom.set_attribute(fill, "height", "60") {
+            panic!("set height failed: {error}");
+        }
+        assert!(fixture.flush());
+        assert_rect(
+            fixture.bounds(fill),
+            rect(0.0, 200.0, 720.0, 60.0),
+            "percent width canvas",
+        );
     }
 }

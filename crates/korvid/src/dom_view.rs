@@ -27,9 +27,10 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, ContentMask, DefiniteLength, Element, ElementId, Font, FontWeight, GlobalElementId, Hsla,
-    InspectorElementId, LayoutId, Length, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollDelta, ScrollEvent, SharedString, Style, TextAlign, TextRun, Window, div, fill, point, px,
+    InspectorElementId, LayoutId, Length, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder,
+    Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Style, TextAlign, TextRun, Window, div, fill, point, px,
 };
+use web::canvas::{CanvasOp, CanvasTextBaseline, PathOp};
 use web::{PaintItem, TextMeasure, TextStyle};
 
 use crate::host::Shared;
@@ -207,6 +208,7 @@ fn item_clip(item: &PaintItem) -> Option<web::Rect> {
         PaintItem::Fill { clip, .. } => *clip,
         PaintItem::Border { clip, .. } => *clip,
         PaintItem::Text { clip, .. } => *clip,
+        PaintItem::Canvas { clip, .. } => *clip,
     }
 }
 
@@ -277,6 +279,177 @@ fn paint_item(item: &PaintItem, origin: Point<Pixels>, window: &mut Window, cx: 
                 Err(error) => eprintln!("korvid: DOM text shaping failed: {error}"),
             }
         }
+        PaintItem::Canvas {
+            rect,
+            bitmap_width,
+            bitmap_height,
+            ops,
+            ..
+        } => paint_canvas(*rect, *bitmap_width, *bitmap_height, ops, origin, window, cx),
+    }
+}
+
+/// Paints a `<canvas>` display list: the recorded operations are in bitmap
+/// coordinates and are mapped onto the CSS content box `rect` by
+/// `(rect size / bitmap size)`, then offset by the DOM root's `origin`.
+///
+/// Recorded approximations:
+/// - `StrokeRect` paints GPUI borders inside the rect (a browser centres the
+///   stroke on the path).
+/// - Paths use GPUI's `PathBuilder`: fills follow the default even-odd rule
+///   (`fill()` cannot select non-zero) and strokes are expanded into a filled
+///   outline with butt caps and miter joins by the fill/paint layer, not round
+///   caps/joins; a non-uniform bitmap-to-box scale uses the smaller axis factor
+///   for the stroke width.
+/// - Text is one shaped line; `y` is the baseline (approximated from the
+///   shaped line's ascent), the top of the line box or its vertical centre per
+///   `textBaseline`; the font size scales by the vertical factor only (GPUI
+///   cannot stretch glyphs horizontally).
+fn paint_canvas(
+    rect: web::Rect,
+    bitmap_width: f32,
+    bitmap_height: f32,
+    ops: &[CanvasOp],
+    origin: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !(rect.width > 0.0 && rect.height > 0.0 && bitmap_width > 0.0 && bitmap_height > 0.0) {
+        return;
+    }
+    let scale_x = rect.width / bitmap_width;
+    let scale_y = rect.height / bitmap_height;
+    if !scale_x.is_finite() || !scale_y.is_finite() {
+        return;
+    }
+    let left = origin.x + px(rect.x);
+    let top = origin.y + px(rect.y);
+    let map = |x: f32, y: f32| point(left + px(x * scale_x), top + px(y * scale_y));
+    let map_rect = |r: web::Rect| Bounds {
+        origin: map(r.x, r.y),
+        size: gpui::size(px(r.width * scale_x), px(r.height * scale_y)),
+    };
+    for op in ops {
+        match op {
+            CanvasOp::FillRect { rect, color } => {
+                window.paint_quad(fill(map_rect(*rect), to_gpui_rgba(*color)));
+            }
+            CanvasOp::StrokeRect {
+                rect,
+                color,
+                line_width,
+            } => {
+                let mut quad = fill(map_rect(*rect), gpui::transparent_black());
+                quad.border_color = to_hsla(*color);
+                quad.border_widths = gpui::Edges {
+                    top: px(line_width * scale_y),
+                    right: px(line_width * scale_x),
+                    bottom: px(line_width * scale_y),
+                    left: px(line_width * scale_x),
+                };
+                window.paint_quad(quad);
+            }
+            CanvasOp::FillPath { ops, color } => {
+                if let Some(path) = build_canvas_path(ops, &map, PathBuilder::fill()) {
+                    window.paint_path(path, to_hsla(*color));
+                }
+            }
+            CanvasOp::StrokePath { ops, color, line_width } => {
+                let width = px(line_width * scale_x.min(scale_y));
+                if let Some(path) = build_canvas_path(ops, &map, PathBuilder::stroke(width)) {
+                    window.paint_path(path, to_hsla(*color));
+                }
+            }
+            CanvasOp::FillText {
+                x,
+                y,
+                text,
+                style,
+                color,
+                align,
+                baseline,
+            } => paint_canvas_text(*x, *y, text, style, *color, align, baseline, scale_y, &map, window, cx),
+        }
+    }
+}
+
+fn build_canvas_path(
+    ops: &[PathOp],
+    map: &impl Fn(f32, f32) -> Point<Pixels>,
+    mut builder: PathBuilder,
+) -> Option<gpui::Path> {
+    for op in ops {
+        match op {
+            PathOp::MoveTo { x, y } => builder.move_to(map(*x, *y)),
+            PathOp::LineTo { x, y } => builder.line_to(map(*x, *y)),
+            PathOp::Close => builder.close(),
+        }
+    }
+    match builder.build() {
+        Ok(path) => Some(path),
+        Err(error) => {
+            eprintln!("korvid: DOM canvas path could not be painted: {error}");
+            None
+        }
+    }
+}
+
+/// Shapes and paints one canvas text run. `y` is in bitmap coordinates and is
+/// interpreted per `baseline`: the shaped line's top edge (`top`), its vertical
+/// centre (`middle`) or its baseline (`alphabetic`, the default).
+#[allow(clippy::too_many_arguments)]
+fn paint_canvas_text(
+    x: f32,
+    y: f32,
+    text: &str,
+    style: &TextStyle,
+    color: web::Rgba,
+    align: &web::TextAlign,
+    baseline: &CanvasTextBaseline,
+    scale_y: f32,
+    map: &impl Fn(f32, f32) -> Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let normalized = normalize_whitespace(text);
+    if normalized.is_empty() {
+        return;
+    }
+    let mut scaled = style.clone();
+    scaled.font_size = style.font_size * scale_y;
+    scaled.line_height = style.line_height.map(|height| height * scale_y);
+    if !scaled.font_size.is_finite() || scaled.font_size <= 0.0 {
+        return;
+    }
+    let run = TextRun {
+        len: normalized.len(),
+        font: gpui_font(&scaled),
+        color: to_hsla(color),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line(SharedString::from(normalized), px(scaled.font_size), &[run], None);
+    let line_height = px(line_height_px(&scaled));
+    // GPUI paints a shaped line's baseline at
+    // `top + (line_height - ascent - descent) / 2 + ascent`.
+    let baseline_offset = (line_height - shaped.ascent - shaped.descent) * 0.5 + shaped.ascent;
+    let top_offset = match baseline {
+        CanvasTextBaseline::Top => px(0.0),
+        CanvasTextBaseline::Middle => line_height * 0.5,
+        CanvasTextBaseline::Alphabetic => baseline_offset,
+    };
+    let x_offset = match align {
+        web::TextAlign::Center => shaped.width() * -0.5,
+        web::TextAlign::Right => -shaped.width(),
+        web::TextAlign::Left | web::TextAlign::Justify => px(0.0),
+    };
+    let anchor = map(x, y);
+    let origin = point(anchor.x + x_offset, anchor.y - top_offset);
+    if let Err(error) = shaped.paint(origin, line_height, TextAlign::Left, None, window, cx) {
+        eprintln!("korvid: DOM canvas text paint failed: {error}");
     }
 }
 
@@ -1488,6 +1661,154 @@ export default async function main(app) {
             state["miss"],
             serde_json::Value::Bool(true),
             "vacated area hits body: {state}"
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    const DOM_CANVAS_APP: &str = r##"
+import { domView } from "korvid/dom";
+
+function App() {
+  return domView();
+}
+
+export default async function main(app) {
+  const style = document.createElement("style");
+  style.textContent = "html, body { margin: 0; } #canvas { display: block; width: 100%; }";
+  document.head.appendChild(style);
+  const canvas = document.createElement("canvas");
+  canvas.id = "canvas";
+  canvas.width = 200;
+  canvas.height = 100;
+  document.body.appendChild(canvas);
+  const ctx = canvas.getContext("2d");
+  globalThis.__domCanvasState = function () {
+    const paint = JSON.parse(globalThis.__korvid.domPaintList());
+    const item = paint.items.find((entry) => entry.kind === "canvas");
+    if (item === undefined) {
+      return JSON.stringify({ present: false });
+    }
+    return JSON.stringify({
+      present: true,
+      rect: item.rect,
+      clip: item.clip,
+      bitmap: item.bitmap,
+      kinds: item.ops.map((op) => op.op),
+    });
+  };
+  globalThis.__domCanvasDraw = function () {
+    ctx.fillStyle = "#ff0000";
+    ctx.fillRect(0, 0, 50, 25);
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(20, 10);
+    ctx.lineTo(10, 20);
+    ctx.closePath();
+    ctx.fillStyle = "#00ff00";
+    ctx.fill();
+    ctx.strokeStyle = "#0000ff";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.font = "16px monospace";
+    ctx.textAlign = "center";
+    ctx.fillText("hi", 60, 40);
+    return true;
+  };
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, App);
+}
+"##;
+
+    #[gpui::test]
+    fn dom_window_paints_a_canvas_and_resizing_rescales_its_box(cx: &mut TestAppContext) {
+        let (shared, mut visual) = open_app(cx, DOM_CANVAS_APP);
+        let viewport = visual.update(|window, _| window.viewport_size());
+        let width = f64::from(f32::from(viewport.width));
+        let state: serde_json::Value = {
+            let text = call_string(&shared, "__domCanvasState");
+            match serde_json::from_str(&text) {
+                Ok(value) => value,
+                Err(error) => panic!("bad canvas state JSON: {error}: {text}"),
+            }
+        };
+        assert_eq!(state["present"], serde_json::Value::Bool(true), "{state}");
+        assert_eq!(state["bitmap"][0].as_f64(), Some(200.0), "bitmap width: {state}");
+        assert_eq!(state["bitmap"][1].as_f64(), Some(100.0), "bitmap height: {state}");
+        assert_eq!(state["rect"][0].as_f64(), Some(0.0), "rect x: {state}");
+        assert_eq!(state["rect"][1].as_f64(), Some(0.0), "rect y: {state}");
+        assert_eq!(
+            state["rect"][2].as_f64(),
+            Some(width),
+            "rect follows the 100% CSS width: {state}"
+        );
+        assert_eq!(state["rect"][3].as_f64(), Some(100.0), "attribute height: {state}");
+        assert_eq!(
+            state["clip"][3].as_f64(),
+            Some(100.0),
+            "clip is the content box: {state}"
+        );
+        assert_eq!(state["kinds"].as_array().map(Vec::len), Some(0), "no ops yet: {state}");
+
+        // Drawing records ops in the host paint list and schedules a repaint.
+        let dirty_before = shared.dom_dirty_generation();
+        let paints_before = shared.dom_paint_count();
+        assert!(call_bool(&shared, "__domCanvasDraw"));
+        assert!(
+            shared.dom_dirty_generation() > dirty_before,
+            "drawing a canvas op must mark DOM windows dirty"
+        );
+        redraw(&mut visual);
+        assert!(
+            shared.dom_paint_count() > paints_before,
+            "the drawing triggered another frame"
+        );
+        let state: serde_json::Value = {
+            let text = call_string(&shared, "__domCanvasState");
+            match serde_json::from_str(&text) {
+                Ok(value) => value,
+                Err(error) => panic!("bad canvas state JSON: {error}: {text}"),
+            }
+        };
+        let kinds: Vec<String> = state["kinds"]
+            .as_array()
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            kinds,
+            vec!["fillRect", "fillPath", "strokePath", "fillText"],
+            "the canvas item carries the recorded ops in order: {state}"
+        );
+
+        // A window resize rescales the CSS content box the bitmap maps onto.
+        visual.simulate_resize(size(px(600.0), px(400.0)));
+        visual.run_until_parked();
+        cx.run_until_parked();
+        redraw(&mut visual);
+        let resized: serde_json::Value = {
+            let text = call_string(&shared, "__domCanvasState");
+            match serde_json::from_str(&text) {
+                Ok(value) => value,
+                Err(error) => panic!("bad canvas state JSON: {error}: {text}"),
+            }
+        };
+        assert_eq!(resized["rect"][2].as_f64(), Some(600.0), "resized rect: {resized}");
+        assert_eq!(resized["rect"][3].as_f64(), Some(100.0), "resized rect: {resized}");
+        assert_eq!(resized["clip"][2].as_f64(), Some(600.0), "resized clip: {resized}");
+        assert_eq!(
+            resized["bitmap"][0].as_f64(),
+            Some(200.0),
+            "bitmap is unchanged: {resized}"
+        );
+        assert_eq!(
+            resized["kinds"].as_array().map(Vec::len),
+            Some(4),
+            "the ops survive the resize: {resized}"
         );
         drop(visual);
         cx.run_until_parked();

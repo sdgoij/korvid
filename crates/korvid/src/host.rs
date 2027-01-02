@@ -5405,6 +5405,17 @@ fn install_dom_bridge(context: &mut JsContext, bridge: &JsObject, shared: &Share
     )?;
     register_dom_fn(context, bridge, "domResizeClear", 1, shared, native_dom_resize_clear)?;
     register_dom_fn(context, bridge, "domResizeTake", 0, shared, native_dom_resize_take)?;
+    register_dom_fn(context, bridge, "domCanvasOp", 2, shared, native_dom_canvas_op)?;
+    register_dom_fn(context, bridge, "domCanvasReset", 1, shared, native_dom_canvas_reset)?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domCanvasMeasureText",
+        3,
+        shared,
+        native_dom_canvas_measure_text,
+    )?;
+    register_dom_fn(context, bridge, "domCanvasColor", 2, shared, native_dom_canvas_color)?;
     Ok(())
 }
 
@@ -5728,6 +5739,30 @@ fn native_dom_resize_clear(call: &FunctionCall<'_>, shared: &Shared) -> Result<J
 
 fn native_dom_resize_take(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     with_dom_host(shared, |host| host.resize_take())
+}
+
+fn native_dom_canvas_op(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let canvas = dom_arg(call, 0, "domCanvasOp")?;
+    let op = dom_arg(call, 1, "domCanvasOp")?;
+    with_dom_host(shared, |host| host.canvas_op(&canvas, &op))
+}
+
+fn native_dom_canvas_reset(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let canvas = dom_arg(call, 0, "domCanvasReset")?;
+    with_dom_host(shared, |host| host.canvas_reset(&canvas))
+}
+
+fn native_dom_canvas_measure_text(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let canvas = dom_arg(call, 0, "domCanvasMeasureText")?;
+    let text = dom_arg(call, 1, "domCanvasMeasureText")?;
+    let font = dom_arg(call, 2, "domCanvasMeasureText")?;
+    with_dom_host(shared, |host| host.canvas_measure_text(&canvas, &text, &font))
+}
+
+fn native_dom_canvas_color(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let canvas = dom_arg(call, 0, "domCanvasColor")?;
+    let text = dom_arg(call, 1, "domCanvasColor")?;
+    with_dom_host(shared, |host| host.canvas_color(&canvas, &text))
 }
 
 fn type_error(message: impl Into<String>) -> JsError {

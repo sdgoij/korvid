@@ -622,7 +622,8 @@ and `NodeList`/`HTMLCollection` with `item`. Phase 2 slice 2 adds
 `MutationObserver` and `ResizeObserver`. Phase 2 slice 3 adds axis-aligned
 `transform`/`transform-origin` (`translate*`/`scale*`), a simplified `z-index`
 stacking order and transformed `getBoundingClientRect`/hit testing, completing
-phase 2.
+phase 2. Phase 3 slice 1 adds `<canvas>` with a 2D context prototype (display
+list, painted by the DOM window); text editing/IME is the next slice.
 
 Phase-1/2 slice-1 supported subset (the first entry in the ADR 030
 compatibility matrix):
@@ -742,6 +743,35 @@ compatibility matrix):
   paint via `__korvid_dom_deliver_resize`, capped at 8 rounds per frame
   (warning logged, leftovers next frame). Callback exceptions are logged and
   delivery continues.
+- **Canvas (`<canvas>` 2D prototype).** `<canvas>` is a replaced leaf whose
+  intrinsic content size is its bitmap size (the `width`/`height` attributes,
+  default 300×150); CSS `width`/`height` win per axis with no aspect-ratio
+  scaling, and canvas children are fallback content (not laid out or painted).
+  `Element.getContext("2d")` returns a cached `CanvasRenderingContext2D`
+  (not exported; `instanceof HTMLCanvasElement` is not provided); any other
+  context id and any non-canvas element return `null`.
+  `Element.width`/`height` read and write the bitmap-size attributes (unsigned
+  integers, default 300/150; a bitmap resize clears the canvas). The context
+  keeps `fillStyle`/`strokeStyle` (validated by the host colour parser, invalid
+  assignments ignored), `lineWidth`, `font`
+  (`[normal|bold] <size>px <family...>`), `textAlign`
+  (`left`/`center`/`right`), `textBaseline` (`alphabetic`/`top`/`middle`),
+  `globalAlpha` (0..1, baked into recorded colours) and a `save`/`restore`
+  stack with `translate`/`scale`; it records `fillRect`/`strokeRect`/
+  `clearRect`, line-only paths (`beginPath`/`moveTo`/`lineTo`/`closePath`/
+  `rect` + `fill`/`stroke`) and `fillText`/`measureText` through the
+  `domCanvasOp` bridge. `rotate`, arcs, curves, images, gradients,
+  `strokeText`, `setTransform`, `globalCompositeOperation` and clipping paths
+  are omitted, not stubbed. `clearRect` drops every recorded op whose bounds
+  lie fully inside the rectangle (no partial erase — a display-list rule, not a
+  raster one). `domPaintList` carries the canvas as
+  `{"kind":"canvas","rect","clip","bitmap","ops"}` with ops in bitmap
+  coordinates; the painter scales the bitmap onto the CSS content box
+  (`content-box size / bitmap size`). Recorded approximations: `strokeRect`
+  paints borders inside the rect, path strokes use GPUI's stroke outline (butt
+  caps, miter joins), non-uniform scaling uses the smaller axis factor for
+  stroke widths, and text is one whitespace-collapsed line whose font size
+  scales by the vertical factor only.
 - **Synchronous layout readback and batching.** `setViewport(width, height)`
   and `window.innerWidth`/`innerHeight` read the host viewport. Any bounds or
   style read forces pending stylesheet and layout work to a coherent flush: N
@@ -776,8 +806,10 @@ Not supported yet (omitted rather than stubbed): `innerText`, `tabIndex`
 accessors, HTML parsing/`innerHTML`/`document.write`, CSSOM stylesheet
 mutation, `@media`/animations/`box-shadow`, `rotate`/`skew`/`matrix`/3D
 transforms, `perspective`, `position: fixed`, `opacity` application,
-scrollbar drawing, pointer capture, DPI scaling, `contenteditable`/IME and
-2D canvas.
+scrollbar drawing, pointer capture, DPI scaling, `contenteditable`/IME, and the
+unlisted canvas surfaces (`rotate`, arcs, curves, `drawImage`, gradients,
+`strokeText`, `setTransform`, `globalCompositeOperation`, `HTMLCanvasElement`,
+WebGL).
 
 ### Host bridge surface
 
@@ -843,6 +875,8 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `domLayoutBounds(node)` / `domScrollTo(node, left, top)` / `domScrollMetrics(node)` / `domScrollIntoView(node)` | The un-scrolled layout box behind `offsetLeft`/`offsetTop`; clamped scrolling (returns `changed` and the clamped offsets, bumping the dirty generation); scroll/client metrics (`scrollWidth`/`scrollHeight`/`clientWidth`/`clientHeight`/`scrollLeft`/`scrollTop`); minimal scroll-into-view returning the scrolled ancestor handles. |
 | `domElementFromPoint(x, y)` / `domSetFocus(node \| null)` / `domActiveElement()` | Host hit testing with scroll translation and clipping (flushes style/layout) and the host focus slot behind `document.elementFromPoint`, `Element.focus()`/`blur()` and `document.activeElement`; `domSetFocus` returns the previous/current handles and whether the previous focus was explicit. |
 | `domResizeObserve(node, observerId, box)` / `domResizeUnobserve(node, observerId)` / `domResizeClear(observerId)` / `domResizeTake()` | `ResizeObserver` watches (`box` is `"content-box"` or `"border-box"`; `observe` replies with `hostDriven` true when a GPUI window paints the DOM); `domResizeTake` flushes styles/layout, collects size changes and returns and clears the pending entries (`observer`, `target`, `contentRect`, `borderBoxSize`, `contentBoxSize`, at most one per `(observer, target)` with the latest sizes). |
+| `domCanvasOp(canvasHandle, opJson)` / `domCanvasReset(canvasHandle)` | Record one validated 2D canvas operation (`fillRect`/`strokeRect`/`clearRect`/`fillPath`/`strokePath`/`fillText`; `TypeError` for a bad colour, rect, number, path, text or font, `NotSupportedError` for an unknown op or a non-canvas node, `SyntaxError` for malformed JSON) or clear a canvas's display list; both bump the dirty generation so DOM windows repaint. |
+| `domCanvasColor(canvasHandle, text)` / `domCanvasMeasureText(canvasHandle, text, fontJson)` | Validate a canvas colour with the host parser and return its `[r, g, b, a]` channels (reads, no dirty bump), and measure text at the context font with the host text measure returning `{ width }`. |
 
 Every `dom*` function returns the JSON envelope `{"ok": true, ...}` on success
 and `{"ok": false, "error": {"name": "...", "message": "..."}}` on failure;

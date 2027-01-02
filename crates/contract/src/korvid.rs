@@ -3331,6 +3331,215 @@ failures carry the DOM exception name; invalid selectors are `SyntaxError`)."###
                     "A laid-out border box in viewport pixels (like `getBoundingClientRect`).",
                 ),
                 interface(
+                    "CanvasTextMetrics",
+                    "",
+                    &[],
+                    &[ro_prop(
+                        "width",
+                        "number",
+                        r###"The advance width in bitmap-space pixels, measured by the host text system
+at the context's current font size (the fixed-width measure headless, GPUI's text
+system in a window). Neither the context transform nor the bitmap-to-box scale is
+applied."###,
+                    )],
+                    "The result of `measureText`; only `width` is provided.",
+                ),
+                interface(
+                    "CanvasRenderingContext2D",
+                    "",
+                    &[],
+                    &[
+                        prop(
+                            "fillStyle",
+                            "string",
+                            r###"A colour string (`#hex`, `rgb()`/`rgba()` or a named colour); the
+getter returns the assigned string. An invalid assignment is ignored and keeps the
+previous value. `globalAlpha` is multiplied into the alpha of each recorded colour."###,
+                        ),
+                        prop(
+                            "strokeStyle",
+                            "string",
+                            "Colour string for strokes; same validation rule as `fillStyle`.",
+                        ),
+                        prop(
+                            "lineWidth",
+                            "number",
+                            r###"Stroke width in user-space px (default `1`); non-positive or non-finite
+assignments are ignored. The context's scale multiplies it (a recorded approximation
+uses `min(|sx|, |sy|)`)."###,
+                        ),
+                        prop(
+                            "font",
+                            "string",
+                            r###"The CSS font shorthand subset `[normal|bold] <size>px <family...>`
+(default `10px sans-serif`); an invalid assignment is ignored. The getter serializes
+the stored weight, size and family."###,
+                        ),
+                        prop(
+                            "textAlign",
+                            r###""left" | "center" | "right""###,
+                            "Horizontal anchor of `fillText` (default `\"left\"`); any other assignment is ignored.",
+                        ),
+                        prop(
+                            "textBaseline",
+                            r###""alphabetic" | "top" | "middle""###,
+                            r###"Vertical anchor of `fillText`'s `y` (default `alphabetic`: the baseline,
+approximated from the shaped line's ascent); any other assignment is ignored."###,
+                        ),
+                        prop(
+                            "globalAlpha",
+                            "number",
+                            r###"An alpha factor in `0..1` (default `1`) multiplied into every colour the
+context records; a finite assignment is clamped to the range and a non-finite one is
+ignored."###,
+                        ),
+                        method(
+                            "save",
+                            "",
+                            &[],
+                            "void",
+                            "Push a copy of the drawing state (styles, line width, font, alignment, alpha and the translate/scale transform).",
+                        ),
+                        method(
+                            "restore",
+                            "",
+                            &[],
+                            "void",
+                            "Pop the state saved by `save`; a no-op when the stack is empty.",
+                        ),
+                        method(
+                            "translate",
+                            "",
+                            &[param("dx", "number"), param("dy", "number")],
+                            "void",
+                            "Translate the context transform; coordinates are baked into recorded operations.",
+                        ),
+                        method(
+                            "scale",
+                            "",
+                            &[param("sx", "number"), param("sy", "number")],
+                            "void",
+                            "Scale the context transform; non-finite arguments are ignored.",
+                        ),
+                        method(
+                            "fillRect",
+                            "",
+                            &[
+                                param("x", "number"),
+                                param("y", "number"),
+                                param("width", "number"),
+                                param("height", "number"),
+                            ],
+                            "void",
+                            "Record a filled rectangle in `fillStyle` (negative sizes are normalised).",
+                        ),
+                        method(
+                            "strokeRect",
+                            "",
+                            &[
+                                param("x", "number"),
+                                param("y", "number"),
+                                param("width", "number"),
+                                param("height", "number"),
+                            ],
+                            "void",
+                            "Record a rectangle outline in `strokeStyle` at `lineWidth`.",
+                        ),
+                        method(
+                            "clearRect",
+                            "",
+                            &[
+                                param("x", "number"),
+                                param("y", "number"),
+                                param("width", "number"),
+                                param("height", "number"),
+                            ],
+                            "void",
+                            r###"Drop every earlier recorded operation whose geometric bounds lie fully inside
+the rectangle (a full-canvas clear drops everything); an operation that only partially
+overlaps the rectangle is kept untouched. This is the display-list prototype's rule, not
+a raster erase."###,
+                        ),
+                        method(
+                            "beginPath",
+                            "",
+                            &[],
+                            "void",
+                            "Start a new empty path (the current path is discarded).",
+                        ),
+                        method(
+                            "moveTo",
+                            "",
+                            &[param("x", "number"), param("y", "number")],
+                            "void",
+                            "Start a new subpath at `(x, y)` in the current transform.",
+                        ),
+                        method(
+                            "lineTo",
+                            "",
+                            &[param("x", "number"), param("y", "number")],
+                            "void",
+                            "Add a line segment to the current subpath.",
+                        ),
+                        method("closePath", "", &[], "void", "Close the current subpath."),
+                        method(
+                            "rect",
+                            "",
+                            &[
+                                param("x", "number"),
+                                param("y", "number"),
+                                param("width", "number"),
+                                param("height", "number"),
+                            ],
+                            "void",
+                            "Add a closed rectangular subpath to the current path.",
+                        ),
+                        method(
+                            "fill",
+                            "",
+                            &[],
+                            "void",
+                            "Fill the current path with `fillStyle`; an empty path is a no-op.",
+                        ),
+                        method(
+                            "stroke",
+                            "",
+                            &[],
+                            "void",
+                            "Stroke the current path with `strokeStyle` and `lineWidth`; an empty path is a no-op.",
+                        ),
+                        method(
+                            "fillText",
+                            "",
+                            &[
+                                param("text", "string"),
+                                param("x", "number"),
+                                param("y", "number"),
+                                opt_param("maxWidth", "number"),
+                            ],
+                            "void",
+                            r###"Draw one line of text in `fillStyle` at the anchor `(x, y)`, positioned per
+`textAlign` and `textBaseline`. `maxWidth` is accepted and ignored. Whitespace runs
+collapse to single spaces (the DOM text measure's rule)."###,
+                        ),
+                        method(
+                            "measureText",
+                            "",
+                            &[param("text", "string")],
+                            "CanvasTextMetrics",
+                            "Measure `text` at the current font with the host text measure.",
+                        ),
+                    ],
+                    r###"The 2D context returned by `canvas.getContext("2d")` (cached per canvas). It
+records a display list through the host bridge; the DOM window paints it scaled onto
+the canvas CSS content box (bitmap-to-box scale = content-box size / bitmap size).
+Coordinates are in bitmap space with the context's own `translate`/`scale` baked in.
+Only the listed subset exists: `rotate`, arcs, curves, images, gradients, `strokeText`,
+`setTransform`, `globalCompositeOperation` and hit regions are omitted (not stubbed),
+because the GPUI paint layer is axis-aligned. The class is not exported or installed as
+a global; there is no `CanvasGradient`/`CanvasPattern`."###,
+                ),
+                interface(
                     "ClassList",
                     "",
                     &[],
@@ -3730,6 +3939,30 @@ when empty); on a text/comment node it reads or replaces its data."###,
                         ),
                         ro_prop("classList", "ClassList", ""),
                         ro_prop("style", "CSSStyleDeclaration", ""),
+                        prop(
+                            "width",
+                            "number",
+                            r###"The canvas `width` attribute as an unsigned integer (HTML default `300` for
+`<canvas>`; invalid attribute values fall back to the default). Setting it converts
+per the documented rule (negative and non-finite become `0`), updates the attribute and
+clears the canvas bitmap. On a non-canvas element the property only reflects and writes
+the attribute."###,
+                        ),
+                        prop(
+                            "height",
+                            "number",
+                            "The canvas `height` attribute (HTML default `150`); same getter/setter rules as `width`.",
+                        ),
+                        method(
+                            "getContext",
+                            "",
+                            &[param("contextId", "string")],
+                            "CanvasRenderingContext2D | null",
+                            r###"`"2d"` returns the cached 2D context of a `<canvas>` element. Any other
+context id ("webgl", ...) returns `null`, and so does `getContext` on a non-canvas
+element (a browser throws `TypeError` there). `<canvas>` wrappers are `Element`
+instances: `instanceof HTMLCanvasElement` is not provided."###,
+                        ),
                         method("getAttribute", "", &[param("name", "string")], "string | null", ""),
                         method(
                             "setAttribute",
@@ -3867,7 +4100,8 @@ fire `blur` on this element; otherwise a no-op."###,
                         ),
                     ],
                     r###"An element node. `HTMLElement` is an alias of this class at runtime and in
-the declaration."###,
+the declaration. `<canvas>` elements are this class too; their bitmap size is the
+`width`/`height` attributes and `getContext("2d")` returns the recorded 2D context."###,
                 ),
                 type_alias(
                     "HTMLElement",

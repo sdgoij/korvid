@@ -43,10 +43,19 @@
 //! `visibility: hidden` suppresses the node's own items but its children are
 //! still visited because they can override `visibility: visible`. A
 //! `display: none` subtree has no layout and contributes nothing.
+//!
+//! **Canvas.** A `<canvas>` element paints its background and border as usual
+//! and then a [`PaintItem::Canvas`] carrying the recorded 2D display list: the
+//! CSS content box as `rect`, that content box intersected with the ancestor
+//! clips as `clip` (canvas content never draws outside its own box) and the
+//! bitmap dimensions the operations' coordinates are in. The operations stay in
+//! bitmap coordinates; the renderer maps them onto `rect` (`rect size / bitmap
+//! size`). Canvas children are fallback content and paint nothing.
 
+use crate::canvas::{CanvasOp, CanvasState};
 use crate::dom::{Dom, DomId, NodeKind};
 use crate::layout::{LayoutEngine, Rect, TextStyle};
-use crate::scroll::{ScrollState, effective_offset, padding_box};
+use crate::scroll::{ScrollState, content_box, effective_offset, padding_box};
 use crate::style::{BorderStyle, Display, Edges, Overflow, Position, Rgba, StyleEngine, Visibility};
 use crate::transform::{Affine2D, element_transform};
 
@@ -78,6 +87,19 @@ pub enum PaintItem {
         color: Rgba,
         clip: Option<Rect>,
     },
+    /// A `<canvas>` element's recorded 2D display list. `rect` is the canvas
+    /// CSS content box (transformed, scroll-adjusted); `clip` is `rect`
+    /// intersected with the ancestor clips; `bitmap_width`/`bitmap_height` are
+    /// the bitmap dimensions the operations' coordinates are in (the
+    /// `width`/`height` attributes, default 300×150). The renderer scales the
+    /// bitmap space onto `rect`.
+    Canvas {
+        rect: Rect,
+        clip: Option<Rect>,
+        bitmap_width: f32,
+        bitmap_height: f32,
+        ops: Vec<CanvasOp>,
+    },
 }
 
 /// The display list for a DOM subtree.
@@ -89,15 +111,17 @@ pub struct PaintList {
 /// Walks the laid-out subtree rooted at `root` and produces its [`PaintList`].
 /// Styles must have been flushed (a flush before painting computes every
 /// connected node). `scroll` supplies the scroll offsets applied to scrolled
-/// containers' descendants.
+/// containers' descendants and `canvas` the recorded 2D display lists, which
+/// become [`PaintItem::Canvas`] items for `<canvas>` elements.
 pub fn build(
     dom: &Dom,
     styles: &mut StyleEngine,
     layout: &LayoutEngine,
     scroll: &ScrollState,
+    canvas: &CanvasState,
     root: DomId,
 ) -> PaintList {
-    let items = collect_entries(dom, styles, layout, scroll, root)
+    let items = collect_entries(dom, styles, layout, scroll, canvas, root)
         .into_iter()
         .filter_map(|entry| match entry {
             PaintEntry::Item(item) => Some(item),
@@ -118,6 +142,8 @@ pub fn build(
 /// Text and comment nodes are not hit targets: a point over text hits its
 /// nearest enclosing element because the parent's box is emitted before its
 /// children. The root document node is not an element and is never returned.
+/// A `<canvas>` is a normal box, so the recorded display list does not affect
+/// hit testing and no canvas state is taken here.
 pub fn hit_test(
     dom: &Dom,
     styles: &mut StyleEngine,
@@ -127,7 +153,7 @@ pub fn hit_test(
     x: f32,
     y: f32,
 ) -> Option<DomId> {
-    let entries = collect_entries(dom, styles, layout, scroll, root);
+    let entries = collect_entries(dom, styles, layout, scroll, &CanvasState::new(), root);
     for entry in entries.into_iter().rev() {
         if let PaintEntry::Hit { node, rect, clip } = entry
             && in_clip(clip, x, y)
@@ -156,6 +182,7 @@ fn collect_entries(
     styles: &mut StyleEngine,
     layout: &LayoutEngine,
     scroll: &ScrollState,
+    canvas: &CanvasState,
     root: DomId,
 ) -> Vec<PaintEntry> {
     let mut walker = Walker {
@@ -163,6 +190,7 @@ fn collect_entries(
         styles,
         layout,
         scroll,
+        canvas,
         entries: Vec::new(),
     };
     walker.walk_root(root);
@@ -185,6 +213,11 @@ struct NodePlan {
     node: DomId,
     /// The node's own box after transforms and scroll offsets (screen coords).
     rect: Rect,
+    /// The node's box with ancestor scroll offsets applied but before any
+    /// transform; replaced-element content boxes resolve their border widths
+    /// and paddings in this space so transforms scale them exactly like the
+    /// border box.
+    effective: Rect,
     /// The clip inherited from ancestors (screen coords); the node's own
     /// overflow clip applies to its children only.
     clip: Option<Rect>,
@@ -206,6 +239,7 @@ struct Walker<'a> {
     styles: &'a mut StyleEngine,
     layout: &'a LayoutEngine,
     scroll: &'a ScrollState,
+    canvas: &'a CanvasState,
     entries: Vec<PaintEntry>,
 }
 
@@ -282,6 +316,7 @@ impl Walker<'_> {
         Some(NodePlan {
             node,
             rect,
+            effective,
             clip: state.clip,
             child_state,
             transform,
@@ -345,6 +380,19 @@ impl Walker<'_> {
             }));
         }
         emit_borders(plan.rect, border_color, widths, radius, plan.clip, &mut self.entries);
+        if self.dom.tag_name(plan.node) == Some("canvas") {
+            // Replaced content: the canvas paints inside its CSS content box
+            // and is clipped to it, so its drawing never escapes the box.
+            let content = plan.transform.transform_rect(content_box(plan.effective, style));
+            let (bitmap_width, bitmap_height) = crate::canvas::bitmap_size(self.dom, plan.node);
+            self.entries.push(PaintEntry::Item(PaintItem::Canvas {
+                rect: content,
+                clip: intersect(plan.clip, content),
+                bitmap_width: bitmap_width as f32,
+                bitmap_height: bitmap_height as f32,
+                ops: self.canvas.ops(plan.node).to_vec(),
+            }));
+        }
         self.entries.push(PaintEntry::Hit {
             node: plan.node,
             rect: plan.rect,
@@ -531,6 +579,7 @@ mod tests {
         styles: StyleEngine,
         layout: LayoutEngine,
         scroll: ScrollState,
+        canvas: CanvasState,
         measure: FixedWidthMeasure,
     }
 
@@ -551,6 +600,7 @@ mod tests {
                 styles,
                 layout,
                 scroll: ScrollState::new(),
+                canvas: CanvasState::new(),
                 measure: FixedWidthMeasure::default(),
             }
         }
@@ -570,7 +620,14 @@ mod tests {
 
         fn paint(&mut self, root: DomId) -> PaintList {
             let _ = self.layout.flush(&self.dom, &mut self.styles, &mut self.measure);
-            build(&self.dom, &mut self.styles, &self.layout, &self.scroll, root)
+            build(
+                &self.dom,
+                &mut self.styles,
+                &self.layout,
+                &self.scroll,
+                &self.canvas,
+                root,
+            )
         }
 
         fn hit(&mut self, x: f32, y: f32) -> Option<DomId> {
@@ -1606,5 +1663,187 @@ mod tests {
             }
             other => panic!("expected a fill, got {other:?}"),
         }
+    }
+
+    fn canvas_op(rect: Rect, color: Rgba) -> CanvasOp {
+        CanvasOp::FillRect { rect, color }
+    }
+
+    #[test]
+    fn canvas_paints_its_content_box_clipped_to_itself_with_ops_in_order() {
+        let css = "
+            html, body { margin: 0; }
+            #wrapper { width: 400px; height: 300px; overflow: hidden; }
+            /* Replaced-element sizing: default 300x150 content box in the flow. */
+            canvas { display: block; padding: 5px; border-width: 2px; border-style: solid; }
+            #small { width: 20px; }
+        ";
+        let mut fixture = Fixture::new(css);
+        let document = fixture.dom.document();
+        let html = fixture.element(document, "html", None);
+        let body = fixture.element(html, "body", None);
+        let wrapper = fixture.element(body, "div", Some("wrapper"));
+        let canvas = fixture.element(wrapper, "canvas", None);
+        let color_a = Rgba::from_rgba8([255, 0, 0, 255]);
+        let color_b = Rgba::from_rgba8([0, 0, 255, 128]);
+        fixture
+            .canvas
+            .push(canvas, canvas_op(rect(0.0, 0.0, 100.0, 50.0), color_a));
+        fixture.canvas.push(
+            canvas,
+            CanvasOp::StrokePath {
+                ops: vec![
+                    crate::canvas::PathOp::MoveTo { x: 1.0, y: 2.0 },
+                    crate::canvas::PathOp::LineTo { x: 30.0, y: 40.0 },
+                    crate::canvas::PathOp::Close,
+                ],
+                color: color_b,
+                line_width: 2.0,
+            },
+        );
+        let list = fixture.paint(document);
+        assert_eq!(list.items.len(), 2, "items: {:?}", list.items);
+        assert!(
+            matches!(&list.items[0], PaintItem::Border { .. }),
+            "the canvas border paints before its content: {:?}",
+            list.items[0]
+        );
+        match &list.items[1] {
+            PaintItem::Canvas {
+                rect: content,
+                clip,
+                bitmap_width,
+                bitmap_height,
+                ops,
+            } => {
+                // Border 2 + padding 5 inset the default 300x150 content box.
+                assert_rect(*content, rect(7.0, 7.0, 300.0, 150.0), "content box");
+                assert_rect(clip.unwrap_or_default(), rect(7.0, 7.0, 300.0, 150.0), "own clip");
+                assert_eq!(*bitmap_width, 300.0);
+                assert_eq!(*bitmap_height, 150.0);
+                assert_eq!(
+                    ops,
+                    &vec![
+                        canvas_op(rect(0.0, 0.0, 100.0, 50.0), color_a),
+                        CanvasOp::StrokePath {
+                            ops: vec![
+                                crate::canvas::PathOp::MoveTo { x: 1.0, y: 2.0 },
+                                crate::canvas::PathOp::LineTo { x: 30.0, y: 40.0 },
+                                crate::canvas::PathOp::Close,
+                            ],
+                            color: color_b,
+                            line_width: 2.0,
+                        },
+                    ],
+                    "ops keep their record order"
+                );
+            }
+            other => panic!("expected a canvas item, got {other:?}"),
+        }
+        // The wrapper clips to its own box (400x300 from the origin).
+        assert!(matches!(&list.items[1], PaintItem::Canvas { .. }));
+        // Canvas children are fallback content: no paint items, no bounds.
+        let fallback = fixture.dom.create_element("div");
+        if let Err(error) = fixture.dom.append_child(canvas, fallback) {
+            panic!("append failed: {error}");
+        }
+        fixture.styles.mark_dirty(canvas);
+        fixture.layout.mark_dirty(canvas);
+        let _ = fixture
+            .layout
+            .flush(&fixture.dom, &mut fixture.styles, &mut fixture.measure);
+        assert_eq!(fixture.layout.bounds(&fixture.dom, fallback), None);
+        let list = fixture.paint(document);
+        assert_eq!(list.items.len(), 2, "items: {:?}", list.items);
+        // Hit testing still treats the canvas as a normal box.
+        assert_eq!(fixture.hit(20.0, 20.0), Some(canvas));
+        assert_eq!(fixture.hit(350.0, 20.0), Some(wrapper));
+    }
+
+    #[test]
+    fn canvas_item_follows_clips_transforms_and_scroll_offsets() {
+        let css = "
+            html, body { margin: 0; }
+            #clipper { width: 100px; height: 80px; overflow: hidden; }
+            #scroller { width: 100px; height: 80px; overflow: auto; }
+            #inner { width: 200px; height: 200px; }
+            #moved { transform: translate(10px, 20px); transform-origin: 0 0; }
+            canvas { display: block; width: 100px; height: 50px; }
+        ";
+        let mut fixture = Fixture::new(css);
+        let document = fixture.dom.document();
+        let html = fixture.element(document, "html", None);
+        let body = fixture.element(html, "body", None);
+        let clipper = fixture.element(body, "div", Some("clipper"));
+        let clipped_canvas = fixture.element(clipper, "canvas", None);
+        let scroller = fixture.element(body, "div", Some("scroller"));
+        let inner = fixture.element(scroller, "div", Some("inner"));
+        let scrolled_canvas = fixture.element(inner, "canvas", None);
+        let moved = fixture.element(body, "div", Some("moved"));
+        let moved_canvas = fixture.element(moved, "canvas", None);
+
+        let list = fixture.paint(document);
+        let canvases: Vec<(Rect, Option<Rect>)> = list
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                PaintItem::Canvas { rect, clip, .. } => Some((*rect, *clip)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(canvases.len(), 3, "items: {:?}", list.items);
+        // #clipper: canvas 100x50 at 0,0 clipped to the clipper's 100x80 box.
+        assert_rect(canvases[0].0, rect(0.0, 0.0, 100.0, 50.0), "clipped canvas");
+        assert_rect(
+            canvases[0].1.unwrap_or_default(),
+            rect(0.0, 0.0, 100.0, 50.0),
+            "clipped clip",
+        );
+        // #scroller: the scroller's padding box clips its content.
+        assert_rect(canvases[1].0, rect(0.0, 80.0, 100.0, 50.0), "scrolled canvas");
+        assert_rect(
+            canvases[1].1.unwrap_or_default(),
+            rect(0.0, 80.0, 100.0, 50.0),
+            "scrolled clip",
+        );
+        // #moved: the block sits at y 160 and its canvas is translated 10/20.
+        assert_rect(canvases[2].0, rect(10.0, 180.0, 100.0, 50.0), "moved canvas");
+        assert_rect(
+            canvases[2].1.unwrap_or_default(),
+            rect(10.0, 180.0, 100.0, 50.0),
+            "moved clip",
+        );
+        let _ = (clipped_canvas, scrolled_canvas, moved_canvas);
+
+        // Scrolling the container translates the canvas box and its clip.
+        let Some(_) = crate::scroll::scroll_to(
+            &fixture.dom,
+            &mut fixture.styles,
+            &fixture.layout,
+            &mut fixture.scroll,
+            scroller,
+            0.0,
+            30.0,
+        ) else {
+            panic!("the scroller has no layout box");
+        };
+        let list = fixture.paint(document);
+        let scrolled = list
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                PaintItem::Canvas { rect, clip, .. } => Some((*rect, *clip)),
+                _ => None,
+            })
+            .nth(1)
+            .unwrap_or_else(|| panic!("expected the scrolled canvas, got {:?}", list.items));
+        // The scroller clips to its padding box (0, 80, 100, 80) while the
+        // canvas box moves up by the 30px scroll offset and is clipped to it.
+        assert_rect(scrolled.0, rect(0.0, 50.0, 100.0, 50.0), "scrolled canvas rect");
+        assert_rect(
+            scrolled.1.unwrap_or_default(),
+            rect(0.0, 80.0, 100.0, 20.0),
+            "scrolled canvas clip",
+        );
     }
 }

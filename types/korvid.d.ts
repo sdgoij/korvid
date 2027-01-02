@@ -3125,6 +3125,185 @@ declare module "korvid/dom" {
   }
 
   /**
+   * The result of `measureText`; only `width` is provided.
+   */
+  export interface CanvasTextMetrics {
+    /**
+     * The advance width in bitmap-space pixels, measured by the host text system
+     * at the context's current font size (the fixed-width measure headless, GPUI's text
+     * system in a window). Neither the context transform nor the bitmap-to-box scale is
+     * applied.
+     */
+    readonly width: number;
+  }
+
+  /**
+   * The 2D context returned by `canvas.getContext("2d")` (cached per canvas). It
+   * records a display list through the host bridge; the DOM window paints it scaled onto
+   * the canvas CSS content box (bitmap-to-box scale = content-box size / bitmap size).
+   * Coordinates are in bitmap space with the context's own `translate`/`scale` baked in.
+   * Only the listed subset exists: `rotate`, arcs, curves, images, gradients, `strokeText`,
+   * `setTransform`, `globalCompositeOperation` and hit regions are omitted (not stubbed),
+   * because the GPUI paint layer is axis-aligned. The class is not exported or installed as
+   * a global; there is no `CanvasGradient`/`CanvasPattern`.
+   */
+  export interface CanvasRenderingContext2D {
+    /**
+     * A colour string (`#hex`, `rgb()`/`rgba()` or a named colour); the
+     * getter returns the assigned string. An invalid assignment is ignored and keeps the
+     * previous value. `globalAlpha` is multiplied into the alpha of each recorded colour.
+     */
+    fillStyle: string;
+
+    /**
+     * Colour string for strokes; same validation rule as `fillStyle`.
+     */
+    strokeStyle: string;
+
+    /**
+     * Stroke width in user-space px (default `1`); non-positive or non-finite
+     * assignments are ignored. The context's scale multiplies it (a recorded approximation
+     * uses `min(|sx|, |sy|)`).
+     */
+    lineWidth: number;
+
+    /**
+     * The CSS font shorthand subset `[normal|bold] <size>px <family...>`
+     * (default `10px sans-serif`); an invalid assignment is ignored. The getter serializes
+     * the stored weight, size and family.
+     */
+    font: string;
+
+    /**
+     * Horizontal anchor of `fillText` (default `"left"`); any other assignment is ignored.
+     */
+    textAlign: "left" | "center" | "right";
+
+    /**
+     * Vertical anchor of `fillText`'s `y` (default `alphabetic`: the baseline,
+     * approximated from the shaped line's ascent); any other assignment is ignored.
+     */
+    textBaseline: "alphabetic" | "top" | "middle";
+
+    /**
+     * An alpha factor in `0..1` (default `1`) multiplied into every colour the
+     * context records; a finite assignment is clamped to the range and a non-finite one is
+     * ignored.
+     */
+    globalAlpha: number;
+
+    /**
+     * Push a copy of the drawing state (styles, line width, font, alignment, alpha and the translate/scale transform).
+     */
+    save(): void;
+
+    /**
+     * Pop the state saved by `save`; a no-op when the stack is empty.
+     */
+    restore(): void;
+
+    /**
+     * Translate the context transform; coordinates are baked into recorded operations.
+     */
+    translate(dx: number, dy: number): void;
+
+    /**
+     * Scale the context transform; non-finite arguments are ignored.
+     */
+    scale(sx: number, sy: number): void;
+
+    /**
+     * Record a filled rectangle in `fillStyle` (negative sizes are normalised).
+     */
+    fillRect(
+      x: number,
+      y: number,
+      width: number,
+      height: number,
+    ): void;
+
+    /**
+     * Record a rectangle outline in `strokeStyle` at `lineWidth`.
+     */
+    strokeRect(
+      x: number,
+      y: number,
+      width: number,
+      height: number,
+    ): void;
+
+    /**
+     * Drop every earlier recorded operation whose geometric bounds lie fully inside
+     * the rectangle (a full-canvas clear drops everything); an operation that only partially
+     * overlaps the rectangle is kept untouched. This is the display-list prototype's rule, not
+     * a raster erase.
+     */
+    clearRect(
+      x: number,
+      y: number,
+      width: number,
+      height: number,
+    ): void;
+
+    /**
+     * Start a new empty path (the current path is discarded).
+     */
+    beginPath(): void;
+
+    /**
+     * Start a new subpath at `(x, y)` in the current transform.
+     */
+    moveTo(x: number, y: number): void;
+
+    /**
+     * Add a line segment to the current subpath.
+     */
+    lineTo(x: number, y: number): void;
+
+    /**
+     * Close the current subpath.
+     */
+    closePath(): void;
+
+    /**
+     * Add a closed rectangular subpath to the current path.
+     */
+    rect(
+      x: number,
+      y: number,
+      width: number,
+      height: number,
+    ): void;
+
+    /**
+     * Fill the current path with `fillStyle`; an empty path is a no-op.
+     */
+    fill(): void;
+
+    /**
+     * Stroke the current path with `strokeStyle` and `lineWidth`; an empty path is a no-op.
+     */
+    stroke(): void;
+
+    /**
+     * Draw one line of text in `fillStyle` at the anchor `(x, y)`, positioned per
+     * `textAlign` and `textBaseline`. `maxWidth` is accepted and ignored. Whitespace runs
+     * collapse to single spaces (the DOM text measure's rule).
+     */
+    fillText(
+      text: string,
+      x: number,
+      y: number,
+      maxWidth?: number,
+    ): void;
+
+    /**
+     * Measure `text` at the current font with the host text measure.
+     */
+    measureText(text: string): CanvasTextMetrics;
+  }
+
+  /**
    * A live view over an element's `class` attribute (iterable at runtime).
    */
   export interface ClassList {
@@ -3489,7 +3668,8 @@ declare module "korvid/dom" {
 
   /**
    * An element node. `HTMLElement` is an alias of this class at runtime and in
-   * the declaration.
+   * the declaration. `<canvas>` elements are this class too; their bitmap size is the
+   * `width`/`height` attributes and `getContext("2d")` returns the recorded 2D context.
    */
   export interface Element extends Node {
     /**
@@ -3513,6 +3693,28 @@ declare module "korvid/dom" {
     className: string;
     readonly classList: ClassList;
     readonly style: CSSStyleDeclaration;
+
+    /**
+     * The canvas `width` attribute as an unsigned integer (HTML default `300` for
+     * `<canvas>`; invalid attribute values fall back to the default). Setting it converts
+     * per the documented rule (negative and non-finite become `0`), updates the attribute and
+     * clears the canvas bitmap. On a non-canvas element the property only reflects and writes
+     * the attribute.
+     */
+    width: number;
+
+    /**
+     * The canvas `height` attribute (HTML default `150`); same getter/setter rules as `width`.
+     */
+    height: number;
+
+    /**
+     * `"2d"` returns the cached 2D context of a `<canvas>` element. Any other
+     * context id ("webgl", ...) returns `null`, and so does `getContext` on a non-canvas
+     * element (a browser throws `TypeError` there). `<canvas>` wrappers are `Element`
+     * instances: `instanceof HTMLCanvasElement` is not provided.
+     */
+    getContext(contextId: string): CanvasRenderingContext2D | null;
     getAttribute(name: string): string | null;
     setAttribute(name: string, value: string): void;
     removeAttribute(name: string): void;
