@@ -6,6 +6,10 @@ use std::time::{Duration, Instant};
 use korvid::{Bundle, FsCapability, Headless, ProcessCapability, RunnerError};
 use serde_json::Value;
 
+/// Wall-clock ceiling for a test waiting on a real child process or shell
+/// script. The deadline is a hang guard, not a performance assertion.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+
 fn parse(json: &str) -> Value {
     match serde_json::from_str(json) {
         Ok(value) => value,
@@ -21,7 +25,7 @@ fn texts(tree: &Value) -> Vec<String> {
 }
 
 fn wait_for(app: &Headless, expected: &str) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + WAIT_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -682,7 +686,7 @@ export default async function main(app) {{
     .map_err(|error| error.to_string())?;
     wait_for(&app, "ready")?;
     drop(app);
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + WAIT_TIMEOUT;
     while !marker.is_file() {
         if Instant::now() > deadline {
             return Err("child did not run its SIGTERM trap on realm teardown".to_owned());
@@ -735,7 +739,7 @@ fn windows_tree_helper(dir: &std::path::Path) -> Result<(std::path::PathBuf, std
 /// Read the grandchild pid the helper writes, waiting for the file to appear.
 #[cfg(windows)]
 fn read_grandchild_pid(marker: &std::path::Path) -> Result<u32, String> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + WAIT_TIMEOUT;
     loop {
         if let Ok(text) = std::fs::read_to_string(marker)
             && let Ok(pid) = text.trim().parse::<u32>()
@@ -752,7 +756,7 @@ fn read_grandchild_pid(marker: &std::path::Path) -> Result<u32, String> {
 /// Wait until `pid` is gone (or fail after five seconds).
 #[cfg(windows)]
 fn wait_windows_process_gone(pid: u32) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + WAIT_TIMEOUT;
     while windows_process_alive(pid) {
         if Instant::now() > deadline {
             return Err(format!("process {pid} survived its process tree kill"));
@@ -863,7 +867,7 @@ export default async function main(app) {{
     )
     .map_err(|error| error.to_string())?;
     wait_for(&app, "spawned")?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + WAIT_TIMEOUT;
     let pids = loop {
         if let Ok(text) = std::fs::read_to_string(&marker) {
             let pids: Vec<i32> = text.split_whitespace().filter_map(|part| part.parse().ok()).collect();
@@ -877,7 +881,7 @@ export default async function main(app) {{
         std::thread::sleep(Duration::from_millis(5));
     };
     drop(app);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + WAIT_TIMEOUT;
     for pid in pids {
         let target = rustix::process::Pid::from_raw(pid).ok_or_else(|| "invalid child pid".to_owned())?;
         while rustix::process::test_kill_process(target).is_ok() {

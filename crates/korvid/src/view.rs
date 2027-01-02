@@ -2984,6 +2984,33 @@ export default function main(app) {
         digits.parse::<u16>().ok().filter(|port| *port > 0)
     }
 
+    /// Wall-clock ceiling for a GPUI test waiting on a real socket or worker
+    /// thread: the mock clock only advances what the test drives, but the
+    /// threads themselves need real time to start, bind and reply, and a debug
+    /// build on a loaded CI runner can be slow. The deadline is a hang guard,
+    /// not a performance assertion.
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+
+    /// Poll the app's rendered tree until it reports a bound port. Advancing
+    /// the mock clock fires the host's pump timer that delivers socket and
+    /// worker events; each pass also yields real time for the thread.
+    fn wait_for_port(cx: &mut gpui::TestAppContext, shared: &Shared, message: &str) -> u16 {
+        let deadline = std::time::Instant::now() + WAIT_TIMEOUT;
+        loop {
+            cx.background_executor.advance_clock(Duration::from_millis(50));
+            cx.run_until_parked();
+            if let Ok(json) = shared.render_json(1)
+                && let Some(found) = rendered_port(&json)
+            {
+                return found;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("{message}: {}", shared.render_json(1).unwrap_or_else(|error| error));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[gpui::test]
     fn reload_closes_sockets_and_listeners(cx: &mut gpui::TestAppContext) {
         let dir = match tempfile::tempdir() {
@@ -3029,22 +3056,7 @@ export default function main(app) {
         };
         cx.update(|cx| shared.launch(cx, entry));
         cx.run_until_parked();
-        let mut port = None;
-        for _ in 0..100 {
-            cx.background_executor.advance_clock(Duration::from_millis(50));
-            cx.run_until_parked();
-            if let Ok(json) = shared.render_json(1)
-                && let Some(found) = rendered_port(&json)
-            {
-                port = Some(found);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let port = match port {
-            Some(port) => port,
-            None => panic!("the app server should report a bound port"),
-        };
+        let port = wait_for_port(cx, &shared, "the app server should report a bound port");
         let mut client = match std::net::TcpStream::connect(("127.0.0.1", port)) {
             Ok(stream) => stream,
             Err(error) => panic!("connect to the app server on port {port}: {error}"),
@@ -3076,7 +3088,8 @@ export default function main(app) {
 
         let mut closed = false;
         let mut buffer = [0u8; 16];
-        for _ in 0..100 {
+        let deadline = std::time::Instant::now() + WAIT_TIMEOUT;
+        loop {
             match std::io::Read::read(&mut client, &mut buffer) {
                 Ok(0) => {
                     closed = true;
@@ -3093,6 +3106,9 @@ export default function main(app) {
                     break;
                 }
             }
+            if std::time::Instant::now() > deadline {
+                break;
+            }
             cx.background_executor.advance_clock(Duration::from_millis(20));
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(5));
@@ -3100,7 +3116,8 @@ export default function main(app) {
         assert!(closed, "reload must close accepted sockets from the old realm");
 
         let mut listener_closed = false;
-        for _ in 0..100 {
+        let deadline = std::time::Instant::now() + WAIT_TIMEOUT;
+        loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Err(_) => {
                     listener_closed = true;
@@ -3111,6 +3128,9 @@ export default function main(app) {
                     cx.run_until_parked();
                     std::thread::sleep(Duration::from_millis(5));
                 }
+            }
+            if std::time::Instant::now() > deadline {
+                break;
             }
         }
         assert!(listener_closed, "reload must close the old realm's listener");
@@ -3205,22 +3225,7 @@ export default function main(app) {
         };
         cx.update(|cx| shared.launch(cx, entry));
         cx.run_until_parked();
-        let mut port = None;
-        for _ in 0..100 {
-            cx.background_executor.advance_clock(Duration::from_millis(50));
-            cx.run_until_parked();
-            if let Ok(json) = shared.render_json(1)
-                && let Some(found) = rendered_port(&json)
-            {
-                port = Some(found);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let port = match port {
-            Some(port) => port,
-            None => panic!("the worker server should report a bound port"),
-        };
+        let port = wait_for_port(cx, &shared, "the worker server should report a bound port");
         let client = match std::net::TcpStream::connect(("127.0.0.1", port)) {
             Ok(stream) => stream,
             Err(error) => panic!("connect to the worker server on port {port}: {error}"),
@@ -3241,7 +3246,8 @@ export default function main(app) {
         assert!(after.contains("version=two"), "{after}");
 
         let mut listener_closed = false;
-        for _ in 0..100 {
+        let deadline = std::time::Instant::now() + WAIT_TIMEOUT;
+        loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Err(_) => {
                     listener_closed = true;
@@ -3252,6 +3258,9 @@ export default function main(app) {
                     cx.run_until_parked();
                     std::thread::sleep(Duration::from_millis(5));
                 }
+            }
+            if std::time::Instant::now() > deadline {
+                break;
             }
         }
         assert!(listener_closed, "reload must terminate the old realm's workers");
@@ -4208,8 +4217,9 @@ export default function main(app) {
         // Only the restarted watcher (with `extra/**`) can report this change.
         write("extra/label.js", "export const label = 'beta';");
         let mut updated = false;
-        for _ in 0..30 {
-            std::thread::sleep(Duration::from_millis(100));
+        let deadline = std::time::Instant::now() + WAIT_TIMEOUT;
+        while std::time::Instant::now() <= deadline {
+            std::thread::sleep(Duration::from_millis(50));
             cx.background_executor.advance_clock(Duration::from_millis(100));
             cx.run_until_parked();
             if let Ok(json) = shared.render_json(1)

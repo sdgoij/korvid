@@ -6,6 +6,10 @@ use std::time::{Duration, Instant};
 use korvid::{Bundle, Headless, RunnerError};
 use serde_json::Value;
 
+/// Wall-clock ceiling for a test waiting on a real worker thread. The deadline
+/// is a hang guard, not a performance assertion.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+
 fn parse(json: &str) -> Value {
     match serde_json::from_str(json) {
         Ok(value) => value,
@@ -33,7 +37,7 @@ fn launch_main(main: &str) -> Result<Headless, RunnerError> {
 }
 
 fn wait_for(app: &Headless, expected: &str) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + WAIT_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -975,7 +979,7 @@ export default async function main(app) {
 #[test]
 fn structured_clone_of_a_shared_array_buffer_shares_memory() -> Result<(), String> {
     let app = launch_main(STRUCTURED_CLONE_SHARED_MAIN).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + WAIT_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");

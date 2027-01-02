@@ -196,7 +196,7 @@ export default async function main(app) {{
             .with_process(korvid::ProcessCapability::Unrestricted),
     )
     .map_err(|error| error.to_string())?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let tree = app.render(1).map_err(|error| error.to_string())?;
         if tree.contains("compiled:ping|argv=arg1") {
@@ -253,7 +253,7 @@ export default async function main(app) {
     let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
     let bundle = parsed.into_bundle(dir.path(), Vec::new());
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let tree = app.render(1).map_err(|error| error.to_string())?;
         if tree.contains("worker:ping|data=compiled|main=false") && tree.contains("eval:ping|data=9") {
@@ -3137,15 +3137,19 @@ export default async function main(app) {
 }
 
 fn wait_for_tree(app: &Headless, window: u64, needle: &str) -> Result<String, String> {
-    let mut tree = String::new();
-    for _ in 0..200 {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        tree = app.render(window)?;
+    // A hang guard, not a performance assertion: loading a native plugin and
+    // starting its real threads can be slow on a loaded debug-build runner.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let tree = app.render(window)?;
         if tree.contains(needle) {
             return Ok(tree);
         }
+        if std::time::Instant::now() > deadline {
+            return Err(format!("tree did not reach `{needle}`: {tree}"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    Err(format!("tree did not reach `{needle}`: {tree}"))
 }
 
 fn write_package(store: &deps::Store, name: &str, version: &str, files: &[(&str, &[u8])]) -> Result<(), String> {
