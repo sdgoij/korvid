@@ -258,6 +258,11 @@ fn context() -> Result<Context, Box<dyn Error>> {
         include_str!("../src/kit_module.js").as_bytes(),
         ModuleSourceKind::Js,
     );
+    context.add_module_source(
+        "korvid/dom",
+        include_str!("../src/dom_module.js").as_bytes(),
+        ModuleSourceKind::Js,
+    );
     add_node_modules(&mut context);
     Ok(context)
 }
@@ -1151,6 +1156,7 @@ globalThis.__korvid_probe = Object.keys(ns).sort();
     }
     for expected in [
         "div",
+        "domView",
         "h",
         "hFlex",
         "text",
@@ -1426,6 +1432,44 @@ globalThis.__korvid_test_probe = Object.keys(globalThis.__korvid_test).sort();
         assert!(
             declared.contains(name),
             "the test runtime exports `{name}` but types/korvid.d.ts does not declare it"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn dom_module_exports_are_declared_in_the_contract() -> Result<(), Box<dyn Error>> {
+    let mut context = context()?;
+    let probe = r#"
+import * as ns from "korvid/dom";
+globalThis.__korvid_dom_probe = Object.keys(ns).sort();
+"#;
+    evaluate(&mut context, "probe-dom.js", probe)?;
+    let runtime_names: Vec<String> = serde_json::from_str(
+        &context
+            .eval("JSON.stringify(globalThis.__korvid_dom_probe)")?
+            .as_string()
+            .ok_or("probe text")?,
+    )?;
+    assert_eq!(
+        runtime_names,
+        [
+            "Comment",
+            "Document",
+            "Element",
+            "Node",
+            "Text",
+            "document",
+            "domView",
+            "setViewport",
+            "window"
+        ]
+    );
+    let declared = declared_value_names(DTS);
+    for name in &runtime_names {
+        assert!(
+            declared.contains(name),
+            "the dom module exports `{name}` but types/korvid.d.ts does not declare it"
         );
     }
     Ok(())

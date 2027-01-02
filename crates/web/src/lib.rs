@@ -26,7 +26,7 @@ pub use crate::css::{
 };
 pub use crate::dom::{Dom, DomError, DomId, Node, NodeKind};
 pub use crate::layout::{FixedWidthMeasure, LayoutEngine, Rect, TextMeasure, TextStyle};
-pub use crate::paint::{PaintItem, PaintList, build as build_paint_list};
+pub use crate::paint::{PaintItem, PaintList, build as build_paint_list, hit_test};
 pub use crate::style::{
     AddedRule, AlignItems, AlignSelf, BorderStyle, BoxSizing, ComputedStyle, Display, Edges, FlexDirection, FlexWrap,
     FontSizeValue, JustifyContent, LengthValue, LineHeight, Overflow, Position, ROOT_FONT_SIZE_PX, Rgba, RuleId,

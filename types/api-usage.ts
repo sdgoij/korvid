@@ -20,6 +20,7 @@ import {
   createContext,
   createEntity,
   div,
+  domView,
   h,
   hFlex,
   hsla,
@@ -44,7 +45,7 @@ import {
 } from "korvid";
 import { dispatch, expect, render, test } from "korvid/test";
 import { getTheme, kit, onThemeChange, setTheme } from "korvid/kit";
-import { Comment, Document, Element, Node, Text, document, setViewport, window } from "korvid/dom";
+import { Comment, Document, Element, Node, Text, document, domView as domRoot, setViewport, window } from "korvid/dom";
 import type { ComputedStyle, DOMRect } from "korvid/dom";
 
 interface LabelProps {
@@ -488,6 +489,14 @@ function DomLayer(): void {
   const byTag: Element[] = document.getElementsByTagName("div");
   const title: string = document.title;
   const htmlElement: Element = document.documentElement;
+  const active: Element = document.activeElement;
+  const topmost: Element | null = document.elementFromPoint(10, 10);
+  panel.focus();
+  const focused: boolean = document.activeElement === panel;
+  panel.blur();
+  const rootView = domRoot();
+  void rootView;
+  domView();
   const docType: Node = document;
   const documentProto: { prototype: Document } = Document;
   const elementProto: { prototype: Element } = Element;
@@ -497,6 +506,17 @@ function DomLayer(): void {
     event.stopPropagation();
     void event.type;
     void event.currentTarget;
+    void event.clientX;
+    void event.clientY;
+    void event.offsetX;
+    void event.offsetY;
+    void event.button;
+    void event.detail;
+    void event.key;
+    void event.shiftKey;
+    void event.ctrlKey;
+    void event.altKey;
+    void event.metaKey;
   });
   panel.dispatchEvent(new Event("click", { bubbles: true, cancelable: true }));
   void [
@@ -530,6 +550,9 @@ function DomLayer(): void {
     byTag,
     title,
     htmlElement,
+    active,
+    topmost,
+    focused,
     docType,
     documentProto,
     elementProto,

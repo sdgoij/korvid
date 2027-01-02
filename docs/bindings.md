@@ -607,13 +607,14 @@ that never imports it has no `document`/`window` globals and its realm
 allocates no DOM host state. Evaluating the module installs `document`,
 `window`, `getComputedStyle`, `Node`, `Element`, `HTMLElement`, `Text`,
 `Comment`, `Document` and `DOMException` on `globalThis`; the named exports are
-`document`, `window`, `Node`, `Element`, `Text`, `Comment`, `Document` and
-`setViewport`. Each realm owns one `DomHost` (one document), created by the
-first `dom*` bridge call and released in `teardown_native`; the retained tree,
-cascade and Taffy layout live in `crates/web`. Phase 1 task 2 (the host bridge,
-JS wrappers and headless readback) is implemented; the GPUI paint element,
-GPUI-backed text measurement, window resize and pointer/key input routing are
-task 3.
+`document`, `window`, `Node`, `Element`, `Text`, `Comment`, `Document`,
+`setViewport` and `domView` (re-exported from `"korvid"`). Each realm owns one
+`DomHost` (one document), created by the first `dom*` bridge call and released
+in `teardown_native`; the retained tree, cascade and Taffy layout live in
+`crates/web`. Phase 1 is complete: task 2 (the host bridge, JS wrappers and
+headless readback) and task 3 (the `domView()` root element, GPUI paint
+`Element`, GPUI-backed text measure, window resize and pointer/key/focus
+routing) are implemented.
 
 Phase-1 supported subset (the first entry in the ADR 030 compatibility matrix):
 
@@ -660,18 +661,33 @@ Phase-1 supported subset (the first entry in the ADR 030 compatibility matrix):
   none (`domLayoutPasses` on the bridge exposes the counter for headless
   tests). `globalThis.__korvid.domPaintList()` returns the paint display list
   JSON (fill/border/text items with clips) for headless paint assertions.
-- **Events.** `addEventListener`/`removeEventListener`/`dispatchEvent` with
-  capture (document to the target's parent), target and bubble phases,
-  `capture`/`once` options, `bubbles`, `preventDefault`, `stopPropagation`
-  and `stopImmediatePropagation`, reusing the prelude's `Event`/`CustomEvent`
-  classes (`DomWindow` is a plain event target; no `resize` event yet).
+- **Events and input.** `addEventListener`/`removeEventListener`/
+  `dispatchEvent` with capture (document to the target's parent), target and
+  bubble phases, `capture`/`once` options, `bubbles`, `preventDefault`,
+  `stopPropagation` and `stopImmediatePropagation`, reusing the prelude's
+  `Event`/`CustomEvent` classes (`DomWindow` is a plain event target; no
+  `resize` event yet). A window whose component returns `domView()` paints the
+  document through GPUI: pointer events are hit-tested on the host
+  (`web::hit_test` / `document.elementFromPoint`, same paint order and clips as
+  the display list) and dispatched as `mousedown`/`mouseup`/`click`/`mousemove`
+  with `clientX`/`clientY`/`offsetX`/`offsetY`/`button`/`detail` and modifier
+  booleans (`button` 0 left, 1 middle, 2 right). Key events go to
+  `document.activeElement` as `keydown`/`keyup` with `key` and the modifier
+  booleans while GPUI focus is on the DOM root. `Element.focus()`/`blur()` move
+  host focus (`document.activeElement`, default `<body>`) firing non-bubbling
+  `blur`/`focus` events; a `mousedown` focuses the nearest `tabindex` ancestor
+  or returns to `<body>` unless `preventDefault` was called. `click` fires on
+  the mouseup hit target. The viewport follows the DOM element's bounds (window
+  resize relayouts); text is measured and painted with GPUI's text system using
+  a shared line-height rule (`line-height`, else `font_size * 1.2`). Successful
+  mutations mark every window painting a DOM root dirty for repaint.
 
-Not supported yet (omitted rather than stubbed): `focus`/`blur`, `innerText`,
-`NodeList`/`HTMLCollection` objects (`childNodes`/`children` are snapshot
-arrays), HTML parsing/`innerHTML`/`document.write`, CSSOM stylesheet mutation,
-CSS custom properties, `@media`/animations/transforms/`box-shadow`,
-`ResizeObserver`/`MutationObserver`, pointer/key/focus routing, the GPUI paint
-element, scroll metrics, `contenteditable`/IME and 2D canvas.
+Not supported yet (omitted rather than stubbed): `innerText`, `tabIndex`
+accessors, `NodeList`/`HTMLCollection` objects (`childNodes`/`children` are
+snapshot arrays), HTML parsing/`innerHTML`/`document.write`, CSSOM stylesheet
+mutation, CSS custom properties, `@media`/animations/transforms/`box-shadow`,
+`ResizeObserver`/`MutationObserver`, wheel/scroll events and scroll metrics,
+pointer capture, DPI scaling, `contenteditable`/IME and 2D canvas.
 
 ### Host bridge surface
 
@@ -734,6 +750,7 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `domFindById(id)` / `domQuerySelector(root, selector)` / `domQuerySelectorAll(root, selector)` / `domMatches(node, selector)` / `domElementsByTag(root, tag)` | Selector queries against the host tree (invalid selectors raise `SyntaxError`). |
 | `domSetViewport(width, height)` / `domViewport()` | Set or read the layout viewport in px (`setViewport`, `window.innerWidth`/`innerHeight`). |
 | `domFlushLayout()` / `domBounds(node)` / `domComputedStyle(node)` / `domLayoutPasses()` / `domPaintList()` | Style/layout readback: flush, border-box bounds, computed style map, layout-pass counter and the paint display list (headless assertions). |
+| `domElementFromPoint(x, y)` / `domSetFocus(node \| null)` / `domActiveElement()` | Host hit testing (flushes style/layout) and the host focus slot behind `document.elementFromPoint`, `Element.focus()`/`blur()` and `document.activeElement`; `domSetFocus` returns the previous/current handles and whether the previous focus was explicit. |
 
 Every `dom*` function returns the JSON envelope `{"ok": true, ...}` on success
 and `{"ok": false, "error": {"name": "...", "message": "..."}}` on failure;

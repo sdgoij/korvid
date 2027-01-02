@@ -835,3 +835,372 @@ export default async function main(app) {
     );
     assert!(out.iter().any(|line| line.starts_with("boundsMessageNamesHandle=")));
 }
+
+#[test]
+fn element_from_point_hit_tests_the_dom_tree() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import { setViewport } from "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  setViewport(400, 300);
+  const style = document.createElement("style");
+  style.textContent = [
+    "body { margin: 0; }",
+    "#root { position: relative; width: 200px; height: 100px; }",
+    "#first { position: absolute; left: 0; top: 0; width: 100px; height: 100px; }",
+    "#deep { width: 20px; height: 20px; }",
+    "#third { position: absolute; left: 50px; top: 50px; width: 50px; height: 50px; }",
+    "#second { position: absolute; left: 100px; top: 0; width: 100px; height: 100px; }",
+    "#clipper { position: absolute; left: 200px; top: 0; width: 100px; height: 50px; overflow: hidden; }",
+    "#tall { width: 40px; height: 200px; }",
+    "#gone { display: none; position: absolute; left: 0; top: 0; width: 100px; height: 100px; }",
+    "#unseen { visibility: hidden; position: absolute; left: 300px; top: 0; width: 30px; height: 30px; }",
+    "#visible { visibility: visible; width: 10px; height: 10px; }",
+  ].join("\n");
+  document.head.appendChild(style);
+  const make = (tag, id, parent) => {
+    const element = document.createElement(tag);
+    element.id = id;
+    if (parent !== undefined) parent.appendChild(element);
+    return element;
+  };
+  const root = make("div", "root", document.body);
+  const first = make("div", "first", root);
+  const deep = make("div", "deep", first);
+  make("div", "third", root);
+  make("div", "second", root);
+  const clipper = make("div", "clipper", root);
+  const tall = make("div", "tall", clipper);
+  make("div", "gone", root);
+  const unseen = make("div", "unseen", root);
+  const visible = make("div", "visible", unseen);
+
+  eq("deepWinsOverParent", document.elementFromPoint(10, 10), deep);
+  eq("wrapperIdentity", document.elementFromPoint(10, 10), document.getElementById("deep"));
+  eq("parentOutsideChild", document.elementFromPoint(30, 30), first);
+  eq("lastPaintedSiblingWins", document.elementFromPoint(60, 60), document.getElementById("third"));
+  eq("secondSibling", document.elementFromPoint(110, 10), document.getElementById("second"));
+  eq("overflowingChildInsideClip", document.elementFromPoint(220, 20), tall);
+  eq("clippedOutside", document.elementFromPoint(220, 80), document.body);
+  eq("outsideEverything", document.elementFromPoint(350, 200), null);
+  eq("displayNoneSkipped", document.elementFromPoint(10, 10), deep);
+  eq("visibleDescendantOfHidden", document.elementFromPoint(305, 5), visible);
+  eq("hiddenNodeSkipped", document.elementFromPoint(320, 20), document.body);
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const view = div();
+    for (const line of out) view.child(line);
+    return view;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "elementFromPoint test failed: {out:#?}"
+    );
+    for expected in [
+        "deepWinsOverParent",
+        "wrapperIdentity",
+        "lastPaintedSiblingWins",
+        "overflowingChildInsideClip",
+        "clippedOutside",
+        "outsideEverything",
+        "visibleDescendantOfHidden",
+        "hiddenNodeSkipped",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn focus_blur_and_active_element_dispatch_focus_events() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  const outer = document.createElement("div");
+  outer.id = "outer";
+  const field = document.createElement("div");
+  field.id = "field";
+  field.setAttribute("tabindex", "0");
+  const other = document.createElement("div");
+  other.id = "other";
+  other.setAttribute("tabindex", "0");
+  outer.appendChild(field);
+  outer.appendChild(other);
+  document.body.appendChild(outer);
+
+  const log = [];
+  document.addEventListener("focus", (event) => log.push("doc-capture-focus:" + event.target.id), true);
+  document.addEventListener("blur", (event) => log.push("doc-capture-blur:" + event.target.id), true);
+  field.addEventListener("focus", (event) => log.push("field-focus:" + event.bubbles + ":" + event.eventPhase));
+  field.addEventListener("blur", () => log.push("field-blur"));
+  other.addEventListener("focus", () => log.push("other-focus"));
+  other.addEventListener("blur", () => log.push("other-blur"));
+
+  eq("defaultIsBody", document.activeElement, document.body);
+  field.focus();
+  eq("fieldFocused", document.activeElement, field);
+  eq("focusEvents", log.join(","), "doc-capture-focus:field,field-focus:false:2");
+  log.length = 0;
+  field.focus();
+  eq("refocusIsQuiet", log.join(","), "");
+  log.length = 0;
+  other.focus();
+  eq("blurBeforeFocus", log.join(","), "doc-capture-blur:field,field-blur,doc-capture-focus:other,other-focus");
+  eq("otherFocused", document.activeElement, other);
+  log.length = 0;
+  other.blur();
+  eq("blurReturnsToBody", document.activeElement, document.body);
+  eq("blurEvents", log.join(","), "doc-capture-blur:other,other-blur");
+  log.length = 0;
+  field.blur();
+  eq("inactiveBlurQuiet", log.join(","), "");
+  eq("stillBody", document.activeElement, document.body);
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const view = div();
+    for (const line of out) view.child(line);
+    return view;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "focus test failed: {out:#?}"
+    );
+    for expected in [
+        "defaultIsBody",
+        "focusEvents",
+        "refocusIsQuiet",
+        "blurBeforeFocus",
+        "blurEvents",
+        "inactiveBlurQuiet",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn host_dom_dispatch_routes_pointer_and_key_events() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  const style = document.createElement("style");
+  style.textContent = [
+    "body { margin: 0; }",
+    "#outer { width: 200px; height: 100px; }",
+    "#field { width: 100px; height: 50px; }",
+    "#other { position: absolute; left: 200px; top: 0; width: 100px; height: 100px; }",
+  ].join("\n");
+  document.head.appendChild(style);
+  const outer = document.createElement("div");
+  outer.id = "outer";
+  const field = document.createElement("div");
+  field.id = "field";
+  field.setAttribute("tabindex", "0");
+  const other = document.createElement("div");
+  other.id = "other";
+  other.setAttribute("tabindex", "0");
+  outer.appendChild(field);
+  document.body.appendChild(outer);
+  document.body.appendChild(other);
+
+  const send = (payload) => globalThis.__korvid_dom_dispatch(JSON.stringify(payload));
+  const log = [];
+  const record = (name) => () => log.push(name);
+  document.addEventListener("mousedown", record("doc-capture"), true);
+  outer.addEventListener("mousedown", record("outer-capture"), true);
+  outer.addEventListener("mousedown", record("outer-bubble"));
+  document.addEventListener("mousedown", record("doc-bubble"));
+  let captured = null;
+  field.addEventListener("mousedown", (event) => {
+    log.push("field-target");
+    captured = {
+      x: event.clientX,
+      y: event.clientY,
+      offsetX: event.offsetX,
+      offsetY: event.offsetY,
+      button: event.button,
+      detail: event.detail,
+      shift: event.shiftKey,
+      ctrl: event.ctrlKey,
+      alt: event.altKey,
+      meta: event.metaKey,
+      target: event.target === field,
+      bubbles: event.bubbles,
+      cancelable: event.cancelable,
+      type: event.type,
+    };
+  });
+  field.addEventListener("focus", () => log.push("field-focus"));
+
+  send({ kind: "mousedown", target: field._handle(), x: 50, y: 30, button: "left", clickCount: 1, modifiers: { shift: true } });
+  eq("mouseOrder", log.join(","), "doc-capture,outer-capture,field-target,outer-bubble,doc-bubble,field-focus");
+  eq(
+    "mouseFields",
+    [
+      captured.x,
+      captured.y,
+      captured.offsetX,
+      captured.offsetY,
+      captured.button,
+      captured.detail,
+      captured.shift,
+      captured.ctrl,
+      captured.alt,
+      captured.meta,
+      captured.target,
+      captured.bubbles,
+      captured.cancelable,
+      captured.type,
+    ].join(","),
+    "50,30,50,30,0,1,true,false,false,false,true,true,true,mousedown",
+  );
+  eq("focusAfterMousedown", document.activeElement, field);
+
+  log.length = 0;
+  const pointerLog = [];
+  field.addEventListener("mouseup", (event) => pointerLog.push("mouseup:" + event.detail + ":" + event.button));
+  field.addEventListener("click", (event) => pointerLog.push("click:" + event.detail + ":" + event.button));
+  send({ kind: "mouseup", target: field._handle(), x: 50, y: 30, button: "left", clickCount: 2, modifiers: {} });
+  eq("clickAfterMouseup", pointerLog.join(","), "mouseup:2:0,click:2:0");
+
+  log.length = 0;
+  document.addEventListener("mousemove", record("doc-capture-move"), true);
+  document.addEventListener("mousemove", record("doc-bubble-move"));
+  outer.addEventListener("mousemove", record("outer-move"));
+  field.addEventListener("mousemove", (event) => {
+    log.push("field-move");
+    event.stopPropagation();
+  });
+  send({ kind: "mousemove", target: field._handle(), x: 10, y: 10, button: null, clickCount: 0, modifiers: {} });
+  eq("stopPropagation", log.join(","), "doc-capture-move,field-move");
+
+  log.length = 0;
+  let clickPrevented = false;
+  field.addEventListener("click", (event) => event.preventDefault());
+  outer.addEventListener("click", (event) => {
+    clickPrevented = event.defaultPrevented;
+    log.push("outer-click");
+  });
+  send({ kind: "mouseup", target: field._handle(), x: 50, y: 30, button: "left", clickCount: 1, modifiers: {} });
+  eq("clickBubbles", log.join(","), "outer-click");
+  eq("preventDefaultVisible", clickPrevented, true);
+
+  const blockFocus = (event) => event.preventDefault();
+  other.addEventListener("mousedown", blockFocus);
+  send({ kind: "mousedown", target: other._handle(), x: 250, y: 50, button: "left", clickCount: 1, modifiers: {} });
+  eq("preventedMousedownKeepsFocus", document.activeElement, field);
+  other.removeEventListener("mousedown", blockFocus);
+  send({ kind: "mousedown", target: other._handle(), x: 250, y: 50, button: "left", clickCount: 1, modifiers: {} });
+  eq("mousedownMovesFocusToTabindexTarget", document.activeElement, other);
+
+  field.focus();
+  log.length = 0;
+  let keyInfo = null;
+  document.addEventListener("keydown", record("doc-key-capture"), true);
+  field.addEventListener("keydown", (event) => {
+    keyInfo = [event.key, event.shiftKey, event.ctrlKey, event.bubbles, event.type].join(":");
+    log.push("field-keydown");
+  });
+  outer.addEventListener("keydown", record("outer-key-bubble"));
+  send({ kind: "keydown", target: field._handle(), key: "a", modifiers: { shift: true } });
+  eq("keyOrder", log.join(","), "doc-key-capture,field-keydown,outer-key-bubble");
+  eq("keyFields", keyInfo, "a:true:false:true:keydown");
+
+  log.length = 0;
+  let keyUpKey = null;
+  field.addEventListener("keyup", (event) => {
+    keyUpKey = event.key + ":" + event.type;
+    log.push("field-keyup");
+  });
+  outer.addEventListener("keyup", record("outer-keyup-bubble"));
+  send({ kind: "keyup", target: field._handle(), key: "a", modifiers: {} });
+  eq("keyupOrder", log.join(","), "field-keyup,outer-keyup-bubble");
+  eq("keyupFields", keyUpKey, "a:keyup");
+
+  log.length = 0;
+  send({ kind: "mousedown", target: null, x: 5, y: 5, button: "left", clickCount: 1, modifiers: {} });
+  eq("nullTargetIgnored", log.join(","), "");
+
+  eq("focusUnchangedByNullTarget", document.activeElement, field);
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const view = div();
+    for (const line of out) view.child(line);
+    return view;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "host dispatch test failed: {out:#?}"
+    );
+    for expected in [
+        "mouseOrder",
+        "mouseFields",
+        "focusAfterMousedown",
+        "clickAfterMouseup",
+        "stopPropagation",
+        "preventDefaultVisible",
+        "preventedMousedownKeepsFocus",
+        "keyOrder",
+        "keyFields",
+        "keyupOrder",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn dom_view_is_a_leaf_descriptor_reexported_by_the_dom_module() {
+    let app = launch(
+        r##"
+import { div } from "korvid";
+import { domView } from "korvid/dom";
+
+export default async function main(app) {
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () =>
+    div().child(domView()).child("export=" + typeof domView),
+  );
+}
+"##,
+    )
+    .unwrap_or_else(|error| panic!("launch failed: {error}"));
+    let tree = parse(&app.render(1).unwrap_or_else(|error| panic!("render failed: {error}")));
+    assert_eq!(tree["children"][0]["type"], "dom", "domView() descriptor: {tree}");
+    assert!(tree["children"][0]["id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert_eq!(tree["children"][1], "export=function");
+}

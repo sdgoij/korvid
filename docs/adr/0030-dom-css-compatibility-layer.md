@@ -236,3 +236,30 @@ flowchart LR
   Events reuse the prelude's `Event`/`CustomEvent` with a DOM-tree
   `dispatchEvent` on `Node`; GPUI input routing remains task 3, and
   `setViewport` stands in for the window resize feed until then.
+- 2027-01-02: phase 1 task 3 completed the GPUI integration and closed phase 1
+  (`docs/dom-layer.md`). The DOM root is the prelude's `domView()` element
+  (descriptor kind `"dom"`, a leaf that rejects style/events/props/children and
+  requires `"korvid/dom"`, re-exported by that module); `crates/korvid`'s
+  `DomView` element fills the window, sets the DOM viewport from its bounds as
+  CSS px 1:1 (no DPI conversion), flushes styles/layout and paints the
+  `web::PaintList` with GPUI quads and `TextSystem::shape_text`, grouping
+  items that share a clip under one `ContentMask`. A window installs
+  `GpuiTextMeasure` (per-`char` advances from `TextSystem::layout_width`, line
+  wrapping via `line_wrapper`, whitespace collapsed to single spaces) in place
+  of the headless `FixedWidthMeasure`; measure and painter share one
+  line-height rule (`line-height`, else `font_size * 1.2`). Hit testing moved
+  into `crates/web::paint::hit_test` (reverse paint order, overflow clips,
+  `display: none`/`visibility: hidden` rules; text hits its enclosing element)
+  and backs both `document.elementFromPoint` and input routing. Focus is host
+  state (`DomHost::focused`, default `<body>`) exposed by `domSetFocus`,
+  `domActiveElement`, `Element.focus()`/`blur()` and `document.activeElement`;
+  focus/blur do not bubble, a `mousedown` focuses the nearest `tabindex`
+  ancestor-or-self (else `<body>`) unless `preventDefault` was called, and
+  `click` is dispatched on the mouseup hit target. GPUI pointer and key
+  listeners on the tracked-focus DOM root call `Shared::dispatch_dom_event` →
+  JS `__korvid_dom_dispatch`; keys route to `document.activeElement` while GPUI
+  focus is on the root. `DomHost` records the rendered window ids and a
+  mutation counter: successful connected-tree/style mutations extend
+  `HostState.dirty`, drained by `process_effects_app`, so handler/timer/promise
+  mutations schedule a repaint; headless hosts register no windows and keep the
+  fixed-width measure. No wheel listener or scroll state in phase 1.

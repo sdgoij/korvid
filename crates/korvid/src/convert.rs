@@ -204,13 +204,16 @@ pub(crate) fn build_node(
 ) -> Result<AnyElement, ConvertError> {
     if !matches!(
         node.kind.as_str(),
-        "div" | "text" | "img" | "svg" | "canvas" | "input" | "uniformList" | "kit"
+        "div" | "text" | "img" | "svg" | "canvas" | "input" | "uniformList" | "kit" | "dom"
     ) {
         return Err(ConvertError::new(
             &node.path,
             "type",
             format!("unknown element type `{}`", node.kind),
         ));
+    }
+    if node.kind == "dom" {
+        return build_dom(node, shared, window_id, cx);
     }
     for event in node.events.keys() {
         let allowed = is_supported_event(event)
@@ -265,6 +268,66 @@ fn ensure_leaf(node: &NodeDesc) -> Result<(), ConvertError> {
         ));
     }
     Ok(())
+}
+
+/// Validates a `domView()` descriptor: leaf only, no style or events and the
+/// `"korvid/dom"` module imported. The DOM layer paints and routes its own
+/// input, so a descriptor style or event would be silently lost; rejecting it
+/// keeps the mistake visible instead.
+fn check_dom_requirements(node: &NodeDesc, module_installed: bool) -> Result<(), ConvertError> {
+    ensure_leaf(node)?;
+    if !node.style.is_empty() {
+        return Err(ConvertError::new(
+            &node.path,
+            "style",
+            "`domView()` takes no style or events; style the document instead",
+        ));
+    }
+    if !node.events.is_empty() {
+        return Err(ConvertError::new(
+            &node.path,
+            "events",
+            "`domView()` takes no style or events; style the document instead",
+        ));
+    }
+    if !node.states.is_empty()
+        || node.focusable.is_some()
+        || node.group.is_some()
+        || node.accessibility.is_some()
+        || !node.props.is_empty()
+        || !node.a11y_actions.is_empty()
+    {
+        return Err(ConvertError::new(
+            &node.path,
+            "props",
+            "`domView()` takes no style or events; style the document instead",
+        ));
+    }
+    if !module_installed {
+        return Err(ConvertError::new(
+            &node.path,
+            "type",
+            "`domView()` requires importing \"korvid/dom\"",
+        ));
+    }
+    Ok(())
+}
+
+fn build_dom(node: &NodeDesc, shared: &Shared, window_id: u64, cx: &mut App) -> Result<AnyElement, ConvertError> {
+    check_dom_requirements(node, shared.dom_module_installed())?;
+    // The document's initial `<html>`/`<head>`/`<body>` tree is built in JS on
+    // first document use (ADR 017 keeps module evaluation host-free); make sure
+    // that happened before the host renders the tree.
+    shared.ensure_dom_document().map_err(|message| {
+        ConvertError::new(
+            &node.path,
+            "type",
+            format!("`domView()` could not initialise the document: {message}"),
+        )
+    })?;
+    shared.install_dom_text_system(cx);
+    let element = crate::dom_view::build(shared, window_id, cx);
+    Ok(crate::measure::wrap(element, shared, window_id, node.id.clone()))
 }
 
 #[cfg(feature = "kit")]
@@ -3326,5 +3389,55 @@ mod tests {
             Some(ImageFormat::Svg)
         );
         assert_eq!(sniff_image_format(b"plain text"), None);
+    }
+
+    #[test]
+    fn dom_view_descriptors_require_the_dom_module_and_take_no_style_or_events() {
+        let parse = |json: &str| -> NodeDesc {
+            match serde_json::from_str(json) {
+                Ok(node) => node,
+                Err(error) => panic!("bad descriptor: {error}"),
+            }
+        };
+        let bare = parse(r#"{"type":"dom","path":"root","id":"root"}"#);
+        assert!(check_dom_requirements(&bare, true).is_ok());
+
+        let missing = match check_dom_requirements(&bare, false) {
+            Ok(()) => panic!("domView() without korvid/dom must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(missing.path, "root");
+        assert_eq!(missing.property, "type");
+        assert_eq!(missing.message, "`domView()` requires importing \"korvid/dom\"");
+
+        let styled = parse(r#"{"type":"dom","path":"root","id":"root","style":{"opacity":0.5}}"#);
+        let error = match check_dom_requirements(&styled, true) {
+            Ok(()) => panic!("a styled domView() must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(error.property, "style");
+        assert!(error.message.contains("takes no style or events"), "{}", error.message);
+
+        let with_events = parse(r#"{"type":"dom","path":"root","id":"root","events":{"click":1}}"#);
+        let error = match check_dom_requirements(&with_events, true) {
+            Ok(()) => panic!("a domView() with events must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(error.property, "events");
+        assert!(error.message.contains("takes no style or events"), "{}", error.message);
+
+        let with_child = parse(r#"{"type":"dom","path":"root","id":"root","children":["x"]}"#);
+        let error = match check_dom_requirements(&with_child, true) {
+            Ok(()) => panic!("a domView() with children must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(error.property, "children");
+
+        let with_props = parse(r#"{"type":"dom","path":"root","id":"root","props":{"x":1}}"#);
+        let error = match check_dom_requirements(&with_props, true) {
+            Ok(()) => panic!("a domView() with props must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(error.property, "props");
     }
 }

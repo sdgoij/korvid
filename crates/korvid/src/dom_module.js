@@ -17,6 +17,10 @@
 // inherits the prelude's listener storage and implements DOM capture/target/
 // bubble dispatch (`dispatchEvent`) over the host-backed parent chain.
 
+import { domView } from "korvid";
+
+export { domView };
+
 const PRELUDE_EVENT = globalThis.Event;
 const PRELUDE_EVENT_TARGET = globalThis.EventTarget;
 if (typeof PRELUDE_EVENT !== "function" || typeof PRELUDE_EVENT_TARGET !== "function") {
@@ -438,6 +442,20 @@ class Element extends Node {
     return this._style;
   }
 
+  focus() {
+    moveFocus(this);
+  }
+
+  blur() {
+    document._ensureInitialized();
+    const previous = wrap(call("domActiveElement").id);
+    if (previous !== this) {
+      return;
+    }
+    const result = call("domSetFocus", null);
+    dispatchFocusChange(previous, wrap(result.id), false, result.previousFocused === true);
+  }
+
   getBoundingClientRect() {
     const bounds = call("domBounds", this._handle()).bounds;
     if (bounds === null || bounds === undefined) {
@@ -625,6 +643,18 @@ class Document extends Node {
 
   get defaultView() {
     return windowObject;
+  }
+
+  get activeElement() {
+    this._ensureInitialized();
+    return wrap(call("domActiveElement").id);
+  }
+
+  // Returns the topmost element at the viewport point `(x, y)`, or null. The
+  // host forces pending style/layout work before hit-testing.
+  elementFromPoint(x, y) {
+    const id = call("domElementFromPoint", Number(x), Number(y)).id;
+    return wrap(id);
   }
 
   createElement(tag) {
@@ -961,6 +991,99 @@ function getComputedStyle(element) {
   return createComputedStyle(result.style);
 }
 
+const BUTTON_INDEX = { left: 0, middle: 1, right: 2, back: 3, forward: 4 };
+
+function makeDomEvent(type, bubbles, cancelable) {
+  return new PRELUDE_EVENT(type, { bubbles: bubbles, cancelable: cancelable });
+}
+
+function applyModifiers(event, modifiers) {
+  event.shiftKey = Boolean(modifiers !== null && modifiers !== undefined && modifiers.shift);
+  event.ctrlKey = Boolean(modifiers !== null && modifiers !== undefined && modifiers.control);
+  event.altKey = Boolean(modifiers !== null && modifiers !== undefined && modifiers.alt);
+  event.metaKey = Boolean(modifiers !== null && modifiers !== undefined && modifiers.platform);
+}
+
+function applyPointerFields(event, payload, target) {
+  event.clientX = payload.x;
+  event.clientY = payload.y;
+  event.button = Object.prototype.hasOwnProperty.call(BUTTON_INDEX, payload.button) ? BUTTON_INDEX[payload.button] : 0;
+  event.detail = Number.isFinite(payload.clickCount) ? payload.clickCount : 0;
+  applyModifiers(event, payload.modifiers);
+  const rect = target.getBoundingClientRect();
+  event.offsetX = payload.x - rect.x;
+  event.offsetY = payload.y - rect.y;
+}
+
+function dispatchFocusChange(previous, current, focusEvent, blurEvent) {
+  if (blurEvent && previous !== null && previous !== current) {
+    previous.dispatchEvent(makeDomEvent("blur", false, false));
+  }
+  // Moving focus back to <body> (blur(), or a click on a non-focusable
+  // target) does not fire `focus` on the body.
+  if (focusEvent && current !== null && current !== previous) {
+    current.dispatchEvent(makeDomEvent("focus", false, false));
+  }
+}
+
+// Moves DOM focus to `candidate` (an Element) or back to <body> (null) and
+// dispatches blur/focus on the elements that changed.
+function moveFocus(candidate) {
+  document._ensureInitialized();
+  const previous = wrap(call("domActiveElement").id);
+  const target = candidate instanceof Element ? candidate : null;
+  const result = call("domSetFocus", target === null ? null : target._handle());
+  const current = wrap(result.id);
+  dispatchFocusChange(previous, current, target !== null, result.previousFocused === true);
+  return current;
+}
+
+// Phase 1 focus rule: the nearest tabindex element (self or ancestor) is the
+// focus target of a mousedown; no tabindex anywhere returns null (<body>).
+function focusableAncestor(node) {
+  let current = node;
+  while (current !== null && current.nodeType === 1) {
+    if (current.hasAttribute("tabindex")) {
+      return current;
+    }
+    current = current.parentElement;
+  }
+  return null;
+}
+
+// Host-dispatched input event (installed on globalThis by the module). The
+// payload carries the hit-tested target handle, DOM-local coordinates,
+// button/clickCount/modifiers for pointer events and key/modifiers for key
+// events.
+function dispatchHostDomEvent(json) {
+  const payload = JSON.parse(String(json));
+  const kind = String(payload.kind);
+  const target = wrap(payload.target);
+  if (target === null || target === undefined) {
+    return;
+  }
+  if (kind === "keydown" || kind === "keyup") {
+    const event = makeDomEvent(kind, true, true);
+    event.key = payload.key === undefined || payload.key === null ? "" : String(payload.key);
+    applyModifiers(event, payload.modifiers);
+    target.dispatchEvent(event);
+    return;
+  }
+  const event = makeDomEvent(kind, true, true);
+  applyPointerFields(event, payload, target);
+  target.dispatchEvent(event);
+  if (kind === "mousedown" && !event.defaultPrevented) {
+    moveFocus(focusableAncestor(target));
+  }
+  if (kind === "mouseup") {
+    // Phase 1 click rule: `click` fires on the mouseup hit target; the
+    // nearest common ancestor of the down/up targets is not synthesised.
+    const click = makeDomEvent("click", true, true);
+    applyPointerFields(click, payload, target);
+    target.dispatchEvent(click);
+  }
+}
+
 function domRect(x, y, width, height) {
   return {
     x: x,
@@ -1023,6 +1146,10 @@ function defineGlobal(name, value) {
   });
 }
 
+function ensureDocument() {
+  document._ensureInitialized();
+}
+
 function installGlobals() {
   if (!(globalThis.document instanceof Document)) {
     defineGlobal("document", document);
@@ -1040,6 +1167,8 @@ function installGlobals() {
   if (globalThis.getComputedStyle !== getComputedStyle) {
     defineGlobal("getComputedStyle", getComputedStyle);
   }
+  defineGlobal("__korvid_dom_dispatch", dispatchHostDomEvent);
+  defineGlobal("__korvid_dom_ensure_document", ensureDocument);
 }
 
 installGlobals();

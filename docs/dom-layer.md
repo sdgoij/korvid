@@ -27,7 +27,9 @@ joins them.
   implemented: 97 unit tests cover the tree rules, selectors/cascade/specificity
   and inheritance, UA defaults, the Taffy layout mapping (box model, flex,
   absolute positioning, text leaves, one layout pass per dirty flush) and the
-  paint display list (fills, borders, text, overflow clips, visibility).
+  paint display list (fills, borders, text, overflow clips, visibility). Task 3
+  added `paint::hit_test` (plus tests) so hit testing shares the paint order and
+  clip rules.
 - Task 2 (`crates/korvid`: `DomHost` in `HostState`, the `dom*` bridge
   functions, the opt-in `"korvid/dom"` module with JS wrappers and installed
   globals, and a deterministic headless readback path) is implemented. Nine
@@ -36,9 +38,71 @@ joins them.
   cascade and specificity, synchronous layout readback with one layout pass per
   dirty read, the paint list JSON, capture/target/bubble dispatch and realm
   teardown; a CLI conformance case compiles `"korvid/dom"` through
-  `korvid check`/`build` and runs it headlessly. GPUI-backed text measurement,
-  the paint element, window resize and pointer/key input routing remain.
-- Task 3 is next.
+  `korvid check`/`build` and runs it headlessly.
+- Task 3 (GPUI integration) is implemented and **phase 1 is complete**. The
+  prelude exports `domView()` (descriptor kind `"dom"`, `DomElement`, a leaf
+  with no style or events), re-exported by `"korvid/dom"`. `crates/korvid`'s
+  `DomView` element fills the window, feeds its bounds into the DOM viewport
+  (resize relayouts), flushes styles/layout and paints the `web::PaintList`
+  (fills/borders as quads, text through GPUI's `TextSystem::shape_text`, clips
+  through grouped `ContentMask`s). `GpuiTextMeasure` replaces the fixed-width
+  measure in a window and shares its line-height rule (`line-height`, else
+  `font_size * 1.2`) and whitespace collapsing with the painter. The DOM root
+  is a tracked-focus GPUI `div` whose pointer listeners hit-test the DOM on the
+  host (`web::hit_test`) and dispatch through `__korvid_dom_dispatch`;
+  `mousedown`/`mouseup`/`mousemove`/`click`/`keydown`/`keyup` reach the
+  hit/active element's capture/target/bubble chain. Focus is host-owned
+  (`Element.focus()`/`blur()`, `document.activeElement`, default `<body>`,
+  focus/blur events); a `mousedown` focuses the nearest `tabindex` element or
+  returns focus to `<body>`. DOM mutations extend `HostState.dirty` for the
+  registered DOM windows, so event handlers, timers and promises schedule a
+  repaint. Headless tests cover `elementFromPoint`, focus/blur/activeElement,
+  the host dispatch entry and the `domView()` descriptor; GPUI `test-support`
+  tests cover render/layout/resize, the GPUI measure, pointer/key routing,
+  focus and timer-driven repaint.
+
+**Phase-1 limitations recorded while implementing task 3:**
+
+- **DPI/scale:** the DOM viewport is the element's bounds in GPUI `Pixels` used
+  as CSS px 1:1; there is no scale-factor conversion.
+- **No scroll state or wheel:** `overflow` only clips (no scroll offset), and no
+  wheel/scroll listener is attached; scroll metrics stay out of phase 1.
+- **No pointer capture, hover/active state or `pointer-events`:** only
+  `mousedown`/`mouseup`/`mousemove` are forwarded; `click` is dispatched on the
+  mouseup hit target (no common-ancestor synthesis of the down/up targets) and
+  `preventDefault` only sets `defaultPrevented` — the one host default action
+  is the mousedown focus move, which `preventDefault` skips.
+- **Focus rules:** mousedown focuses the nearest element with a `tabindex`
+  attribute (self or ancestor), otherwise focus returns to `<body>`;
+  `Element.focus()`/`blur()` work on any connected element. `focus`/`blur` do
+  not bubble (capture listeners on ancestors still run), and returning focus to
+  `<body>` fires `blur` on the previous element but no `focus` on the body.
+  Focusing a detached element is a no-op.
+- **Key delivery:** GPUI delivers keys only while its focus handle is on the DOM
+  root, which a click on the window focuses; DOM `activeElement` then chooses
+  the JS target. `key` is GPUI's keystroke key name (`a`, `enter`, `escape`,
+  `left`); there is no `code`/`keyCode`, and `keyup` only fires when the
+  platform emits a key-up event (GPUI's `simulate_keystrokes` sends key-down).
+- **Text measure/paint:** advances are summed per `char` (combining marks are
+  not clustered as graphemes); whitespace runs collapse to single spaces and
+  newlines become spaces, so a text node paints as one wrapped line.
+  `text-align` is not applied (text paints left-aligned); shape errors are
+  logged. The GPUI test platform's stub text system is fixed-width 0.6em, so
+  proportional metrics are a property of the real platform font, not asserted
+  in the test platform.
+- **Paint:** `opacity` and `z-index` remain unapplied (document order only); no
+  transforms, shadows or images.
+- **`domView()` rules:** the descriptor rejects style, events, props and
+  children (named `ConvertError`) and requires the `"korvid/dom"` module to be
+  imported; without it the render fails with
+  `domView() requires importing "korvid/dom"`. When the module is imported but
+  JS never touched `document`, the render calls `__korvid_dom_ensure_document`
+  to build the initial `<html>`/`<head>`/`<body>` tree before painting.
+- **Headless parity:** a headless host keeps `FixedWidthMeasure` and registers
+  no windows; a GPUI window swaps in `GpuiTextMeasure` and marks layout dirty,
+  so text sizes differ between the two paths by design. `setViewport` remains
+  for headless reads; a rendering DOM window overwrites the viewport with its
+  element bounds each frame.
 
 ## Boundaries
 
@@ -209,13 +273,15 @@ naming the DOM exception (`HierarchyRequestError`, `NotFoundError`,
     as CSS strings; `style` camelCase properties round-trip through the `style`
     attribute but are not typed in the contract (`setProperty`/
     `getPropertyValue`/`removeProperty`/`cssText` are).
-  - Not exposed in phase 1: `focus`/`blur`, `innerText`, `NodeList.item`,
-    `contenteditable`, observers (`ResizeObserver`/`MutationObserver`, pointer/
-    key/focus routing), CSSOM stylesheet mutation, `innerHTML`/HTML parser and
-    `document.write`.
-- Events and observers (`ResizeObserver`/`MutationObserver`, pointer/key/focus
-  routing) follow in task 3 and phase 2; a surface that is not implemented is
-  omitted rather than stubbed.
+  - Not exposed in phase 1: `innerText`, `NodeList.item`, `contenteditable`,
+    observers (`ResizeObserver`/`MutationObserver`), `tabIndex` accessors, CSSOM
+    stylesheet mutation, `innerHTML`/HTML parser, `document.write` and wheel
+    events. Task 3 added `focus`/`blur`/`document.activeElement`,
+    `document.elementFromPoint`, `domView()` and pointer/key event routing
+    through GPUI.
+- Pooled `NodeList`/HTMLCollection objects, observers and wheel/scroll state
+  follow in phase 2; a surface that is not implemented is omitted rather than
+  stubbed.
 
 ## Task order
 
@@ -238,7 +304,7 @@ naming the DOM exception (`HierarchyRequestError`, `NotFoundError`,
 - No text editing/IME/`contenteditable`, no 2D canvas, no transforms or
   stacking contexts beyond document order, no `innerHTML` parser (the HTML
   parser is its own slice; DOM construction is programmatic in phase 1).
-- No observers or pointer/key event routing until task 3, no CSS custom
+- No observers, scroll state or wheel events in phase 1; no CSS custom
   properties (phase 2), no `box-shadow`/`outline`/animations.
 - No JS GC hook for detached nodes and no wrapper finalizers; the realm
   teardown releases the whole `Dom`.

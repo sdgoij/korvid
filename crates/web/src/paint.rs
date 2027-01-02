@@ -66,6 +66,80 @@ pub fn build(dom: &Dom, styles: &mut StyleEngine, layout: &LayoutEngine, root: D
     list
 }
 
+/// Returns the topmost element whose border box contains `(x, y)` in viewport
+/// coordinates, using the same paint order and clip rules as [`build`].
+///
+/// Later siblings paint over earlier siblings and descendants paint over their
+/// ancestors, so children are searched in reverse document order before the
+/// node itself. `display: none` subtrees are skipped; a `visibility: hidden`
+/// node is not hit by the point itself, though a visible descendant still is
+/// (the property inherits, so a descendant opts back in with
+/// `visibility: visible`). An `overflow: hidden|scroll|auto` ancestor clips
+/// its descendants to its padding box. Text and comment nodes are not hit
+/// targets: a point over text hits its nearest enclosing element because the
+/// parent's box is tested after its children. The root document node is not an
+/// element and is never returned.
+pub fn hit_test(
+    dom: &Dom,
+    styles: &mut StyleEngine,
+    layout: &LayoutEngine,
+    root: DomId,
+    x: f32,
+    y: f32,
+) -> Option<DomId> {
+    hit_test_node(dom, styles, layout, root, None, x, y)
+}
+
+fn hit_test_node(
+    dom: &Dom,
+    styles: &mut StyleEngine,
+    layout: &LayoutEngine,
+    node: DomId,
+    clip: Option<Rect>,
+    x: f32,
+    y: f32,
+) -> Option<DomId> {
+    let node_ref = dom.node(node)?;
+    let is_element = matches!(node_ref.kind(), NodeKind::Element { .. });
+    if !is_element && !matches!(node_ref.kind(), NodeKind::Document) {
+        return None;
+    }
+    let (display, visibility, overflow_x, overflow_y, border_width) = {
+        let style = styles.computed(dom, node)?;
+        (
+            style.display,
+            style.visibility,
+            style.overflow_x,
+            style.overflow_y,
+            style.border_width,
+        )
+    };
+    if display == Display::None {
+        return None;
+    }
+    let rect = layout.bounds(dom, node)?;
+    let mut child_clip = clip;
+    if is_element && (clips(overflow_x) || clips(overflow_y)) {
+        child_clip = intersect(clip, padding_box(rect, &border_width));
+    }
+    for &child in node_ref.children().iter().rev() {
+        if let Some(hit) = hit_test_node(dom, styles, layout, child, child_clip, x, y) {
+            return Some(hit);
+        }
+    }
+    if is_element && visibility == Visibility::Visible && in_clip(clip, x, y) && rect.contains(x, y) {
+        return Some(node);
+    }
+    None
+}
+
+fn in_clip(clip: Option<Rect>, x: f32, y: f32) -> bool {
+    match clip {
+        Some(clip) => clip.contains(x, y),
+        None => true,
+    }
+}
+
 fn walk(
     dom: &Dom,
     styles: &mut StyleEngine,
@@ -274,6 +348,12 @@ mod tests {
         fn paint(&mut self, root: DomId) -> PaintList {
             let _ = self.layout.flush(&self.dom, &mut self.styles, &mut self.measure);
             build(&self.dom, &mut self.styles, &self.layout, root)
+        }
+
+        fn hit(&mut self, x: f32, y: f32) -> Option<DomId> {
+            let _ = self.layout.flush(&self.dom, &mut self.styles, &mut self.measure);
+            let document = self.dom.document();
+            hit_test(&self.dom, &mut self.styles, &self.layout, document, x, y)
         }
     }
 
@@ -566,5 +646,116 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(first_style.z_index, Some(10));
         assert_eq!(second_style.z_index, Some(-5));
+    }
+
+    #[test]
+    fn hit_test_prefers_the_last_painted_sibling_and_the_deepest_child() {
+        let css = "
+            #wrapper { position: relative; width: 200px; height: 100px; }
+            #first { position: absolute; left: 0; top: 0; width: 100px; height: 100px; }
+            #second { position: absolute; left: 0; top: 0; width: 100px; height: 100px; }
+            #child { width: 20px; height: 20px; }
+        ";
+        let mut fixture = Fixture::new(css);
+        let document = fixture.dom.document();
+        let wrapper = fixture.element(document, "div", Some("wrapper"));
+        let first = fixture.element(wrapper, "div", Some("first"));
+        let second = fixture.element(wrapper, "div", Some("second"));
+        let child = fixture.element(first, "div", Some("child"));
+        assert_eq!(fixture.hit(10.0, 10.0), Some(second), "the last sibling paints on top");
+        assert_eq!(
+            fixture.hit(150.0, 50.0),
+            Some(wrapper),
+            "outside both siblings hits the wrapper"
+        );
+        assert_eq!(fixture.hit(999.0, 999.0), None, "outside every box hits nothing");
+        assert!(fixture.layout.bounds(&fixture.dom, child).is_some());
+        // Moving the second sibling away exposes the first and its child.
+        if let Err(error) = fixture
+            .dom
+            .set_attribute(second, "style", "position: absolute; left: 100px; top: 0;")
+        {
+            panic!("set style failed: {error}");
+        }
+        fixture.styles.mark_dirty(second);
+        fixture.layout.mark_dirty(second);
+        assert_eq!(
+            fixture.hit(10.0, 10.0),
+            Some(child),
+            "the child of the first sibling wins"
+        );
+        assert_eq!(
+            fixture.hit(50.0, 50.0),
+            Some(first),
+            "the first sibling outside the child"
+        );
+        assert_eq!(fixture.hit(150.0, 10.0), Some(second));
+    }
+
+    #[test]
+    fn hit_test_respects_overflow_clips_and_skips_hidden_subtrees() {
+        let css = "
+            #clipper { width: 100px; height: 50px; border-width: 10px; border-style: solid;
+                       box-sizing: border-box; overflow: hidden; }
+            #tall { width: 40px; height: 200px; background-color: red; }
+            #gone { display: none; width: 100px; height: 100px; }
+            #unseen { visibility: hidden; width: 30px; height: 30px; }
+            #visible { visibility: visible; width: 10px; height: 10px; }
+        ";
+        let mut fixture = Fixture::new(css);
+        let document = fixture.dom.document();
+        let root = fixture.element(document, "div", Some("root"));
+        let clipper = fixture.element(root, "div", Some("clipper"));
+        let tall = fixture.element(clipper, "div", Some("tall"));
+        let gone = fixture.element(tall, "div", Some("gone"));
+        let unseen = fixture.element(root, "div", Some("unseen"));
+        let visible = fixture.element(unseen, "div", Some("visible"));
+        // Inside the clip: the overflowing child is hit.
+        assert_eq!(fixture.hit(20.0, 20.0), Some(tall));
+        let root_bounds = fixture.layout.bounds(&fixture.dom, root).unwrap_or_default();
+        assert_eq!(Some(root_bounds.height), Some(80.0), "root bounds: {root_bounds:?}");
+        // Below the clip (the child extends past it) the child is not hit and
+        // the clipping ancestor's border box does not cover the point either.
+        assert_eq!(fixture.hit(20.0, 80.0), None);
+        // display: none has no layout and is never hit; its parent is.
+        assert_eq!(fixture.hit(15.0, 15.0), Some(tall));
+        assert!(fixture.layout.bounds(&fixture.dom, gone).is_none());
+        // A visibility: hidden element is skipped, a visible descendant is hit.
+        assert_eq!(fixture.hit(15.0, 15.0), Some(tall));
+        let unseen_bounds = fixture
+            .layout
+            .bounds(&fixture.dom, unseen)
+            .unwrap_or_else(|| panic!("the hidden element still lays out"));
+        assert_eq!((unseen_bounds.x, unseen_bounds.y), (0.0, 50.0));
+        // (15, 55) lies over #unseen but outside #visible (10x10 at its origin):
+        // the hidden element is skipped and the point falls through to #root.
+        assert_eq!(fixture.hit(15.0, 55.0), Some(root));
+        assert_eq!(fixture.hit(5.0, 55.0), Some(visible));
+    }
+
+    #[test]
+    fn hit_test_maps_a_point_over_text_to_its_parent_element() {
+        let css = "
+            #label { width: 100px; height: 40px; font-size: 16px; }
+        ";
+        let mut fixture = Fixture::new(css);
+        let document = fixture.dom.document();
+        let label = fixture.element(document, "div", Some("label"));
+        let text = fixture.dom.create_text("hello");
+        if let Err(error) = fixture.dom.append_child(label, text) {
+            panic!("append failed: {error}");
+        }
+        let text_bounds = {
+            let _ = fixture
+                .layout
+                .flush(&fixture.dom, &mut fixture.styles, &mut fixture.measure);
+            fixture
+                .layout
+                .bounds(&fixture.dom, text)
+                .unwrap_or_else(|| panic!("the text leaf is laid out"))
+        };
+        let x = text_bounds.x + text_bounds.width / 2.0;
+        let y = text_bounds.y + text_bounds.height / 2.0;
+        assert_eq!(fixture.hit(x, y), Some(label));
     }
 }

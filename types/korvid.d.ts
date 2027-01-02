@@ -1947,6 +1947,14 @@ declare module "korvid" {
 
   export interface Canvas extends Element {}
 
+  /**
+   * The DOM/CSS document root element returned by `domView()` (ADR 030). It is a
+   * leaf that fills the window: the document painted by GPUI is owned by the
+   * `"korvid/dom"` module. It takes no style, events or children (the descriptor
+   * converter rejects them); style and listen on the DOM document instead.
+   */
+  export interface DomView extends Element {}
+
   export interface Modifiers {
     alt: boolean;
     control: boolean;
@@ -2457,9 +2465,17 @@ declare module "korvid" {
 
   /**
    * A custom-painted element. Wrap it in a `div()` if it needs pointer or key
-   * events; GPUI's canvas is a paint-only primitive.
+   *     events; GPUI's canvas is a paint-only primitive.
    */
   export function canvas(options: CanvasOptions): Canvas;
+
+  /**
+   * The DOM/CSS document root element (ADR 030), re-exported by
+   * `"korvid/dom"` as `domView`. It fills the window and paints the document from
+   * `"korvid/dom"`; importing `"korvid/dom"` is required. A window component that
+   * returns it shows the rendered DOM document.
+   */
+  export function domView(): DomView;
 }
 
 declare module "korvid/test" {
@@ -2905,6 +2921,8 @@ declare module "korvid/kit" {
 }
 
 declare module "korvid/dom" {
+  import { DomView } from "korvid";
+
   /**
    * Options accepted by `addEventListener`/`removeEventListener` (a boolean is `capture`).
    */
@@ -2928,7 +2946,10 @@ declare module "korvid/dom" {
   /**
    * The prelude's `Event`/`CustomEvent` instances travel through DOM dispatch.
    * `korvid/dom` does not define a second event class; declare events with the
-   * global `Event`/`CustomEvent` constructors.
+   * global `Event`/`CustomEvent` constructors. Host-dispatched pointer and key
+   * events additionally carry `clientX`/`clientY`/`offsetX`/`offsetY`/`button`/
+   * `detail` or `key`, plus the four modifier booleans; a plain `new Event(type)`
+   * does not.
    */
   export interface DomEvent {
     /**
@@ -2955,6 +2976,61 @@ declare module "korvid/dom" {
      * 0 none, 1 capture, 2 at target, 3 bubble.
      */
     readonly eventPhase: number;
+
+    /**
+     * Pointer events: viewport x in pixels (DOM-local; phase 1 has no scale factor).
+     */
+    clientX?: number;
+
+    /**
+     * Pointer events: viewport y in pixels.
+     */
+    clientY?: number;
+
+    /**
+     * Pointer events: x relative to the target element's border box.
+     */
+    offsetX?: number;
+
+    /**
+     * Pointer events: y relative to the target element's border box.
+     */
+    offsetY?: number;
+
+    /**
+     * Pointer events: 0 left, 1 middle, 2 right, 3 back, 4 forward.
+     */
+    button?: number;
+
+    /**
+     * Pointer events: the click count (0 for moves); also the `CustomEvent` detail.
+     */
+    detail?: number;
+
+    /**
+     * Key events: the key name (`a`, `enter`, `escape`, `left`, ...).
+     */
+    key?: string;
+
+    /**
+     * Input events: Shift held.
+     */
+    shiftKey?: boolean;
+
+    /**
+     * Input events: Control held.
+     */
+    ctrlKey?: boolean;
+
+    /**
+     * Input events: Alt held.
+     */
+    altKey?: boolean;
+
+    /**
+     * Input events: the platform modifier (Cmd/Windows) held.
+     */
+    metaKey?: boolean;
 
     /**
      * The node the event was dispatched on.
@@ -3214,6 +3290,20 @@ declare module "korvid/dom" {
     matches(selector: string): boolean;
 
     /**
+     * Move DOM focus to this element (`document.activeElement`). Dispatches
+     * `blur` on the previously focused element and `focus` (non-bubbling; capture
+     * listeners on ancestors still run) on the new one. Focusing a detached element
+     * is a no-op; focusing the already-focused element dispatches nothing.
+     */
+    focus(): void;
+
+    /**
+     * If this element is `document.activeElement`, return focus to `<body>` and
+     * fire `blur` on this element; otherwise a no-op.
+     */
+    blur(): void;
+
+    /**
      * Matching descendants in document order (`*` matches every element).
      */
     getElementsByTagName(tag: string): Element[];
@@ -3312,6 +3402,13 @@ declare module "korvid/dom" {
     readonly defaultView: DomWindow;
 
     /**
+     * The focused element, or `<body>` when nothing is focused (the default).
+     * Moved by `Element.focus()`/`blur()` and by a `mousedown` on an element inside a
+     * `tabindex` ancestor (otherwise back to `<body>`).
+     */
+    readonly activeElement: Element;
+
+    /**
      * The text of the first `<title>` element; setting it creates one in `head`.
      */
     title: string;
@@ -3322,6 +3419,15 @@ declare module "korvid/dom" {
     querySelector(selector: string): Element | null;
     querySelectorAll(selector: string): Element[];
     getElementsByTagName(tag: string): Element[];
+
+    /**
+     * The topmost element whose border box contains the viewport point `(x, y)`,
+     * or `null` outside every element. Forces pending style/layout work first. Uses the
+     * paint order (later siblings and descendants win, `display: none` subtrees are
+     * skipped, `visibility: hidden` nodes are skipped, `overflow` clips apply) and maps
+     * text points to the enclosing element.
+     */
+    elementFromPoint(x: number, y: number): Element | null;
   }
 
   /**
@@ -3362,7 +3468,14 @@ declare module "korvid/dom" {
   /**
    * Set the layout viewport in pixels (the host marks layout dirty; the next
    * `getBoundingClientRect`/paint read lays out against it). `window.innerWidth`/
-   * `innerHeight` read the viewport, so they stay in sync.
+   * `innerHeight` read the viewport, so they stay in sync. A window that renders
+   * `domView()` overrides it with the element's bounds on every frame.
    */
   export function setViewport(width: number, height: number): void;
+
+  /**
+   * Re-exported from `"korvid"`: the DOM/CSS document root element. Return it
+   * from a window component to paint the document in that window's DOM viewport.
+   */
+  export function domView(): DomView;
 }

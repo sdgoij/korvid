@@ -3,9 +3,15 @@
 //! One [`DomHost`] lives in `HostState` for each realm that opts in; the first
 //! `dom*` bridge call creates it, so an app that never imports `"korvid/dom"`
 //! pays nothing. It owns the `web::Dom` tree, the stylesheet cascade, the Taffy
-//! layout engine and a deterministic [`FixedWidthMeasure`]; GPUI-backed text
-//! measurement and window/input routing are the next task in
-//! `docs/dom-layer.md`.
+//! layout engine and the text measure: a deterministic `web::FixedWidthMeasure`
+//! headlessly, swapped for GPUI's text system by the `DomView` element when a
+//! window renders (`crate::dom_view`). It also tracks the GPUI windows painting
+//! the document and the focused node behind `document.activeElement`.
+//!
+//! **Repaint scheduling.** Successful mutations of the connected tree or its
+//! styles bump `dirty_generation`; the bridge compares it around each call and
+//! marks every registered window dirty in `HostState.dirty` (drained by
+//! `process_effects_app`), while reads never bump it.
 //!
 //! Nodes cross the bridge as opaque string ids allocated by [`DomHost`]; the
 //! id table is what turns a JS handle back into a `DomId`, so a fabricated or
@@ -33,13 +39,15 @@
 //! number of pending mutations; a second read with no mutation in between runs
 //! none (`LayoutEngine::layout_passes()` counts them).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use serde_json::{Map, Value as Json, json};
 use web::{
     AlignItems, AlignSelf, BorderStyle, BoxSizing, ComputedStyle, Display, Dom, DomError, DomId, Edges, FlexDirection,
     FlexWrap, JustifyContent, LayoutEngine, LengthValue, LineHeight, NodeKind, Overflow, PaintItem, Position, Rgba,
-    SizeValue, StyleEngine, TextAlign, Visibility, WhiteSpace, build_paint_list, parse_selector_list, parse_stylesheet,
+    SizeValue, StyleEngine, TextAlign, TextMeasure, Visibility, WhiteSpace, build_paint_list, hit_test,
+    parse_selector_list, parse_stylesheet,
 };
 
 /// Viewport used until `domSetViewport` is called (headless and pre-window).
@@ -86,12 +94,23 @@ pub(crate) struct DomHost {
     dom: Dom,
     styles: StyleEngine,
     layout: LayoutEngine,
-    measure: web::FixedWidthMeasure,
+    measure: Box<dyn TextMeasure>,
+    gpui_measure: bool,
     viewport: (f32, f32),
     stylesheet_dirty: bool,
     next_js_id: u64,
     js_ids: HashMap<DomId, String>,
     dom_ids: HashMap<String, DomId>,
+    /// GPUI windows that have rendered this document's root element; a
+    /// connected-tree mutation marks each of them dirty for repaint.
+    windows: BTreeSet<u64>,
+    /// The DOM node receiving key events (`document.activeElement`); `None`
+    /// falls back to the document's `<body>`.
+    focused: Option<DomId>,
+    /// Bumped on every successful mutation of the connected tree or its
+    /// styles so the bridge can tell mutations from reads and schedule a
+    /// repaint.
+    dirty_generation: u64,
 }
 
 impl DomHost {
@@ -103,16 +122,100 @@ impl DomHost {
             dom,
             styles: StyleEngine::new(),
             layout,
-            measure: web::FixedWidthMeasure::default(),
+            measure: Box::new(web::FixedWidthMeasure::default()),
+            gpui_measure: false,
             viewport: DEFAULT_VIEWPORT,
             stylesheet_dirty: false,
             next_js_id: 1,
             js_ids: HashMap::new(),
             dom_ids: HashMap::new(),
+            windows: BTreeSet::new(),
+            focused: None,
+            dirty_generation: 0,
         };
         let document = host.dom.document();
         host.register(document);
         host
+    }
+
+    /// Counter bumped by every mutation that changes the connected tree or its
+    /// styles (reads never bump it).
+    pub(crate) fn dirty_generation(&self) -> u64 {
+        self.dirty_generation
+    }
+
+    fn mark_changed(&mut self) {
+        self.dirty_generation = self.dirty_generation.saturating_add(1);
+    }
+
+    /// The GPUI windows that rendered this document's root element.
+    pub(crate) fn window_ids(&self) -> Vec<u64> {
+        self.windows.iter().copied().collect()
+    }
+
+    pub(crate) fn register_window(&mut self, window_id: u64) {
+        self.windows.insert(window_id);
+    }
+
+    pub(crate) fn unregister_window(&mut self, window_id: u64) {
+        self.windows.remove(&window_id);
+    }
+
+    pub(crate) fn has_gpui_measure(&self) -> bool {
+        self.gpui_measure
+    }
+
+    /// Replaces the fixed-width measure with the GPUI text system's metrics
+    /// and marks the layout stale. Headless hosts never call this, so their
+    /// metrics stay deterministic.
+    pub(crate) fn use_gpui_text_system(&mut self, text_system: Arc<gpui::TextSystem>) {
+        if self.gpui_measure {
+            return;
+        }
+        self.measure = Box::new(crate::dom_view::GpuiTextMeasure::new(text_system));
+        self.gpui_measure = true;
+        self.layout.mark_dirty(self.dom.document());
+    }
+
+    /// Sets the viewport from the GPUI element's bounds. A change marks the
+    /// layout stale (the element flushes right after); it is not a JS
+    /// mutation, so it does not bump the dirty generation.
+    pub(crate) fn set_window_viewport(&mut self, width: f32, height: f32) {
+        if self.viewport != (width, height) {
+            self.viewport = (width, height);
+            self.layout.set_viewport(width, height);
+        }
+    }
+
+    /// Flushes styles and layout and returns the display list for painting.
+    pub(crate) fn prepare_paint(&mut self) -> web::PaintList {
+        self.refresh_stylesheets();
+        let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
+        let document = self.dom.document();
+        build_paint_list(&self.dom, &mut self.styles, &self.layout, document)
+    }
+
+    /// Flushes styles and layout and returns the topmost element at `(x, y)`.
+    pub(crate) fn hit_element(&mut self, x: f32, y: f32) -> Option<DomId> {
+        self.refresh_stylesheets();
+        let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
+        let document = self.dom.document();
+        hit_test(&self.dom, &mut self.styles, &self.layout, document, x, y)
+    }
+
+    /// The focused element, falling back to `<body>` when the focused node was
+    /// removed or the document has no focus yet.
+    pub(crate) fn active_element_id(&mut self) -> Option<DomId> {
+        if let Some(id) = self.focused {
+            if self.dom.node(id).is_some() && self.dom.is_connected(id) {
+                return Some(id);
+            }
+            self.focused = None;
+        }
+        self.dom
+            .elements_by_tag("body")
+            .into_iter()
+            .find(|&node| self.dom.is_connected(node))
     }
 
     /// Allocates (or returns) the opaque JS id for a node in this host.
@@ -129,6 +232,11 @@ impl DomHost {
 
     fn id_to_js(&self, id: DomId) -> Option<String> {
         self.js_ids.get(&id).cloned()
+    }
+
+    /// The JS handle for a host node, when it has one in this realm.
+    pub(crate) fn handle_for(&self, id: DomId) -> Option<String> {
+        self.id_to_js(id)
     }
 
     fn require_js_id(&self, id: DomId) -> Result<String, DomHostError> {
@@ -241,6 +349,7 @@ impl DomHost {
         if style_dirty {
             self.stylesheet_dirty = true;
         }
+        self.mark_changed();
         Ok(json!({ "id": self.require_js_id(result)? }))
     }
 
@@ -264,6 +373,7 @@ impl DomHost {
         if style_dirty {
             self.stylesheet_dirty = true;
         }
+        self.mark_changed();
         Ok(json!({ "id": self.require_js_id(result)? }))
     }
 
@@ -278,6 +388,7 @@ impl DomHost {
         if style_dirty {
             self.stylesheet_dirty = true;
         }
+        self.mark_changed();
         Ok(json!({ "id": self.require_js_id(result)? }))
     }
 
@@ -298,6 +409,7 @@ impl DomHost {
         if style_dirty {
             self.stylesheet_dirty = true;
         }
+        self.mark_changed();
         Ok(json!({ "id": self.require_js_id(result)? }))
     }
 
@@ -314,6 +426,7 @@ impl DomHost {
         if style_dirty {
             self.stylesheet_dirty = true;
         }
+        self.mark_changed();
         Ok(json!({}))
     }
 
@@ -324,6 +437,7 @@ impl DomHost {
             self.stylesheet_dirty = true;
         }
         self.mark_style_and_layout_dirty(id);
+        self.mark_changed();
         Ok(json!({}))
     }
 
@@ -334,6 +448,7 @@ impl DomHost {
             self.stylesheet_dirty = true;
         }
         self.mark_style_and_layout_dirty(id);
+        self.mark_changed();
         Ok(json!({}))
     }
 
@@ -367,6 +482,7 @@ impl DomHost {
             self.stylesheet_dirty = true;
         }
         self.mark_style_and_layout_dirty(id);
+        self.mark_changed();
         Ok(json!({}))
     }
 
@@ -421,6 +537,7 @@ impl DomHost {
             self.stylesheet_dirty = true;
         }
         self.mark_style_and_layout_dirty(id);
+        self.mark_changed();
         Ok(json!({}))
     }
 
@@ -533,6 +650,7 @@ impl DomHost {
         }
         self.viewport = (width, height);
         self.layout.set_viewport(width, height);
+        self.mark_changed();
         Ok(json!({}))
     }
 
@@ -542,7 +660,7 @@ impl DomHost {
 
     pub(crate) fn flush_layout(&mut self) -> DomHostResult {
         self.refresh_stylesheets();
-        let ran = self.layout.flush(&self.dom, &mut self.styles, &mut self.measure);
+        let ran = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
         Ok(json!({ "ran": ran }))
     }
 
@@ -552,7 +670,7 @@ impl DomHost {
             return Err(DomHostError::unknown_handle(node));
         }
         self.refresh_stylesheets();
-        let _ = self.layout.flush(&self.dom, &mut self.styles, &mut self.measure);
+        let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
         let bounds = match self.layout.bounds(&self.dom, id) {
             Some(rect) => json!({
                 "x": rect.x,
@@ -585,11 +703,71 @@ impl DomHost {
 
     pub(crate) fn paint_list(&mut self) -> DomHostResult {
         self.refresh_stylesheets();
-        let _ = self.layout.flush(&self.dom, &mut self.styles, &mut self.measure);
+        let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
         let document = self.dom.document();
         let list = build_paint_list(&self.dom, &mut self.styles, &self.layout, document);
         let items: Vec<Json> = list.items.iter().map(paint_item_json).collect();
         Ok(json!({ "items": items }))
+    }
+
+    pub(crate) fn element_from_point(&mut self, x: f32, y: f32) -> DomHostResult {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(DomHostError::new(
+                "RangeError",
+                "elementFromPoint coordinates must be finite numbers",
+            ));
+        }
+        let id = match self.hit_element(x, y) {
+            Some(node) => Json::String(self.require_js_id(node)?),
+            None => Json::Null,
+        };
+        Ok(json!({ "id": id }))
+    }
+
+    pub(crate) fn active_element(&mut self) -> DomHostResult {
+        let id = match self.active_element_id() {
+            Some(node) => Json::String(self.require_js_id(node)?),
+            None => Json::Null,
+        };
+        Ok(json!({ "id": id }))
+    }
+
+    /// `domSetFocus(node | null)`: focuses an element, or `null` to return
+    /// focus to `<body>`. Focusing a detached element is a no-op (browser
+    /// `focus()` on a disconnected node). Returns the handle focused before
+    /// (`previous`) and after (`id`), whether the previous focus was explicit
+    /// (`previousFocused`: `<body>` by default is not, so moving off it fires no
+    /// `blur` on the body), so JS can dispatch blur/focus.
+    pub(crate) fn set_focus(&mut self, node: Option<&str>) -> DomHostResult {
+        let previous = self.active_element_id();
+        let previous_focused = self.focused.is_some();
+        match node {
+            Some(handle) => {
+                let id = self.js_to_id(handle)?;
+                match self.dom.kind(id) {
+                    Some(NodeKind::Element { .. }) => {
+                        if self.dom.is_connected(id) {
+                            self.focused = Some(id);
+                        }
+                    }
+                    Some(_) => {
+                        return Err(DomHostError::new("NotSupportedError", "only elements can be focused"));
+                    }
+                    None => return Err(DomHostError::unknown_handle(handle)),
+                }
+            }
+            None => self.focused = None,
+        }
+        let current = self.active_element_id();
+        let previous = match previous {
+            Some(id) => Json::String(self.require_js_id(id)?),
+            None => Json::Null,
+        };
+        let current = match current {
+            Some(id) => Json::String(self.require_js_id(id)?),
+            None => Json::Null,
+        };
+        Ok(json!({ "previous": previous, "id": current, "previousFocused": previous_focused }))
     }
 }
 

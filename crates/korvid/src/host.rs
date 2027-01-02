@@ -2019,6 +2019,124 @@ impl Shared {
         self.process_effects_app(cx);
     }
 
+    /// Whether the `"korvid/dom"` module was evaluated in this realm: its
+    /// host dispatch entry point is a global function installed at module
+    /// evaluation (which stays host-free, ADR 017).
+    pub(crate) fn dom_module_installed(&self) -> bool {
+        let engine_rc = self.engine();
+        let mut engine = engine_rc.borrow_mut();
+        let Ok(global) = engine.global() else {
+            return false;
+        };
+        match engine.get_property(global.as_value(), JsValue::string("__korvid_dom_dispatch")) {
+            Ok(value) => value.is_callable(),
+            Err(_) => false,
+        }
+    }
+
+    /// The GPUI windows that have rendered a DOM root element, for tests.
+    #[cfg(test)]
+    pub(crate) fn dom_window_ids(&self) -> Vec<u64> {
+        self.state()
+            .borrow()
+            .dom
+            .as_ref()
+            .map(|host| host.window_ids())
+            .unwrap_or_default()
+    }
+
+    /// Builds the document's initial `<html>`/`<head>`/`<body>` tree when no DOM
+    /// host exists yet (the JS module creates it lazily on first document use).
+    pub(crate) fn ensure_dom_document(&self) -> Result<(), String> {
+        if self.state().borrow().dom.is_some() {
+            return Ok(());
+        }
+        self.call_global("__korvid_dom_ensure_document", &[])?;
+        if self.state().borrow().dom.is_some() {
+            Ok(())
+        } else {
+            Err("the DOM module did not create a document".to_owned())
+        }
+    }
+
+    /// Installs the GPUI text system's measure into the DOM host the first
+    /// time a window renders. Headless hosts keep the fixed-width measure.
+    pub(crate) fn install_dom_text_system(&self, cx: &mut App) {
+        let needs_text_system = self
+            .state()
+            .borrow()
+            .dom
+            .as_ref()
+            .is_some_and(|host| !host.has_gpui_measure());
+        if !needs_text_system {
+            return;
+        }
+        let text_system = cx.text_system().clone();
+        if let Some(host) = self.state().borrow_mut().dom.as_mut() {
+            host.use_gpui_text_system(text_system);
+        }
+    }
+
+    /// Prepaint work for a DOM root element: register the window for repaint,
+    /// feed the element's bounds into the DOM viewport, flush styles/layout and
+    /// return the display list to paint.
+    pub(crate) fn dom_prepaint(
+        &self,
+        window_id: u64,
+        size: gpui::Size<gpui::Pixels>,
+        cx: &mut App,
+    ) -> Option<web::PaintList> {
+        self.install_dom_text_system(cx);
+        let state_rc = self.state();
+        let mut state = state_rc.borrow_mut();
+        let host = state.dom.as_mut()?;
+        host.register_window(window_id);
+        host.set_window_viewport(f32::from(size.width), f32::from(size.height));
+        Some(host.prepare_paint())
+    }
+
+    /// Dispatch a host-routed DOM input event (`mousedown`/`mouseup`/`mousemove`
+    /// hit-tested against the document, `keydown`/`keyup` targeted at
+    /// `document.activeElement`). One document exists per realm, so the window
+    /// id only names the source of the event. JS sees the payload with the
+    /// resolved `target` handle; mutations made by listeners schedule a repaint
+    /// through [`Shared::process_effects_app`].
+    pub(crate) fn dispatch_dom_event(&self, _window_id: u64, kind: &str, payload_json: &str, cx: &mut App) {
+        if let Some(json) = self.resolve_dom_target(kind, payload_json)
+            && let Err(error) = self.call_global("__korvid_dom_dispatch", &[JsValue::string(json)])
+        {
+            eprintln!("korvid: error in DOM event handler: {error}");
+        }
+        self.process_effects_app(cx);
+    }
+
+    fn resolve_dom_target(&self, kind: &str, payload_json: &str) -> Option<String> {
+        let mut payload: serde_json::Value = serde_json::from_str(payload_json).ok()?;
+        let target = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            let host = state.dom.as_mut()?;
+            let id = if matches!(kind, "keydown" | "keyup") {
+                host.active_element_id()
+            } else {
+                let x = payload.get("x")?.as_f64()? as f32;
+                let y = payload.get("y")?.as_f64()? as f32;
+                host.hit_element(x, y)
+            };
+            id.and_then(|id| host.handle_for(id))
+        };
+        let object = payload.as_object_mut()?;
+        object.insert("kind".to_owned(), serde_json::Value::String(kind.to_owned()));
+        object.insert(
+            "target".to_owned(),
+            match target {
+                Some(handle) => serde_json::Value::String(handle),
+                None => serde_json::Value::Null,
+            },
+        );
+        Some(payload.to_string())
+    }
+
     /// Called at the end of `JsView::render`, where only `Context<JsView>` is
     /// available. Anything needing `&mut App` is deferred to a foreground task.
     pub(crate) fn after_render<T: 'static>(&self, window_id: u64, cx: &mut Context<T>) {
@@ -2727,6 +2845,9 @@ impl Shared {
             state.element_bounds.remove(&window_id);
             state.element_bounds_used.remove(&window_id);
             state.measure_pending.remove(&window_id);
+            if let Some(host) = state.dom.as_mut() {
+                host.unregister_window(window_id);
+            }
         }
         if let Err(error) = self.call_global("__korvid_window_gone", &[JsValue::number(window_id as f64)]) {
             eprintln!("korvid: window close notification failed: {error}");
@@ -2769,6 +2890,9 @@ impl Shared {
                 }
                 state.list_scroll.remove(&id);
                 state.scroll.remove(&id);
+                if let Some(host) = state.dom.as_mut() {
+                    host.unregister_window(id);
+                }
             }
             found
         };
@@ -5074,6 +5198,23 @@ fn install_dom_bridge(context: &mut JsContext, bridge: &JsObject, shared: &Share
     )?;
     register_dom_fn(context, bridge, "domLayoutPasses", 0, shared, native_dom_layout_passes)?;
     register_dom_fn(context, bridge, "domPaintList", 0, shared, native_dom_paint_list)?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domElementFromPoint",
+        2,
+        shared,
+        native_dom_element_from_point,
+    )?;
+    register_dom_fn(context, bridge, "domSetFocus", 1, shared, native_dom_set_focus)?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domActiveElement",
+        0,
+        shared,
+        native_dom_active_element,
+    )?;
     Ok(())
 }
 
@@ -5111,8 +5252,23 @@ where
 {
     let state_rc = shared.state();
     let mut state = state_rc.borrow_mut();
-    let host = state.dom.get_or_insert_with(crate::dom_host::DomHost::new);
-    Ok(dom_envelope(action(host)))
+    let (result, windows) = {
+        let host = state.dom.get_or_insert_with(crate::dom_host::DomHost::new);
+        let before = host.dirty_generation();
+        let result = action(host);
+        // Reads never bump the generation; a mutation that changed the
+        // connected tree or its styles marks every window painting the DOM
+        // root dirty, the same set `process_effects_app` drains into
+        // `notify_window`.
+        let windows = if host.dirty_generation() != before {
+            host.window_ids()
+        } else {
+            Vec::new()
+        };
+        (result, windows)
+    };
+    state.dirty.extend(windows);
+    Ok(dom_envelope(result))
 }
 
 fn dom_arg(call: &FunctionCall<'_>, index: usize, what: &str) -> Result<String, JsError> {
@@ -5314,6 +5470,21 @@ fn native_dom_layout_passes(_call: &FunctionCall<'_>, shared: &Shared) -> Result
 
 fn native_dom_paint_list(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     with_dom_host(shared, |host| host.paint_list())
+}
+
+fn native_dom_element_from_point(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let x = dom_arg_number(call, 0, "domElementFromPoint")?;
+    let y = dom_arg_number(call, 1, "domElementFromPoint")?;
+    with_dom_host(shared, |host| host.element_from_point(x, y))
+}
+
+fn native_dom_set_focus(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg_optional(call, 0, "domSetFocus")?;
+    with_dom_host(shared, |host| host.set_focus(node.as_deref()))
+}
+
+fn native_dom_active_element(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    with_dom_host(shared, |host| host.active_element())
 }
 
 fn type_error(message: impl Into<String>) -> JsError {

@@ -2089,6 +2089,16 @@ this runs inside GPUI's paint pass."###,
                 ),
                 interface("Canvas", "", &["Element"], &[], ""),
                 interface(
+                    "DomView",
+                    "",
+                    &["Element"],
+                    &[],
+                    r###"The DOM/CSS document root element returned by `domView()` (ADR 030). It is a
+leaf that fills the window: the document painted by GPUI is owned by the
+`"korvid/dom"` module. It takes no style, events or children (the descriptor
+converter rejects them); style and listen on the DOM document instead."###,
+                ),
+                interface(
                     "Modifiers",
                     "",
                     &[],
@@ -2670,7 +2680,17 @@ Omit it to build the source with `externalPath()` or `data()` instead."###,
                     &[param("options", "CanvasOptions")],
                     "Canvas",
                     r###"A custom-painted element. Wrap it in a `div()` if it needs pointer or key
-events; GPUI's canvas is a paint-only primitive."###,
+    events; GPUI's canvas is a paint-only primitive."###,
+                ),
+                function(
+                    "domView",
+                    "",
+                    &[],
+                    "DomView",
+                    r###"The DOM/CSS document root element (ADR 030), re-exported by
+`"korvid/dom"` as `domView`. It fills the window and paints the document from
+`"korvid/dom"`; importing `"korvid/dom"` is required. A window component that
+returns it shows the rendered DOM document."###,
                 ),
             ],
         ),
@@ -3129,6 +3149,7 @@ change while the mode is system). Returns an unsubscribe function."###,
         module(
             "korvid/dom",
             &[
+                import(&["DomView"], "korvid"),
                 interface(
                     "EventListenerOptions",
                     "",
@@ -3163,6 +3184,45 @@ change while the mode is system). Returns an unsubscribe function."###,
                         ),
                         ro_prop("defaultPrevented", "boolean", "Whether `preventDefault` was called."),
                         ro_prop("eventPhase", "number", "0 none, 1 capture, 2 at target, 3 bubble."),
+                        opt_prop(
+                            "clientX",
+                            "number",
+                            "Pointer events: viewport x in pixels (DOM-local; phase 1 has no scale factor).",
+                        ),
+                        opt_prop("clientY", "number", "Pointer events: viewport y in pixels."),
+                        opt_prop(
+                            "offsetX",
+                            "number",
+                            "Pointer events: x relative to the target element's border box.",
+                        ),
+                        opt_prop(
+                            "offsetY",
+                            "number",
+                            "Pointer events: y relative to the target element's border box.",
+                        ),
+                        opt_prop(
+                            "button",
+                            "number",
+                            "Pointer events: 0 left, 1 middle, 2 right, 3 back, 4 forward.",
+                        ),
+                        opt_prop(
+                            "detail",
+                            "number",
+                            "Pointer events: the click count (0 for moves); also the `CustomEvent` detail.",
+                        ),
+                        opt_prop(
+                            "key",
+                            "string",
+                            "Key events: the key name (`a`, `enter`, `escape`, `left`, ...).",
+                        ),
+                        opt_prop("shiftKey", "boolean", "Input events: Shift held."),
+                        opt_prop("ctrlKey", "boolean", "Input events: Control held."),
+                        opt_prop("altKey", "boolean", "Input events: Alt held."),
+                        opt_prop(
+                            "metaKey",
+                            "boolean",
+                            "Input events: the platform modifier (Cmd/Windows) held.",
+                        ),
                         ro_prop(
                             "target",
                             "DomEventTarget | null",
@@ -3191,7 +3251,10 @@ change while the mode is system). Returns an unsubscribe function."###,
                     ],
                     r###"The prelude's `Event`/`CustomEvent` instances travel through DOM dispatch.
 `korvid/dom` does not define a second event class; declare events with the
-global `Event`/`CustomEvent` constructors."###,
+global `Event`/`CustomEvent` constructors. Host-dispatched pointer and key
+events additionally carry `clientX`/`clientY`/`offsetX`/`offsetY`/`button`/
+`detail` or `key`, plus the four modifier booleans; a plain `new Event(type)`
+does not."###,
                 ),
                 interface(
                     "DomEventTarget",
@@ -3453,6 +3516,24 @@ when empty); on a text/comment node it reads or replaces its data."###,
                         ),
                         method("matches", "", &[param("selector", "string")], "boolean", ""),
                         method(
+                            "focus",
+                            "",
+                            &[],
+                            "void",
+                            r###"Move DOM focus to this element (`document.activeElement`). Dispatches
+`blur` on the previously focused element and `focus` (non-bubbling; capture
+listeners on ancestors still run) on the new one. Focusing a detached element
+is a no-op; focusing the already-focused element dispatches nothing."###,
+                        ),
+                        method(
+                            "blur",
+                            "",
+                            &[],
+                            "void",
+                            r###"If this element is `document.activeElement`, return focus to `<body>` and
+fire `blur` on this element; otherwise a no-op."###,
+                        ),
+                        method(
                             "getElementsByTagName",
                             "",
                             &[param("tag", "string")],
@@ -3519,6 +3600,13 @@ the declaration."###,
                         ro_prop("head", "Element", "The `<head>` element."),
                         ro_prop("body", "Element", "The `<body>` element."),
                         ro_prop("defaultView", "DomWindow", "The DOM window object."),
+                        ro_prop(
+                            "activeElement",
+                            "Element",
+                            r###"The focused element, or `<body>` when nothing is focused (the default).
+Moved by `Element.focus()`/`blur()` and by a `mousedown` on an element inside a
+`tabindex` ancestor (otherwise back to `<body>`)."###,
+                        ),
                         prop(
                             "title",
                             "string",
@@ -3537,6 +3625,17 @@ the declaration."###,
                         ),
                         method("querySelectorAll", "", &[param("selector", "string")], "Element[]", ""),
                         method("getElementsByTagName", "", &[param("tag", "string")], "Element[]", ""),
+                        method(
+                            "elementFromPoint",
+                            "",
+                            &[param("x", "number"), param("y", "number")],
+                            "Element | null",
+                            r###"The topmost element whose border box contains the viewport point `(x, y)`,
+or `null` outside every element. Forces pending style/layout work first. Uses the
+paint order (later siblings and descendants win, `display: none` subtrees are
+skipped, `visibility: hidden` nodes are skipped, `overflow` clips apply) and maps
+text points to the enclosing element."###,
+                        ),
                     ],
                     r###"The document wrapper. The initial tree is built on first use: `<html>`
 under the document node, `<head>` then `<body>` under `<html>`."###,
@@ -3583,7 +3682,16 @@ under the document node, `<head>` then `<body>` under `<html>`."###,
                     "void",
                     r###"Set the layout viewport in pixels (the host marks layout dirty; the next
 `getBoundingClientRect`/paint read lays out against it). `window.innerWidth`/
-`innerHeight` read the viewport, so they stay in sync."###,
+`innerHeight` read the viewport, so they stay in sync. A window that renders
+`domView()` overrides it with the element's bounds on every frame."###,
+                ),
+                function(
+                    "domView",
+                    "",
+                    &[],
+                    "DomView",
+                    r###"Re-exported from `"korvid"`: the DOM/CSS document root element. Return it
+from a window component to paint the document in that window's DOM viewport."###,
                 ),
             ],
         ),

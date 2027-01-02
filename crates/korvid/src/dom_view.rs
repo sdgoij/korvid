@@ -1,0 +1,964 @@
+//! GPUI rendering, text measurement and input forwarding for the DOM layer
+//! (`"korvid/dom"`, ADR 030, `docs/dom-layer.md` task 3).
+//!
+//! [`DomView`] is the GPUI `Element` behind `domView()`: it sizes itself to the
+//! window's available space, feeds the element's bounds to the host viewport,
+//! flushes styles and layout, and paints the host display list with quads and
+//! shaped text. `bounds.size` is treated as CSS pixels 1:1 (no scale-factor
+//! conversion in phase 1), so DOM coordinates equal window coordinates minus
+//! the element's origin.
+//!
+//! [`GpuiTextMeasure`] is the [`web::TextMeasure`] a real window installs into
+//! the host. It measures with GPUI's text system (proportional advances) and
+//! exposes the same line-height rule as the painter: `line_height` when the
+//! style sets one, else `font_size * DOM_LINE_HEIGHT_FACTOR`. Both paths call
+//! [`line_height_px`] so layout and paint cannot drift.
+//!
+//! Input: the DOM root is a focusable GPUI `div` wrapping the element. Pointer
+//! events hit-test the DOM tree on the host and dispatch through JS
+//! (`__korvid_dom_dispatch`); key events reach the wrapped element only while
+//! the GPUI focus handle is focused (clicking the DOM root focuses it) and are
+//! routed by JS to `document.activeElement`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Bounds, ContentMask, DefiniteLength, Element, ElementId, Font, FontWeight, GlobalElementId, Hsla,
+    InspectorElementId, LayoutId, Length, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    SharedString, Style, TextAlign, TextRun, Window, div, fill, point, px,
+};
+use web::{PaintItem, TextMeasure, TextStyle};
+
+use crate::host::Shared;
+
+/// Line height used when CSS `line-height` is `normal`: a 1.2 × font-size
+/// multiple applied identically by [`GpuiTextMeasure`] and the painter.
+pub(crate) const DOM_LINE_HEIGHT_FACTOR: f32 = 1.2;
+
+/// The focus-handle slot the DOM root element uses in a window's focus map.
+const DOM_ROOT_FOCUS_ID: &str = "korvid:dom-root";
+
+/// The resolved line height in px for a text style. One helper for measuring
+/// and painting so the laid-out text height equals the painted line height.
+pub(crate) fn line_height_px(style: &TextStyle) -> f32 {
+    style.line_height.unwrap_or(style.font_size * DOM_LINE_HEIGHT_FACTOR)
+}
+
+/// Collapses whitespace runs to single spaces and trims, matching CSS
+/// `white-space: normal` and [`web::FixedWidthMeasure`]. Both the measure and
+/// the painter normalize with this so the laid-out width matches the painted
+/// text. Whitespace includes newlines, so a text node renders as one line.
+fn normalize_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// The first CSS `font-family` token, with quotes stripped. Generic CSS
+/// families and an absent value map to `None` (GPUI's system UI font).
+fn first_font_family(list: &str) -> Option<String> {
+    for token in list.split(',') {
+        let name = token.trim().trim_matches('\'').trim_matches('"').trim();
+        if name.is_empty() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "serif"
+                | "sans-serif"
+                | "monospace"
+                | "cursive"
+                | "fantasy"
+                | "system-ui"
+                | "ui-serif"
+                | "ui-sans-serif"
+                | "ui-monospace"
+                | "ui-rounded"
+        ) {
+            continue;
+        }
+        return Some(name.to_owned());
+    }
+    None
+}
+
+/// Maps a `web` text style onto the GPUI font the measure and painter share.
+/// The default family is GPUI's `.SystemUIFont`.
+pub(crate) fn gpui_font(style: &TextStyle) -> Font {
+    let mut font = Font::default();
+    if let Some(family) = style.font_family.as_deref().and_then(first_font_family) {
+        font.family = SharedString::from(family);
+    }
+    font.weight = FontWeight(style.font_weight as f32);
+    font
+}
+
+/// A [`TextMeasure`] backed by GPUI's text system.
+///
+/// Width is the sum of per-character advances (`TextSystem::layout_width`), so
+/// the default proportional font measures `"WWWW"` wider than `"iiii"`. Glyph
+/// shaping clusters graphemes, but this measure sums per `char`, so combining
+/// marks are not clustered and are counted as separate advances. Wrapping uses
+/// GPUI's line wrapper at the available width and reports the widest wrapped
+/// line; height is `lines * line_height_px(style)`.
+pub(crate) struct GpuiTextMeasure {
+    text_system: Arc<gpui::TextSystem>,
+}
+
+impl GpuiTextMeasure {
+    pub(crate) fn new(text_system: Arc<gpui::TextSystem>) -> Self {
+        Self { text_system }
+    }
+}
+
+impl TextMeasure for GpuiTextMeasure {
+    fn measure(&mut self, text: &str, style: &TextStyle, available_width: Option<f32>) -> (f32, f32) {
+        let normalized = normalize_whitespace(text);
+        if normalized.is_empty() || !style.font_size.is_finite() || style.font_size <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let line_height = line_height_px(style);
+        let font = gpui_font(style);
+        let font_id = self.text_system.resolve_font(&font);
+        let font_size = px(style.font_size);
+        // Cumulative advance at each byte offset, so a wrap boundary (a byte
+        // index from GPUI's line wrapper) maps straight to a line width.
+        let mut prefix: Vec<(usize, f32)> = Vec::with_capacity(normalized.len() + 1);
+        prefix.push((0, 0.0));
+        let mut total = 0.0f32;
+        for (offset, ch) in normalized.char_indices() {
+            total += f32::from(self.text_system.layout_width(font_id, font_size, ch));
+            prefix.push((offset + ch.len_utf8(), total));
+        }
+        let Some(max_width) = available_width else {
+            return (total, line_height);
+        };
+        let max_width = if max_width.is_finite() && max_width > 0.0 {
+            max_width
+        } else {
+            0.0
+        };
+        if total <= max_width {
+            return (total, line_height);
+        }
+        let width_at = |byte: usize| -> f32 {
+            match prefix.binary_search_by_key(&byte, |(offset, _)| *offset) {
+                Ok(index) => prefix[index].1,
+                Err(0) => 0.0,
+                Err(index) => prefix[index - 1].1,
+            }
+        };
+        let mut wrapper = self.text_system.line_wrapper(font, font_size);
+        let fragments = [gpui::LineFragment::Text {
+            text: normalized.as_str(),
+        }];
+        let boundaries: Vec<gpui::Boundary> = wrapper
+            .wrap_line(&fragments, px(max_width), gpui::IndentAdjustment::NoIndent)
+            .collect();
+        let mut widest = 0.0f32;
+        let mut start = 0usize;
+        for boundary in &boundaries {
+            let end = boundary.ix.clamp(start, normalized.len());
+            widest = widest.max(width_at(end) - width_at(start));
+            start = end;
+        }
+        widest = widest.max(width_at(normalized.len()) - width_at(start));
+        let lines = boundaries.len() + 1;
+        (widest.max(0.0), lines as f32 * line_height)
+    }
+}
+
+fn to_gpui_rgba(color: web::Rgba) -> gpui::Rgba {
+    gpui::Rgba {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+        a: color.a,
+    }
+}
+
+fn to_hsla(color: web::Rgba) -> Hsla {
+    Hsla::from(to_gpui_rgba(color))
+}
+
+fn translate_rect(rect: web::Rect, origin: Point<Pixels>) -> Bounds<Pixels> {
+    Bounds {
+        origin: point(origin.x + px(rect.x), origin.y + px(rect.y)),
+        size: gpui::size(px(rect.width.max(0.0)), px(rect.height.max(0.0))),
+    }
+}
+
+fn item_clip(item: &PaintItem) -> Option<web::Rect> {
+    match item {
+        PaintItem::Fill { clip, .. } => *clip,
+        PaintItem::Border { clip, .. } => *clip,
+        PaintItem::Text { clip, .. } => *clip,
+    }
+}
+
+fn paint_item(item: &PaintItem, origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    match item {
+        PaintItem::Fill {
+            rect, color, radius, ..
+        } => {
+            let mut quad = fill(translate_rect(*rect, origin), to_gpui_rgba(*color));
+            quad.corner_radii = gpui::Corners::all(px(radius.max(0.0)));
+            window.paint_quad(quad);
+        }
+        PaintItem::Border {
+            rect,
+            color,
+            widths,
+            radius,
+            ..
+        } => {
+            let mut quad = fill(translate_rect(*rect, origin), gpui::transparent_black());
+            quad.border_color = to_hsla(*color);
+            quad.border_widths = gpui::Edges {
+                top: px(widths.top.max(0.0)),
+                right: px(widths.right.max(0.0)),
+                bottom: px(widths.bottom.max(0.0)),
+                left: px(widths.left.max(0.0)),
+            };
+            quad.corner_radii = gpui::Corners::all(px(radius.max(0.0)));
+            window.paint_quad(quad);
+        }
+        PaintItem::Text {
+            rect,
+            text,
+            style,
+            color,
+            ..
+        } => {
+            let normalized = normalize_whitespace(text);
+            if normalized.is_empty() || !style.font_size.is_finite() || style.font_size <= 0.0 {
+                return;
+            }
+            let run = TextRun {
+                len: normalized.len(),
+                font: gpui_font(style),
+                color: to_hsla(*color),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let wrap_width = px(rect.width.max(0.0));
+            let shaped = window.text_system().shape_text(
+                SharedString::from(normalized),
+                px(style.font_size),
+                &[run],
+                Some(wrap_width),
+                None,
+            );
+            let origin = point(origin.x + px(rect.x), origin.y + px(rect.y));
+            match shaped {
+                Ok(lines) => {
+                    let line_height = px(line_height_px(style));
+                    for line in &lines {
+                        if let Err(error) = line.paint(origin, line_height, TextAlign::Left, None, window, cx) {
+                            eprintln!("korvid: DOM text paint failed: {error}");
+                        }
+                    }
+                }
+                Err(error) => eprintln!("korvid: DOM text shaping failed: {error}"),
+            }
+        }
+    }
+}
+
+/// The GPUI element that paints one document's display list.
+pub(crate) struct DomView {
+    shared: Shared,
+    window_id: u64,
+    /// The element's window-space origin, read by the pointer listeners to
+    /// turn window coordinates into DOM-local coordinates.
+    origin: Rc<RefCell<Point<Pixels>>>,
+}
+
+impl Element for DomView {
+    type RequestLayoutState = ();
+    type PrepaintState = web::PaintList;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = Length::Definite(DefiniteLength::Fraction(1.0));
+        style.size.height = Length::Definite(DefiniteLength::Fraction(1.0));
+        let layout_id = window.request_layout(style, [], cx);
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        *self.origin.borrow_mut() = bounds.origin;
+        self.shared
+            .dom_prepaint(self.window_id, bounds.size, cx)
+            .unwrap_or_default()
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let origin = bounds.origin;
+        let items = &prepaint.items;
+        let mut index = 0;
+        while index < items.len() {
+            let clip = item_clip(&items[index]);
+            let mut end = index + 1;
+            while end < items.len() && item_clip(&items[end]) == clip {
+                end += 1;
+            }
+            let mask = clip.map(|rect| ContentMask {
+                bounds: translate_rect(rect, origin),
+            });
+            window.with_content_mask(mask, |window| {
+                for item in &items[index..end] {
+                    paint_item(item, origin, window, cx);
+                }
+            });
+            index = end;
+        }
+    }
+}
+
+fn button_name(button: MouseButton) -> &'static str {
+    match button {
+        MouseButton::Left => "left",
+        MouseButton::Right => "right",
+        MouseButton::Middle => "middle",
+        MouseButton::Navigate(gpui::NavigationDirection::Back) => "back",
+        MouseButton::Navigate(gpui::NavigationDirection::Forward) => "forward",
+    }
+}
+
+fn modifiers_json(modifiers: gpui::Modifiers) -> serde_json::Value {
+    serde_json::json!({
+        "alt": modifiers.alt,
+        "control": modifiers.control,
+        "shift": modifiers.shift,
+        "platform": modifiers.platform,
+        "function": modifiers.function,
+    })
+}
+
+fn local_position(origin: &Rc<RefCell<Point<Pixels>>>, position: Point<Pixels>) -> (f32, f32) {
+    let origin = *origin.borrow();
+    (f32::from(position.x - origin.x), f32::from(position.y - origin.y))
+}
+
+fn pointer_payload(
+    kind: &str,
+    origin: &Rc<RefCell<Point<Pixels>>>,
+    position: Point<Pixels>,
+    button: Option<MouseButton>,
+    click_count: usize,
+    modifiers: gpui::Modifiers,
+) -> String {
+    let (x, y) = local_position(origin, position);
+    serde_json::json!({
+        "kind": kind,
+        "x": x,
+        "y": y,
+        "button": button.map(button_name),
+        "clickCount": click_count,
+        "modifiers": modifiers_json(modifiers),
+    })
+    .to_string()
+}
+
+fn key_payload(kind: &str, keystroke: &gpui::Keystroke) -> String {
+    serde_json::json!({
+        "kind": kind,
+        "key": keystroke.key,
+        "modifiers": modifiers_json(keystroke.modifiers),
+    })
+    .to_string()
+}
+
+/// Builds the GPUI element for a `domView()` descriptor: a focusable root that
+/// fills the available space, forwards pointer and key events to the host's
+/// DOM dispatch and paints the document through [`DomView`].
+pub(crate) fn build(shared: &Shared, window_id: u64, cx: &mut App) -> AnyElement {
+    let focus_handle = shared.focus_handle_for(window_id, DOM_ROOT_FOCUS_ID, cx);
+    let origin: Rc<RefCell<Point<Pixels>>> = Rc::new(RefCell::new(point(px(0.0), px(0.0))));
+
+    let down_origin = origin.clone();
+    let down_shared = shared.clone();
+    let down = move |event: &MouseDownEvent, _window: &mut Window, cx: &mut App| {
+        let payload = pointer_payload(
+            "mousedown",
+            &down_origin,
+            event.position,
+            Some(event.button),
+            event.click_count,
+            event.modifiers,
+        );
+        down_shared.dispatch_dom_event(window_id, "mousedown", &payload, cx);
+    };
+
+    let move_origin = origin.clone();
+    let move_shared = shared.clone();
+    let moved = move |event: &MouseMoveEvent, _window: &mut Window, cx: &mut App| {
+        let payload = pointer_payload(
+            "mousemove",
+            &move_origin,
+            event.position,
+            event.pressed_button,
+            0,
+            event.modifiers,
+        );
+        move_shared.dispatch_dom_event(window_id, "mousemove", &payload, cx);
+    };
+
+    let up_origin = origin.clone();
+    let up_shared = shared.clone();
+    let up = move |event: &MouseUpEvent, _window: &mut Window, cx: &mut App| {
+        let payload = pointer_payload(
+            "mouseup",
+            &up_origin,
+            event.position,
+            Some(event.button),
+            event.click_count,
+            event.modifiers,
+        );
+        up_shared.dispatch_dom_event(window_id, "mouseup", &payload, cx);
+    };
+
+    let key_down_shared = shared.clone();
+    let key_down = move |event: &gpui::KeyDownEvent, _window: &mut Window, cx: &mut App| {
+        let payload = key_payload("keydown", &event.keystroke);
+        key_down_shared.dispatch_dom_event(window_id, "keydown", &payload, cx);
+    };
+
+    let key_up_shared = shared.clone();
+    let key_up = move |event: &gpui::KeyUpEvent, _window: &mut Window, cx: &mut App| {
+        let payload = key_payload("keyup", &event.keystroke);
+        key_up_shared.dispatch_dom_event(window_id, "keyup", &payload, cx);
+    };
+
+    let mut root = div()
+        .id("korvid-dom-root")
+        .size_full()
+        .track_focus(&focus_handle)
+        .on_any_mouse_down(down)
+        .on_mouse_move(moved)
+        .on_key_down(key_down)
+        .on_key_up(key_up);
+    root.interactivity().on_any_mouse_up(up);
+    root.child(DomView {
+        shared: shared.clone(),
+        window_id,
+        origin,
+    })
+    .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, px, size};
+
+    use crate::host::Shared;
+    use crate::host_builder::HostBuilder;
+    use crate::runner::Bundle;
+
+    const DOM_WINDOW_APP: &str = r##"
+import { domView } from "korvid/dom";
+
+function App() {
+  return domView();
+}
+
+export default async function main(app) {
+  const style = document.createElement("style");
+  style.textContent = [
+    "body { margin: 0; }",
+    "#header { height: 32px; width: 100%; }",
+    "#content { position: relative; display: flex; flex-direction: row; width: 100%; height: 100px; }",
+    "#sidebar { width: 200px; height: 100px; }",
+    "#pane { width: 100px; height: 100px; }",
+    "#cover { position: absolute; left: 0; top: 0; width: 100px; height: 50px; }",
+    "#field { position: absolute; left: 300px; top: 32px; width: 50px; height: 20px; }",
+  ].join("\n");
+  document.head.appendChild(style);
+  const header = document.createElement("div");
+  header.id = "header";
+  const content = document.createElement("div");
+  content.id = "content";
+  const sidebar = document.createElement("div");
+  sidebar.id = "sidebar";
+  sidebar.setAttribute("tabindex", "0");
+  const pane = document.createElement("div");
+  pane.id = "pane";
+  const cover = document.createElement("div");
+  cover.id = "cover";
+  const field = document.createElement("div");
+  field.id = "field";
+  field.setAttribute("tabindex", "0");
+  content.appendChild(sidebar);
+  content.appendChild(pane);
+  content.appendChild(cover);
+  content.appendChild(document.createTextNode("hello dom"));
+  document.body.appendChild(header);
+  document.body.appendChild(content);
+  document.body.appendChild(field);
+
+  const events = [];
+  globalThis.__domEvents = events;
+  const targetName = (target) =>
+    target === null || target === undefined ? "null" : target.id || target.nodeName;
+  const record = (node, type, capture) => {
+    node.addEventListener(
+      type,
+      (event) => {
+        events.push(
+          [
+            type,
+            targetName(event.target),
+            event.eventPhase,
+            event.clientX === undefined ? "" : event.clientX + "," + event.clientY,
+          ].join(":"),
+        );
+      },
+      capture,
+    );
+  };
+  for (const type of ["mousedown", "mouseup", "click", "mousemove", "keydown", "keyup", "focus", "blur"]) {
+    record(document, type, true);
+    record(document, type, false);
+  }
+  record(sidebar, "mousedown", false);
+  record(sidebar, "click", false);
+  record(pane, "click", false);
+  record(cover, "click", false);
+  record(field, "focus", false);
+  record(field, "blur", false);
+  field.addEventListener("keydown", (event) => events.push("key:" + event.key));
+  field.addEventListener("keyup", (event) => events.push("keyup:" + event.key));
+  sidebar.addEventListener("click", () => {
+    const added = document.createElement("div");
+    added.id = "added";
+    added.textContent = "added";
+    document.body.appendChild(added);
+  });
+
+  globalThis.__domState = function () {
+    const rect = (id) => {
+      const element = document.getElementById(id);
+      if (element === null) {
+        return null;
+      }
+      const r = element.getBoundingClientRect();
+      return [r.x, r.y, r.width, r.height];
+    };
+    return JSON.stringify({
+      viewport: [window.innerWidth, window.innerHeight],
+      active: targetName(document.activeElement),
+      header: rect("header"),
+      sidebar: rect("sidebar"),
+      added: rect("added"),
+      timed: rect("timed"),
+      passes: JSON.parse(globalThis.__korvid.domLayoutPasses()).passes,
+    });
+  };
+  globalThis.__domEventsJson = function () {
+    return JSON.stringify(events);
+  };
+  globalThis.__domClearEvents = function () {
+    events.length = 0;
+    return true;
+  };
+  globalThis.__domFocusField = function () {
+    const element = document.getElementById("field");
+    element.focus();
+    return document.activeElement === element;
+  };
+  globalThis.__domBlurField = function () {
+    document.getElementById("field").blur();
+    return document.activeElement === document.body;
+  };
+  globalThis.__domScheduleTimed = function () {
+    setTimeout(() => {
+      const timed = document.createElement("div");
+      timed.id = "timed";
+      timed.textContent = "timed";
+      document.body.appendChild(timed);
+    }, 0);
+    return true;
+  };
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, App);
+}
+"##;
+
+    fn call_string(shared: &Shared, name: &str) -> String {
+        match shared.call_global(name, &[]) {
+            Ok(value) => match value.as_string() {
+                Some(text) => text,
+                None => panic!("{name} returned a non-string"),
+            },
+            Err(error) => panic!("{name} failed: {error}"),
+        }
+    }
+
+    fn call_bool(shared: &Shared, name: &str) -> bool {
+        match shared.call_global(name, &[]) {
+            Ok(value) => value.as_boolean().unwrap_or(false),
+            Err(error) => panic!("{name} failed: {error}"),
+        }
+    }
+
+    fn dom_state(shared: &Shared) -> serde_json::Value {
+        let text = call_string(shared, "__domState");
+        match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(error) => panic!("bad state JSON: {error}: {text}"),
+        }
+    }
+
+    fn dom_events(shared: &Shared) -> Vec<String> {
+        let text = call_string(shared, "__domEventsJson");
+        match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(error) => panic!("bad events JSON: {error}: {text}"),
+        }
+    }
+
+    fn clear_events(shared: &Shared) {
+        let _ = call_bool(shared, "__domClearEvents");
+    }
+
+    fn redraw(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn open_dom_app(cx: &mut TestAppContext) -> (Shared, VisualTestContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", DOM_WINDOW_APP);
+        let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("host preparation failed: {error}"),
+        };
+        cx.update(|cx| shared.launch(cx, entry));
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1, "main opened one window");
+        let mut visual = VisualTestContext::from_window(windows[0], cx);
+        visual.run_until_parked();
+        redraw(&mut visual);
+        (shared, visual)
+    }
+
+    #[gpui::test]
+    fn gpui_text_measure_is_proportional_wraps_and_shares_the_paint_line_height(cx: &mut TestAppContext) {
+        let mut measure = GpuiTextMeasure::new(cx.text_system().clone());
+        let style = TextStyle {
+            font_size: 16.0,
+            font_weight: 400,
+            font_family: None,
+            line_height: None,
+        };
+        let single_line_height = line_height_px(&style);
+        assert!(
+            (single_line_height - 16.0 * DOM_LINE_HEIGHT_FACTOR).abs() < 0.001,
+            "the default line height is font_size * {DOM_LINE_HEIGHT_FACTOR}"
+        );
+        let (wide, wide_height) = measure.measure("WWWW", &style, None);
+        // The GPUI test platform's text system reports a uniform 0.6em advance
+        // per glyph; a real window's system font is proportional. Assert the
+        // measure follows GPUI's own per-character advances (not the headless
+        // fixed-width 0.5em table) so the two backends are distinguishable.
+        let font = gpui_font(&style);
+        let font_id = cx.text_system().resolve_font(&font);
+        let expected: f32 = "WWWW"
+            .chars()
+            .map(|ch| f32::from(cx.text_system().layout_width(font_id, px(16.0), ch)))
+            .sum();
+        assert!(
+            (wide - expected).abs() < 0.01,
+            "GPUI advances sum to {expected}, measured {wide}"
+        );
+        let headless = web::FixedWidthMeasure::default().measure("WWWW", &style, None);
+        assert!(
+            (wide - headless.0).abs() > 0.01,
+            "the GPUI measure must not use the headless fixed-width table: {wide} vs {}",
+            headless.0
+        );
+        assert!(
+            (wide_height - single_line_height).abs() < 0.001,
+            "a single line is line_height tall: {wide_height} vs {single_line_height}"
+        );
+        let (wrapped_width, wrapped_height) = measure.measure("hello world again", &style, Some(40.0));
+        assert!(
+            wrapped_width <= 40.001,
+            "a wrapped line fits the available width: {wrapped_width}"
+        );
+        assert!(
+            wrapped_height > single_line_height * 1.5,
+            "a narrow width wraps to multiple lines: {wrapped_height}"
+        );
+        let lines = (wrapped_height / single_line_height).round() as u32;
+        assert!(lines >= 2, "wrapped lines counted from height: {lines}");
+        assert!(
+            (wrapped_height - lines as f32 * single_line_height).abs() < 0.01,
+            "height is lines * line_height: {wrapped_height} vs {lines} * {single_line_height}"
+        );
+        let mut explicit = style.clone();
+        explicit.line_height = Some(20.0);
+        let (_, explicit_height) = measure.measure("a", &explicit, None);
+        assert!(
+            (explicit_height - 20.0).abs() < 0.001,
+            "an explicit line-height overrides the factor: {explicit_height}"
+        );
+    }
+
+    #[gpui::test]
+    fn dom_window_renders_lays_out_and_resizes(cx: &mut TestAppContext) {
+        let (shared, mut visual) = open_dom_app(cx);
+        let window_size = visual.update(|window, _| window.viewport_size());
+        let state = dom_state(&shared);
+        assert_eq!(
+            state["viewport"][0].as_f64().unwrap_or(0.0),
+            f64::from(f32::from(window_size.width)).round(),
+            "the DOM viewport follows the window width: {state}"
+        );
+        assert_eq!(
+            state["viewport"][1].as_f64().unwrap_or(0.0),
+            f64::from(f32::from(window_size.height)),
+            "the DOM viewport follows the window height: {state}"
+        );
+        assert_eq!(state["header"][1].as_f64(), Some(0.0), "header top: {state}");
+        assert_eq!(
+            state["header"][2].as_f64(),
+            Some(f64::from(f32::from(window_size.width)))
+        );
+        assert_eq!(state["header"][3].as_f64(), Some(32.0), "header height: {state}");
+        assert_eq!(
+            state["sidebar"][2].as_f64(),
+            Some(200.0),
+            "the sidebar keeps its 200px width: {state}"
+        );
+        assert_eq!(state["sidebar"][3].as_f64(), Some(100.0));
+        assert_eq!(shared.dom_window_ids(), vec![1], "the DOM window is registered");
+
+        let passes_before = state["passes"].as_u64().unwrap_or(0);
+        visual.simulate_resize(size(px(600.0), px(400.0)));
+        visual.run_until_parked();
+        cx.run_until_parked();
+        redraw(&mut visual);
+        let resized = dom_state(&shared);
+        assert_eq!(resized["viewport"][0].as_f64(), Some(600.0), "resize: {resized}");
+        assert_eq!(resized["viewport"][1].as_f64(), Some(400.0), "resize: {resized}");
+        assert_eq!(resized["header"][2].as_f64(), Some(600.0), "header width: {resized}");
+        assert_eq!(
+            resized["passes"].as_u64(),
+            Some(passes_before + 1),
+            "the resize relayouts once: {resized}"
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn dom_window_routes_pointer_and_key_input_and_repaints_on_mutations(cx: &mut TestAppContext) {
+        let (shared, mut visual) = open_dom_app(cx);
+        clear_events(&shared);
+        let passes_before = dom_state(&shared)["passes"].as_u64().unwrap_or(0);
+
+        // A click inside the sidebar (x 0..200, y 32..132) targets it, not a sibling.
+        visual.simulate_click(point(px(150.0), px(100.0)), Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        let events = dom_events(&shared);
+        for expected in [
+            "mousedown:sidebar:1:150,100",
+            "mousedown:sidebar:2:150,100",
+            "mousedown:sidebar:3:150,100",
+            "mouseup:sidebar:1:150,100",
+            "click:sidebar:2:150,100",
+        ] {
+            assert!(
+                events.iter().any(|line| line == expected),
+                "missing `{expected}` in {events:?}"
+            );
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|line| line.contains(":cover:") || line.contains(":pane:")),
+            "a sibling outside the point must not receive the click: {events:?}"
+        );
+        assert!(
+            events.iter().any(|line| line == "focus:sidebar:1:"),
+            "mousedown on a tabindex element focuses it: {events:?}"
+        );
+        let state = dom_state(&shared);
+        assert_eq!(state["active"], "sidebar", "focus moved on mousedown: {state}");
+        assert!(
+            state["added"].is_array(),
+            "the click handler appended #added to the document: {state}"
+        );
+        assert_eq!(
+            state["added"][2].as_f64(),
+            state["viewport"][0].as_f64(),
+            "the new block spans the body width: {state}"
+        );
+        assert_eq!(
+            state["added"][3].as_f64(),
+            Some(16.0 * f64::from(DOM_LINE_HEIGHT_FACTOR)),
+            "the appended text line is painted at the measure's 1.2 line height: {state}"
+        );
+        assert!(
+            state["passes"].as_u64().unwrap_or(0) > passes_before,
+            "the mutation scheduled a repaint and layout: {state}"
+        );
+
+        // The absolutely positioned cover paints over the sidebar's top-left.
+        clear_events(&shared);
+        visual.simulate_click(point(px(50.0), px(50.0)), Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        let events = dom_events(&shared);
+        assert!(
+            events.iter().any(|line| line == "click:cover:2:50,50"),
+            "the covering sibling receives the click: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|line| line.starts_with("click:sidebar")),
+            "the covered sidebar must not receive the click: {events:?}"
+        );
+        let state = dom_state(&shared);
+        assert_eq!(
+            state["active"], "body",
+            "clicking a non-tabindex area returns focus to body: {state}"
+        );
+
+        // A sibling inside its own box receives its own click.
+        clear_events(&shared);
+        visual.simulate_click(point(px(250.0), px(100.0)), Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        let events = dom_events(&shared);
+        assert!(
+            events.iter().any(|line| line == "click:pane:2:250,100"),
+            "the side-by-side sibling receives its click: {events:?}"
+        );
+
+        // Mousemove hit-tests the DOM tree too.
+        clear_events(&shared);
+        visual.simulate_mouse_move(point(px(150.0), px(100.0)), None::<MouseButton>, Modifiers::none());
+        visual.run_until_parked();
+        let events = dom_events(&shared);
+        assert!(
+            events.iter().any(|line| line == "mousemove:sidebar:1:150,100")
+                && events.iter().any(|line| line == "mousemove:sidebar:3:150,100"),
+            "mousemove must hit-test the DOM tree: {events:?}"
+        );
+
+        // Clicking the DOM window focuses the GPUI root, so key events reach it.
+        clear_events(&shared);
+        visual.simulate_click(point(px(150.0), px(100.0)), Modifiers::none());
+        visual.run_until_parked();
+        cx.run_until_parked();
+        assert!(call_bool(&shared, "__domFocusField"), "field.focus() focuses the field");
+        assert_eq!(dom_state(&shared)["active"], "field");
+        clear_events(&shared);
+        visual.simulate_keystrokes("a");
+        cx.run_until_parked();
+        let events = dom_events(&shared);
+        assert!(
+            events.iter().any(|line| line == "keydown:field:1:"),
+            "keydown capture reaches the document for the active element: {events:?}"
+        );
+        assert!(
+            events.iter().any(|line| line == "key:a"),
+            "the active element receives keydown with the key: {events:?}"
+        );
+        let keystroke = match gpui::Keystroke::parse("a") {
+            Ok(keystroke) => keystroke,
+            Err(error) => panic!("parse keystroke: {error}"),
+        };
+        visual.simulate_event(gpui::KeyUpEvent { keystroke });
+        cx.run_until_parked();
+        let events = dom_events(&shared);
+        assert!(
+            events.iter().any(|line| line == "keyup:a"),
+            "the active element receives keyup: {events:?}"
+        );
+
+        // blur() returns activeElement to body and later keys target body.
+        assert!(call_bool(&shared, "__domBlurField"), "field.blur() succeeds");
+        assert_eq!(dom_state(&shared)["active"], "body");
+        clear_events(&shared);
+        visual.simulate_keystrokes("b");
+        cx.run_until_parked();
+        let events = dom_events(&shared);
+        assert!(
+            events.iter().any(|line| line == "keydown:body:1:"),
+            "after blur keys target body: {events:?}"
+        );
+
+        // A timer mutation marks the DOM window dirty and repaints.
+        let passes_before_timer = dom_state(&shared)["passes"].as_u64().unwrap_or(0);
+        assert!(call_bool(&shared, "__domScheduleTimed"));
+        cx.background_executor.advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        visual.run_until_parked();
+        redraw(&mut visual);
+        let after_timer = dom_state(&shared);
+        assert!(
+            after_timer["timed"].is_array(),
+            "the timer mutation rendered: {after_timer}"
+        );
+        assert!(
+            after_timer["timed"][3].as_f64().unwrap_or(0.0) > 0.0,
+            "the timed node has laid-out bounds: {after_timer}"
+        );
+        assert!(
+            after_timer["passes"].as_u64().unwrap_or(0) > passes_before_timer,
+            "the timer mutation ran a layout pass: {after_timer}"
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
+}

@@ -5783,6 +5783,14 @@ class TextElement extends ElementBase {
   }
 }
 
+// The DOM/CSS compatibility layer's root element (ADR 030). The document is
+// owned by `"korvid/dom"`; `domView()` is a leaf that paints it.
+class DomElement extends ElementBase {
+  constructor() {
+    super("dom");
+  }
+}
+
 export function div() {
   return new DivElement();
 }
@@ -5797,6 +5805,10 @@ export function vFlex() {
 
 export function text(content) {
   return new TextElement(content);
+}
+
+export function domView() {
+  return new DomElement();
 }
 
 const OBJECT_FITS = ["cover", "contain", "fill", "none", "scale-down"];
