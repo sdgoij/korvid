@@ -533,6 +533,7 @@ mod tests {
 
     use gpui::{Modifiers, TestAppContext, VisualTestContext, px, size};
 
+    use crate::dom_host::MAX_RESIZE_DELIVERY_ROUNDS;
     use crate::host::Shared;
     use crate::host_builder::HostBuilder;
     use crate::runner::Bundle;
@@ -786,8 +787,95 @@ export default async function main(app) {
         cx.run_until_parked();
     }
 
+    const DOM_RESIZE_APP: &str = r##"
+import { domView } from "korvid/dom";
+
+function App() {
+  return domView();
+}
+
+export default async function main(app) {
+  const style = document.createElement("style");
+  style.textContent = [
+    "body { margin: 0; }",
+    "#fill { width: 100%; height: 40px; }",
+    "#auto { width: 100px; }",
+    "#loop { width: 100px; height: 10px; }",
+  ].join("\n");
+  document.head.appendChild(style);
+  const fill = document.createElement("div");
+  fill.id = "fill";
+  const auto = document.createElement("div");
+  auto.id = "auto";
+  const loop = document.createElement("div");
+  loop.id = "loop";
+  document.body.appendChild(fill);
+  document.body.appendChild(auto);
+  document.body.appendChild(loop);
+  const log = [];
+  globalThis.__resizeLog = log;
+  globalThis.__resizeLogJson = () => JSON.stringify(log);
+  globalThis.__resizeClear = () => {
+    log.length = 0;
+    return true;
+  };
+  globalThis.__resizeFill = () => {
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        log.push({ id: entry.target.id, width: entry.contentRect.width, height: entry.contentRect.height });
+      }
+    });
+    observer.observe(fill);
+    globalThis.__fillObserver = observer;
+    return true;
+  };
+  globalThis.__resizeAuto = () => {
+    let appended = false;
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        log.push({ id: entry.target.id, width: entry.contentRect.width, height: entry.contentRect.height });
+      }
+      if (!appended) {
+        appended = true;
+        const child = document.createElement("div");
+        child.style.height = "30px";
+        auto.appendChild(child);
+      }
+    });
+    observer.observe(auto);
+    globalThis.__autoObserver = observer;
+    return true;
+  };
+  globalThis.__resizeLoop = () => {
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      log.push({ id: entry.target.id, width: entry.contentRect.width, height: entry.contentRect.height });
+      loop.style.height = entry.contentRect.height + 5 + "px";
+      loop.getBoundingClientRect();
+    });
+    observer.observe(loop);
+    globalThis.__loopObserver = observer;
+    return true;
+  };
+  globalThis.__resizeDisconnectAll = () => {
+    for (const key of ["__fillObserver", "__autoObserver", "__loopObserver"]) {
+      const observer = globalThis[key];
+      if (observer !== undefined) {
+        observer.disconnect();
+      }
+    }
+    return true;
+  };
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, App);
+}
+"##;
+
     fn open_dom_app(cx: &mut TestAppContext) -> (Shared, VisualTestContext) {
-        let bundle = Bundle::new("src/main.js").add_source("src/main.js", DOM_WINDOW_APP);
+        open_app(cx, DOM_WINDOW_APP)
+    }
+
+    fn open_app(cx: &mut TestAppContext, source: &str) -> (Shared, VisualTestContext) {
+        let bundle = Bundle::new("src/main.js").add_source("src/main.js", source);
         let (shared, entry) = match Shared::prepare(&bundle, HostBuilder::new()) {
             Ok(prepared) => prepared,
             Err(error) => panic!("host preparation failed: {error}"),
@@ -800,6 +888,20 @@ export default async function main(app) {
         visual.run_until_parked();
         redraw(&mut visual);
         (shared, visual)
+    }
+
+    fn resize_log(shared: &Shared) -> Vec<serde_json::Value> {
+        let text = call_string(shared, "__resizeLogJson");
+        match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(error) => panic!("bad resize log JSON: {error}: {text}"),
+        }
+    }
+
+    fn resize_heights(log: &[serde_json::Value]) -> Vec<f64> {
+        log.iter()
+            .map(|entry| entry["height"].as_f64().unwrap_or(f64::NAN))
+            .collect()
     }
 
     #[gpui::test]
@@ -1178,6 +1280,138 @@ export default async function main(app) {
             "the wheel event still fired: {prevented}"
         );
         assert!(call_bool_with(&shared, "__domPreventWheel", false));
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn dom_window_delivers_resize_observer_entries_during_prepaint(cx: &mut TestAppContext) {
+        let (shared, mut visual) = open_app(cx, DOM_RESIZE_APP);
+        let viewport = visual.update(|window, _| window.viewport_size());
+        assert!(call_bool(&shared, "__resizeFill"));
+        assert!(
+            resize_log(&shared).is_empty(),
+            "observing alone does not deliver a callback"
+        );
+        redraw(&mut visual);
+        let log = resize_log(&shared);
+        assert_eq!(
+            log.len(),
+            1,
+            "the initial entry is delivered during the next paint: {log:?}"
+        );
+        assert_eq!(log[0]["id"], "fill");
+        assert_eq!(
+            log[0]["width"].as_f64(),
+            Some(f64::from(f32::from(viewport.width))),
+            "the initial content width follows the window viewport: {log:?}"
+        );
+        assert_eq!(log[0]["height"].as_f64(), Some(40.0), "{log:?}");
+
+        // Without a size change no callback runs on later repaints.
+        assert!(call_bool(&shared, "__resizeClear"));
+        redraw(&mut visual);
+        assert!(
+            resize_log(&shared).is_empty(),
+            "a repaint with no size change delivers nothing: {:?}",
+            resize_log(&shared)
+        );
+
+        visual.simulate_resize(size(px(600.0), px(400.0)));
+        visual.run_until_parked();
+        cx.run_until_parked();
+        redraw(&mut visual);
+        let resized = resize_log(&shared);
+        assert_eq!(
+            resized.len(),
+            1,
+            "a window resize delivers one entry for the resized element: {resized:?}"
+        );
+        assert_eq!(resized[0]["id"], "fill");
+        assert_eq!(resized[0]["width"].as_f64(), Some(600.0), "{resized:?}");
+        assert_eq!(resized[0]["height"].as_f64(), Some(40.0), "{resized:?}");
+
+        assert!(call_bool(&shared, "__resizeClear"));
+        redraw(&mut visual);
+        assert!(
+            resize_log(&shared).is_empty(),
+            "no callback runs on the next repaint after the resize: {:?}",
+            resize_log(&shared)
+        );
+        assert!(call_bool(&shared, "__resizeDisconnectAll"));
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn dom_window_resize_observer_appended_content_is_delivered_next_frame(cx: &mut TestAppContext) {
+        let (shared, mut visual) = open_app(cx, DOM_RESIZE_APP);
+        assert!(call_bool(&shared, "__resizeAuto"));
+        redraw(&mut visual);
+        let first = resize_log(&shared);
+        assert_eq!(first.len(), 1, "the initial entry reports the empty element: {first:?}");
+        assert_eq!(first[0]["id"], "auto");
+        assert_eq!(first[0]["width"].as_f64(), Some(100.0), "{first:?}");
+        assert_eq!(first[0]["height"].as_f64(), Some(0.0), "{first:?}");
+
+        // The callback appended a 30px child; the resulting resize is delivered
+        // on the following frame's prepaint flush, not in the same frame.
+        redraw(&mut visual);
+        let second = resize_log(&shared);
+        assert_eq!(
+            second.len(),
+            2,
+            "the appended content's resize arrives on the following frame: {second:?}"
+        );
+        assert_eq!(second[1]["id"], "auto");
+        assert_eq!(second[1]["width"].as_f64(), Some(100.0), "{second:?}");
+        assert_eq!(second[1]["height"].as_f64(), Some(30.0), "{second:?}");
+
+        assert!(call_bool(&shared, "__resizeClear"));
+        redraw(&mut visual);
+        assert!(
+            resize_log(&shared).is_empty(),
+            "once stable, further repaints deliver nothing: {:?}",
+            resize_log(&shared)
+        );
+        assert!(call_bool(&shared, "__resizeDisconnectAll"));
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn dom_window_resize_observer_feedback_is_capped_per_frame(cx: &mut TestAppContext) {
+        let (shared, mut visual) = open_app(cx, DOM_RESIZE_APP);
+        assert!(call_bool(&shared, "__resizeLoop"));
+        redraw(&mut visual);
+        let first = resize_log(&shared);
+        assert_eq!(
+            first.len(),
+            MAX_RESIZE_DELIVERY_ROUNDS,
+            "a self-resizing callback stops at the per-frame cap: {first:?}"
+        );
+        assert_eq!(
+            resize_heights(&first),
+            (0..MAX_RESIZE_DELIVERY_ROUNDS as u32)
+                .map(|round| 10.0 + 5.0 * f64::from(round))
+                .collect::<Vec<f64>>(),
+            "each round reports the next grown height"
+        );
+        // The capped frame returned; the leftover entry is delivered on the
+        // next frame, again bounded by the cap.
+        redraw(&mut visual);
+        let second = resize_log(&shared);
+        assert_eq!(
+            second.len(),
+            MAX_RESIZE_DELIVERY_ROUNDS * 2,
+            "the next frame delivers another capped batch: {second:?}"
+        );
+        assert_eq!(
+            second[MAX_RESIZE_DELIVERY_ROUNDS]["height"].as_f64(),
+            Some(10.0 + 5.0 * MAX_RESIZE_DELIVERY_ROUNDS as f64),
+            "the carried-over entry holds the size the cap left pending"
+        );
+        assert!(call_bool(&shared, "__resizeDisconnectAll"));
         drop(visual);
         cx.run_until_parked();
     }

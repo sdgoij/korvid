@@ -62,8 +62,12 @@ joins them.
   focus and timer-driven repaint.
 - Phase 2 slice 1 (CSS custom properties, scrollable overflow with `wheel` and
   `scroll` events, `NodeList`/`HTMLCollection.item`) is implemented; see
-  "Phase 2" below for the decisions and the remaining limitations. Transforms/
-  stacking and observers are the next slices.
+  "Phase 2" below for the decisions and the remaining limitations.
+- Phase 2 slice 2 (`MutationObserver` and `ResizeObserver`) is implemented;
+  `crates/korvid/tests/dom.rs` covers both observers headless and
+  `dom_view.rs`'s `test-support` tests cover GPUI prepaint delivery. See
+  "Phase 2" below for the decisions and the remaining limitations;
+  transforms/z-index stacking are the next slice.
 
 **Phase-1 limitations recorded while implementing task 3:**
 
@@ -234,7 +238,12 @@ naming the DOM exception (`HierarchyRequestError`, `NotFoundError`,
   `domQuerySelector`, `domQuerySelectorAll`, `domMatches`, `domElementsByTag`,
   `domSetViewport`, `domViewport`, `domFlushLayout`, `domBounds`,
   `domComputedStyle`, `domLayoutPasses`, `domPaintList` (the last two are for
-  headless assertions; the GPUI element reads the host tree directly).
+  headless assertions; the GPUI element reads the host tree directly). Phase 2
+  added `domLayoutBounds`, `domScrollTo`, `domScrollMetrics`,
+  `domScrollIntoView`, `domElementFromPoint`, `domSetFocus`,
+  `domActiveElement` and the `ResizeObserver` bridge (`domResizeObserve`,
+  `domResizeUnobserve`, `domResizeClear`, `domResizeTake`);
+  `domSetTextContent` now also returns the created text node handle (`textId`).
 - **Batching:** a mutation call applies to the host tree synchronously (so a
   DOM exception such as `HierarchyRequestError` is raised at the call, exactly
   as in a browser); style and layout recomputation is what is deferred and
@@ -260,7 +269,10 @@ naming the DOM exception (`HierarchyRequestError`, `NotFoundError`,
   `clientHeight`, `getComputedStyle().getPropertyValue`, `window.document`,
   `window.innerWidth`/`innerHeight`, and
   `Node.prototype.addEventListener`/`removeEventListener`/`dispatchEvent` with
-  capture/target/bubble order.
+  capture/target/bubble order. Phase 2 added custom properties, scroll and
+  wheel, `NodeList`/`HTMLCollection`, and the `MutationObserver` and
+  `ResizeObserver` globals (with `__korvid_dom_deliver_resize` for the GPUI
+  prepaint delivery path).
 - **Deviation and limitations recorded while implementing task 2:**
   - Module evaluation is host-free (ADR 017) so a compiled build can carry
     `"korvid/dom"` in the snapshot: the module installs the wrapper classes and
@@ -286,21 +298,23 @@ naming the DOM exception (`HierarchyRequestError`, `NotFoundError`,
     attribute but are not typed in the contract (`setProperty`/
     `getPropertyValue`/`removeProperty`/`cssText` are).
   - Not exposed in phase 1: `innerText`, `contenteditable`, observers
-    (`ResizeObserver`/`MutationObserver`), `tabIndex` accessors, CSSOM
-    stylesheet mutation, `innerHTML`/HTML parser and `document.write`. Task 3
+    (`ResizeObserver`/`MutationObserver`; phase 2 slice 2 adds both),
+    `tabIndex` accessors, CSSOM stylesheet mutation, `innerHTML`/HTML parser
+    and `document.write`. Task 3
     added `focus`/`blur`/`document.activeElement`, `document.elementFromPoint`,
     `domView()` and pointer/key event routing through GPUI; phase 2 slice 1
-    added `NodeList`/`HTMLCollection`, custom properties, scroll and wheel.
-- Phase 2 slice 1 (custom properties, scrollable overflow, `NodeList.item`)
-  landed — see "Phase 2" below; transforms/stacking and observers are the next
-  slices.
+    added `NodeList`/`HTMLCollection`, custom properties, scroll and wheel;
+    phase 2 slice 2 added `MutationObserver` and `ResizeObserver`.
+  - Phase 2 slice 1 (custom properties, scrollable overflow, `NodeList.item`)
+    and slice 2 (`MutationObserver`/`ResizeObserver`) landed — see "Phase 2"
+    below; transforms/z-index stacking are the next slice.
 
 ## Phase 2
 
 ADR 030's phase 2 is "CSS and layout toward the target". Slice 1 is
 implemented and covers CSS custom properties, scrollable overflow and
-`NodeList`/`HTMLCollection`; slice 2 (transforms/stacking contexts) and slice 3
-(observers) are next.
+`NodeList`/`HTMLCollection`; slice 2 adds `MutationObserver` and
+`ResizeObserver`. Transforms/z-index stacking are the next slice.
 
 - **CSS custom properties.** Declarations whose name starts with `--` parse
   into raw token text with the name's case preserved and `!important` split
@@ -346,6 +360,68 @@ implemented and covers CSS custom properties, scrollable overflow and
   `NodeList`; `children`/`getElementsByTagName` return `HTMLCollection`. Both
   are `Array` subclasses (snapshot, not live) with `item(i)` returning `null`
   out of range, installed as globals and declared in the contract.
+- **`MutationObserver`.** Installed as a global by `"korvid/dom"` (declared in
+  the contract but not a named export). Every host mutation originates in a
+  JS wrapper, so records are built in JS right after the bridge call succeeds
+  (a failed call records nothing) and delivered by one coalesced microtask
+  flush with `(records, observer)` in observer registration order. Options are
+  validated with `TypeError`s per spec (`attributeOldValue`/`attributeFilter`
+  require `attributes`, `characterDataOldValue` requires `characterData`, an
+  array-like filter of strings, at least one of `childList`/`attributes`/
+  `characterData`). Observed: `appendChild`/`insertBefore`/`removeChild`/
+  `replaceChild`/`remove()`; element `textContent` (removed old children,
+  added the new text node when non-empty); `Text`/`Comment` `data`/
+  `textContent`/`nodeValue` (`characterData` with `oldValue` when requested);
+  `setAttribute`/`removeAttribute`, `className`, `id`, `classList` and inline
+  `style` writes (`style` attribute). `replaceChild` produces one `childList`
+  record (added `[newChild]`, removed `[oldChild]`); sibling pointers are the
+  ones at the mutation (removed wrappers stay valid); `subtree` matches
+  descendants; detached subtrees are recorded when observed directly; the
+  previous value is only read when a matching observer requested old values.
+  `attributeNamespace` is always `null`; a callback exception is logged with
+  `console.error` without stopping other observers; `takeRecords()` empties
+  the queue without a callback; `disconnect()` clears observations and
+  pending records; records queued by a callback are delivered in the next
+  microtask round, not recursively in the same flush.
+- **`ResizeObserver`.** Installed as a global by `"korvid/dom"` (declared in
+  the contract but not a named export; it replaces the prelude's descriptor
+  `ResizeObserver` in a realm that imports the DOM layer). The host records
+  watches per element (`content-box` default or `border-box`) and computes
+  sizes on layout flushes (`domResizeObserve`/`domResizeUnobserve`/
+  `domResizeClear`/`domResizeTake`), keeping at most one pending entry per
+  `(observer, target)` with the latest sizes. The border box is the laid-out
+  border box; the content box is the border box minus computed border widths
+  and paddings (`web::scroll::content_box`, with percentage padding resolved
+  against the border box width). `contentRect.x`/`y` are the content box's
+  offset from the element's border box origin (border widths plus paddings);
+  a node without a layout box (`display: none`, detached) reports a `0×0`
+  entry first and its real size once laid out. The `box` option selects the
+  box whose size change triggers delivery (`content-box` observes the content
+  box, `border-box` the border box); every entry still carries `contentRect`,
+  `borderBoxSize[0]` and `contentBoxSize[0]`. `observe` validates the target
+  (`Element`) and `options.box` with `TypeError`; observing a target again
+  replaces the options (unobserve/observe, so a fresh initial entry is
+  reported). **Headless:** a coalesced microtask drain runs after DOM
+  mutations, layout reads (`getBoundingClientRect`, `offsetWidth`/`Height`,
+  `scroll*`, `clientWidth`/`Height`, `elementFromPoint`, `offsetLeft`/`Top`),
+  `setViewport` and `observe` while at least one target is observed;
+  `domResizeTake` flushes styles/layout before comparing, so a plain microtask
+  after a mutation is enough. A callback that resizes again chains another
+  drain (up to 64 consecutive microtask rounds, then a warning is logged and
+  further callback-driven rounds stop). **GPUI:** pending entries are
+  delivered from `DomView`'s prepaint right after the layout flush and before
+  painting (`__korvid_dom_deliver_resize`), with the host releasing its state
+  borrow around the JS call and calling `process_effects_app` afterwards; a
+  callback that mutates the DOM schedules the next frame, so a resize caused
+  by appended content is reported on the following frame. Up to 8 delivery
+  rounds run per frame; a callback that forces a layout read after resizing
+  queues entries the same frame's loop would take, so the cap bounds that
+  feedback loop, logs a warning and leaves the remainder for the next frame.
+  Once the host drives delivery for a realm the module stops scheduling
+  microtask drains; observations made before the first frame may still report
+  their initial entry from the microtask drain. Callback exceptions are
+  logged with `console.error` and delivery continues; `disconnect` drops
+  pending entries and stops delivery, `unobserve` stops one target.
 
 **Phase-2 limitations (slice 1):**
 
@@ -366,8 +442,39 @@ implemented and covers CSS custom properties, scrollable overflow and
   counts in the outer extent.
 - Custom property escapes are literal, `var()` inside quoted strings is not
   recognised, `url()` is not special-cased, and `revert` is unsupported.
-- Still ahead for phase 2: transforms/stacking (`z-index`, `opacity`) and
-  observers (`ResizeObserver`/`MutationObserver`).
+
+**Phase-2 limitations (slice 2, observers):**
+
+- `MutationObserver` records are created in JS right after the host mutation
+  succeeded; there is no host-side observer queue. Consecutive mutations the
+  DOM spec would coalesce (e.g. two `setAttribute` calls) are delivered as
+  separate records, one per wrapper call; delivery is a microtask flush after
+  the mutation rather than the browser's exact notify timing. A move of an
+  already-attached node detaches silently on the host and records one
+  `childList` record on the new parent (no removal record on the old parent);
+  `replaceChild(node, node)` and `insertBefore(node, node)` are host no-ops and
+  record nothing. `attributeNamespace` is always `null`. Without
+  `attributeOldValue` no previous value is read, so a same-value `setAttribute`
+  or a `removeAttribute` of an absent attribute still records; an
+  `attributeFilter` entry matches the ASCII-lowercased attribute name (HTML
+  semantics). `document.textContent` still throws `NotSupportedError` and
+  records nothing.
+- `ResizeObserver`: headless delivery is a microtask drain after mutations and
+  reads (a documented simplification of "before paint in the same frame"); a
+  callback that resizes again is chained through microtask rounds capped at 64
+  per chain. GPUI delivers from prepaint after the layout flush and before
+  paint, with at most 8 delivery rounds per frame (warning logged; leftovers
+  next frame). At most one pending entry per `(observer, target)` is kept and
+  replaced with the latest sizes before delivery (browser batching reports the
+  current size once per delivery round). `contentRect.x`/`y` are relative to
+  the element's border box origin (border + padding offsets), not the
+  viewport; percentage padding resolves against the border box width. Nodes
+  without a layout box (`display: none`, detached) report `0×0` entries until
+  laid out. Re-observing a target reports a fresh initial entry. Importing
+  `"korvid/dom"` replaces the prelude's descriptor `ResizeObserver` global.
+  Observations made before the first GPUI frame may report their initial entry
+  from the microtask drain instead of prepaint.
+- Still ahead for phase 2: transforms/stacking (`z-index`, `opacity`).
 
 ## Task order
 

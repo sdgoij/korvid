@@ -26,7 +26,7 @@ fn next_generation() -> u32 {
 ///
 /// The fields are private so callers cannot fabricate a handle: every `DomId`
 /// comes from creating or inserting a node in some `Dom`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DomId {
     index: u32,
     generation: u32,

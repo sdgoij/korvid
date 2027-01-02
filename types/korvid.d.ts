@@ -3205,6 +3205,210 @@ declare module "korvid/dom" {
   export interface HTMLCollection extends NodeList {}
 
   /**
+   * A `MutationObserver` record. Records are plain objects delivered in the microtask
+   * flush after the mutation; consecutive mutations that the DOM spec would coalesce are
+   * delivered as separate records. A move of an attached node records one `childList`
+   * record on the new parent; `replaceChild` records one `childList` record with added
+   * `[newChild]` and removed `[oldChild]`.
+   */
+  export interface MutationRecord {
+    /**
+     * `childList`, `attributes` or `characterData`.
+     */
+    readonly type: string;
+
+    /**
+     * The node the mutation applied to.
+     */
+    readonly target: Node;
+
+    /**
+     * Nodes inserted by a `childList` mutation; empty otherwise.
+     */
+    readonly addedNodes: NodeList;
+
+    /**
+     * Nodes removed by a `childList` mutation; empty otherwise.
+     */
+    readonly removedNodes: NodeList;
+
+    /**
+     * The previous sibling of the inserted/removed node at the mutation; `null` when none or for non-tree records.
+     */
+    readonly previousSibling: Node | null;
+
+    /**
+     * The next sibling of the inserted/removed node at the mutation; `null` when none or for non-tree records.
+     */
+    readonly nextSibling: Node | null;
+
+    /**
+     * The changed attribute's lowercased name for `attributes` records; `null` otherwise.
+     */
+    readonly attributeName: string | null;
+
+    /**
+     * Always `null` (no namespaced attributes in this subset).
+     */
+    readonly attributeNamespace: string | null;
+
+    /**
+     * The previous attribute or character data value when the observer requested old values; `null` otherwise.
+     */
+    readonly oldValue: string | null;
+  }
+
+  /**
+   * Options accepted by `MutationObserver.observe`; at least one of `childList`,
+   * `attributes` or `characterData` must be true, `attributeOldValue`/`attributeFilter`
+   * require `attributes`, and `characterDataOldValue` requires `characterData`.
+   */
+  export interface MutationObserverInit {
+    /**
+     * Observe child node additions/removals.
+     */
+    childList?: boolean;
+
+    /**
+     * Observe attribute changes.
+     */
+    attributes?: boolean;
+
+    /**
+     * Observe text/comment data changes.
+     */
+    characterData?: boolean;
+
+    /**
+     * Also observe descendants of the target.
+     */
+    subtree?: boolean;
+
+    /**
+     * Record the previous attribute value (`attributes` must be true).
+     */
+    attributeOldValue?: boolean;
+
+    /**
+     * Record the previous character data (`characterData` must be true).
+     */
+    characterDataOldValue?: boolean;
+
+    /**
+     * Only report records for these lowercased attribute names (`attributes` must be true).
+     */
+    attributeFilter?: string[];
+  }
+
+  /**
+   * Installed as `globalThis.MutationObserver` by the `"korvid/dom"` module (not a
+   * named export). Records are created in JS right after the host mutation succeeded.
+   */
+  export interface MutationObserver {
+    /**
+     * Start observing `target`. A second call on the same target replaces its
+     * options; observing again after `disconnect` re-registers. Invalid options throw
+     * `TypeError`. The callback is constructed with `new MutationObserver(callback)` and is
+     * called as `callback(records, observer)` in the microtask after the mutation.
+     */
+    observe(target: Node, options?: MutationObserverInit): void;
+
+    /**
+     * Stop observing and drop pending records (no callback runs for them).
+     */
+    disconnect(): void;
+
+    /**
+     * Return the pending records and empty the queue (no callback runs for them).
+     */
+    takeRecords(): MutationRecord[];
+  }
+
+  /**
+   * The box a `ResizeObserver` watches.
+   */
+  export type ResizeObserverBoxOptions = "content-box" | "border-box";
+
+  /**
+   * Options accepted by `ResizeObserver.observe`.
+   */
+  export interface ResizeObserverOptions {
+    /**
+     * The observed box; `"content-box"` when omitted.
+     */
+    box?: ResizeObserverBoxOptions;
+  }
+
+  /**
+   * One entry of `borderBoxSize`/`contentBoxSize`.
+   */
+  export interface ResizeObserverSize {
+    /**
+     * Horizontal size in CSS px.
+     */
+    readonly inlineSize: number;
+
+    /**
+     * Vertical size in CSS px.
+     */
+    readonly blockSize: number;
+  }
+
+  /**
+   * One size report per observed element in a `ResizeObserver` callback. A node
+   * without a layout box (detached or `display: none`) reports zeros.
+   */
+  export interface ResizeObserverEntry {
+    /**
+     * The observed element.
+     */
+    readonly target: Element;
+
+    /**
+     * The content box; `x`/`y` are its offset from the element's border box
+     * origin (border widths plus paddings), `width`/`height` exclude borders and paddings.
+     */
+    readonly contentRect: DOMRect;
+
+    /**
+     * One element with the laid-out border box size.
+     */
+    readonly borderBoxSize: ResizeObserverSize[];
+
+    /**
+     * One element with the content box size (border box minus border widths and paddings).
+     */
+    readonly contentBoxSize: ResizeObserverSize[];
+  }
+
+  /**
+   * Installed as `globalThis.ResizeObserver` by the `"korvid/dom"` module (not a
+   * named export; it replaces the prelude's descriptor `ResizeObserver` in a realm that
+   * imports the DOM layer). Constructed with `new ResizeObserver(callback)`; the callback
+   * is called as `callback(entries, observer)`. Sizes are computed by the host on layout
+   * flushes; delivery runs from the GPUI prepaint path (before painting) and from a
+   * coalesced microtask drain in headless runs.
+   */
+  export interface ResizeObserver {
+    /**
+     * Start observing an element. Observing the same target again replaces the box
+     * options and reports a fresh initial entry. A non-element target or unsupported box
+     * throws `TypeError`.
+     */
+    observe(target: Element, options?: ResizeObserverOptions): void;
+
+    /**
+     * Stop observing one element.
+     */
+    unobserve(target: Element): void;
+
+    /**
+     * Stop observing every element and drop pending entries.
+     */
+    disconnect(): void;
+  }
+
+  /**
    * Options accepted by `scrollTo`/`scrollBy`.
    */
   export interface ScrollToOptions {

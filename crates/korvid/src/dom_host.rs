@@ -39,7 +39,7 @@
 //! number of pending mutations; a second read with no mutation in between runs
 //! none (`LayoutEngine::layout_passes()` counts them).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde_json::{Map, Value as Json, json};
@@ -47,11 +47,96 @@ use web::{
     AlignItems, AlignSelf, BorderStyle, BoxSizing, ComputedStyle, Display, Dom, DomError, DomId, Edges, FlexDirection,
     FlexWrap, JustifyContent, LayoutEngine, LengthValue, LineHeight, NodeKind, Overflow, PaintItem, Position, Rgba,
     ScrollMetrics, ScrollState, SizeValue, StyleEngine, TextAlign, TextMeasure, Visibility, WhiteSpace,
-    build_paint_list, hit_test, parse_selector_list, parse_stylesheet,
+    build_paint_list, content_box, hit_test, parse_selector_list, parse_stylesheet,
 };
 
 /// Viewport used until `domSetViewport` is called (headless and pre-window).
 const DEFAULT_VIEWPORT: (f32, f32) = (800.0, 600.0);
+
+/// Maximum `ResizeObserver` delivery rounds a single GPUI frame runs before
+/// logging a warning and leaving the remaining entries for the next frame. It
+/// bounds a callback that keeps resizing an observed box every round.
+pub(crate) const MAX_RESIZE_DELIVERY_ROUNDS: usize = 8;
+
+/// Which box a `ResizeObserver` watches (`observe(target, { box })`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizeBoxKind {
+    ContentBox,
+    BorderBox,
+}
+
+impl ResizeBoxKind {
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "content-box" => Some(Self::ContentBox),
+            "border-box" => Some(Self::BorderBox),
+            _ => None,
+        }
+    }
+}
+
+/// The measured boxes of one observed node in CSS px.
+///
+/// `content_x`/`content_y` are the content box's offset from the node's border
+/// box origin (the computed border widths plus paddings on the top/left edges);
+/// `content_width`/`content_height` exclude borders and paddings;
+/// `border_width`/`border_height` are the laid-out border box. A node without a
+/// layout box (detached or `display: none`) measures as all zeros.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ResizeMetrics {
+    content_x: f32,
+    content_y: f32,
+    content_width: f32,
+    content_height: f32,
+    border_width: f32,
+    border_height: f32,
+}
+
+impl ResizeMetrics {
+    const ZERO: Self = Self {
+        content_x: 0.0,
+        content_y: 0.0,
+        content_width: 0.0,
+        content_height: 0.0,
+        border_width: 0.0,
+        border_height: 0.0,
+    };
+
+    /// The `(width, height)` of the box the watch observes; change detection
+    /// compares only this pair, so a content-box watch does not fire when only
+    /// a border width changes and a border-box watch does not fire when only
+    /// padding changes.
+    fn observed_size(&self, kind: ResizeBoxKind) -> (f32, f32) {
+        match kind {
+            ResizeBoxKind::ContentBox => (self.content_width, self.content_height),
+            ResizeBoxKind::BorderBox => (self.border_width, self.border_height),
+        }
+    }
+}
+
+/// One JS observer's registration on a node: the watched box and the selected
+/// box size at its last reported entry (`None` until the first observation is
+/// delivered).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ResizeWatch {
+    box_kind: ResizeBoxKind,
+    last: Option<(f32, f32)>,
+}
+
+/// Every JS observer watching one node.
+#[derive(Debug, Default)]
+struct ResizeObservation {
+    watchers: BTreeMap<u64, ResizeWatch>,
+}
+
+/// A queued `ResizeObserver` entry. At most one entry per `(observer, target)`
+/// is kept, holding the latest sizes measured by the most recent flush.
+#[derive(Debug, Clone, Copy)]
+struct PendingResize {
+    observer: u64,
+    target: DomId,
+    metrics: ResizeMetrics,
+}
 
 /// A failed bridge operation: the DOM exception name plus a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +200,11 @@ pub(crate) struct DomHost {
     /// Number of [`DomHost::prepare_paint`] calls (one per GPUI `DomView`
     /// prepaint); tests assert that a DOM window repainted after an event.
     paint_count: u64,
+    /// `ResizeObserver` watches per observed node (BTreeMap so entries are
+    /// collected and reported in a deterministic order).
+    resize_observations: BTreeMap<DomId, ResizeObservation>,
+    /// Queued resize entries, one per `(observer, target)` with the latest size.
+    pending_resizes: Vec<PendingResize>,
 }
 
 impl DomHost {
@@ -138,6 +228,8 @@ impl DomHost {
             focused: None,
             dirty_generation: 0,
             paint_count: 0,
+            resize_observations: BTreeMap::new(),
+            pending_resizes: Vec::new(),
         };
         let document = host.dom.document();
         host.register(document);
@@ -202,18 +294,215 @@ impl DomHost {
     /// Flushes styles and layout and returns the display list for painting.
     pub(crate) fn prepare_paint(&mut self) -> web::PaintList {
         self.paint_count = self.paint_count.saturating_add(1);
-        self.refresh_stylesheets();
-        let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
+        let _ = self.flush_style_and_layout();
         let document = self.dom.document();
         build_paint_list(&self.dom, &mut self.styles, &self.layout, &self.scroll, document)
     }
 
     /// Flushes styles and layout and returns the topmost element at `(x, y)`.
     pub(crate) fn hit_element(&mut self, x: f32, y: f32) -> Option<DomId> {
-        self.refresh_stylesheets();
-        let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
+        let _ = self.flush_style_and_layout();
         let document = self.dom.document();
         hit_test(&self.dom, &mut self.styles, &self.layout, &self.scroll, document, x, y)
+    }
+
+    /// The one place styles and layout are flushed: refreshes `<style>` sheets,
+    /// runs a layout pass when anything is dirty and collects `ResizeObserver`
+    /// size changes from the resulting layout. Returns whether a layout pass
+    /// ran. Nothing is collected when no node is observed.
+    fn flush_style_and_layout(&mut self) -> bool {
+        self.refresh_stylesheets();
+        let ran = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
+        self.collect_resize_entries();
+        ran
+    }
+
+    /// Measures the border and content boxes of an observed node. A node
+    /// without a layout box (`display: none`, detached) measures as zero-size.
+    fn resize_metrics(&mut self, node: DomId) -> ResizeMetrics {
+        let Some(border) = self.layout.bounds(&self.dom, node) else {
+            return ResizeMetrics::ZERO;
+        };
+        let Some(style) = self.styles.computed(&self.dom, node) else {
+            return ResizeMetrics::ZERO;
+        };
+        let content = content_box(border, style);
+        ResizeMetrics {
+            content_x: content.x - border.x,
+            content_y: content.y - border.y,
+            content_width: content.width,
+            content_height: content.height,
+            border_width: border.width.max(0.0),
+            border_height: border.height.max(0.0),
+        }
+    }
+
+    /// Compares each observed node's current box sizes with every watcher's
+    /// last reported size. A changed size (or a watcher's first observation)
+    /// queues one pending entry per `(observer, target)` holding the latest
+    /// measured sizes; a later flush before delivery replaces that entry rather
+    /// than appending a second one.
+    fn collect_resize_entries(&mut self) {
+        if self.resize_observations.is_empty() {
+            return;
+        }
+        let nodes: Vec<DomId> = self.resize_observations.keys().copied().collect();
+        let mut measured = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let metrics = self.resize_metrics(node);
+            measured.push((node, metrics));
+        }
+        let mut changed: Vec<(u64, DomId, ResizeMetrics)> = Vec::new();
+        for (node, metrics) in measured {
+            let Some(observation) = self.resize_observations.get_mut(&node) else {
+                continue;
+            };
+            for (&observer, watch) in observation.watchers.iter_mut() {
+                let current = metrics.observed_size(watch.box_kind);
+                if watch.last == Some(current) {
+                    continue;
+                }
+                watch.last = Some(current);
+                changed.push((observer, node, metrics));
+            }
+        }
+        for (observer, target, metrics) in changed {
+            if let Some(entry) = self
+                .pending_resizes
+                .iter_mut()
+                .find(|entry| entry.observer == observer && entry.target == target)
+            {
+                entry.metrics = metrics;
+            } else {
+                self.pending_resizes.push(PendingResize {
+                    observer,
+                    target,
+                    metrics,
+                });
+            }
+        }
+    }
+
+    /// `domResizeObserve(node, observerId, box)`: registers `observerId` watching
+    /// the element's content box (`"content-box"`, default) or border box.
+    /// Re-observing the same target replaces the watch and resets its last
+    /// reported size, so the next flush queues an initial entry.
+    pub(crate) fn resize_observe(&mut self, node: &str, observer: u64, box_kind: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        if self.dom.node(id).is_none() {
+            return Err(DomHostError::unknown_handle(node));
+        }
+        if !matches!(self.dom.kind(id), Some(NodeKind::Element { .. })) {
+            return Err(DomHostError::new(
+                "NotSupportedError",
+                "ResizeObserver can only observe elements",
+            ));
+        }
+        let Some(kind) = ResizeBoxKind::parse(box_kind) else {
+            return Err(DomHostError::new(
+                "TypeError",
+                format!("unsupported ResizeObserver box `{box_kind}`"),
+            ));
+        };
+        self.resize_observations.entry(id).or_default().watchers.insert(
+            observer,
+            ResizeWatch {
+                box_kind: kind,
+                last: None,
+            },
+        );
+        self.pending_resizes
+            .retain(|entry| !(entry.observer == observer && entry.target == id));
+        // A GPUI window drives delivery from prepaint (`__korvid_dom_deliver_resize`),
+        // so the module suppresses its microtask drain once it learns the host
+        // is window-backed; headless stays microtask-driven.
+        let host_driven = self.gpui_measure || !self.windows.is_empty();
+        Ok(json!({ "hostDriven": host_driven }))
+    }
+
+    /// `domResizeUnobserve(node, observerId)`: drops one observer's watch on a
+    /// node and any pending entry for that pair.
+    pub(crate) fn resize_unobserve(&mut self, node: &str, observer: u64) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        if self.dom.node(id).is_none() {
+            return Err(DomHostError::unknown_handle(node));
+        }
+        self.drop_resize_watch(id, observer);
+        Ok(json!({}))
+    }
+
+    fn drop_resize_watch(&mut self, node: DomId, observer: u64) {
+        let empty = match self.resize_observations.get_mut(&node) {
+            Some(observation) => {
+                observation.watchers.remove(&observer);
+                observation.watchers.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            self.resize_observations.remove(&node);
+        }
+        self.pending_resizes
+            .retain(|entry| !(entry.observer == observer && entry.target == node));
+    }
+
+    /// `domResizeClear(observerId)`: `disconnect()` drops every watch of one
+    /// observer and its pending entries.
+    pub(crate) fn resize_clear(&mut self, observer: u64) -> DomHostResult {
+        self.resize_observations.retain(|_, observation| {
+            observation.watchers.remove(&observer);
+            !observation.watchers.is_empty()
+        });
+        self.pending_resizes.retain(|entry| entry.observer != observer);
+        Ok(json!({}))
+    }
+
+    /// `domResizeTake()`: flushes styles/layout (so a plain microtask after a
+    /// mutation sees current sizes), collects size changes and returns and
+    /// clears the pending entries: one per `(observer, target)` with the latest
+    /// sizes. `contentRect.x`/`y` are the content box's offset from the
+    /// element's border box origin; `width`/`height` and the `contentBoxSize`
+    /// entry exclude borders and paddings; `borderBoxSize` is the laid-out
+    /// border box.
+    pub(crate) fn resize_take(&mut self) -> DomHostResult {
+        if self.resize_observations.is_empty() && self.pending_resizes.is_empty() {
+            return Ok(json!({ "entries": [] }));
+        }
+        let _ = self.flush_style_and_layout();
+        // A clean flush still reports watches that have not had a first entry
+        // (a just-registered observation has no last size to compare).
+        self.collect_resize_entries();
+        let pending = std::mem::take(&mut self.pending_resizes);
+        let mut entries = Vec::with_capacity(pending.len());
+        for entry in pending {
+            let target = self.require_js_id(entry.target)?;
+            let metrics = entry.metrics;
+            entries.push(json!({
+                "observer": entry.observer,
+                "target": target,
+                "contentRect": {
+                    "x": metrics.content_x,
+                    "y": metrics.content_y,
+                    "width": metrics.content_width,
+                    "height": metrics.content_height,
+                },
+                "borderBoxSize": {
+                    "inlineSize": metrics.border_width,
+                    "blockSize": metrics.border_height,
+                },
+                "contentBoxSize": {
+                    "inlineSize": metrics.content_width,
+                    "blockSize": metrics.content_height,
+                },
+            }));
+        }
+        Ok(json!({ "entries": entries }))
+    }
+
+    /// Whether a resize entry is waiting for delivery (checked by the GPUI
+    /// prepaint loop).
+    pub(crate) fn has_pending_resize_entries(&self) -> bool {
+        !self.pending_resizes.is_empty()
     }
 
     /// The focused element, falling back to `<body>` when the focused node was
@@ -509,8 +798,10 @@ impl DomHost {
     }
 
     /// `Node.textContent` setter: an element's children are replaced by one
-    /// text node (or removed when `text` is empty); text and comment nodes get
-    /// their data replaced; the document node rejects the assignment.
+    /// text node (or removed when `text` is empty) and the created text node's
+    /// handle is returned as `textId` (null when none was created or the node
+    /// is not an element); text and comment nodes get their data replaced; the
+    /// document node rejects the assignment.
     pub(crate) fn set_text_content(&mut self, node: &str, text: &str) -> DomHostResult {
         let id = self.js_to_id(node)?;
         let kind = self
@@ -519,6 +810,7 @@ impl DomHost {
             .cloned()
             .ok_or_else(|| DomHostError::unknown_handle(node))?;
         let style_dirty = self.involves_style(id);
+        let mut created_text: Option<DomId> = None;
         match kind {
             NodeKind::Text { .. } | NodeKind::Comment { .. } => {
                 self.dom.set_text_data(id, text).map_err(DomHostError::dom)?;
@@ -537,6 +829,7 @@ impl DomHost {
                     self.styles.mark_dirty(text_id);
                     self.layout.mark_dirty(text_id);
                     self.layout.mark_dirty(id);
+                    created_text = Some(text_id);
                 }
             }
             NodeKind::Document => {
@@ -551,7 +844,11 @@ impl DomHost {
         }
         self.mark_style_and_layout_dirty(id);
         self.mark_changed();
-        Ok(json!({}))
+        let text_id = match created_text {
+            Some(text_id) => Json::String(self.require_js_id(text_id)?),
+            None => Json::Null,
+        };
+        Ok(json!({ "textId": text_id }))
     }
 
     pub(crate) fn parent(&self, node: &str) -> DomHostResult {
@@ -672,8 +969,7 @@ impl DomHost {
     }
 
     pub(crate) fn flush_layout(&mut self) -> DomHostResult {
-        self.refresh_stylesheets();
-        let ran = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
+        let ran = self.flush_style_and_layout();
         Ok(json!({ "ran": ran }))
     }
 
@@ -682,8 +978,7 @@ impl DomHost {
         if self.dom.node(id).is_none() {
             return Err(DomHostError::unknown_handle(node));
         }
-        self.refresh_stylesheets();
-        let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
+        let _ = self.flush_style_and_layout();
         // `getBoundingClientRect` reflects ancestor scroll offsets, matching
         // what paint draws; `layoutBounds` keeps the un-scrolled layout box
         // behind `offsetLeft`/`offsetTop`.
@@ -707,8 +1002,7 @@ impl DomHost {
         if self.dom.node(id).is_none() {
             return Err(DomHostError::unknown_handle(node));
         }
-        self.refresh_stylesheets();
-        let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
+        let _ = self.flush_style_and_layout();
         let bounds = match self.layout.bounds(&self.dom, id) {
             Some(rect) => json!({
                 "x": rect.x,
@@ -730,8 +1024,7 @@ impl DomHost {
         if self.dom.node(id).is_none() {
             return Err(DomHostError::unknown_handle(node));
         }
-        self.refresh_stylesheets();
-        let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
+        let _ = self.flush_style_and_layout();
         let result = web::scroll_to(
             &self.dom,
             &mut self.styles,
@@ -761,8 +1054,7 @@ impl DomHost {
         if self.dom.node(id).is_none() {
             return Err(DomHostError::unknown_handle(node));
         }
-        self.refresh_stylesheets();
-        let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
+        let _ = self.flush_style_and_layout();
         let metrics =
             web::scroll_metrics(&self.dom, &mut self.styles, &self.layout, &self.scroll, id).unwrap_or(ScrollMetrics {
                 scroll_width: 0.0,
@@ -790,8 +1082,7 @@ impl DomHost {
         if self.dom.node(id).is_none() {
             return Err(DomHostError::unknown_handle(node));
         }
-        self.refresh_stylesheets();
-        let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
+        let _ = self.flush_style_and_layout();
         let scrolled = web::scroll_into_view(&self.dom, &mut self.styles, &self.layout, &mut self.scroll, id);
         if !scrolled.is_empty() {
             self.mark_changed();
@@ -804,8 +1095,7 @@ impl DomHost {
     /// self of `target` by `(delta_x, delta_y)`; returns the scrolled node when
     /// its offset changed (bumping the dirty generation).
     pub(crate) fn wheel_scroll_at(&mut self, target: DomId, delta_x: f32, delta_y: f32) -> Option<DomId> {
-        self.refresh_stylesheets();
-        let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
+        let _ = self.flush_style_and_layout();
         let (node, result) = web::wheel_scroll(
             &self.dom,
             &mut self.styles,
@@ -842,8 +1132,7 @@ impl DomHost {
     }
 
     pub(crate) fn paint_list(&mut self) -> DomHostResult {
-        self.refresh_stylesheets();
-        let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
+        let _ = self.flush_style_and_layout();
         let document = self.dom.document();
         let list = build_paint_list(&self.dom, &mut self.styles, &self.layout, &self.scroll, document);
         let items: Vec<Json> = list.items.iter().map(paint_item_json).collect();

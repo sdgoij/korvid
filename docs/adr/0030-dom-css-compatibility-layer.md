@@ -313,3 +313,50 @@ flowchart LR
     `NodeList` and `children`/`getElementsByTagName` an `HTMLCollection`, both
     snapshots implemented as `Array` subclasses with `item(i)` returning
     `null` out of range; installed as globals and declared in the contract.
+- 2027-01-02: phase 2 slice 2 (`docs/dom-layer.md` "Phase 2") landed
+  `MutationObserver` and `ResizeObserver`, installed as globals by
+  `"korvid/dom"` and declared in the contract without becoming named exports.
+  Decisions settled:
+  - **MutationObserver records live in JS.** All host mutations come from the
+    JS wrappers (host-initiated focus/wheel actions do not mutate the tree), so
+    each wrapper records right after the bridge call succeeded and a failed
+    call records nothing. Consecutive mutations the DOM spec would coalesce
+    are delivered as separate records (one per wrapper call) in a microtask
+    flush; a move of an attached node records one `childList` record on the
+    new parent, `replaceChild` records one `childList` record with
+    `addedNodes = [newChild]` and `removedNodes = [oldChild]`, sibling pointers
+    are the ones at the mutation, and `attributeNamespace` is always `null`.
+    The previous value is read only when a matching observer requested
+    `attributeOldValue`/`characterDataOldValue`; without it a same-value
+    `setAttribute` or an absent `removeAttribute` still records. `attributeFilter`
+    matches ASCII-lowercased attribute names. Invalid options throw
+    `TypeError`; a second `observe` on the same target replaces its options;
+    callback exceptions are logged with `console.error` without stopping the
+    flush; `takeRecords`/`disconnect` empty pending records; callback-queued
+    records are delivered in the next microtask round. `document.textContent`
+    keeps its `NotSupportedError` and records nothing. `domSetTextContent`
+    now returns the created text node's handle (`textId`) so the wrapper can
+    report it in `addedNodes`.
+  - **ResizeObserver is host-assisted.** `DomHost` tracks per-node watches
+    (`content-box` default or `border-box`, several observers per node) and
+    computes sizes on every style/layout flush: the border box is the laid-out
+    border box, the content box subtracts computed border widths and paddings
+    through a new `web::scroll::content_box` helper (percentage padding
+    resolves against the border box width). `contentRect.x`/`y` are the
+    content box's offset from the element's border box origin; a node without
+    a layout box reports a `0×0` entry until laid out. At most one pending
+    entry per `(observer, target)` is kept with the latest sizes and replaced
+    by later flushes before delivery. The watched box selects change
+    detection; entries always carry `contentRect`, `borderBoxSize` and
+    `contentBoxSize`. New bridge functions: `domResizeObserve` (returns
+    `hostDriven`, true once a GPUI window paints the document),
+    `domResizeUnobserve`, `domResizeClear`, `domResizeTake` (flushes
+    styles/layout before comparing). Headless delivery is a coalesced
+    microtask drain after mutations, layout reads, `setViewport` and `observe`
+    (chain capped at 64 microtask rounds); GPUI delivery runs from `DomView`
+    prepaint after the layout flush and before paint via
+    `__korvid_dom_deliver_resize`, with the state borrow released around the
+    JS call and `process_effects_app` afterwards, capped at 8 delivery rounds
+    per frame (warning logged, leftovers next frame). Once the host drives
+    delivery the module suppresses microtask drains. Importing `"korvid/dom"`
+    replaces the prelude's descriptor `ResizeObserver` in that realm.

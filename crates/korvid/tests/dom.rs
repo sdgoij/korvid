@@ -1561,3 +1561,921 @@ export default async function main(app) {
         );
     }
 }
+
+#[test]
+fn mutation_observer_validates_options_and_records_tree_mutations() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  const typeError = (fn) => {
+    try {
+      fn();
+      return "none";
+    } catch (error) {
+      return error instanceof TypeError ? "TypeError" : error.name + ":" + error.message;
+    }
+  };
+  eq("global", typeof MutationObserver, "function");
+  eq("badCallback", typeError(() => new MutationObserver(null)), "TypeError");
+  const probe = document.createElement("div");
+  document.body.appendChild(probe);
+  eq("badTarget", typeError(() => new MutationObserver(() => {}).observe("x", { childList: true })), "TypeError");
+  eq("badOptionsPrimitive", typeError(() => new MutationObserver(() => {}).observe(probe, "x")), "TypeError");
+  eq("noTypes", typeError(() => new MutationObserver(() => {}).observe(probe, {})), "TypeError");
+  eq("noOptions", typeError(() => new MutationObserver(() => {}).observe(probe)), "TypeError");
+  eq("attributeOldValueNeedsAttributes", typeError(() => new MutationObserver(() => {}).observe(probe, { attributeOldValue: true })), "TypeError");
+  eq("attributeFilterNeedsAttributes", typeError(() => new MutationObserver(() => {}).observe(probe, { attributeFilter: ["id"] })), "TypeError");
+  eq("characterDataOldValueNeedsCharacterData", typeError(() => new MutationObserver(() => {}).observe(probe, { characterDataOldValue: true })), "TypeError");
+  eq("attributeFilterString", typeError(() => new MutationObserver(() => {}).observe(probe, { attributes: true, attributeFilter: "id" })), "TypeError");
+  eq("attributeFilterNull", typeError(() => new MutationObserver(() => {}).observe(probe, { attributes: true, attributeFilter: null })), "TypeError");
+  eq("attributeFilterNumber", typeError(() => new MutationObserver(() => {}).observe(probe, { attributes: true, attributeFilter: 5 })), "TypeError");
+  eq("arrayLikeFilterAccepted", typeError(() => {
+    const ok = new MutationObserver(() => {});
+    ok.observe(probe, { attributes: true, attributeFilter: { 0: "id", length: 1 } });
+    ok.disconnect();
+  }), "none");
+
+  // appendChild / insertBefore batch: records are queued, not delivered synchronously.
+  const parent = document.createElement("div");
+  document.body.appendChild(parent);
+  const batches = [];
+  const observer = new MutationObserver(function (records, self) {
+    batches.push({ records: records, selfIsObserver: self === observer, thisIsObserver: this === observer });
+  });
+  observer.observe(parent, { childList: true });
+  const a = document.createElement("span");
+  const b = document.createElement("em");
+  const c = document.createElement("strong");
+  parent.appendChild(a);
+  parent.appendChild(b);
+  parent.insertBefore(c, b);
+  eq("notSynchronous", batches.length, 0);
+  await Promise.resolve();
+  eq("batchedIntoOneCallback", batches.length, 1);
+  const batch = batches[0];
+  eq("callbackArgs", batch.selfIsObserver && batch.thisIsObserver, true);
+  eq("batchLength", batch.records.length, 3);
+  const appendA = batch.records[0];
+  eq("appendType", appendA.type, "childList");
+  eq("appendTarget", appendA.target, parent);
+  eq("appendAddedIsNodeList", appendA.addedNodes instanceof NodeList, true);
+  eq("appendAdded", appendA.addedNodes.length === 1 && appendA.addedNodes[0] === a, true);
+  eq("appendRemovedEmpty", appendA.removedNodes.length, 0);
+  eq("appendSiblings", appendA.previousSibling === null && appendA.nextSibling === null, true);
+  eq("appendFields", appendA.attributeName === null && appendA.attributeNamespace === null && appendA.oldValue === null, true);
+  eq("appendBPrevious", batch.records[1].previousSibling, a);
+  eq("appendBAdded", batch.records[1].addedNodes[0], b);
+  eq("insertBeforePrevious", batch.records[2].previousSibling, a);
+  eq("insertBeforeNext", batch.records[2].nextSibling, b);
+  eq("insertBeforeAdded", batch.records[2].addedNodes[0], c);
+  observer.disconnect();
+
+  // removeChild: sibling pointers as they were at removal; removed wrapper stays valid.
+  const removeParent = document.createElement("div");
+  document.body.appendChild(removeParent);
+  const r1 = document.createElement("span");
+  const r2 = document.createElement("em");
+  const r3 = document.createElement("strong");
+  removeParent.appendChild(r1);
+  removeParent.appendChild(r2);
+  removeParent.appendChild(r3);
+  const removeRecords = [];
+  const removeObserver = new MutationObserver((records) => removeRecords.push(...records));
+  removeObserver.observe(removeParent, { childList: true });
+  const removeReturned = removeParent.removeChild(r2);
+  await Promise.resolve();
+  eq("removeReturnsSame", removeReturned, r2);
+  eq("removeRecordCount", removeRecords.length, 1);
+  eq("removeAddedEmpty", removeRecords[0].addedNodes.length, 0);
+  eq("removeRemoved", removeRecords[0].removedNodes.length === 1 && removeRecords[0].removedNodes[0] === r2, true);
+  eq("removeSiblings", removeRecords[0].previousSibling === r1 && removeRecords[0].nextSibling === r3, true);
+  eq("removedWrapperDetached", r2.parentNode, null);
+  removeObserver.disconnect();
+
+  // replaceChild: one childList record with added [new] and removed [old].
+  const replaceParent = document.createElement("div");
+  document.body.appendChild(replaceParent);
+  const old1 = document.createElement("span");
+  const sibling = document.createElement("em");
+  replaceParent.appendChild(old1);
+  replaceParent.appendChild(sibling);
+  const replaceRecords = [];
+  const replaceObserver = new MutationObserver((records) => replaceRecords.push(...records));
+  replaceObserver.observe(replaceParent, { childList: true });
+  const replacement = document.createElement("strong");
+  replaceParent.replaceChild(replacement, old1);
+  await Promise.resolve();
+  eq("replaceSingleRecord", replaceRecords.length, 1);
+  eq("replaceAdded", replaceRecords[0].addedNodes.length === 1 && replaceRecords[0].addedNodes[0] === replacement, true);
+  eq("replaceRemoved", replaceRecords[0].removedNodes.length === 1 && replaceRecords[0].removedNodes[0] === old1, true);
+  eq("replaceSiblings", replaceRecords[0].previousSibling === null && replaceRecords[0].nextSibling === sibling, true);
+  replaceObserver.disconnect();
+
+  // Node.remove() records on the parent.
+  const removeSelfParent = document.createElement("div");
+  document.body.appendChild(removeSelfParent);
+  const kept = document.createElement("span");
+  const gone = document.createElement("em");
+  removeSelfParent.appendChild(kept);
+  removeSelfParent.appendChild(gone);
+  const selfRecords = [];
+  const selfObserver = new MutationObserver((records) => selfRecords.push(...records));
+  selfObserver.observe(removeSelfParent, { childList: true });
+  gone.remove();
+  await Promise.resolve();
+  eq("removeSelfRecord", selfRecords.length, 1);
+  eq("removeSelfTarget", selfRecords[0].target, removeSelfParent);
+  eq("removeSelfRemoved", selfRecords[0].removedNodes[0], gone);
+  eq("removeSelfSibling", selfRecords[0].previousSibling, kept);
+  selfObserver.disconnect();
+
+  // Element.textContent replaces children: removed old children, added the new text node.
+  const textParent = document.createElement("div");
+  document.body.appendChild(textParent);
+  const t1 = document.createElement("span");
+  const t2 = document.createElement("em");
+  textParent.appendChild(t1);
+  textParent.appendChild(t2);
+  const textRecords = [];
+  const textObserver = new MutationObserver((records) => textRecords.push(...records));
+  textObserver.observe(textParent, { childList: true });
+  textParent.textContent = "hello";
+  await Promise.resolve();
+  eq("textContentSetRecords", textRecords.length, 1);
+  eq("textContentSetRemoved", textRecords[0].removedNodes.length === 2 && textRecords[0].removedNodes[0] === t1 && textRecords[0].removedNodes[1] === t2, true);
+  const addedText = textRecords[0].addedNodes.length === 1 ? textRecords[0].addedNodes[0] : null;
+  eq("textContentSetAdded", addedText !== null && addedText.nodeType === 3 && addedText.data === "hello", true);
+  eq("textContentSetAddedIdentity", addedText, textParent.firstChild);
+  eq("textContentSetSiblings", textRecords[0].previousSibling === null && textRecords[0].nextSibling === null, true);
+  textRecords.length = 0;
+  textParent.textContent = "";
+  await Promise.resolve();
+  eq("textContentClearRecords", textRecords.length, 1);
+  eq("textContentClearRemoved", textRecords[0].removedNodes[0] === addedText, true);
+  eq("textContentClearAddedEmpty", textRecords[0].addedNodes.length, 0);
+  textObserver.disconnect();
+
+  // A detached subtree is recorded for an observer on the subtree itself.
+  const detached = document.createElement("div");
+  const detachedChild = document.createElement("span");
+  detached.appendChild(detachedChild);
+  const detachedRecords = [];
+  const detachedObserver = new MutationObserver((records) => detachedRecords.push(...records));
+  detachedObserver.observe(detachedChild, { attributes: true, childList: true });
+  detachedChild.setAttribute("data-a", "1");
+  await Promise.resolve();
+  eq("detachedRecorded", detachedRecords.length === 1 && detachedRecords[0].attributeName === "data-a", true);
+  detachedObserver.disconnect();
+
+  // subtree: an observation on an ancestor only matches descendants with subtree: true.
+  const ancestor = document.createElement("div");
+  const descendant = document.createElement("div");
+  ancestor.appendChild(descendant);
+  document.body.appendChild(ancestor);
+  const subtreeRecords = [];
+  const subtreeObserver = new MutationObserver((records) => subtreeRecords.push(...records));
+  subtreeObserver.observe(ancestor, { childList: true, subtree: true });
+  const flatRecords = [];
+  const flatObserver = new MutationObserver((records) => flatRecords.push(...records));
+  flatObserver.observe(ancestor, { childList: true });
+  const nested = document.createElement("span");
+  descendant.appendChild(nested);
+  await Promise.resolve();
+  eq("subtreeMatchesDescendant", subtreeRecords.length === 1 && subtreeRecords[0].target === descendant, true);
+  eq("flatDoesNotMatchDescendant", flatRecords.length, 0);
+  subtreeObserver.disconnect();
+  flatObserver.disconnect();
+
+  // No matching observer queues nothing; the document node rejects textContent.
+  const unmatched = document.createElement("div");
+  document.body.appendChild(unmatched);
+  let unmatchedCalls = 0;
+  const unmatchedObserver = new MutationObserver(() => { unmatchedCalls += 1; });
+  unmatchedObserver.observe(probe, { childList: true });
+  unmatched.appendChild(document.createElement("b"));
+  await Promise.resolve();
+  eq("unmatchedQueuesNothing", unmatchedCalls, 0);
+  unmatchedObserver.disconnect();
+  const docObserver = new MutationObserver(() => {});
+  docObserver.observe(document, { childList: true });
+  let docTextError = "none";
+  try {
+    document.textContent = "nope";
+  } catch (error) {
+    docTextError = error.name;
+  }
+  eq("documentTextContentError", docTextError, "NotSupportedError");
+  eq("documentTextContentNoRecord", docObserver.takeRecords().length, 0);
+  docObserver.disconnect();
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "mutation tree test failed: {out:#?}"
+    );
+    for expected in [
+        "global",
+        "badTarget",
+        "noTypes",
+        "attributeOldValueNeedsAttributes",
+        "attributeFilterString",
+        "arrayLikeFilterAccepted",
+        "notSynchronous",
+        "batchedIntoOneCallback",
+        "appendAddedIsNodeList",
+        "insertBeforeNext",
+        "removeSiblings",
+        "replaceSingleRecord",
+        "removeSelfRemoved",
+        "textContentSetRemoved",
+        "textContentSetAddedIdentity",
+        "detachedRecorded",
+        "subtreeMatchesDescendant",
+        "flatDoesNotMatchDescendant",
+        "unmatchedQueuesNothing",
+        "documentTextContentError",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn mutation_observer_records_attributes_character_data_and_style() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  const parent = document.createElement("div");
+  document.body.appendChild(parent);
+
+  // attributeOldValue is supplied only to observers that requested it;
+  // attributeFilter matches HTML-lowercased attribute names.
+  const attrLog = [];
+  const oldObserver = new MutationObserver((records) => {
+    attrLog.push("old:" + records.map((record) => record.attributeName + "=" + record.oldValue).join("|"));
+  });
+  const plainObserver = new MutationObserver((records) => {
+    attrLog.push("plain:" + records.map((record) => record.attributeName + ":" + record.oldValue).join("|"));
+  });
+  oldObserver.observe(parent, { attributes: true, attributeOldValue: true, attributeFilter: ["data-keep", "DATA-UPPER"] });
+  plainObserver.observe(parent, { attributes: true });
+  parent.setAttribute("data-keep", "v1");
+  parent.setAttribute("data-keep", "v2");
+  parent.setAttribute("data-skip", "s");
+  parent.setAttribute("DATA-UPPER", "U");
+  parent.removeAttribute("data-keep");
+  await Promise.resolve();
+  eq("oldValues", attrLog[0], "old:data-keep=null|data-keep=v1|data-upper=null|data-keep=v2");
+  eq("plainOldNull", attrLog[1], "plain:data-keep:null|data-keep:null|data-skip:null|data-upper:null|data-keep:null");
+  oldObserver.disconnect();
+  plainObserver.disconnect();
+
+  // className / id / classList / style mutations all record the attribute write.
+  const element = document.createElement("div");
+  document.body.appendChild(element);
+  const attrRecords = [];
+  const attrObserver = new MutationObserver((records) => {
+    for (const record of records) {
+      attrRecords.push(record.attributeName + "=" + record.oldValue);
+    }
+  });
+  attrObserver.observe(element, { attributes: true, attributeOldValue: true });
+  element.id = "first";
+  element.className = "a b";
+  element.classList.add("c");
+  element.classList.remove("a");
+  element.classList.toggle("d");
+  element.classList.toggle("d");
+  element.classList.replace("b", "e");
+  element.style.color = "red";
+  element.style.setProperty("background-color", "blue");
+  element.style.removeProperty("background-color");
+  element.style.cssText = "margin-top: 4px;";
+  element.removeAttribute("style");
+  await Promise.resolve();
+  const names = attrRecords.map((entry) => entry.split("=")[0]).join(",");
+  eq(
+    "attributeNames",
+    names,
+    "id,class,class,class,class,class,class,style,style,style,style,style",
+  );
+  eq("firstOldNull", attrRecords[0], "id=null");
+  eq("classNameOld", attrRecords[1], "class=null");
+  eq("classListAddOld", attrRecords[2], "class=a b");
+  eq("classListReplaceOld", attrRecords[6], "class=b c");
+  eq("styleColorOld", attrRecords[7], "style=null");
+  eq("styleRemoveOld", attrRecords[11], "style=margin-top: 4px;");
+  attrObserver.disconnect();
+
+  // Text.data / textContent / nodeValue are characterData records with oldValue.
+  const text = document.createTextNode("abc");
+  const textParent = document.createElement("div");
+  textParent.appendChild(text);
+  document.body.appendChild(textParent);
+  const charRecords = [];
+  const charObserver = new MutationObserver((records) => {
+    for (const record of records) {
+      charRecords.push(record.type + ":" + record.target.nodeName + ":" + record.oldValue + ":" + record.addedNodes.length + ":" + record.attributeName);
+    }
+  });
+  charObserver.observe(text, { characterData: true, characterDataOldValue: true });
+  text.data = "def";
+  text.textContent = "ghi";
+  text.nodeValue = "jkl";
+  await Promise.resolve();
+  eq(
+    "characterDataRecords",
+    charRecords.join("|"),
+    "characterData:#text:abc:0:null|characterData:#text:def:0:null|characterData:#text:ghi:0:null",
+  );
+  charObserver.disconnect();
+
+  // characterData without old-value request reports null; subtree matches descendants.
+  const noOldRecords = [];
+  const noOldObserver = new MutationObserver((records) => noOldRecords.push(...records));
+  noOldObserver.observe(textParent, { characterData: true, subtree: true });
+  const comment = document.createComment("note");
+  textParent.appendChild(comment);
+  text.data = "mno";
+  comment.data = "changed";
+  await Promise.resolve();
+  eq("subtreeCharacterDataCount", noOldRecords.length, 2);
+  eq("subtreeCharacterDataTarget", noOldRecords[0].target, text);
+  eq("subtreeCharacterDataOldNull", noOldRecords[0].oldValue, null);
+  eq("commentCharacterData", noOldRecords[1].target, comment);
+  noOldObserver.disconnect();
+
+  // A mutation on a node with no matching observer queues nothing.
+  let calls = 0;
+  const otherObserver = new MutationObserver(() => { calls += 1; });
+  otherObserver.observe(parent, { childList: true });
+  parent.setAttribute("data-x", "1");
+  await Promise.resolve();
+  eq("unmatchedAttributeQuiet", calls, 0);
+  otherObserver.disconnect();
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "mutation attribute test failed: {out:#?}"
+    );
+    for expected in [
+        "oldValues",
+        "plainOldNull",
+        "attributeNames",
+        "classListAddOld",
+        "styleRemoveOld",
+        "characterDataRecords",
+        "subtreeCharacterDataCount",
+        "commentCharacterData",
+        "unmatchedAttributeQuiet",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn mutation_observer_delivery_take_records_disconnect_and_callback_errors() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  const parent = document.createElement("div");
+  document.body.appendChild(parent);
+  const calls = [];
+  const observerA = new MutationObserver(function (records, self) {
+    calls.push("A:" + records.length + ":" + (self === observerA) + ":" + (this === observerA));
+  });
+  const observerB = new MutationObserver((records, self) => {
+    calls.push("B:" + records.length + ":" + (self === observerB));
+  });
+  observerA.observe(parent, { attributes: true });
+  observerB.observe(parent, { attributes: true });
+  parent.setAttribute("data-x", "1");
+  parent.setAttribute("data-y", "2");
+  await Promise.resolve();
+  eq("registrationOrder", calls.join(","), "A:2:true:true,B:2:true");
+
+  // takeRecords empties the queue; those records are never delivered.
+  calls.length = 0;
+  parent.setAttribute("data-t", "3");
+  const taken = observerA.takeRecords();
+  eq("takeCount", taken.length, 1);
+  eq("takeRecord", taken[0].attributeName === "data-t" && taken[0].type === "attributes", true);
+  await Promise.resolve();
+  eq("takeSuppressesCallback", calls.join(","), "B:1:true");
+
+  // disconnect clears observations and pending records.
+  calls.length = 0;
+  parent.setAttribute("data-d", "4");
+  observerA.disconnect();
+  observerB.disconnect();
+  eq("disconnectDropsPending", observerA.takeRecords().length, 0);
+  await Promise.resolve();
+  eq("disconnectQuiet", calls.join(","), "");
+  parent.setAttribute("data-q", "5");
+  await Promise.resolve();
+  eq("disconnectStopsObserving", calls.join(","), "");
+
+  // observing again after disconnect re-registers.
+  observerA.observe(parent, { attributes: true });
+  parent.setAttribute("data-r", "6");
+  await Promise.resolve();
+  eq("reobserveAfterDisconnect", calls.join(","), "A:1:true:true");
+  observerA.disconnect();
+
+  // An exception in one callback is logged and does not stop the others or
+  // leave records queued.
+  const errors = [];
+  const savedError = console.error;
+  console.error = (value) => errors.push(String(value && value.message ? value.message : value));
+  const errorCalls = [];
+  const bad = new MutationObserver(() => {
+    errorCalls.push("bad");
+    throw new Error("mutation-boom");
+  });
+  const good = new MutationObserver(() => {
+    errorCalls.push("good");
+  });
+  bad.observe(parent, { attributes: true });
+  good.observe(parent, { attributes: true });
+  parent.setAttribute("data-e", "1");
+  await Promise.resolve();
+  eq("errorOrder", errorCalls.join(","), "bad,good");
+  eq("errorLogged", errors.length === 1 && errors[0].includes("mutation-boom"), true);
+  bad.takeRecords();
+  good.takeRecords();
+  parent.setAttribute("data-e", "2");
+  await Promise.resolve();
+  eq("errorRecordsCleared", errorCalls.join(","), "bad,good,bad,good");
+  console.error = savedError;
+  bad.disconnect();
+  good.disconnect();
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "mutation delivery test failed: {out:#?}"
+    );
+    for expected in [
+        "registrationOrder",
+        "takeCount",
+        "takeSuppressesCallback",
+        "disconnectDropsPending",
+        "disconnectQuiet",
+        "reobserveAfterDisconnect",
+        "errorOrder",
+        "errorLogged",
+        "errorRecordsCleared",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn resize_observer_reports_initial_and_changed_sizes_headless() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import { setViewport } from "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  eq("global", typeof ResizeObserver, "function");
+  setViewport(400, 300);
+  const style = document.createElement("style");
+  style.textContent = [
+    "html, body { margin: 0; }",
+    "#box { width: 100px; height: 50px; padding: 4px 8px; border-width: 2px; border-style: solid; }",
+    "#hidden { display: none; width: 30px; height: 20px; }",
+  ].join("\n");
+  document.head.appendChild(style);
+  const box = document.createElement("div");
+  box.id = "box";
+  document.body.appendChild(box);
+  const hidden = document.createElement("div");
+  hidden.id = "hidden";
+  document.body.appendChild(hidden);
+
+  const log = [];
+  const observer = new ResizeObserver(function (entries, self) {
+    for (const entry of entries) {
+      log.push({
+        id: entry.target.id,
+        rect: [entry.contentRect.x, entry.contentRect.y, entry.contentRect.width, entry.contentRect.height],
+        edges: [entry.contentRect.top, entry.contentRect.right, entry.contentRect.bottom, entry.contentRect.left],
+        border: [entry.borderBoxSize[0].inlineSize, entry.borderBoxSize[0].blockSize],
+        content: [entry.contentBoxSize[0].inlineSize, entry.contentBoxSize[0].blockSize],
+        sizeArray: Array.isArray(entry.borderBoxSize) && entry.borderBoxSize.length === 1,
+        isSelf: self === observer && this === observer,
+      });
+    }
+  });
+  observer.observe(box);
+  eq("notSynchronous", log.length, 0);
+  await Promise.resolve();
+  eq("initialCount", log.length, 1);
+  eq("initialId", log[0].id, "box");
+  eq("initialRect", log[0].rect.join(","), "10,6,100,50");
+  eq("initialEdges", log[0].edges.join(","), "6,110,56,10");
+  eq("initialBorder", log[0].border.join(","), "120,62");
+  eq("initialContent", log[0].content.join(","), "100,50");
+  eq("initialShape", log[0].sizeArray && log[0].isSelf, true);
+
+  await Promise.resolve();
+  eq("unchangedNoCallback", log.length, 1);
+  box.getBoundingClientRect();
+  await Promise.resolve();
+  eq("unchangedReadNoCallback", log.length, 1);
+
+  // A style change resizes without a read: the mutation schedules the drain.
+  box.style.width = "140px";
+  await Promise.resolve();
+  eq("resizedCount", log.length, 2);
+  eq("resizedContentWidth", log[1].content[0], 140);
+  eq("resizedBorderWidth", log[1].border[0], 160);
+
+  // A layout read after a mutation flushes and the microtask drain delivers.
+  box.style.height = "80px";
+  box.getBoundingClientRect();
+  await Promise.resolve();
+  eq("readFlushedCount", log.length, 3);
+  eq("readFlushedHeight", log[2].content[1], 80);
+
+  // display: none reports 0x0 first, then the real size when shown.
+  const hiddenLog = [];
+  const hiddenObserver = new ResizeObserver((entries) => {
+    for (const entry of entries) {
+      hiddenLog.push(
+        [entry.contentRect.width, entry.contentRect.height, entry.borderBoxSize[0].inlineSize, entry.borderBoxSize[0].blockSize].join(","),
+      );
+    }
+  });
+  hiddenObserver.observe(hidden);
+  await Promise.resolve();
+  eq("hiddenInitial", hiddenLog.join("|"), "0,0,0,0");
+  hidden.style.display = "block";
+  await Promise.resolve();
+  eq("hiddenShown", hiddenLog.join("|"), "0,0,0,0|30,20,30,20");
+  hiddenObserver.disconnect();
+
+  // unobserve stops delivery; observing again reports a fresh initial entry;
+  // disconnect drops pending host entries.
+  observer.unobserve(box);
+  log.length = 0;
+  box.style.width = "200px";
+  await Promise.resolve();
+  eq("unobservedQuiet", log.length, 0);
+  observer.observe(box);
+  await Promise.resolve();
+  eq("reobservedInitial", log.length, 1);
+  log.length = 0;
+  box.style.width = "220px";
+  observer.disconnect();
+  await Promise.resolve();
+  eq("disconnectDropsPending", log.length, 0);
+  box.style.width = "240px";
+  await Promise.resolve();
+  eq("disconnectedQuiet", log.length, 0);
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "resize initial test failed: {out:#?}"
+    );
+    for expected in [
+        "global",
+        "notSynchronous",
+        "initialRect",
+        "initialEdges",
+        "initialBorder",
+        "initialShape",
+        "unchangedNoCallback",
+        "unchangedReadNoCallback",
+        "resizedCount",
+        "resizedBorderWidth",
+        "readFlushedHeight",
+        "hiddenInitial",
+        "hiddenShown",
+        "unobservedQuiet",
+        "reobservedInitial",
+        "disconnectDropsPending",
+        "disconnectedQuiet",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn resize_observer_boxes_grouping_validation_and_callback_errors() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import { setViewport } from "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  const typeError = (fn) => {
+    try {
+      fn();
+      return "none";
+    } catch (error) {
+      return error instanceof TypeError ? "TypeError" : error.name + ":" + error.message;
+    }
+  };
+  setViewport(400, 300);
+  const style = document.createElement("style");
+  style.textContent = [
+    "html, body { margin: 0; }",
+    "#a { width: 100px; height: 40px; padding-left: 8px; border-left-width: 2px; border-left-style: solid; }",
+    "#b { width: 50px; height: 50px; }",
+  ].join("\n");
+  document.head.appendChild(style);
+  const a = document.createElement("div");
+  a.id = "a";
+  document.body.appendChild(a);
+  const b = document.createElement("div");
+  b.id = "b";
+  document.body.appendChild(b);
+
+  eq("badCallback", typeError(() => new ResizeObserver(null)), "TypeError");
+  eq("badTargetNull", typeError(() => new ResizeObserver(() => {}).observe(null)), "TypeError");
+  eq("badTargetText", typeError(() => new ResizeObserver(() => {}).observe(document.createTextNode("x"))), "TypeError");
+  eq("badOptionsPrimitive", typeError(() => new ResizeObserver(() => {}).observe(a, "content-box")), "TypeError");
+  eq("unsupportedBox", typeError(() => new ResizeObserver(() => {}).observe(a, { box: "margin-box" })), "TypeError");
+  eq("borderBoxAccepted", typeError(() => {
+    const ok = new ResizeObserver(() => {});
+    ok.observe(a, { box: "border-box" });
+    ok.disconnect();
+  }), "none");
+
+  const contentLog = [];
+  const borderLog = [];
+  const describe = (entries) =>
+    entries.map((entry) =>
+      entry.target.id +
+      ":" +
+      [entry.contentBoxSize[0].inlineSize, entry.contentBoxSize[0].blockSize].join(",") +
+      ":" +
+      [entry.borderBoxSize[0].inlineSize, entry.borderBoxSize[0].blockSize].join(","),
+    ).join("|");
+  const contentObserver = new ResizeObserver((entries) => contentLog.push(describe(entries)));
+  const borderObserver = new ResizeObserver((entries) => borderLog.push(describe(entries)));
+  contentObserver.observe(a);
+  borderObserver.observe(a, { box: "border-box" });
+  await Promise.resolve();
+  eq("initialContentObserver", contentLog[0], "a:100,40:110,40");
+  eq("initialBorderObserver", borderLog[0], "a:100,40:110,40");
+  contentLog.length = 0;
+  borderLog.length = 0;
+  a.style.paddingLeft = "10px";
+  await Promise.resolve();
+  eq("paddingNoContentChange", contentLog.length, 0);
+  eq("paddingBorderChange", borderLog.join("|"), "a:100,40:112,40");
+  contentLog.length = 0;
+  borderLog.length = 0;
+  a.style.width = "90px";
+  await Promise.resolve();
+  eq("widthBothChange", contentLog.join("|") + ";" + borderLog.join("|"), "a:90,40:102,40;a:90,40:102,40");
+  contentLog.length = 0;
+  borderLog.length = 0;
+  // Re-observing the same target replaces options and reports a fresh initial entry.
+  borderObserver.observe(a, { box: "content-box" });
+  await Promise.resolve();
+  eq("reobserveReplaces", borderLog.join("|"), "a:90,40:102,40");
+  borderLog.length = 0;
+  a.style.paddingLeft = "20px";
+  await Promise.resolve();
+  eq("reobserveContentBoxIgnoresPadding", borderLog.length, 0);
+  contentObserver.disconnect();
+  borderObserver.disconnect();
+
+  // Several targets and observers are grouped into one callback per observer.
+  const groupLog = [];
+  const observer1 = new ResizeObserver((entries, self) => {
+    groupLog.push("o1:" + self._isTag + ":" + entries.map((entry) => entry.target.id).sort().join("+"));
+  });
+  const observer2 = new ResizeObserver((entries) => {
+    groupLog.push("o2:" + entries.map((entry) => entry.target.id).sort().join("+"));
+  });
+  observer1._isTag = 1;
+  observer1.observe(a);
+  observer1.observe(b);
+  observer2.observe(b);
+  await Promise.resolve();
+  groupLog.length = 0;
+  a.style.width = "120px";
+  b.style.width = "70px";
+  await Promise.resolve();
+  eq("groupedCallbacks", groupLog.join("|"), "o1:1:a+b|o2:b");
+  observer1.disconnect();
+  observer2.disconnect();
+
+  // A callback exception is logged and does not stop the next observer.
+  const c = document.createElement("div");
+  c.id = "c";
+  document.body.appendChild(c);
+  const errorCalls = [];
+  const errors = [];
+  const savedError = console.error;
+  console.error = (value) => errors.push(String(value && value.message ? value.message : value));
+  const thrower = new ResizeObserver(() => {
+    errorCalls.push("thrower");
+    throw new Error("resize-boom");
+  });
+  const healthy = new ResizeObserver(() => {
+    errorCalls.push("healthy");
+  });
+  thrower.observe(c);
+  healthy.observe(c);
+  await Promise.resolve();
+  eq("resizeErrorOrder", errorCalls.join(","), "thrower,healthy");
+  eq("resizeErrorLogged", errors.length === 1 && errors[0].includes("resize-boom"), true);
+  console.error = savedError;
+  thrower.disconnect();
+  healthy.disconnect();
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "resize box test failed: {out:#?}"
+    );
+    for expected in [
+        "badCallback",
+        "unsupportedBox",
+        "borderBoxAccepted",
+        "initialContentObserver",
+        "initialBorderObserver",
+        "paddingNoContentChange",
+        "paddingBorderChange",
+        "widthBothChange",
+        "reobserveReplaces",
+        "reobserveContentBoxIgnoresPadding",
+        "groupedCallbacks",
+        "resizeErrorOrder",
+        "resizeErrorLogged",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn resize_observer_feedback_chain_converges_and_caps() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import { setViewport } from "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  setViewport(400, 300);
+  const style = document.createElement("style");
+  style.textContent = [
+    "html, body { margin: 0; }",
+    "#f { width: 100px; height: 20px; }",
+  ].join("\n");
+  document.head.appendChild(style);
+  const f = document.createElement("div");
+  f.id = "f";
+  document.body.appendChild(f);
+  const stableLog = [];
+  const stableObserver = new ResizeObserver((entries) => {
+    const width = entries[0].contentRect.width;
+    stableLog.push(width);
+    if (width < 140) {
+      f.style.width = "140px";
+    }
+  });
+  stableObserver.observe(f);
+  for (let index = 0; index < 8; index++) {
+    await Promise.resolve();
+  }
+  eq("feedbackConverges", stableLog.join(","), "100,140");
+  for (let index = 0; index < 4; index++) {
+    await Promise.resolve();
+  }
+  eq("feedbackStable", stableLog.join(","), "100,140");
+  stableObserver.disconnect();
+
+  // A callback that always grows the observed element is cut off after the
+  // per-chain microtask cap (instead of spinning the job queue forever).
+  const warnings = [];
+  const savedWarn = console.warn;
+  const savedError = console.error;
+  console.warn = (value) => warnings.push(String(value));
+  console.error = (value) => warnings.push(String(value));
+  const g = document.createElement("div");
+  g.id = "g";
+  document.body.appendChild(g);
+  let growing = 0;
+  const grower = new ResizeObserver(() => {
+    growing += 1;
+    g.style.width = 100 + growing * 10 + "px";
+  });
+  grower.observe(g);
+  for (let index = 0; index < 120; index++) {
+    await Promise.resolve();
+  }
+  console.warn = savedWarn;
+  console.error = savedError;
+  eq("capStops", growing > 10 && growing < 120, true);
+  eq("capWarns", warnings.some((line) => line.includes("stopped after")), true);
+  grower.disconnect();
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "resize feedback test failed: {out:#?}"
+    );
+    for expected in ["feedbackConverges", "feedbackStable", "capStops", "capWarns"] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}

@@ -606,7 +606,8 @@ compatibility layer ([`docs/dom-layer.md`](dom-layer.md)): a native Korvid app
 that never imports it has no `document`/`window` globals and its realm
 allocates no DOM host state. Evaluating the module installs `document`,
 `window`, `getComputedStyle`, `Node`, `Element`, `HTMLElement`, `Text`,
-`Comment`, `Document` and `DOMException` on `globalThis`; the named exports are
+`Comment`, `Document`, `DOMException`, `NodeList`, `HTMLCollection`,
+`MutationObserver` and `ResizeObserver` on `globalThis`; the named exports are
 `document`, `window`, `Node`, `Element`, `Text`, `Comment`, `Document`,
 `setViewport` and `domView` (re-exported from `"korvid"`). Each realm owns one
 `DomHost` (one document), created by the first `dom*` bridge call and released
@@ -617,7 +618,8 @@ headless readback) and task 3 (the `domView()` root element, GPUI paint
 routing) are implemented. Phase 2 slice 1 is implemented too: CSS custom
 properties with `var()` substitution, scrollable overflow with `scrollTop`/
 `scrollLeft`/`scrollTo`/`scrollBy`/`scrollIntoView`, wheel and `scroll` events,
-and `NodeList`/`HTMLCollection` with `item`.
+and `NodeList`/`HTMLCollection` with `item`. Phase 2 slice 2 adds
+`MutationObserver` and `ResizeObserver`.
 
 Phase-1/2 slice-1 supported subset (the first entry in the ADR 030
 compatibility matrix):
@@ -688,6 +690,24 @@ compatibility matrix):
   nearest wheel-scrollable ancestor-or-self and dispatches a non-bubbling
   `scroll` event on it. `scroll` is also fired synchronously by offset
   setters; no scrollbars are drawn.
+- **Observers.** `MutationObserver` is recorded in JS right after each wrapper
+  mutation succeeds and delivered in one microtask flush (`observe`/
+  `disconnect`/`takeRecords`; `childList`/`attributes`/`characterData`,
+  `subtree`, `attributeOldValue`/`characterDataOldValue`, `attributeFilter`;
+  `TypeError` validation; callback exceptions logged with `console.error`;
+  coalescable mutations delivered as separate records; `replaceChild` is one
+  record; `attributeNamespace` always `null`). `ResizeObserver` sizes are
+  computed by the host on layout flushes (`content-box` default or
+  `border-box`; border box = laid-out border box; content box = border box
+  minus computed border widths and paddings; `contentRect.x`/`y` relative to
+  the element's border box origin; `display: none`/detached nodes report
+  `0×0`), with at most one pending entry per `(observer, target)` holding the
+  latest sizes. Headless delivery is a coalesced microtask drain after
+  mutations/layout reads/`setViewport`/`observe` (chain capped at 64 rounds);
+  GPUI delivery runs from `DomView` prepaint after the layout flush and before
+  paint via `__korvid_dom_deliver_resize`, capped at 8 rounds per frame
+  (warning logged, leftovers next frame). Callback exceptions are logged and
+  delivery continues.
 - **Synchronous layout readback and batching.** `setViewport(width, height)`
   and `window.innerWidth`/`innerHeight` read the host viewport. Any bounds or
   style read forces pending stylesheet and layout work to a coherent flush: N
@@ -721,8 +741,7 @@ compatibility matrix):
 Not supported yet (omitted rather than stubbed): `innerText`, `tabIndex`
 accessors, HTML parsing/`innerHTML`/`document.write`, CSSOM stylesheet
 mutation, `@media`/animations/transforms/`box-shadow`, scrollbar drawing,
-`ResizeObserver`/`MutationObserver`, pointer capture, DPI scaling,
-`contenteditable`/IME and 2D canvas.
+pointer capture, DPI scaling, `contenteditable`/IME and 2D canvas.
 
 ### Host bridge surface
 
@@ -780,13 +799,14 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `domDocument()` | The realm's document node handle (`"korvid/dom"`; the first call creates the realm's `DomHost`). |
 | `domCreateElement(tag)` / `domCreateText(text)` / `domCreateComment(text)` | Create a detached node and return its opaque handle. |
 | `domAppendChild(parent, child)` / `domInsertBefore(parent, node, reference)` / `domRemoveChild(parent, child)` / `domReplaceChild(parent, newChild, oldChild)` / `domRemove(node)` | Tree mutations applied synchronously (DOM exceptions raise at the call); children are marked dirty for style and layout. |
-| `domSetAttribute(node, name, value)` / `domRemoveAttribute(node, name)` / `domGetAttribute(node, name)` / `domAttributeNames(node)` / `domSetTextData(node, data)` / `domGetTextContent(node)` / `domSetTextContent(node, text)` | Attributes, character data and `textContent` (element replace-children semantics). |
+| `domSetAttribute(node, name, value)` / `domRemoveAttribute(node, name)` / `domGetAttribute(node, name)` / `domAttributeNames(node)` / `domSetTextData(node, data)` / `domGetTextContent(node)` / `domSetTextContent(node, text)` | Attributes, character data and `textContent` (element replace-children semantics; `domSetTextContent` returns the created text node's handle as `textId` for `MutationObserver`). |
 | `domParent(node)` / `domChildren(node)` / `domChildNodes(node)` / `domKind(node)` / `domIsConnected(node)` | Read tree links, the node kind/tag and connectivity. |
 | `domFindById(id)` / `domQuerySelector(root, selector)` / `domQuerySelectorAll(root, selector)` / `domMatches(node, selector)` / `domElementsByTag(root, tag)` | Selector queries against the host tree (invalid selectors raise `SyntaxError`). |
 | `domSetViewport(width, height)` / `domViewport()` | Set or read the layout viewport in px (`setViewport`, `window.innerWidth`/`innerHeight`). |
 | `domFlushLayout()` / `domBounds(node)` / `domComputedStyle(node)` / `domLayoutPasses()` / `domPaintList()` | Style/layout readback: flush, border-box bounds (with ancestor scroll offsets applied, matching paint), computed style map (including resolved `--name` custom properties), layout-pass counter and the paint display list (headless assertions). |
 | `domLayoutBounds(node)` / `domScrollTo(node, left, top)` / `domScrollMetrics(node)` / `domScrollIntoView(node)` | The un-scrolled layout box behind `offsetLeft`/`offsetTop`; clamped scrolling (returns `changed` and the clamped offsets, bumping the dirty generation); scroll/client metrics (`scrollWidth`/`scrollHeight`/`clientWidth`/`clientHeight`/`scrollLeft`/`scrollTop`); minimal scroll-into-view returning the scrolled ancestor handles. |
 | `domElementFromPoint(x, y)` / `domSetFocus(node \| null)` / `domActiveElement()` | Host hit testing with scroll translation and clipping (flushes style/layout) and the host focus slot behind `document.elementFromPoint`, `Element.focus()`/`blur()` and `document.activeElement`; `domSetFocus` returns the previous/current handles and whether the previous focus was explicit. |
+| `domResizeObserve(node, observerId, box)` / `domResizeUnobserve(node, observerId)` / `domResizeClear(observerId)` / `domResizeTake()` | `ResizeObserver` watches (`box` is `"content-box"` or `"border-box"`; `observe` replies with `hostDriven` true when a GPUI window paints the DOM); `domResizeTake` flushes styles/layout, collects size changes and returns and clears the pending entries (`observer`, `target`, `contentRect`, `borderBoxSize`, `contentBoxSize`, at most one per `(observer, target)` with the latest sizes). |
 
 Every `dom*` function returns the JSON envelope `{"ok": true, ...}` on success
 and `{"ok": false, "error": {"name": "...", "message": "..."}}` on failure;

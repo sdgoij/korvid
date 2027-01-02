@@ -3429,6 +3429,208 @@ runtime it is an `Array` subclass: numeric indices, iteration and
                     "A snapshot list of elements (`children`/`getElementsByTagName`), an `Array` subclass like `NodeList`.",
                 ),
                 interface(
+                    "MutationRecord",
+                    "",
+                    &[],
+                    &[
+                        ro_prop("type", "string", "`childList`, `attributes` or `characterData`."),
+                        ro_prop("target", "Node", "The node the mutation applied to."),
+                        ro_prop(
+                            "addedNodes",
+                            "NodeList",
+                            "Nodes inserted by a `childList` mutation; empty otherwise.",
+                        ),
+                        ro_prop(
+                            "removedNodes",
+                            "NodeList",
+                            "Nodes removed by a `childList` mutation; empty otherwise.",
+                        ),
+                        ro_prop(
+                            "previousSibling",
+                            "Node | null",
+                            "The previous sibling of the inserted/removed node at the mutation; `null` when none or for non-tree records.",
+                        ),
+                        ro_prop(
+                            "nextSibling",
+                            "Node | null",
+                            "The next sibling of the inserted/removed node at the mutation; `null` when none or for non-tree records.",
+                        ),
+                        ro_prop(
+                            "attributeName",
+                            "string | null",
+                            "The changed attribute's lowercased name for `attributes` records; `null` otherwise.",
+                        ),
+                        ro_prop(
+                            "attributeNamespace",
+                            "string | null",
+                            "Always `null` (no namespaced attributes in this subset).",
+                        ),
+                        ro_prop(
+                            "oldValue",
+                            "string | null",
+                            "The previous attribute or character data value when the observer requested old values; `null` otherwise.",
+                        ),
+                    ],
+                    r###"A `MutationObserver` record. Records are plain objects delivered in the microtask
+flush after the mutation; consecutive mutations that the DOM spec would coalesce are
+delivered as separate records. A move of an attached node records one `childList`
+record on the new parent; `replaceChild` records one `childList` record with added
+`[newChild]` and removed `[oldChild]`."###,
+                ),
+                interface(
+                    "MutationObserverInit",
+                    "",
+                    &[],
+                    &[
+                        opt_prop("childList", "boolean", "Observe child node additions/removals."),
+                        opt_prop("attributes", "boolean", "Observe attribute changes."),
+                        opt_prop("characterData", "boolean", "Observe text/comment data changes."),
+                        opt_prop("subtree", "boolean", "Also observe descendants of the target."),
+                        opt_prop(
+                            "attributeOldValue",
+                            "boolean",
+                            "Record the previous attribute value (`attributes` must be true).",
+                        ),
+                        opt_prop(
+                            "characterDataOldValue",
+                            "boolean",
+                            "Record the previous character data (`characterData` must be true).",
+                        ),
+                        opt_prop(
+                            "attributeFilter",
+                            "string[]",
+                            "Only report records for these lowercased attribute names (`attributes` must be true).",
+                        ),
+                    ],
+                    r###"Options accepted by `MutationObserver.observe`; at least one of `childList`,
+`attributes` or `characterData` must be true, `attributeOldValue`/`attributeFilter`
+require `attributes`, and `characterDataOldValue` requires `characterData`."###,
+                ),
+                interface(
+                    "MutationObserver",
+                    "",
+                    &[],
+                    &[
+                        method(
+                            "observe",
+                            "",
+                            &[param("target", "Node"), opt_param("options", "MutationObserverInit")],
+                            "void",
+                            r###"Start observing `target`. A second call on the same target replaces its
+options; observing again after `disconnect` re-registers. Invalid options throw
+`TypeError`. The callback is constructed with `new MutationObserver(callback)` and is
+called as `callback(records, observer)` in the microtask after the mutation."###,
+                        ),
+                        method(
+                            "disconnect",
+                            "",
+                            &[],
+                            "void",
+                            "Stop observing and drop pending records (no callback runs for them).",
+                        ),
+                        method(
+                            "takeRecords",
+                            "",
+                            &[],
+                            "MutationRecord[]",
+                            "Return the pending records and empty the queue (no callback runs for them).",
+                        ),
+                    ],
+                    r###"Installed as `globalThis.MutationObserver` by the `"korvid/dom"` module (not a
+named export). Records are created in JS right after the host mutation succeeded."###,
+                ),
+                string_union(
+                    "ResizeObserverBoxOptions",
+                    &["content-box", "border-box"],
+                    "The box a `ResizeObserver` watches.",
+                ),
+                interface(
+                    "ResizeObserverOptions",
+                    "",
+                    &[],
+                    &[opt_prop(
+                        "box",
+                        "ResizeObserverBoxOptions",
+                        "The observed box; `\"content-box\"` when omitted.",
+                    )],
+                    "Options accepted by `ResizeObserver.observe`.",
+                ),
+                interface(
+                    "ResizeObserverSize",
+                    "",
+                    &[],
+                    &[
+                        ro_prop("inlineSize", "number", "Horizontal size in CSS px."),
+                        ro_prop("blockSize", "number", "Vertical size in CSS px."),
+                    ],
+                    "One entry of `borderBoxSize`/`contentBoxSize`.",
+                ),
+                interface(
+                    "ResizeObserverEntry",
+                    "",
+                    &[],
+                    &[
+                        ro_prop("target", "Element", "The observed element."),
+                        ro_prop(
+                            "contentRect",
+                            "DOMRect",
+                            r###"The content box; `x`/`y` are its offset from the element's border box
+origin (border widths plus paddings), `width`/`height` exclude borders and paddings."###,
+                        ),
+                        ro_prop(
+                            "borderBoxSize",
+                            "ResizeObserverSize[]",
+                            "One element with the laid-out border box size.",
+                        ),
+                        ro_prop(
+                            "contentBoxSize",
+                            "ResizeObserverSize[]",
+                            "One element with the content box size (border box minus border widths and paddings).",
+                        ),
+                    ],
+                    r###"One size report per observed element in a `ResizeObserver` callback. A node
+without a layout box (detached or `display: none`) reports zeros."###,
+                ),
+                interface(
+                    "ResizeObserver",
+                    "",
+                    &[],
+                    &[
+                        method(
+                            "observe",
+                            "",
+                            &[
+                                param("target", "Element"),
+                                opt_param("options", "ResizeObserverOptions"),
+                            ],
+                            "void",
+                            r###"Start observing an element. Observing the same target again replaces the box
+options and reports a fresh initial entry. A non-element target or unsupported box
+throws `TypeError`."###,
+                        ),
+                        method(
+                            "unobserve",
+                            "",
+                            &[param("target", "Element")],
+                            "void",
+                            "Stop observing one element.",
+                        ),
+                        method(
+                            "disconnect",
+                            "",
+                            &[],
+                            "void",
+                            "Stop observing every element and drop pending entries.",
+                        ),
+                    ],
+                    r###"Installed as `globalThis.ResizeObserver` by the `"korvid/dom"` module (not a
+named export; it replaces the prelude's descriptor `ResizeObserver` in a realm that
+imports the DOM layer). Constructed with `new ResizeObserver(callback)`; the callback
+is called as `callback(entries, observer)`. Sizes are computed by the host on layout
+flushes; delivery runs from the GPUI prepaint path (before painting) and from a
+coalesced microtask drain in headless runs."###,
+                ),
+                interface(
                     "ScrollToOptions",
                     "",
                     &[],

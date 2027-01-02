@@ -1137,8 +1137,13 @@ builds, not snapshot size, and is the lowest-priority item below.
    paint/hit test/`getBoundingClientRect`, `scrollTop`/`scrollLeft`/
    `scrollTo`/`scrollBy`/`scrollIntoView`), GPUI wheel routing with a host
    default scroll and synchronous `wheel`/`scroll` events, and
-   `NodeList`/`HTMLCollection` with `item()`. Next: the next phase-2 slices
-   (transforms/stacking, observers) and the text-editing/2D-canvas prototype.
+   `NodeList`/`HTMLCollection` with `item()`. Phase 2 slice 2 is implemented
+   too: `MutationObserver` (records built in JS after each wrapper mutation,
+   microtask delivery) and `ResizeObserver` (host-computed sizes on layout
+   flushes, GPUI prepaint delivery before paint with an 8-round per-frame cap,
+   coalesced microtask drain headless). Next: the remaining phase-2 work
+   (transforms/z-index stacking) and the text-editing/IME + 2D-canvas
+   prototype.
 4. Continue the process/worker work from
    [ADR 032](adr/0032-process-worker-model-and-ipc.md) (`worker_threads`,
    `child_process`/`fork`/IPC, `[capabilities] process`): worker threads,

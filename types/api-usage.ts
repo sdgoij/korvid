@@ -46,7 +46,20 @@ import {
 import { dispatch, expect, render, test } from "korvid/test";
 import { getTheme, kit, onThemeChange, setTheme } from "korvid/kit";
 import { Comment, Document, Element, Node, Text, document, domView as domRoot, setViewport, window } from "korvid/dom";
-import type { ComputedStyle, DOMRect, HTMLCollection, NodeList } from "korvid/dom";
+import type {
+  ComputedStyle,
+  DOMRect,
+  HTMLCollection,
+  MutationObserver,
+  MutationObserverInit,
+  MutationRecord,
+  NodeList,
+  ResizeObserver,
+  ResizeObserverBoxOptions,
+  ResizeObserverEntry,
+  ResizeObserverOptions,
+  ResizeObserverSize,
+} from "korvid/dom";
 
 interface LabelProps {
   textContent: string;
@@ -550,6 +563,50 @@ function DomLayer(): void {
     void panel.scrollTop;
   });
   panel.dispatchEvent(new Event("click", { bubbles: true, cancelable: true }));
+  const mutationInit: MutationObserverInit = {
+    childList: true,
+    attributes: true,
+    attributeOldValue: true,
+    attributeFilter: ["class"],
+    subtree: true,
+  };
+  const mutationObserver = null as unknown as MutationObserver;
+  mutationObserver.observe(panel, mutationInit);
+  const mutationRecords: MutationRecord[] = mutationObserver.takeRecords();
+  const firstMutation: MutationRecord | null = mutationRecords.length > 0 ? mutationRecords[0] : null;
+  if (firstMutation !== null) {
+    const mutatedTarget: Node = firstMutation.target;
+    const mutationType: string = firstMutation.type;
+    const addedNodes: NodeList = firstMutation.addedNodes;
+    const removedNodes: NodeList = firstMutation.removedNodes;
+    const previousSibling: Node | null = firstMutation.previousSibling;
+    const nextSibling: Node | null = firstMutation.nextSibling;
+    const attributeName: string | null = firstMutation.attributeName;
+    const attributeNamespace: string | null = firstMutation.attributeNamespace;
+    const oldValue: string | null = firstMutation.oldValue;
+    void [
+      mutatedTarget,
+      mutationType,
+      addedNodes,
+      removedNodes,
+      previousSibling,
+      nextSibling,
+      attributeName,
+      attributeNamespace,
+      oldValue,
+    ];
+  }
+  mutationObserver.disconnect();
+  const resizeBox: ResizeObserverBoxOptions = "border-box";
+  const resizeOptions: ResizeObserverOptions = { box: resizeBox };
+  const resizeObserver = null as unknown as ResizeObserver;
+  resizeObserver.observe(panel, resizeOptions);
+  const describeSize = (entry: ResizeObserverEntry): ResizeObserverSize => entry.borderBoxSize[0];
+  const describeContent = (entry: ResizeObserverEntry): ResizeObserverSize[] => entry.contentBoxSize;
+  const describeRect = (entry: ResizeObserverEntry): DOMRect => entry.contentRect;
+  void [describeSize, describeContent, describeRect];
+  resizeObserver.unobserve(panel);
+  resizeObserver.disconnect();
   void [
     width,
     height,

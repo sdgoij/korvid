@@ -2103,7 +2103,8 @@ impl Shared {
 
     /// Prepaint work for a DOM root element: register the window for repaint,
     /// feed the element's bounds into the DOM viewport, flush styles/layout and
-    /// return the display list to paint.
+    /// return the display list to paint. Pending `ResizeObserver` entries are
+    /// delivered right after the flush, before painting.
     pub(crate) fn dom_prepaint(
         &self,
         window_id: u64,
@@ -2111,12 +2112,58 @@ impl Shared {
         cx: &mut App,
     ) -> Option<web::PaintList> {
         self.install_dom_text_system(cx);
-        let state_rc = self.state();
-        let mut state = state_rc.borrow_mut();
-        let host = state.dom.as_mut()?;
-        host.register_window(window_id);
-        host.set_window_viewport(f32::from(size.width), f32::from(size.height));
-        Some(host.prepare_paint())
+        let paint = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            let host = state.dom.as_mut()?;
+            host.register_window(window_id);
+            host.set_window_viewport(f32::from(size.width), f32::from(size.height));
+            host.prepare_paint()
+        };
+        self.deliver_dom_resize_observers(cx);
+        Some(paint)
+    }
+
+    /// Delivers pending `ResizeObserver` entries after the prepaint flush. The
+    /// JS module's `__korvid_dom_deliver_resize` takes the pending entries and
+    /// runs the callbacks; [`Shared::process_effects_app`] then schedules a
+    /// repaint for any DOM mutation a callback made (the rest of this frame is
+    /// already laid out, so the new size is painted and reported next frame).
+    /// At most
+    /// [`MAX_RESIZE_DELIVERY_ROUNDS`](crate::dom_host::MAX_RESIZE_DELIVERY_ROUNDS)
+    /// rounds run per frame: a callback that forces layout (a read) after
+    /// resizing queues entries the same frame's loop would take, and the cap
+    /// bounds that feedback loop, logging a warning and leaving the remaining
+    /// entries for the next frame. `HostState` is never borrowed while calling
+    /// into JS.
+    fn deliver_dom_resize_observers(&self, cx: &mut App) {
+        let mut rounds = 0usize;
+        loop {
+            let pending = {
+                let state_rc = self.state();
+                let state = state_rc.borrow();
+                state
+                    .dom
+                    .as_ref()
+                    .is_some_and(crate::dom_host::DomHost::has_pending_resize_entries)
+            };
+            if !pending {
+                return;
+            }
+            if rounds >= crate::dom_host::MAX_RESIZE_DELIVERY_ROUNDS {
+                eprintln!(
+                    "korvid: ResizeObserver delivery hit the per-frame cap ({} rounds); remaining entries will be delivered on the next frame",
+                    crate::dom_host::MAX_RESIZE_DELIVERY_ROUNDS
+                );
+                return;
+            }
+            if let Err(error) = self.call_global("__korvid_dom_deliver_resize", &[]) {
+                eprintln!("korvid: error delivering ResizeObserver entries: {error}");
+                return;
+            }
+            rounds += 1;
+            self.process_effects_app(cx);
+        }
     }
 
     /// Dispatch a host-routed DOM input event (`mousedown`/`mouseup`/`mousemove`
@@ -5340,6 +5387,24 @@ fn install_dom_bridge(context: &mut JsContext, bridge: &JsObject, shared: &Share
         shared,
         native_dom_active_element,
     )?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domResizeObserve",
+        3,
+        shared,
+        native_dom_resize_observe,
+    )?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domResizeUnobserve",
+        2,
+        shared,
+        native_dom_resize_unobserve,
+    )?;
+    register_dom_fn(context, bridge, "domResizeClear", 1, shared, native_dom_resize_clear)?;
+    register_dom_fn(context, bridge, "domResizeTake", 0, shared, native_dom_resize_take)?;
     Ok(())
 }
 
@@ -5418,6 +5483,15 @@ fn dom_arg_number(call: &FunctionCall<'_>, index: usize, what: &str) -> Result<f
         .and_then(|value| value.as_number())
         .map(|value| value as f32)
         .ok_or_else(|| type_error(format!("{what}: expected a number")))
+}
+
+fn dom_arg_u64(call: &FunctionCall<'_>, index: usize, what: &str) -> Result<u64, JsError> {
+    match call.arg(index).and_then(|value| value.as_number()) {
+        Some(value) if value.is_finite() && value >= 0.0 && value.fract() == 0.0 && value <= u64::MAX as f64 => {
+            Ok(value as u64)
+        }
+        _ => Err(type_error(format!("{what}: expected a non-negative integer"))),
+    }
 }
 
 fn native_dom_document(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
@@ -5632,6 +5706,28 @@ fn native_dom_set_focus(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsVa
 
 fn native_dom_active_element(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     with_dom_host(shared, |host| host.active_element())
+}
+
+fn native_dom_resize_observe(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domResizeObserve")?;
+    let observer = dom_arg_u64(call, 1, "domResizeObserve")?;
+    let box_kind = dom_arg(call, 2, "domResizeObserve")?;
+    with_dom_host(shared, |host| host.resize_observe(&node, observer, &box_kind))
+}
+
+fn native_dom_resize_unobserve(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domResizeUnobserve")?;
+    let observer = dom_arg_u64(call, 1, "domResizeUnobserve")?;
+    with_dom_host(shared, |host| host.resize_unobserve(&node, observer))
+}
+
+fn native_dom_resize_clear(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let observer = dom_arg_u64(call, 0, "domResizeClear")?;
+    with_dom_host(shared, |host| host.resize_clear(observer))
+}
+
+fn native_dom_resize_take(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    with_dom_host(shared, |host| host.resize_take())
 }
 
 fn type_error(message: impl Into<String>) -> JsError {

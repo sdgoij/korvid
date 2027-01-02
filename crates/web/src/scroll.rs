@@ -32,7 +32,7 @@ use std::collections::HashMap;
 
 use crate::dom::{Dom, DomId};
 use crate::layout::{LayoutEngine, Rect};
-use crate::style::{Edges, Overflow, StyleEngine};
+use crate::style::{ComputedStyle, Edges, LengthValue, Overflow, StyleEngine};
 
 /// A stored scroll offset in px.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -108,6 +108,34 @@ pub fn padding_box(rect: Rect, border_width: &Edges<f32>) -> Rect {
         y: rect.y + border_width.top,
         width: (rect.width - border_width.left - border_width.right).max(0.0),
         height: (rect.height - border_width.top - border_width.bottom).max(0.0),
+    }
+}
+
+/// The content box of `border` given a computed style: the border box minus the
+/// computed border widths and paddings, clamped at zero on each axis. The
+/// result stays in the border box's coordinate space, so its `x`/`y` are the
+/// border plus padding offsets from the border box origin.
+///
+/// Percentage padding resolves against the border box's width for every side
+/// (CSS resolves percentages against the containing block's inline size; the
+/// border box width is the closest value available from a computed style and
+/// layout box alone — a phase-2 approximation recorded in `docs/dom-layer.md`).
+pub fn content_box(border: Rect, style: &ComputedStyle) -> Rect {
+    let resolve = |value: LengthValue| -> f32 {
+        match value {
+            LengthValue::Px(px) => px.max(0.0),
+            LengthValue::Percent(percent) => (border.width.max(0.0) * percent / 100.0).max(0.0),
+        }
+    };
+    let left = style.border_width.left.max(0.0) + resolve(style.padding.left);
+    let right = style.border_width.right.max(0.0) + resolve(style.padding.right);
+    let top = style.border_width.top.max(0.0) + resolve(style.padding.top);
+    let bottom = style.border_width.bottom.max(0.0) + resolve(style.padding.bottom);
+    Rect {
+        x: border.x + left,
+        y: border.y + top,
+        width: (border.width - left - right).max(0.0),
+        height: (border.height - top - bottom).max(0.0),
     }
 }
 
@@ -613,6 +641,48 @@ mod tests {
             }
             None => panic!("a wheel-scrollable ancestor exists"),
         }
+    }
+
+    #[test]
+    fn content_box_subtracts_borders_and_padding_including_percentages() {
+        use crate::style::{ComputedStyle, Edges, LengthValue};
+        let mut style = ComputedStyle::initial();
+        style.border_width = Edges {
+            top: 2.0,
+            right: 4.0,
+            bottom: 6.0,
+            left: 8.0,
+        };
+        style.padding = Edges {
+            top: LengthValue::Px(10.0),
+            right: LengthValue::Percent(10.0),
+            bottom: LengthValue::Px(1.0),
+            left: LengthValue::Px(3.0),
+        };
+        let border = Rect {
+            x: 100.0,
+            y: 50.0,
+            width: 200.0,
+            height: 100.0,
+        };
+        let content = content_box(border, &style);
+        // Percentage padding resolves against the border box width (10% of 200).
+        assert_eq!(content.x, 100.0 + 8.0 + 3.0);
+        assert_eq!(content.y, 50.0 + 2.0 + 10.0);
+        assert_eq!(content.width, 200.0 - 11.0 - 24.0);
+        assert_eq!(content.height, 100.0 - 12.0 - 7.0);
+        let tiny = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 4.0,
+            height: 4.0,
+        };
+        let clamped = content_box(tiny, &style);
+        assert_eq!(
+            (clamped.width, clamped.height),
+            (0.0, 0.0),
+            "content edges clamp at zero"
+        );
     }
 
     #[test]

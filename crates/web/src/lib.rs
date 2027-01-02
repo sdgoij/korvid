@@ -30,7 +30,7 @@ pub use crate::dom::{Dom, DomError, DomId, Node, NodeKind};
 pub use crate::layout::{FixedWidthMeasure, LayoutEngine, Rect, TextMeasure, TextStyle};
 pub use crate::paint::{PaintItem, PaintList, build as build_paint_list, hit_test};
 pub use crate::scroll::{
-    ScrollMetrics, ScrollOffset, ScrollResult, ScrollState, ancestor_scroll_translation, content_size,
+    ScrollMetrics, ScrollOffset, ScrollResult, ScrollState, ancestor_scroll_translation, content_box, content_size,
     effective_offset, metrics as scroll_metrics, padding_box, scroll_into_view, scroll_to, translated_bounds,
     wheel_scroll,
 };

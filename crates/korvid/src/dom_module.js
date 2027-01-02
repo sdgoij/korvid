@@ -272,7 +272,70 @@ class Node extends PRELUDE_EVENT_TARGET {
   }
 
   set textContent(value) {
-    call("domSetTextContent", this._handle(), value === null || value === undefined ? "" : String(value));
+    const text = value === null || value === undefined ? "" : String(value);
+    const kind = this.nodeType;
+    if (kind === 3 || kind === 8) {
+      this._setCharacterData(text);
+      return;
+    }
+    if (kind === 9) {
+      // The host rejects textContent on the document node (NotSupportedError);
+      // the failed call records no mutation.
+      call("domSetTextContent", this._handle(), text);
+      return;
+    }
+    const matches = mutationMatches(this, "childList", null);
+    let removedNodes = [];
+    if (matches !== null) {
+      removedNodes = Array.from(this.childNodes);
+    }
+    const result = call("domSetTextContent", this._handle(), text);
+    scheduleResizeDrainIfObserved();
+    if (matches !== null) {
+      const addedNodes = result.textId === null || result.textId === undefined ? [] : [wrap(result.textId)];
+      queueMutationRecords(
+        matches,
+        {
+          type: "childList",
+          target: this,
+          addedNodes: addedNodes,
+          removedNodes: removedNodes,
+          previousSibling: null,
+          nextSibling: null,
+          attributeName: null,
+          oldValueOption: null,
+        },
+        null,
+      );
+    }
+  }
+
+  // Replaces a text/comment node's data and records a characterData mutation;
+  // the old value is only read when a matching observer asked for it.
+  _setCharacterData(data) {
+    const matches = mutationMatches(this, "characterData", null);
+    let oldValue = null;
+    if (matches !== null && mutationOldValueRequested(matches, "characterDataOldValue")) {
+      oldValue = call("domGetTextContent", this._handle()).value ?? "";
+    }
+    call("domSetTextData", this._handle(), data);
+    scheduleResizeDrainIfObserved();
+    if (matches !== null) {
+      queueMutationRecords(
+        matches,
+        {
+          type: "characterData",
+          target: this,
+          addedNodes: [],
+          removedNodes: [],
+          previousSibling: null,
+          nextSibling: null,
+          attributeName: null,
+          oldValueOption: "characterDataOldValue",
+        },
+        oldValue,
+      );
+    }
   }
 
   contains(other) {
@@ -290,14 +353,82 @@ class Node extends PRELUDE_EVENT_TARGET {
   }
 
   remove() {
+    if (mutationObservationCount === 0) {
+      call("domRemove", this._handle());
+      scheduleResizeDrainIfObserved();
+      return;
+    }
+    const parent = this.parentNode;
+    if (parent === null) {
+      call("domRemove", this._handle());
+      return;
+    }
+    const matches = mutationMatches(parent, "childList", null);
+    let previousSibling = null;
+    let nextSibling = null;
+    if (matches !== null) {
+      const siblings = parent.childNodes;
+      const index = siblings.indexOf(this);
+      if (index > 0) {
+        previousSibling = siblings[index - 1];
+      }
+      if (index !== -1 && index + 1 < siblings.length) {
+        nextSibling = siblings[index + 1];
+      }
+    }
     call("domRemove", this._handle());
+    scheduleResizeDrainIfObserved();
+    if (matches !== null) {
+      queueMutationRecords(
+        matches,
+        {
+          type: "childList",
+          target: parent,
+          addedNodes: [],
+          removedNodes: [this],
+          previousSibling: previousSibling,
+          nextSibling: nextSibling,
+          attributeName: null,
+          oldValueOption: null,
+        },
+        null,
+      );
+    }
   }
 
   appendChild(child) {
     if (!(child instanceof Node)) {
       throw new TypeError("Node.appendChild: argument is not a Node");
     }
+    const matches = mutationMatches(this, "childList", null);
+    let previousSibling = null;
+    if (matches !== null) {
+      const siblings = this.childNodes;
+      for (let index = siblings.length - 1; index >= 0; index--) {
+        if (siblings[index] !== child) {
+          previousSibling = siblings[index];
+          break;
+        }
+      }
+    }
     const result = call("domAppendChild", this._handle(), child._handle());
+    scheduleResizeDrainIfObserved();
+    if (matches !== null) {
+      queueMutationRecords(
+        matches,
+        {
+          type: "childList",
+          target: this,
+          addedNodes: [child],
+          removedNodes: [],
+          previousSibling: previousSibling,
+          nextSibling: null,
+          attributeName: null,
+          oldValueOption: null,
+        },
+        null,
+      );
+    }
     return wrap(result.id);
   }
 
@@ -305,14 +436,60 @@ class Node extends PRELUDE_EVENT_TARGET {
     if (!(node instanceof Node)) {
       throw new TypeError("Node.insertBefore: argument is not a Node");
     }
-    let referenceId = null;
+    let referenceNode = null;
     if (reference !== null && reference !== undefined) {
       if (!(reference instanceof Node)) {
         throw new TypeError("Node.insertBefore: reference is not a Node");
       }
-      referenceId = reference._handle();
+      referenceNode = reference;
+    }
+    const referenceId = referenceNode === null ? null : referenceNode._handle();
+    const noop = referenceNode === node;
+    const matches = noop ? null : mutationMatches(this, "childList", null);
+    let previousSibling = null;
+    let nextSibling = null;
+    if (matches !== null) {
+      const siblings = this.childNodes;
+      if (referenceNode === null) {
+        for (let index = siblings.length - 1; index >= 0; index--) {
+          if (siblings[index] !== node) {
+            previousSibling = siblings[index];
+            break;
+          }
+        }
+      } else {
+        const index = siblings.indexOf(referenceNode);
+        if (index !== -1) {
+          for (let back = index - 1; back >= 0; back--) {
+            if (siblings[back] !== node) {
+              previousSibling = siblings[back];
+              break;
+            }
+          }
+          nextSibling = referenceNode;
+        }
+      }
     }
     const result = call("domInsertBefore", this._handle(), node._handle(), referenceId);
+    if (!noop) {
+      scheduleResizeDrainIfObserved();
+    }
+    if (matches !== null) {
+      queueMutationRecords(
+        matches,
+        {
+          type: "childList",
+          target: this,
+          addedNodes: [node],
+          removedNodes: [],
+          previousSibling: previousSibling,
+          nextSibling: nextSibling,
+          attributeName: null,
+          oldValueOption: null,
+        },
+        null,
+      );
+    }
     return wrap(result.id);
   }
 
@@ -320,7 +497,37 @@ class Node extends PRELUDE_EVENT_TARGET {
     if (!(child instanceof Node)) {
       throw new TypeError("Node.removeChild: argument is not a Node");
     }
+    const matches = mutationMatches(this, "childList", null);
+    let previousSibling = null;
+    let nextSibling = null;
+    if (matches !== null) {
+      const siblings = this.childNodes;
+      const index = siblings.indexOf(child);
+      if (index > 0) {
+        previousSibling = siblings[index - 1];
+      }
+      if (index !== -1 && index + 1 < siblings.length) {
+        nextSibling = siblings[index + 1];
+      }
+    }
     const result = call("domRemoveChild", this._handle(), child._handle());
+    scheduleResizeDrainIfObserved();
+    if (matches !== null) {
+      queueMutationRecords(
+        matches,
+        {
+          type: "childList",
+          target: this,
+          addedNodes: [],
+          removedNodes: [child],
+          previousSibling: previousSibling,
+          nextSibling: nextSibling,
+          attributeName: null,
+          oldValueOption: null,
+        },
+        null,
+      );
+    }
     return wrap(result.id);
   }
 
@@ -328,7 +535,40 @@ class Node extends PRELUDE_EVENT_TARGET {
     if (!(newChild instanceof Node) || !(oldChild instanceof Node)) {
       throw new TypeError("Node.replaceChild: argument is not a Node");
     }
+    const noop = newChild === oldChild;
+    const matches = noop ? null : mutationMatches(this, "childList", null);
+    let previousSibling = null;
+    let nextSibling = null;
+    if (matches !== null) {
+      const siblings = this.childNodes;
+      const index = siblings.indexOf(oldChild);
+      if (index > 0) {
+        previousSibling = siblings[index - 1];
+      }
+      if (index !== -1 && index + 1 < siblings.length) {
+        nextSibling = siblings[index + 1];
+      }
+    }
     const result = call("domReplaceChild", this._handle(), newChild._handle(), oldChild._handle());
+    if (!noop) {
+      scheduleResizeDrainIfObserved();
+    }
+    if (matches !== null) {
+      queueMutationRecords(
+        matches,
+        {
+          type: "childList",
+          target: this,
+          addedNodes: [newChild],
+          removedNodes: [oldChild],
+          previousSibling: previousSibling,
+          nextSibling: nextSibling,
+          attributeName: null,
+          oldValueOption: null,
+        },
+        null,
+      );
+    }
     return wrap(result.id);
   }
 
@@ -432,11 +672,59 @@ class Element extends Node {
   }
 
   setAttribute(name, value) {
+    const attributeName = String(name).toLowerCase();
+    const matches = mutationMatches(this, "attributes", attributeName);
+    let oldValue = null;
+    if (matches !== null && mutationOldValueRequested(matches, "attributeOldValue")) {
+      oldValue = this.getAttribute(String(name));
+    }
     call("domSetAttribute", this._handle(), String(name), String(value));
+    scheduleResizeDrainIfObserved();
+    if (matches !== null) {
+      queueMutationRecords(
+        matches,
+        {
+          type: "attributes",
+          target: this,
+          addedNodes: [],
+          removedNodes: [],
+          previousSibling: null,
+          nextSibling: null,
+          attributeName: attributeName,
+          oldValueOption: "attributeOldValue",
+        },
+        oldValue,
+      );
+    }
   }
 
   removeAttribute(name) {
+    const attributeName = String(name).toLowerCase();
+    const matches = mutationMatches(this, "attributes", attributeName);
+    let oldValue = null;
+    let absent = false;
+    if (matches !== null && mutationOldValueRequested(matches, "attributeOldValue")) {
+      oldValue = this.getAttribute(String(name));
+      absent = oldValue === null;
+    }
     call("domRemoveAttribute", this._handle(), String(name));
+    scheduleResizeDrainIfObserved();
+    if (matches !== null && !absent) {
+      queueMutationRecords(
+        matches,
+        {
+          type: "attributes",
+          target: this,
+          addedNodes: [],
+          removedNodes: [],
+          previousSibling: null,
+          nextSibling: null,
+          attributeName: attributeName,
+          oldValueOption: "attributeOldValue",
+        },
+        oldValue,
+      );
+    }
   }
 
   hasAttribute(name) {
@@ -470,6 +758,7 @@ class Element extends Node {
 
   getBoundingClientRect() {
     const bounds = call("domBounds", this._handle()).bounds;
+    scheduleResizeDrainIfObserved();
     if (bounds === null || bounds === undefined) {
       return domRect(0, 0, 0, 0);
     }
@@ -486,11 +775,13 @@ class Element extends Node {
 
   get offsetLeft() {
     const bounds = call("domLayoutBounds", this._handle()).bounds;
+    scheduleResizeDrainIfObserved();
     return bounds === null || bounds === undefined ? 0 : bounds.x;
   }
 
   get offsetTop() {
     const bounds = call("domLayoutBounds", this._handle()).bounds;
+    scheduleResizeDrainIfObserved();
     return bounds === null || bounds === undefined ? 0 : bounds.y;
   }
 
@@ -514,7 +805,9 @@ class Element extends Node {
   }
 
   get scrollTop() {
-    return call("domScrollMetrics", this._handle()).scrollTop;
+    const metrics = call("domScrollMetrics", this._handle());
+    scheduleResizeDrainIfObserved();
+    return metrics.scrollTop;
   }
 
   set scrollTop(value) {
@@ -524,7 +817,9 @@ class Element extends Node {
   }
 
   get scrollLeft() {
-    return call("domScrollMetrics", this._handle()).scrollLeft;
+    const metrics = call("domScrollMetrics", this._handle());
+    scheduleResizeDrainIfObserved();
+    return metrics.scrollLeft;
   }
 
   set scrollLeft(value) {
@@ -534,11 +829,15 @@ class Element extends Node {
   }
 
   get scrollWidth() {
-    return call("domScrollMetrics", this._handle()).scrollWidth;
+    const metrics = call("domScrollMetrics", this._handle());
+    scheduleResizeDrainIfObserved();
+    return metrics.scrollWidth;
   }
 
   get scrollHeight() {
-    return call("domScrollMetrics", this._handle()).scrollHeight;
+    const metrics = call("domScrollMetrics", this._handle());
+    scheduleResizeDrainIfObserved();
+    return metrics.scrollHeight;
   }
 
   // A changed offset dispatches `scroll` synchronously here; browsers queue it
@@ -616,7 +915,7 @@ class Text extends Node {
   }
 
   set data(value) {
-    call("domSetTextData", this._handle(), value === null || value === undefined ? "" : String(value));
+    this._setCharacterData(value === null || value === undefined ? "" : String(value));
   }
 
   get nodeValue() {
@@ -650,7 +949,7 @@ class Comment extends Node {
   }
 
   set data(value) {
-    call("domSetTextData", this._handle(), value === null || value === undefined ? "" : String(value));
+    this._setCharacterData(value === null || value === undefined ? "" : String(value));
   }
 
   get nodeValue() {
@@ -736,6 +1035,7 @@ class Document extends Node {
   // host forces pending style/layout work before hit-testing.
   elementFromPoint(x, y) {
     const id = call("domElementFromPoint", Number(x), Number(y)).id;
+    scheduleResizeDrainIfObserved();
     return wrap(id);
   }
 
@@ -1237,6 +1537,485 @@ function pxValue(text) {
   return Number.isFinite(value) ? value : 0;
 }
 
+// ---------------------------------------------------------------------------
+// Observers (phase 2 slice 2): MutationObserver and ResizeObserver
+// ---------------------------------------------------------------------------
+
+function queueMicrotaskCompat(callback) {
+  if (typeof globalThis.queueMicrotask === "function") {
+    globalThis.queueMicrotask(callback);
+  } else {
+    Promise.resolve().then(callback);
+  }
+}
+
+function reportObserverWarning(message) {
+  if (typeof console !== "undefined" && console !== null) {
+    if (typeof console.warn === "function") {
+      console.warn(message);
+      return;
+    }
+    if (typeof console.error === "function") {
+      console.error(message);
+    }
+  }
+}
+
+// --- MutationObserver -------------------------------------------------------
+//
+// Every mutation of the host tree originates in the JS wrappers below, so the
+// module records a record right after the host bridge call succeeded (a failed
+// call records nothing). Choices recorded in the ADR 030 amendment:
+// - Consecutive mutations the DOM spec would coalesce (two setAttribute calls,
+//   etc.) are delivered as separate records, one per wrapper call.
+// - Moving an attached node detaches it silently on the host and records one
+//   childList record on the new parent (the old parent's removal is not
+//   recorded); replaceChild records a single childList record with added
+//   [newChild] and removed [oldChild].
+// - attributeNamespace is always null (no namespaced attributes here).
+// - The previous attribute/text value is only read when at least one matching
+//   observer asked for the old value; without attributeOldValue a
+//   removeAttribute of an absent attribute still records.
+
+const mutationObservers = new Set();
+const pendingMutationObservers = new Set();
+let mutationObservationCount = 0;
+let mutationFlushScheduled = false;
+let nextMutationObserverOrder = 1;
+
+function mutationTypeEnabled(options, type, attributeName) {
+  if (type === "childList") {
+    return options.childList;
+  }
+  if (type === "characterData") {
+    return options.characterData;
+  }
+  if (type === "attributes") {
+    if (!options.attributes) {
+      return false;
+    }
+    if (options.attributeFilter !== null && !options.attributeFilter.includes(attributeName)) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+// The observers matching a mutation on `target`, or null when nobody watches
+// (the fast path: apps with no observers pay one integer check and no bridge
+// call). The ancestor chain is walked at most once per mutation.
+function mutationMatches(target, type, attributeName) {
+  if (mutationObservationCount === 0) {
+    return null;
+  }
+  const chain = [];
+  let current = target;
+  while (current !== null && current !== undefined) {
+    chain.push(current);
+    current = current.parentNode;
+  }
+  let matches = null;
+  for (const observer of mutationObservers) {
+    for (const [watched, options] of observer._observations) {
+      const distance = chain.indexOf(watched);
+      if (distance === -1) {
+        continue;
+      }
+      if (distance > 0 && !options.subtree) {
+        continue;
+      }
+      if (!mutationTypeEnabled(options, type, attributeName)) {
+        continue;
+      }
+      if (matches === null) {
+        matches = [];
+      }
+      matches.push({ observer: observer, options: options });
+    }
+  }
+  return matches;
+}
+
+function mutationOldValueRequested(matches, optionName) {
+  for (const match of matches) {
+    if (match.options[optionName]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function nodeListFromWrappers(wrappers) {
+  const list = new NodeList();
+  for (const wrapper of wrappers) {
+    if (wrapper !== null && wrapper !== undefined) {
+      list.push(wrapper);
+    }
+  }
+  return list;
+}
+
+function scheduleMutationFlush() {
+  if (mutationFlushScheduled) {
+    return;
+  }
+  mutationFlushScheduled = true;
+  queueMicrotaskCompat(flushMutationObservers);
+}
+
+function queueMutationRecords(matches, fields, oldValue) {
+  for (const match of matches) {
+    const record = {
+      type: fields.type,
+      target: fields.target,
+      addedNodes: nodeListFromWrappers(fields.addedNodes ?? []),
+      removedNodes: nodeListFromWrappers(fields.removedNodes ?? []),
+      previousSibling: fields.previousSibling ?? null,
+      nextSibling: fields.nextSibling ?? null,
+      attributeName: fields.attributeName ?? null,
+      attributeNamespace: null,
+      oldValue: fields.oldValueOption !== null && match.options[fields.oldValueOption] ? oldValue : null,
+    };
+    const observer = match.observer;
+    if (observer._records.length === 0) {
+      pendingMutationObservers.add(observer);
+    }
+    observer._records.push(record);
+  }
+  scheduleMutationFlush();
+}
+
+function flushMutationObservers() {
+  mutationFlushScheduled = false;
+  const batch = Array.from(pendingMutationObservers);
+  pendingMutationObservers.clear();
+  batch.sort((a, b) => a._order - b._order);
+  const deliveries = [];
+  for (const observer of batch) {
+    if (observer._records.length === 0) {
+      continue;
+    }
+    deliveries.push([observer, observer._records]);
+    observer._records = [];
+  }
+  for (const [observer, records] of deliveries) {
+    try {
+      observer._callback.call(observer, records, observer);
+    } catch (error) {
+      reportListenerError(error);
+    }
+  }
+}
+
+class MutationObserver {
+  constructor(callback) {
+    if (typeof callback !== "function") {
+      throw new TypeError("MutationObserver: callback is not a function");
+    }
+    this._callback = callback;
+    this._order = nextMutationObserverOrder++;
+    this._observations = new Map();
+    this._records = [];
+  }
+
+  observe(target, options) {
+    if (!(target instanceof Node)) {
+      throw new TypeError("MutationObserver.observe: target is not a Node");
+    }
+    if (options === undefined || options === null) {
+      options = {};
+    } else if (typeof options !== "object") {
+      throw new TypeError("MutationObserver.observe: options must be an object");
+    }
+    const childList = Boolean(options.childList);
+    const attributes = Boolean(options.attributes);
+    const characterData = Boolean(options.characterData);
+    const subtree = Boolean(options.subtree);
+    const attributeOldValue = Boolean(options.attributeOldValue);
+    const characterDataOldValue = Boolean(options.characterDataOldValue);
+    let attributeFilter = null;
+    if (options.attributeFilter !== undefined) {
+      const filter = options.attributeFilter;
+      if (filter === null || typeof filter !== "object") {
+        throw new TypeError("MutationObserver.observe: attributeFilter must be an array-like of strings");
+      }
+      let length;
+      if (Array.isArray(filter)) {
+        length = filter.length;
+      } else if (typeof filter.length === "number" && Number.isFinite(filter.length) && filter.length >= 0) {
+        length = Math.floor(filter.length);
+      } else {
+        throw new TypeError("MutationObserver.observe: attributeFilter must be an array-like of strings");
+      }
+      attributeFilter = [];
+      for (let index = 0; index < length; index++) {
+        attributeFilter.push(String(filter[index]).toLowerCase());
+      }
+    }
+    if (!childList && !attributes && !characterData) {
+      throw new TypeError(
+        "MutationObserver.observe: at least one of childList, attributes or characterData must be true",
+      );
+    }
+    if (attributeOldValue && !attributes) {
+      throw new TypeError("MutationObserver.observe: attributeOldValue requires attributes to be true");
+    }
+    if (attributeFilter !== null && !attributes) {
+      throw new TypeError("MutationObserver.observe: attributeFilter requires attributes to be true");
+    }
+    if (characterDataOldValue && !characterData) {
+      throw new TypeError("MutationObserver.observe: characterDataOldValue requires characterData to be true");
+    }
+    const had = this._observations.has(target);
+    this._observations.set(target, {
+      childList: childList,
+      attributes: attributes,
+      characterData: characterData,
+      subtree: subtree,
+      attributeOldValue: attributeOldValue,
+      characterDataOldValue: characterDataOldValue,
+      attributeFilter: attributeFilter,
+    });
+    mutationObservers.add(this);
+    if (!had) {
+      mutationObservationCount += 1;
+    }
+  }
+
+  disconnect() {
+    if (this._observations.size > 0) {
+      mutationObservationCount -= this._observations.size;
+      this._observations.clear();
+    }
+    this._records = [];
+    pendingMutationObservers.delete(this);
+    mutationObservers.delete(this);
+  }
+
+  takeRecords() {
+    const records = this._records;
+    this._records = [];
+    pendingMutationObservers.delete(this);
+    return records;
+  }
+}
+
+// --- ResizeObserver ---------------------------------------------------------
+//
+// The host computes size changes during layout flushes and queues at most one
+// pending entry per (observer, target) with the latest sizes. Delivery differs
+// by host:
+// - Headless: a coalesced microtask drain runs after DOM mutations and layout
+//   reads while at least one target is observed (`domResizeTake` flushes
+//   styles/layout first, so a plain microtask after a mutation is enough).
+// - GPUI: `__korvid_dom_deliver_resize()` is called from `DomView`'s prepaint
+//   after the layout flush; callbacks run before painting and mutations they
+//   make schedule the next frame. Microtask drains are suppressed while the
+//   host drives delivery.
+// A callback that resizes an observed target again is chained through more
+// microtask rounds headless (capped at MAX_RESIZE_DRAIN_ROUNDS per chain) and
+// through further prepaint frames in GPUI (capped at MAX_RESIZE_DELIVERY_ROUNDS
+// rounds per frame on the host).
+
+let nextResizeObserverId = 1;
+let resizeObservationCount = 0;
+const resizeObserversById = new Map();
+let resizeDrainScheduled = false;
+let resizeHostDriven = false;
+let resizeHostDelivering = false;
+let resizeDelivering = false;
+let resizeDrainChainRounds = 0;
+let resizeDrainChainWarned = false;
+
+const MAX_RESIZE_DRAIN_ROUNDS = 64;
+
+function scheduleResizeDrain() {
+  if (resizeHostDriven || resizeHostDelivering) {
+    return;
+  }
+  if (resizeObservationCount === 0) {
+    return;
+  }
+  if (!resizeDelivering) {
+    resizeDrainChainRounds = 0;
+    resizeDrainChainWarned = false;
+  }
+  if (resizeDrainScheduled) {
+    return;
+  }
+  if (resizeDelivering) {
+    if (resizeDrainChainRounds >= MAX_RESIZE_DRAIN_ROUNDS) {
+      if (!resizeDrainChainWarned) {
+        resizeDrainChainWarned = true;
+        reportObserverWarning(
+          `korvid: ResizeObserver delivery stopped after ${MAX_RESIZE_DRAIN_ROUNDS} microtask rounds; a callback keeps resizing an observed target`,
+        );
+      }
+      return;
+    }
+    resizeDrainChainRounds += 1;
+  }
+  resizeDrainScheduled = true;
+  queueMicrotaskCompat(() => {
+    resizeDrainScheduled = false;
+    drainResizeEntries();
+  });
+}
+
+// Scheduled after any wrapper mutation or layout read while a ResizeObserver
+// is active; the check is a single integer comparison when none is.
+function scheduleResizeDrainIfObserved() {
+  if (resizeObservationCount > 0) {
+    scheduleResizeDrain();
+  }
+}
+
+function makeResizeObserverEntry(item) {
+  const rect = item.contentRect ?? { x: 0, y: 0, width: 0, height: 0 };
+  const border = item.borderBoxSize ?? { inlineSize: 0, blockSize: 0 };
+  const content = item.contentBoxSize ?? { inlineSize: 0, blockSize: 0 };
+  return {
+    target: wrap(item.target),
+    contentRect: domRect(rect.x, rect.y, rect.width, rect.height),
+    borderBoxSize: [{ inlineSize: border.inlineSize, blockSize: border.blockSize }],
+    contentBoxSize: [{ inlineSize: content.inlineSize, blockSize: content.blockSize }],
+  };
+}
+
+function deliverResizeEntries() {
+  const result = call("domResizeTake");
+  const items = Array.isArray(result.entries) ? result.entries : [];
+  if (items.length === 0) {
+    resizeDrainChainRounds = 0;
+    return 0;
+  }
+  const groups = new Map();
+  for (const item of items) {
+    let group = groups.get(item.observer);
+    if (group === undefined) {
+      group = [];
+      groups.set(item.observer, group);
+    }
+    group.push(item);
+  }
+  const ids = Array.from(groups.keys()).sort((a, b) => a - b);
+  const wasDelivering = resizeDelivering;
+  resizeDelivering = true;
+  let delivered = 0;
+  try {
+    for (const id of ids) {
+      const observer = resizeObserversById.get(id);
+      if (observer === undefined) {
+        continue;
+      }
+      const entries = groups.get(id).map(makeResizeObserverEntry);
+      try {
+        observer._callback.call(observer, entries, observer);
+      } catch (error) {
+        reportListenerError(error);
+      }
+      delivered += entries.length;
+    }
+  } finally {
+    resizeDelivering = wasDelivering;
+  }
+  return delivered;
+}
+
+// Deliver the host's pending resize entries now (the headless microtask drain).
+function drainResizeEntries() {
+  if (resizeHostDriven || resizeObservationCount === 0) {
+    return;
+  }
+  deliverResizeEntries();
+}
+
+// Installed as `__korvid_dom_deliver_resize`: GPUI's prepaint path calls this
+// when the host has pending entries. Once the host drives delivery the module
+// stops scheduling microtask drains, and scheduling is suppressed while host
+// delivery runs so callbacks cannot start a parallel microtask drain.
+function deliverResizeEntriesFromHost() {
+  resizeHostDriven = true;
+  resizeHostDelivering = true;
+  try {
+    return deliverResizeEntries();
+  } finally {
+    resizeHostDelivering = false;
+  }
+}
+
+function normalizeResizeBox(options, method) {
+  if (options === undefined || options === null) {
+    return "content-box";
+  }
+  if (typeof options !== "object") {
+    throw new TypeError(`${method}: options must be an object`);
+  }
+  const box = options.box === undefined ? "content-box" : String(options.box);
+  if (box !== "content-box" && box !== "border-box") {
+    throw new TypeError(`${method}: unsupported box option \`${box}\``);
+  }
+  return box;
+}
+
+class ResizeObserver {
+  constructor(callback) {
+    if (typeof callback !== "function") {
+      throw new TypeError("ResizeObserver: callback is not a function");
+    }
+    this._callback = callback;
+    this._id = nextResizeObserverId++;
+    this._targets = new Map();
+  }
+
+  observe(target, options) {
+    if (!(target instanceof Element)) {
+      throw new TypeError("ResizeObserver.observe: target is not an Element");
+    }
+    const box = normalizeResizeBox(options, "ResizeObserver.observe");
+    const handle = target._handle();
+    // Observing the same target again replaces the options: unobserve then
+    // observe, which resets the host's last reported size so the next flush
+    // reports an initial entry for the new box.
+    if (this._targets.has(target)) {
+      call("domResizeUnobserve", handle, this._id);
+      this._targets.delete(target);
+      resizeObservationCount -= 1;
+    }
+    const result = call("domResizeObserve", handle, this._id, box);
+    if (result.hostDriven === true) {
+      resizeHostDriven = true;
+    }
+    this._targets.set(target, box);
+    resizeObservationCount += 1;
+    resizeObserversById.set(this._id, this);
+    scheduleResizeDrain();
+  }
+
+  unobserve(target) {
+    if (!(target instanceof Element)) {
+      throw new TypeError("ResizeObserver.unobserve: target is not an Element");
+    }
+    const handle = target._handle();
+    call("domResizeUnobserve", handle, this._id);
+    if (this._targets.delete(target)) {
+      resizeObservationCount -= 1;
+      if (this._targets.size === 0) {
+        resizeObserversById.delete(this._id);
+      }
+    }
+  }
+
+  disconnect() {
+    const count = this._targets.size;
+    this._targets.clear();
+    resizeObservationCount -= count;
+    resizeObserversById.delete(this._id);
+    call("domResizeClear", this._id);
+  }
+}
+
 class DomWindow extends PRELUDE_EVENT_TARGET {
   constructor() {
     super();
@@ -1270,6 +2049,7 @@ export function setViewport(width, height) {
     throw new TypeError("korvid/dom setViewport: width and height must be finite numbers");
   }
   call("domSetViewport", w, h);
+  scheduleResizeDrainIfObserved();
 }
 
 function defineGlobal(name, value) {
@@ -1301,11 +2081,14 @@ function installGlobals() {
   defineGlobal("DOMException", DOMException);
   defineGlobal("NodeList", NodeList);
   defineGlobal("HTMLCollection", HTMLCollection);
+  defineGlobal("MutationObserver", MutationObserver);
+  defineGlobal("ResizeObserver", ResizeObserver);
   if (globalThis.getComputedStyle !== getComputedStyle) {
     defineGlobal("getComputedStyle", getComputedStyle);
   }
   defineGlobal("__korvid_dom_dispatch", dispatchHostDomEvent);
   defineGlobal("__korvid_dom_ensure_document", ensureDocument);
+  defineGlobal("__korvid_dom_deliver_resize", deliverResizeEntriesFromHost);
 }
 
 installGlobals();
