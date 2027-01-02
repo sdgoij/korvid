@@ -531,3 +531,20 @@ flowchart LR
       placement, caret blink, caret-into-view scrolling or accessibility; IME
       is tested by driving the entity's `EntityInputHandler` methods over a
       `VisualTestContext` window.
+- 2027-01-02: the target-assumption probe (`docs/dom-probe.md`) found that
+  importing `"korvid/dom"` shadowed the prelude's descriptor `ResizeObserver`,
+  so `new ResizeObserver(cb).observe(target)` threw
+  `TypeError: ResizeObserver.observe: target is not an Element` for descriptor
+  host nodes/refs and `{ windowId, elementId }` targets (the React adapter's
+  `getBoundingClientRect()` refs included). Decision: one global, two paths.
+  The DOM module captures the prelude class in `installGlobals` before
+  replacing the global; `observe`/`unobserve` delegate non-node descriptor
+  targets (objects with `getBoundingClientRect()` or
+  `{ windowId, elementId }`) to a lazily created prelude observer (callback
+  called as `callback(entries, observer)` with the DOM wrapper as observer,
+  `options` ignored on that path), while DOM `Element` targets keep the host
+  layout path and other DOM nodes still throw `TypeError`. `disconnect`
+  clears both. The contract description was updated and `types/korvid.d.ts`
+  regenerated; the regression test is
+  `dom_resize_observer_chains_the_prelude_observer_for_descriptor_targets`
+  in `crates/korvid/tests/dom.rs`.

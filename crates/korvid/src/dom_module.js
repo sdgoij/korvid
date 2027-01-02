@@ -2621,6 +2621,26 @@ function normalizeResizeBox(options, method) {
   return box;
 }
 
+// The prelude's descriptor ResizeObserver, captured by installGlobals before the
+// DOM observer replaces the global. A realm that imports "korvid/dom" also keeps
+// observing descriptor host nodes/refs and `{ windowId, elementId }` targets
+// (the React adapter's getBoundingClientRect refs included) through it, so the
+// shared global does not silently stop serving non-DOM targets.
+let descriptorResizeObserverClass = null;
+
+function isDescriptorResizeTarget(target) {
+  if (descriptorResizeObserverClass === null) {
+    return false;
+  }
+  if (target === null || typeof target !== "object" || target instanceof Node) {
+    return false;
+  }
+  return (
+    typeof target.getBoundingClientRect === "function" ||
+    (typeof target.windowId === "number" && typeof target.elementId === "string")
+  );
+}
+
 class ResizeObserver {
   constructor(callback) {
     if (typeof callback !== "function") {
@@ -2629,9 +2649,27 @@ class ResizeObserver {
     this._callback = callback;
     this._id = nextResizeObserverId++;
     this._targets = new Map();
+    this._descriptorObserver = null;
+    this._descriptorTargets = new Set();
+  }
+
+  _descriptorObserverInstance() {
+    if (this._descriptorObserver === null) {
+      this._descriptorObserver = new descriptorResizeObserverClass((entries) => {
+        this._callback.call(this, entries, this);
+      });
+    }
+    return this._descriptorObserver;
   }
 
   observe(target, options) {
+    if (isDescriptorResizeTarget(target)) {
+      // The descriptor observer reports through the prelude's frame loop and
+      // has no box option; options are accepted and ignored on this path.
+      this._descriptorTargets.add(target);
+      this._descriptorObserverInstance().observe(target);
+      return;
+    }
     if (!(target instanceof Element)) {
       throw new TypeError("ResizeObserver.observe: target is not an Element");
     }
@@ -2656,6 +2694,13 @@ class ResizeObserver {
   }
 
   unobserve(target) {
+    if (this._descriptorTargets.has(target)) {
+      this._descriptorTargets.delete(target);
+      if (this._descriptorObserver !== null) {
+        this._descriptorObserver.unobserve(target);
+      }
+      return;
+    }
     if (!(target instanceof Element)) {
       throw new TypeError("ResizeObserver.unobserve: target is not an Element");
     }
@@ -2675,6 +2720,10 @@ class ResizeObserver {
     resizeObservationCount -= count;
     resizeObserversById.delete(this._id);
     call("domResizeClear", this._id);
+    this._descriptorTargets.clear();
+    if (this._descriptorObserver !== null) {
+      this._descriptorObserver.disconnect();
+    }
   }
 }
 
@@ -2744,6 +2793,13 @@ function installGlobals() {
   defineGlobal("NodeList", NodeList);
   defineGlobal("HTMLCollection", HTMLCollection);
   defineGlobal("MutationObserver", MutationObserver);
+  if (
+    descriptorResizeObserverClass === null &&
+    typeof globalThis.ResizeObserver === "function" &&
+    globalThis.ResizeObserver !== ResizeObserver
+  ) {
+    descriptorResizeObserverClass = globalThis.ResizeObserver;
+  }
   defineGlobal("ResizeObserver", ResizeObserver);
   if (globalThis.getComputedStyle !== getComputedStyle) {
     defineGlobal("getComputedStyle", getComputedStyle);

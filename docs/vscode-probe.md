@@ -1177,7 +1177,10 @@ builds, not snapshot size, and is the lowest-priority item below.
    recorded in [`dom-layer.md`](dom-layer.md) "Phase 3" and the ADR 030
    amendment log. Next: assess the layer against Monaco/xterm's text-editing
    assumptions (IME, clipboard, selection model), then phase 4 browser
-   services/target run or hardening.
+   services/target run or hardening. The first real-package target probe
+   (`@xterm/xterm`, `@xterm/addon-fit`, `monaco-editor` against
+   `"korvid/dom"`) is recorded in [`dom-probe.md`](dom-probe.md), with the
+   observed blockers and the ranked phase 4 gap list.
 4. Continue the process/worker work from
    [ADR 032](adr/0032-process-worker-model-and-ipc.md) (`worker_threads`,
    `child_process`/`fork`/IPC, `[capabilities] process`): worker threads,

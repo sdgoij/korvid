@@ -359,7 +359,10 @@ Bounds are pruned when elements leave the tree or their window closes. The
 unmeasurable/headless hosts report zeros, matching DOM rect semantics.
 `ResizeObserver` accepts those host nodes/refs or `{ windowId, elementId }`
 targets and reports initial and changed content/border box sizes on the frame
-loop (`observe`, `unobserve`, `disconnect`).
+loop (`observe`, `unobserve`, `disconnect`). A realm that imports
+`"korvid/dom"` keeps this behaviour: the DOM `ResizeObserver` delegates those
+non-node descriptor targets to the prelude observer while DOM `Element`
+targets use the host layout path.
 
 ### Text input
 

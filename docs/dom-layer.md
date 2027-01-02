@@ -83,6 +83,10 @@ joins them.
   JS-applied DOM edits with `beforeinput`/`input`, GPUI `EntityInputHandler`)
   is implemented; see "Phase 3" below for the exact supported keys, edits and
   events and the documented omissions.
+- Target probe (2027-01-02): real browser-oriented packages (`@xterm/xterm`,
+  `@xterm/addon-fit`, `monaco-editor`) were run against `"korvid/dom"`; the
+  observed blockers and the ranked gap list are recorded in
+  [`dom-probe.md`](dom-probe.md). It is the evidence for phase 4 slice order.
 
 **Phase-1 limitations recorded while implementing task 3:**
 
@@ -421,7 +425,9 @@ phase 3 landed as "Phase 3" below; text editing/IME is next.
   microtask round, not recursively in the same flush.
 - **`ResizeObserver`.** Installed as a global by `"korvid/dom"` (declared in
   the contract but not a named export; it replaces the prelude's descriptor
-  `ResizeObserver` in a realm that imports the DOM layer). The host records
+  `ResizeObserver` in a realm that imports the DOM layer, while chaining that
+  observer for non-node descriptor host nodes/refs and
+  `{ windowId, elementId }` targets). The host records
   watches per element (`content-box` default or `border-box`) and computes
   sizes on layout flushes (`domResizeObserve`/`domResizeUnobserve`/
   `domResizeClear`/`domResizeTake`), keeping at most one pending entry per
@@ -557,8 +563,12 @@ phase 3 landed as "Phase 3" below; text editing/IME is next.
   viewport; percentage padding resolves against the border box width. Nodes
   without a layout box (`display: none`, detached) report `0×0` entries until
   laid out. Re-observing a target reports a fresh initial entry. Importing
-  `"korvid/dom"` replaces the prelude's descriptor `ResizeObserver` global.
-  Observations made before the first GPUI frame may report their initial entry
+  `"korvid/dom"` replaces the prelude's descriptor `ResizeObserver` global but
+  delegates non-node descriptor targets (objects with `getBoundingClientRect()`
+  or `{ windowId, elementId }` refs) to the prelude observer, so descriptor and
+  React-ref observation keeps working in a DOM realm; `options` is ignored on
+  that path, and DOM nodes that are not elements are still rejected. Observations
+  made before the first GPUI frame may report their initial entry
   from the microtask drain instead of prepaint.
 **Phase-2 limitations (slice 3, transforms and stacking):**
 

@@ -3209,3 +3209,139 @@ export default async function main(app) {
         );
     }
 }
+
+#[test]
+fn dom_resize_observer_chains_the_prelude_observer_for_descriptor_targets() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  // A descriptor/React ref target: the prelude's ResizeObserver accepts any
+  // object with getBoundingClientRect() or an `{ windowId, elementId }` pair.
+  const box = { width: 10, height: 20 };
+  const ref = {
+    getBoundingClientRect() {
+      return { x: 1, y: 2, width: box.width, height: box.height };
+    },
+  };
+  const calls = [];
+  const observer = new ResizeObserver(function (entries, self) {
+    for (const entry of entries) {
+      calls.push({
+        self: self === observer && this === observer,
+        target: entry.target === ref ? "ref" : "other",
+        size: [entry.contentRect.width, entry.contentRect.height],
+        border: [entry.borderBoxSize[0].inlineSize, entry.borderBoxSize[0].blockSize],
+      });
+    }
+  });
+  observer.observe(ref);
+  eq("notSynchronous", calls.length, 0);
+  globalThis.__korvid_animation_frame(16);
+  eq("initialCount", calls.length, 1);
+  eq("initialTarget", calls[0] && calls[0].target, "ref");
+  eq("initialSelf", calls[0] && calls[0].self, true);
+  eq("initialSize", calls[0] && calls[0].size.join(","), "10,20");
+  eq("initialBorder", calls[0] && calls[0].border.join(","), "10,20");
+  globalThis.__korvid_animation_frame(32);
+  eq("unchangedQuiet", calls.length, 1);
+  box.width = 30;
+  globalThis.__korvid_animation_frame(48);
+  eq("changedCount", calls.length, 2);
+  eq("changedSize", calls[1] && calls[1].size.join(","), "30,20");
+  observer.unobserve(ref);
+  box.height = 40;
+  globalThis.__korvid_animation_frame(64);
+  eq("unobservedQuiet", calls.length, 2);
+  observer.observe(ref);
+  globalThis.__korvid_animation_frame(80);
+  eq("reobserved", calls.length, 3);
+  observer.disconnect();
+  box.width = 50;
+  globalThis.__korvid_animation_frame(96);
+  eq("disconnectedQuiet", calls.length, 3);
+
+  // `{ windowId, elementId }` targets are accepted too (host bounds are null
+  // headless, so the entry reports zeros).
+  const boundsCalls = [];
+  const boundsObserver = new ResizeObserver((entries, self) => {
+    boundsCalls.push(entries.length + ":" + (self === boundsObserver));
+  });
+  let boundsError = "none";
+  try {
+    boundsObserver.observe({ windowId: 1, elementId: "box" });
+    globalThis.__korvid_animation_frame(112);
+  } catch (error) {
+    boundsError = String(error);
+  }
+  eq("boundsTargetError", boundsError, "none");
+  eq("boundsTargetDelivered", boundsCalls.join("|"), "1:true");
+  boundsObserver.disconnect();
+
+  // DOM elements still use the host-backed DOM path, and DOM nodes that are
+  // neither elements nor descriptor targets are still rejected.
+  const element = document.createElement("div");
+  element.id = "dom-box";
+  element.style.width = "100px";
+  element.style.height = "40px";
+  document.body.appendChild(element);
+  const domLog = [];
+  const domObserver = new ResizeObserver((entries) => {
+    for (const entry of entries) {
+      domLog.push(entry.target.id + ":" + entry.contentBoxSize[0].inlineSize + "x" + entry.contentBoxSize[0].blockSize);
+    }
+  });
+  domObserver.observe(element);
+  await Promise.resolve();
+  eq("domElement", domLog.join("|"), "dom-box:100x40");
+  domObserver.disconnect();
+  let textError = "none";
+  try {
+    new ResizeObserver(() => {}).observe(document.createTextNode("x"));
+  } catch (error) {
+    textError = error instanceof TypeError ? "TypeError" : String(error);
+  }
+  eq("textNodeRejected", textError, "TypeError");
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const view = div();
+    for (const line of out) view.child(line);
+    return view;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "resize observer chaining test failed: {out:#?}"
+    );
+    for expected in [
+        "notSynchronous",
+        "initialCount",
+        "initialTarget",
+        "initialSelf",
+        "initialSize",
+        "initialBorder",
+        "unchangedQuiet",
+        "changedCount",
+        "changedSize",
+        "unobservedQuiet",
+        "reobserved",
+        "disconnectedQuiet",
+        "boundsTargetError",
+        "boundsTargetDelivered",
+        "domElement",
+        "textNodeRejected",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}

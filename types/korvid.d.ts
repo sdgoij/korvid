@@ -3579,17 +3579,20 @@ declare module "korvid/dom" {
 
   /**
    * Installed as `globalThis.ResizeObserver` by the `"korvid/dom"` module (not a
-   * named export; it replaces the prelude's descriptor `ResizeObserver` in a realm that
-   * imports the DOM layer). Constructed with `new ResizeObserver(callback)`; the callback
-   * is called as `callback(entries, observer)`. Sizes are computed by the host on layout
+   * named export; it replaces the global but keeps the prelude's descriptor `ResizeObserver`
+   * behaviour by delegating non-node descriptor host nodes/refs and `{ windowId, elementId }`
+   * targets to it). Constructed with `new ResizeObserver(callback)`; the callback is called
+   * as `callback(entries, observer)`. Element targets use host-computed sizes on layout
    * flushes; delivery runs from the GPUI prepaint path (before painting) and from a
    * coalesced microtask drain in headless runs.
    */
   export interface ResizeObserver {
     /**
      * Start observing an element. Observing the same target again replaces the box
-     * options and reports a fresh initial entry. A non-element target or unsupported box
-     * throws `TypeError`.
+     * options and reports a fresh initial entry. A descriptor target (a non-node object with
+     * `getBoundingClientRect()` or a `{ windowId, elementId }` pair) is delegated to the
+     * prelude's descriptor observer, which ignores `options`; any other non-element target or
+     * an unsupported box throws `TypeError`.
      */
     observe(target: Element, options?: ResizeObserverOptions): void;
 
