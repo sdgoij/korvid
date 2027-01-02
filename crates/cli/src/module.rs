@@ -26,6 +26,7 @@ pub(crate) fn resolves(project: &crate::project::Project, importer: &str, specif
     if specifier == "korvid"
         || specifier == "korvid/react"
         || specifier == "korvid/kit"
+        || specifier == "korvid/dom"
         || specifier == "korvid/test"
         || korvid::adapters::is_adapter_module(specifier)
         || korvid::adapters::is_loader_module(specifier)

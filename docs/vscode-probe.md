@@ -1126,8 +1126,13 @@ builds, not snapshot size, and is the lowest-priority item below.
    acceptance, WASM language packages — Oniguruma/TextMate tokenization and
    Tree-sitter parsing). Next: native-addon libuv event loop work, or the WASM
    performance/EH follow-ups above if a language stack is on the critical path.
-3. Wire the host-owned DOM tree into `crates/korvid` behind the ADR 030 opt-in
-   boundary, then add Slag/GPUI text measure, events and readback tests.
+3. The host-owned DOM tree is wired into `crates/korvid` behind the ADR 030
+   opt-in boundary (`"korvid/dom"`, phase 1 task 2 in `docs/dom-layer.md`):
+   `DomHost` in `HostState`, the `dom*` bridge functions, JS wrappers and
+   installed globals, the `<style>` cascade, synchronous layout readback with
+   batched passes and headless tests. Remaining phase 1 task 3: the GPUI paint
+   element, GPUI-backed text measure, window resize feeding the viewport and
+   pointer/key input routing.
 4. Continue the process/worker work from
    [ADR 032](adr/0032-process-worker-model-and-ipc.md) (`worker_threads`,
    `child_process`/`fork`/IPC, `[capabilities] process`): worker threads,

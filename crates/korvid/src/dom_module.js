@@ -1,0 +1,1047 @@
+// The built-in "korvid/dom" module: the browser-facing DOM/CSS compatibility
+// layer (ADR 030, docs/dom-layer.md). Importing it is the opt-in boundary:
+// evaluating the module installs document, window and the Node/Element/Text/
+// Comment/Document/DOMException constructors on globalThis.
+//
+// Module evaluation stays host-free (ADR 017): the bridge is only touched by
+// the exported API and by the lazily built document tree, so a compiled build
+// can evaluate this module and carry it in the snapshot.
+//
+// The host owns the node tree and its identity (crates/korvid/src/dom_host.rs
+// over crates/web); wrappers hold the opaque string id and never mirror the
+// tree. Every bridge call returns a JSON envelope {"ok": true, ...} or
+// {"ok": false, "error": {"name": "...", "message": "..."}}; a failed call
+// throws a DOMException(message, name).
+//
+// Events reuse the prelude's Event/CustomEvent/EventTarget globals: Node
+// inherits the prelude's listener storage and implements DOM capture/target/
+// bubble dispatch (`dispatchEvent`) over the host-backed parent chain.
+
+const PRELUDE_EVENT = globalThis.Event;
+const PRELUDE_EVENT_TARGET = globalThis.EventTarget;
+if (typeof PRELUDE_EVENT !== "function" || typeof PRELUDE_EVENT_TARGET !== "function") {
+  throw new Error("korvid/dom requires the prelude's Event and EventTarget globals");
+}
+
+class DOMException extends Error {
+  constructor(message = "", name = "Error") {
+    super(String(message));
+    this.name = String(name);
+  }
+}
+
+function api() {
+  const native = globalThis.__korvid;
+  if (!native || typeof native.domDocument !== "function") {
+    throw new Error("korvid: the DOM host bridge is not installed");
+  }
+  return native;
+}
+
+function parseEnvelope(json) {
+  const result = JSON.parse(json);
+  if (result === null || typeof result !== "object" || result.ok !== true) {
+    const error =
+      result !== null && typeof result === "object" && result.error
+        ? result.error
+        : { name: "Error", message: "malformed DOM bridge reply" };
+    throw new DOMException(error.message, error.name);
+  }
+  return result;
+}
+
+function call(name, ...args) {
+  const native = api();
+  return parseEnvelope(native[name](...args));
+}
+
+const wrappers = new Map();
+let documentWrapper = null;
+
+function wrap(id) {
+  if (id === null || id === undefined) {
+    return null;
+  }
+  const existing = wrappers.get(id);
+  if (existing !== undefined) {
+    return existing;
+  }
+  const info = call("domKind", id);
+  if (info.kind === "document") {
+    if (documentWrapper === null) {
+      return null;
+    }
+    if (documentWrapper._id === null) {
+      documentWrapper._id = id;
+    }
+    wrappers.set(id, documentWrapper);
+    return documentWrapper;
+  }
+  let wrapper;
+  if (info.kind === "element") {
+    wrapper = new Element(id, info.tag === null ? "" : info.tag);
+  } else if (info.kind === "text") {
+    wrapper = new Text(id);
+  } else {
+    wrapper = new Comment(id);
+  }
+  wrappers.set(id, wrapper);
+  return wrapper;
+}
+
+function wrapAll(ids) {
+  const out = [];
+  for (const id of ids) {
+    out.push(wrap(id));
+  }
+  return out;
+}
+
+function reportListenerError(error) {
+  if (typeof console !== "undefined" && console !== null && typeof console.error === "function") {
+    console.error(error);
+  }
+}
+
+// `capture` is true for the capture phase, false for the bubble phase and
+// null for the target phase (where both kinds run in registration order).
+function invokeListeners(target, event, capture) {
+  const listeners = target._listeners;
+  if (!Array.isArray(listeners) || listeners.length === 0) {
+    return;
+  }
+  const snapshot = listeners.slice();
+  for (const record of snapshot) {
+    if (record.removed || record.type !== event.type) {
+      continue;
+    }
+    if (capture === true && record.capture !== true) {
+      continue;
+    }
+    if (capture === false && record.capture === true) {
+      continue;
+    }
+    if (record.once) {
+      record.removed = true;
+      const index = listeners.indexOf(record);
+      if (index !== -1) {
+        listeners.splice(index, 1);
+      }
+    }
+    try {
+      if (typeof record.callback === "function") {
+        record.callback.call(target, event);
+      } else {
+        record.callback.handleEvent(event);
+      }
+    } catch (error) {
+      reportListenerError(error);
+    }
+    if (event._stopImmediatePropagation) {
+      break;
+    }
+  }
+}
+
+class Node extends PRELUDE_EVENT_TARGET {
+  constructor(id) {
+    super();
+    this._id = id;
+  }
+
+  _handle() {
+    if (this._id === null) {
+      throw new Error("korvid/dom: wrapper has no host node");
+    }
+    return this._id;
+  }
+
+  get nodeType() {
+    return 0;
+  }
+
+  get nodeName() {
+    return "";
+  }
+
+  get parentNode() {
+    return wrap(call("domParent", this._handle()).id);
+  }
+
+  get parentElement() {
+    const parent = this.parentNode;
+    return parent !== null && parent.nodeType === 1 ? parent : null;
+  }
+
+  get childNodes() {
+    return wrapAll(call("domChildNodes", this._handle()).ids);
+  }
+
+  get children() {
+    return wrapAll(call("domChildren", this._handle()).ids);
+  }
+
+  get childElementCount() {
+    return call("domChildren", this._handle()).ids.length;
+  }
+
+  get firstChild() {
+    const nodes = this.childNodes;
+    return nodes.length > 0 ? nodes[0] : null;
+  }
+
+  get lastChild() {
+    const nodes = this.childNodes;
+    return nodes.length > 0 ? nodes[nodes.length - 1] : null;
+  }
+
+  get firstElementChild() {
+    const nodes = this.children;
+    return nodes.length > 0 ? nodes[0] : null;
+  }
+
+  get lastElementChild() {
+    const nodes = this.children;
+    return nodes.length > 0 ? nodes[nodes.length - 1] : null;
+  }
+
+  get nextSibling() {
+    const parent = this.parentNode;
+    if (parent === null) {
+      return null;
+    }
+    const siblings = parent.childNodes;
+    const index = siblings.indexOf(this);
+    return index !== -1 && index + 1 < siblings.length ? siblings[index + 1] : null;
+  }
+
+  get previousSibling() {
+    const parent = this.parentNode;
+    if (parent === null) {
+      return null;
+    }
+    const siblings = parent.childNodes;
+    const index = siblings.indexOf(this);
+    return index > 0 ? siblings[index - 1] : null;
+  }
+
+  get nextElementSibling() {
+    const parent = this.parentNode;
+    if (parent === null) {
+      return null;
+    }
+    const siblings = parent.children;
+    const index = siblings.indexOf(this);
+    return index !== -1 && index + 1 < siblings.length ? siblings[index + 1] : null;
+  }
+
+  get previousElementSibling() {
+    const parent = this.parentNode;
+    if (parent === null) {
+      return null;
+    }
+    const siblings = parent.children;
+    const index = siblings.indexOf(this);
+    return index > 0 ? siblings[index - 1] : null;
+  }
+
+  get isConnected() {
+    return call("domIsConnected", this._handle()).connected === true;
+  }
+
+  // The host returns null for the document node (DOM `Document.textContent`
+  // is null) and the concatenated text otherwise.
+  get textContent() {
+    return call("domGetTextContent", this._handle()).value;
+  }
+
+  set textContent(value) {
+    call("domSetTextContent", this._handle(), value === null || value === undefined ? "" : String(value));
+  }
+
+  contains(other) {
+    if (!(other instanceof Node)) {
+      return false;
+    }
+    let current = other;
+    while (current !== null) {
+      if (current === this) {
+        return true;
+      }
+      current = current.parentNode;
+    }
+    return false;
+  }
+
+  remove() {
+    call("domRemove", this._handle());
+  }
+
+  appendChild(child) {
+    if (!(child instanceof Node)) {
+      throw new TypeError("Node.appendChild: argument is not a Node");
+    }
+    const result = call("domAppendChild", this._handle(), child._handle());
+    return wrap(result.id);
+  }
+
+  insertBefore(node, reference) {
+    if (!(node instanceof Node)) {
+      throw new TypeError("Node.insertBefore: argument is not a Node");
+    }
+    let referenceId = null;
+    if (reference !== null && reference !== undefined) {
+      if (!(reference instanceof Node)) {
+        throw new TypeError("Node.insertBefore: reference is not a Node");
+      }
+      referenceId = reference._handle();
+    }
+    const result = call("domInsertBefore", this._handle(), node._handle(), referenceId);
+    return wrap(result.id);
+  }
+
+  removeChild(child) {
+    if (!(child instanceof Node)) {
+      throw new TypeError("Node.removeChild: argument is not a Node");
+    }
+    const result = call("domRemoveChild", this._handle(), child._handle());
+    return wrap(result.id);
+  }
+
+  replaceChild(newChild, oldChild) {
+    if (!(newChild instanceof Node) || !(oldChild instanceof Node)) {
+      throw new TypeError("Node.replaceChild: argument is not a Node");
+    }
+    const result = call("domReplaceChild", this._handle(), newChild._handle(), oldChild._handle());
+    return wrap(result.id);
+  }
+
+  dispatchEvent(event) {
+    if (!(event instanceof PRELUDE_EVENT)) {
+      throw new TypeError("Node.dispatchEvent: argument is not an Event");
+    }
+    if (event._dispatching) {
+      throw new DOMException("Node.dispatchEvent: event is already being dispatched", "InvalidStateError");
+    }
+    event._dispatching = true;
+    event._target = this;
+    event._currentTarget = null;
+    event._stopPropagation = false;
+    event._stopImmediatePropagation = false;
+    const path = [];
+    let current = this.parentNode;
+    while (current !== null) {
+      path.push(current);
+      current = current.parentNode;
+    }
+    for (let index = path.length - 1; index >= 0; index--) {
+      if (event._stopPropagation) {
+        break;
+      }
+      event._eventPhase = PRELUDE_EVENT.CAPTURING_PHASE;
+      event._currentTarget = path[index];
+      invokeListeners(path[index], event, true);
+    }
+    if (!event._stopPropagation) {
+      event._eventPhase = PRELUDE_EVENT.AT_TARGET;
+      event._currentTarget = this;
+      invokeListeners(this, event, null);
+    }
+    if (event._bubbles && !event._stopPropagation) {
+      for (const node of path) {
+        if (event._stopPropagation) {
+          break;
+        }
+        event._eventPhase = PRELUDE_EVENT.BUBBLING_PHASE;
+        event._currentTarget = node;
+        invokeListeners(node, event, false);
+      }
+    }
+    event._eventPhase = PRELUDE_EVENT.NONE;
+    event._currentTarget = null;
+    event._dispatching = false;
+    return !event.defaultPrevented;
+  }
+}
+
+class Element extends Node {
+  constructor(id, tag) {
+    super(id);
+    this._tag = tag;
+    this._classList = null;
+    this._style = null;
+  }
+
+  get nodeType() {
+    return 1;
+  }
+
+  get localName() {
+    return this._tag;
+  }
+
+  get tagName() {
+    return this._tag.toUpperCase();
+  }
+
+  get nodeName() {
+    return this._tag;
+  }
+
+  get id() {
+    return this.getAttribute("id") ?? "";
+  }
+
+  set id(value) {
+    this.setAttribute("id", String(value));
+  }
+
+  get className() {
+    return this.getAttribute("class") ?? "";
+  }
+
+  set className(value) {
+    this.setAttribute("class", String(value));
+  }
+
+  get classList() {
+    if (this._classList === null) {
+      this._classList = new ClassList(this);
+    }
+    return this._classList;
+  }
+
+  getAttribute(name) {
+    return call("domGetAttribute", this._handle(), String(name)).value;
+  }
+
+  setAttribute(name, value) {
+    call("domSetAttribute", this._handle(), String(name), String(value));
+  }
+
+  removeAttribute(name) {
+    call("domRemoveAttribute", this._handle(), String(name));
+  }
+
+  hasAttribute(name) {
+    return call("domGetAttribute", this._handle(), String(name)).value !== null;
+  }
+
+  getAttributeNames() {
+    return call("domAttributeNames", this._handle()).names.slice();
+  }
+
+  get style() {
+    if (this._style === null) {
+      this._style = createStyleDeclaration(this);
+    }
+    return this._style;
+  }
+
+  getBoundingClientRect() {
+    const bounds = call("domBounds", this._handle()).bounds;
+    if (bounds === null || bounds === undefined) {
+      return domRect(0, 0, 0, 0);
+    }
+    return domRect(bounds.x, bounds.y, bounds.width, bounds.height);
+  }
+
+  get offsetWidth() {
+    return this.getBoundingClientRect().width;
+  }
+
+  get offsetHeight() {
+    return this.getBoundingClientRect().height;
+  }
+
+  get offsetLeft() {
+    return this.getBoundingClientRect().left;
+  }
+
+  get offsetTop() {
+    return this.getBoundingClientRect().top;
+  }
+
+  // Phase 1 defines the client box as the padding box: the border box minus
+  // the computed border widths. There is no scrollbar gutter yet.
+  get clientWidth() {
+    return this._clientSize("width", "border-left-width", "border-right-width");
+  }
+
+  get clientHeight() {
+    return this._clientSize("height", "border-top-width", "border-bottom-width");
+  }
+
+  _clientSize(axis, borderStart, borderEnd) {
+    const rect = this.getBoundingClientRect();
+    const style = getComputedStyle(this);
+    return Math.max(
+      0,
+      rect[axis] - pxValue(style.getPropertyValue(borderStart)) - pxValue(style.getPropertyValue(borderEnd)),
+    );
+  }
+
+  querySelector(selector) {
+    return wrap(call("domQuerySelector", this._handle(), String(selector)).id);
+  }
+
+  querySelectorAll(selector) {
+    return wrapAll(call("domQuerySelectorAll", this._handle(), String(selector)).ids);
+  }
+
+  matches(selector) {
+    return call("domMatches", this._handle(), String(selector)).matches === true;
+  }
+
+  getElementsByTagName(tag) {
+    return wrapAll(call("domElementsByTag", this._handle(), String(tag)).ids);
+  }
+}
+
+class Text extends Node {
+  constructor(id) {
+    super(id);
+  }
+
+  get nodeType() {
+    return 3;
+  }
+
+  get nodeName() {
+    return "#text";
+  }
+
+  get data() {
+    return call("domGetTextContent", this._handle()).value ?? "";
+  }
+
+  set data(value) {
+    call("domSetTextData", this._handle(), value === null || value === undefined ? "" : String(value));
+  }
+
+  get nodeValue() {
+    return this.data;
+  }
+
+  set nodeValue(value) {
+    this.data = value;
+  }
+
+  get length() {
+    return this.data.length;
+  }
+}
+
+class Comment extends Node {
+  constructor(id) {
+    super(id);
+  }
+
+  get nodeType() {
+    return 8;
+  }
+
+  get nodeName() {
+    return "#comment";
+  }
+
+  get data() {
+    return call("domGetTextContent", this._handle()).value ?? "";
+  }
+
+  set data(value) {
+    call("domSetTextData", this._handle(), value === null || value === undefined ? "" : String(value));
+  }
+
+  get nodeValue() {
+    return this.data;
+  }
+
+  set nodeValue(value) {
+    this.data = value;
+  }
+}
+
+class Document extends Node {
+  constructor() {
+    super(null);
+    this._treeReady = false;
+    this._documentElement = null;
+    this._head = null;
+    this._body = null;
+  }
+
+  // The host document node id is resolved on first use so the module can be
+  // evaluated without touching the bridge (compiled build-time evaluation).
+  // The initial tree mirrors a browser's: <html> under the document, <head>
+  // then <body> under <html>.
+  _ensureInitialized() {
+    if (this._treeReady) {
+      return;
+    }
+    if (this._id === null) {
+      this._id = call("domDocument").id;
+      wrappers.set(this._id, this);
+    }
+    this._treeReady = true;
+    const html = this.createElement("html");
+    this.appendChild(html);
+    const head = this.createElement("head");
+    html.appendChild(head);
+    const body = this.createElement("body");
+    html.appendChild(body);
+    this._documentElement = html;
+    this._head = head;
+    this._body = body;
+  }
+
+  _handle() {
+    this._ensureInitialized();
+    return super._handle();
+  }
+
+  get nodeType() {
+    return 9;
+  }
+
+  get nodeName() {
+    return "#document";
+  }
+
+  get documentElement() {
+    this._ensureInitialized();
+    return this._documentElement;
+  }
+
+  get head() {
+    this._ensureInitialized();
+    return this._head;
+  }
+
+  get body() {
+    this._ensureInitialized();
+    return this._body;
+  }
+
+  get defaultView() {
+    return windowObject;
+  }
+
+  createElement(tag) {
+    this._ensureInitialized();
+    return wrap(call("domCreateElement", String(tag)).id);
+  }
+
+  createTextNode(text) {
+    return wrap(call("domCreateText", text === null || text === undefined ? "" : String(text)).id);
+  }
+
+  createComment(text) {
+    return wrap(call("domCreateComment", text === null || text === undefined ? "" : String(text)).id);
+  }
+
+  getElementById(id) {
+    return wrap(call("domFindById", String(id)).id);
+  }
+
+  querySelector(selector) {
+    return wrap(call("domQuerySelector", this._handle(), String(selector)).id);
+  }
+
+  querySelectorAll(selector) {
+    return wrapAll(call("domQuerySelectorAll", this._handle(), String(selector)).ids);
+  }
+
+  getElementsByTagName(tag) {
+    return wrapAll(call("domElementsByTag", this._handle(), String(tag)).ids);
+  }
+
+  get title() {
+    const titles = this.getElementsByTagName("title");
+    return titles.length > 0 ? (titles[0].textContent ?? "") : "";
+  }
+
+  set title(value) {
+    this._ensureInitialized();
+    const titles = this.getElementsByTagName("title");
+    let title = titles.length > 0 ? titles[0] : null;
+    if (title === null) {
+      title = this.createElement("title");
+      this._head.appendChild(title);
+    }
+    title.textContent = String(value);
+  }
+}
+
+function validToken(token, method) {
+  const text = String(token);
+  if (text.length === 0 || /\s/.test(text)) {
+    throw new DOMException(`${method}: \`${text}\` is not a valid token`, "InvalidCharacterError");
+  }
+  return text;
+}
+
+class ClassList {
+  constructor(element) {
+    this._element = element;
+  }
+
+  _tokens() {
+    const attribute = this._element.getAttribute("class");
+    if (attribute === null) {
+      return [];
+    }
+    return attribute.split(/\s+/).filter((token) => token.length > 0);
+  }
+
+  _write(tokens) {
+    this._element.setAttribute("class", tokens.join(" "));
+  }
+
+  get length() {
+    return this._tokens().length;
+  }
+
+  item(index) {
+    const tokens = this._tokens();
+    const position = Number(index);
+    return position >= 0 && position < tokens.length ? tokens[position] : null;
+  }
+
+  contains(token) {
+    return this._tokens().includes(String(token));
+  }
+
+  add(...tokens) {
+    const current = this._tokens();
+    for (const token of tokens) {
+      const text = validToken(token, "DOMTokenList.add");
+      if (!current.includes(text)) {
+        current.push(text);
+      }
+    }
+    this._write(current);
+  }
+
+  remove(...tokens) {
+    const removed = [];
+    for (const token of tokens) {
+      removed.push(validToken(token, "DOMTokenList.remove"));
+    }
+    this._write(this._tokens().filter((token) => !removed.includes(token)));
+  }
+
+  toggle(token, force = undefined) {
+    const text = validToken(token, "DOMTokenList.toggle");
+    const current = this._tokens();
+    const present = current.includes(text);
+    if (force === undefined) {
+      if (present) {
+        this._write(current.filter((entry) => entry !== text));
+        return false;
+      }
+      current.push(text);
+      this._write(current);
+      return true;
+    }
+    if (force) {
+      if (!present) {
+        current.push(text);
+        this._write(current);
+      }
+      return true;
+    }
+    if (present) {
+      this._write(current.filter((entry) => entry !== text));
+    }
+    return false;
+  }
+
+  replace(oldToken, newToken) {
+    const oldText = validToken(oldToken, "DOMTokenList.replace");
+    const newText = validToken(newToken, "DOMTokenList.replace");
+    const current = this._tokens();
+    const index = current.indexOf(oldText);
+    if (index === -1) {
+      return false;
+    }
+    current[index] = newText;
+    const deduped = [];
+    for (const token of current) {
+      if (!deduped.includes(token)) {
+        deduped.push(token);
+      }
+    }
+    this._write(deduped);
+    return true;
+  }
+
+  toString() {
+    return this._tokens().join(" ");
+  }
+}
+
+Object.defineProperty(ClassList.prototype, Symbol.iterator, {
+  value: function () {
+    return this._tokens()[Symbol.iterator]();
+  },
+  writable: true,
+  configurable: true,
+});
+
+function parseDeclarations(text) {
+  const declarations = [];
+  if (typeof text !== "string" || text.length === 0) {
+    return declarations;
+  }
+  for (const part of text.split(";")) {
+    const colon = part.indexOf(":");
+    if (colon === -1) {
+      continue;
+    }
+    const name = part.slice(0, colon).trim().toLowerCase();
+    if (name.length === 0) {
+      continue;
+    }
+    let value = part.slice(colon + 1).trim();
+    let important = false;
+    if (/!important\s*$/i.test(value)) {
+      important = true;
+      value = value.replace(/!important\s*$/i, "").trim();
+    }
+    if (value.length === 0) {
+      continue;
+    }
+    const declaration = { name: name, value: value, important: important };
+    const existing = declarations.findIndex((entry) => entry.name === name);
+    if (existing === -1) {
+      declarations.push(declaration);
+    } else {
+      declarations[existing] = declaration;
+    }
+  }
+  return declarations;
+}
+
+function serializeDeclarations(declarations) {
+  return declarations
+    .map((declaration) => `${declaration.name}: ${declaration.value}${declaration.important ? " !important" : ""};`)
+    .join(" ");
+}
+
+function camelToKebab(name) {
+  return name.replace(/[A-Z]/g, (letter) => "-" + letter.toLowerCase());
+}
+
+function writeStyleAttribute(element, declarations) {
+  const text = serializeDeclarations(declarations);
+  if (text.length === 0) {
+    element.removeAttribute("style");
+  } else {
+    element.setAttribute("style", text);
+  }
+}
+
+// Inline style: a CSSStyleDeclaration-like proxy over the element's `style`
+// attribute. Declarations round-trip through the attribute; the cascade
+// decides which ones apply (unknown properties warn and drop on the host).
+function createStyleDeclaration(element) {
+  const target = {
+    get cssText() {
+      return serializeDeclarations(parseDeclarations(element.getAttribute("style") ?? ""));
+    },
+
+    set cssText(value) {
+      writeStyleAttribute(element, parseDeclarations(value === null || value === undefined ? "" : String(value)));
+    },
+
+    setProperty(name, value, priority = "") {
+      const property = String(name).trim().toLowerCase();
+      if (property.length === 0) {
+        return;
+      }
+      const declarations = parseDeclarations(element.getAttribute("style") ?? "");
+      const index = declarations.findIndex((declaration) => declaration.name === property);
+      const text = value === null || value === undefined ? "" : String(value).trim();
+      if (text.length === 0) {
+        if (index !== -1) {
+          declarations.splice(index, 1);
+        }
+      } else {
+        const declaration = {
+          name: property,
+          value: text,
+          important: String(priority).trim().toLowerCase() === "important",
+        };
+        if (index === -1) {
+          declarations.push(declaration);
+        } else {
+          declarations[index] = declaration;
+        }
+      }
+      writeStyleAttribute(element, declarations);
+    },
+
+    getPropertyValue(name) {
+      const property = String(name).trim().toLowerCase();
+      const declaration = parseDeclarations(element.getAttribute("style") ?? "").find(
+        (entry) => entry.name === property,
+      );
+      return declaration === undefined ? "" : declaration.value;
+    },
+
+    removeProperty(name) {
+      const property = String(name).trim().toLowerCase();
+      const declarations = parseDeclarations(element.getAttribute("style") ?? "");
+      const index = declarations.findIndex((declaration) => declaration.name === property);
+      if (index === -1) {
+        return "";
+      }
+      const previous = declarations[index].value;
+      declarations.splice(index, 1);
+      writeStyleAttribute(element, declarations);
+      return previous;
+    },
+  };
+  return new Proxy(target, {
+    get(object, key) {
+      if (typeof key !== "string") {
+        return object[key];
+      }
+      if (key in object) {
+        return object[key];
+      }
+      return object.getPropertyValue(camelToKebab(key));
+    },
+    set(object, key, value) {
+      if (key === "cssText") {
+        object.cssText = value;
+        return true;
+      }
+      if (typeof key === "string" && key in object) {
+        object[key] = value;
+        return true;
+      }
+      if (typeof key !== "string") {
+        return false;
+      }
+      object.setProperty(camelToKebab(key), value === null || value === undefined ? "" : String(value));
+      return true;
+    },
+  });
+}
+
+// Read-only computed style view over the host's serialized property map.
+function createComputedStyle(styleMap) {
+  const target = {
+    getPropertyValue(name) {
+      const property = String(name).trim().toLowerCase();
+      return Object.prototype.hasOwnProperty.call(styleMap, property) ? styleMap[property] : "";
+    },
+  };
+  return new Proxy(target, {
+    get(object, key) {
+      if (typeof key !== "string") {
+        return object[key];
+      }
+      if (key in object) {
+        return object[key];
+      }
+      const property = camelToKebab(key);
+      return Object.prototype.hasOwnProperty.call(styleMap, property) ? styleMap[property] : "";
+    },
+  });
+}
+
+function getComputedStyle(element) {
+  if (!(element instanceof Element)) {
+    throw new TypeError("getComputedStyle: argument is not an Element");
+  }
+  const result = call("domComputedStyle", element._handle());
+  return createComputedStyle(result.style);
+}
+
+function domRect(x, y, width, height) {
+  return {
+    x: x,
+    y: y,
+    width: width,
+    height: height,
+    top: y,
+    right: x + width,
+    bottom: y + height,
+    left: x,
+  };
+}
+
+function pxValue(text) {
+  const value = parseFloat(text);
+  return Number.isFinite(value) ? value : 0;
+}
+
+class DomWindow extends PRELUDE_EVENT_TARGET {
+  constructor() {
+    super();
+  }
+
+  get document() {
+    return documentWrapper;
+  }
+
+  get innerWidth() {
+    return call("domViewport").width;
+  }
+
+  get innerHeight() {
+    return call("domViewport").height;
+  }
+
+  getComputedStyle(element) {
+    return getComputedStyle(element);
+  }
+}
+
+const document = new Document();
+documentWrapper = document;
+const windowObject = new DomWindow();
+
+export function setViewport(width, height) {
+  const w = Number(width);
+  const h = Number(height);
+  if (!Number.isFinite(w) || !Number.isFinite(h)) {
+    throw new TypeError("korvid/dom setViewport: width and height must be finite numbers");
+  }
+  call("domSetViewport", w, h);
+}
+
+function defineGlobal(name, value) {
+  Object.defineProperty(globalThis, name, {
+    value: value,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+}
+
+function installGlobals() {
+  if (!(globalThis.document instanceof Document)) {
+    defineGlobal("document", document);
+  }
+  if (!(globalThis.window instanceof DomWindow)) {
+    defineGlobal("window", windowObject);
+  }
+  defineGlobal("Node", Node);
+  defineGlobal("Element", Element);
+  defineGlobal("HTMLElement", Element);
+  defineGlobal("Text", Text);
+  defineGlobal("Comment", Comment);
+  defineGlobal("Document", Document);
+  defineGlobal("DOMException", DOMException);
+  if (globalThis.getComputedStyle !== getComputedStyle) {
+    defineGlobal("getComputedStyle", getComputedStyle);
+  }
+}
+
+installGlobals();
+
+export { document, windowObject as window, Node, Element, Text, Comment, Document };

@@ -108,6 +108,11 @@ pub(crate) const REACT_MODULE_SOURCE: &str = include_str!("react_module.js");
 #[cfg(feature = "kit")]
 pub(crate) const KIT_MODULE_SOURCE: &str = include_str!("kit_module.js");
 
+/// The `"korvid/dom"` module: the browser-facing DOM/CSS wrappers and globals
+/// of the ADR 030 compatibility layer. Importing it is the opt-in boundary;
+/// the host-side tree lives in [`crate::dom_host::DomHost`].
+pub(crate) const DOM_MODULE_SOURCE: &str = include_str!("dom_module.js");
+
 /// A headless app whose effects and jobs keep re-queueing without settling is a
 /// runaway loop: fail the call instead of hanging the test process.
 const MAX_HEADLESS_SETTLE_ROUNDS: usize = 100;
@@ -287,6 +292,9 @@ struct HostState {
     signals: SignalSubscription,
     /// The parent IPC channel of a `fork` child process (ADR 032).
     fork_ipc: Option<ForkIpc>,
+    /// The `"korvid/dom"` layer's retained tree (ADR 030): created by the
+    /// first `dom*` bridge call, `None` for apps that never opt in.
+    dom: Option<crate::dom_host::DomHost>,
 }
 
 struct WindowSlot {
@@ -777,6 +785,7 @@ impl Shared {
         }
         context.add_module_source("korvid/test", TEST_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
         context.add_module_source("korvid/react", REACT_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
+        context.add_module_source("korvid/dom", DOM_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
         #[cfg(feature = "kit")]
         context.add_module_source("korvid/kit", KIT_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
         for hook in launch_hooks {
@@ -1130,7 +1139,7 @@ impl Shared {
         let _ = pointer;
         // The bridge closures hold `Shared` inside the engine, so the realm is
         // not reclaimed by refcounting; release realm-scoped resources here.
-        let (fork_ipc, processes, workers, sockets, dgram, fs_watch, fs_files, stdin, signals) = {
+        let (fork_ipc, processes, workers, sockets, dgram, fs_watch, fs_files, stdin, signals, dom) = {
             let mut state = state_rc.borrow_mut();
             (
                 state.fork_ipc.take(),
@@ -1142,11 +1151,13 @@ impl Shared {
                 std::mem::take(&mut state.fs_files),
                 std::mem::take(&mut state.stdin),
                 std::mem::take(&mut state.signals),
+                state.dom.take(),
             )
         };
         drop(fork_ipc);
         drop(stdin);
         drop(signals);
+        drop(dom);
         drop(processes);
         drop(workers);
         drop(sockets);
@@ -4876,6 +4887,8 @@ fn install_bridge(context: &mut JsContext, shared: &Shared) -> Result<(), JsErro
         bridge.set("kitSetTheme", kit_set_theme)?;
     }
 
+    install_dom_bridge(context, &bridge, shared)?;
+
     context.set_global("__korvid", bridge.as_value())?;
     Ok(())
 }
@@ -4952,6 +4965,355 @@ fn install_host(
             .map_err(|error| RunnerError::Host(format!("cannot install the host module table: {}", error.message)))?;
     }
     Ok((launch_hooks, native_assets_hooks))
+}
+
+/// Register the DOM/CSS layer's bridge functions (ADR 030). Each returns the
+/// JSON envelope documented in `dom_host.rs`; the `DomHost` behind them is
+/// created by the first call, so importing `"korvid/dom"` is what pays for it.
+fn install_dom_bridge(context: &mut JsContext, bridge: &JsObject, shared: &Shared) -> Result<(), JsError> {
+    register_dom_fn(context, bridge, "domDocument", 0, shared, native_dom_document)?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domCreateElement",
+        1,
+        shared,
+        native_dom_create_element,
+    )?;
+    register_dom_fn(context, bridge, "domCreateText", 1, shared, native_dom_create_text)?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domCreateComment",
+        1,
+        shared,
+        native_dom_create_comment,
+    )?;
+    register_dom_fn(context, bridge, "domAppendChild", 2, shared, native_dom_append_child)?;
+    register_dom_fn(context, bridge, "domInsertBefore", 3, shared, native_dom_insert_before)?;
+    register_dom_fn(context, bridge, "domRemoveChild", 2, shared, native_dom_remove_child)?;
+    register_dom_fn(context, bridge, "domReplaceChild", 3, shared, native_dom_replace_child)?;
+    register_dom_fn(context, bridge, "domRemove", 1, shared, native_dom_remove)?;
+    register_dom_fn(context, bridge, "domSetAttribute", 3, shared, native_dom_set_attribute)?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domRemoveAttribute",
+        2,
+        shared,
+        native_dom_remove_attribute,
+    )?;
+    register_dom_fn(context, bridge, "domGetAttribute", 2, shared, native_dom_get_attribute)?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domAttributeNames",
+        1,
+        shared,
+        native_dom_attribute_names,
+    )?;
+    register_dom_fn(context, bridge, "domSetTextData", 2, shared, native_dom_set_text_data)?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domGetTextContent",
+        1,
+        shared,
+        native_dom_get_text_content,
+    )?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domSetTextContent",
+        2,
+        shared,
+        native_dom_set_text_content,
+    )?;
+    register_dom_fn(context, bridge, "domParent", 1, shared, native_dom_parent)?;
+    register_dom_fn(context, bridge, "domChildren", 1, shared, native_dom_children)?;
+    register_dom_fn(context, bridge, "domChildNodes", 1, shared, native_dom_child_nodes)?;
+    register_dom_fn(context, bridge, "domKind", 1, shared, native_dom_kind)?;
+    register_dom_fn(context, bridge, "domIsConnected", 1, shared, native_dom_is_connected)?;
+    register_dom_fn(context, bridge, "domFindById", 1, shared, native_dom_find_by_id)?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domQuerySelector",
+        2,
+        shared,
+        native_dom_query_selector,
+    )?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domQuerySelectorAll",
+        2,
+        shared,
+        native_dom_query_selector_all,
+    )?;
+    register_dom_fn(context, bridge, "domMatches", 2, shared, native_dom_matches)?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domElementsByTag",
+        2,
+        shared,
+        native_dom_elements_by_tag,
+    )?;
+    register_dom_fn(context, bridge, "domSetViewport", 2, shared, native_dom_set_viewport)?;
+    register_dom_fn(context, bridge, "domViewport", 0, shared, native_dom_viewport)?;
+    register_dom_fn(context, bridge, "domFlushLayout", 0, shared, native_dom_flush_layout)?;
+    register_dom_fn(context, bridge, "domBounds", 1, shared, native_dom_bounds)?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domComputedStyle",
+        1,
+        shared,
+        native_dom_computed_style,
+    )?;
+    register_dom_fn(context, bridge, "domLayoutPasses", 0, shared, native_dom_layout_passes)?;
+    register_dom_fn(context, bridge, "domPaintList", 0, shared, native_dom_paint_list)?;
+    Ok(())
+}
+
+fn register_dom_fn(
+    context: &mut JsContext,
+    bridge: &JsObject,
+    name: &'static str,
+    arity: u32,
+    shared: &Shared,
+    handler: fn(&FunctionCall<'_>, &Shared) -> Result<JsValue, JsError>,
+) -> Result<(), JsError> {
+    let shared = shared.clone();
+    let function = context.create_function(name, arity, Box::new(move |call| handler(call, &shared)))?;
+    bridge.set(name, function)
+}
+
+fn dom_envelope(result: crate::dom_host::DomHostResult) -> JsValue {
+    let json = match result {
+        Ok(serde_json::Value::Object(mut map)) => {
+            map.insert("ok".to_owned(), serde_json::Value::Bool(true));
+            serde_json::Value::Object(map)
+        }
+        Ok(other) => serde_json::json!({ "ok": true, "value": other }),
+        Err(error) => serde_json::json!({
+            "ok": false,
+            "error": { "name": error.name, "message": error.message }
+        }),
+    };
+    JsValue::string(json.to_string())
+}
+
+fn with_dom_host<F>(shared: &Shared, action: F) -> Result<JsValue, JsError>
+where
+    F: FnOnce(&mut crate::dom_host::DomHost) -> crate::dom_host::DomHostResult,
+{
+    let state_rc = shared.state();
+    let mut state = state_rc.borrow_mut();
+    let host = state.dom.get_or_insert_with(crate::dom_host::DomHost::new);
+    Ok(dom_envelope(action(host)))
+}
+
+fn dom_arg(call: &FunctionCall<'_>, index: usize, what: &str) -> Result<String, JsError> {
+    call.arg(index)
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error(format!("{what}: expected a string")))
+}
+
+fn dom_arg_optional(call: &FunctionCall<'_>, index: usize, what: &str) -> Result<Option<String>, JsError> {
+    match call.arg(index) {
+        None => Ok(None),
+        Some(value) if value.is_null() || value.is_undefined() => Ok(None),
+        Some(value) => value
+            .as_string()
+            .map(Some)
+            .ok_or_else(|| type_error(format!("{what}: expected a string or null"))),
+    }
+}
+
+fn dom_arg_number(call: &FunctionCall<'_>, index: usize, what: &str) -> Result<f32, JsError> {
+    call.arg(index)
+        .and_then(|value| value.as_number())
+        .map(|value| value as f32)
+        .ok_or_else(|| type_error(format!("{what}: expected a number")))
+}
+
+fn native_dom_document(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    with_dom_host(shared, |host| host.document())
+}
+
+fn native_dom_create_element(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let tag = dom_arg(call, 0, "domCreateElement")?;
+    with_dom_host(shared, |host| host.create_element(&tag))
+}
+
+fn native_dom_create_text(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let data = dom_arg(call, 0, "domCreateText")?;
+    with_dom_host(shared, |host| host.create_text(&data))
+}
+
+fn native_dom_create_comment(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let data = dom_arg(call, 0, "domCreateComment")?;
+    with_dom_host(shared, |host| host.create_comment(&data))
+}
+
+fn native_dom_append_child(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let parent = dom_arg(call, 0, "domAppendChild")?;
+    let child = dom_arg(call, 1, "domAppendChild")?;
+    with_dom_host(shared, |host| host.append_child(&parent, &child))
+}
+
+fn native_dom_insert_before(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let parent = dom_arg(call, 0, "domInsertBefore")?;
+    let node = dom_arg(call, 1, "domInsertBefore")?;
+    let reference = dom_arg_optional(call, 2, "domInsertBefore")?;
+    with_dom_host(shared, |host| host.insert_before(&parent, &node, reference.as_deref()))
+}
+
+fn native_dom_remove_child(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let parent = dom_arg(call, 0, "domRemoveChild")?;
+    let child = dom_arg(call, 1, "domRemoveChild")?;
+    with_dom_host(shared, |host| host.remove_child(&parent, &child))
+}
+
+fn native_dom_replace_child(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let parent = dom_arg(call, 0, "domReplaceChild")?;
+    let new_child = dom_arg(call, 1, "domReplaceChild")?;
+    let old_child = dom_arg(call, 2, "domReplaceChild")?;
+    with_dom_host(shared, |host| host.replace_child(&parent, &new_child, &old_child))
+}
+
+fn native_dom_remove(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domRemove")?;
+    with_dom_host(shared, |host| host.remove(&node))
+}
+
+fn native_dom_set_attribute(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domSetAttribute")?;
+    let name = dom_arg(call, 1, "domSetAttribute")?;
+    let value = dom_arg(call, 2, "domSetAttribute")?;
+    with_dom_host(shared, |host| host.set_attribute(&node, &name, &value))
+}
+
+fn native_dom_remove_attribute(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domRemoveAttribute")?;
+    let name = dom_arg(call, 1, "domRemoveAttribute")?;
+    with_dom_host(shared, |host| host.remove_attribute(&node, &name))
+}
+
+fn native_dom_get_attribute(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domGetAttribute")?;
+    let name = dom_arg(call, 1, "domGetAttribute")?;
+    with_dom_host(shared, |host| host.get_attribute(&node, &name))
+}
+
+fn native_dom_attribute_names(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domAttributeNames")?;
+    with_dom_host(shared, |host| host.attribute_names(&node))
+}
+
+fn native_dom_set_text_data(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domSetTextData")?;
+    let data = dom_arg(call, 1, "domSetTextData")?;
+    with_dom_host(shared, |host| host.set_text_data(&node, &data))
+}
+
+fn native_dom_get_text_content(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domGetTextContent")?;
+    with_dom_host(shared, |host| host.get_text_content(&node))
+}
+
+fn native_dom_set_text_content(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domSetTextContent")?;
+    let text = dom_arg(call, 1, "domSetTextContent")?;
+    with_dom_host(shared, |host| host.set_text_content(&node, &text))
+}
+
+fn native_dom_parent(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domParent")?;
+    with_dom_host(shared, |host| host.parent(&node))
+}
+
+fn native_dom_children(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domChildren")?;
+    with_dom_host(shared, |host| host.children(&node))
+}
+
+fn native_dom_child_nodes(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domChildNodes")?;
+    with_dom_host(shared, |host| host.child_nodes(&node))
+}
+
+fn native_dom_kind(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domKind")?;
+    with_dom_host(shared, |host| host.kind(&node))
+}
+
+fn native_dom_is_connected(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domIsConnected")?;
+    with_dom_host(shared, |host| host.is_connected(&node))
+}
+
+fn native_dom_find_by_id(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let id = dom_arg(call, 0, "domFindById")?;
+    with_dom_host(shared, |host| host.find_by_id(&id))
+}
+
+fn native_dom_query_selector(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let root = dom_arg(call, 0, "domQuerySelector")?;
+    let selector = dom_arg(call, 1, "domQuerySelector")?;
+    with_dom_host(shared, |host| host.query_selector(&root, &selector))
+}
+
+fn native_dom_query_selector_all(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let root = dom_arg(call, 0, "domQuerySelectorAll")?;
+    let selector = dom_arg(call, 1, "domQuerySelectorAll")?;
+    with_dom_host(shared, |host| host.query_selector_all(&root, &selector))
+}
+
+fn native_dom_matches(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domMatches")?;
+    let selector = dom_arg(call, 1, "domMatches")?;
+    with_dom_host(shared, |host| host.matches(&node, &selector))
+}
+
+fn native_dom_elements_by_tag(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let root = dom_arg(call, 0, "domElementsByTag")?;
+    let tag = dom_arg(call, 1, "domElementsByTag")?;
+    with_dom_host(shared, |host| host.elements_by_tag(&root, &tag))
+}
+
+fn native_dom_set_viewport(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let width = dom_arg_number(call, 0, "domSetViewport")?;
+    let height = dom_arg_number(call, 1, "domSetViewport")?;
+    with_dom_host(shared, |host| host.set_viewport(width, height))
+}
+
+fn native_dom_viewport(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    with_dom_host(shared, |host| host.viewport())
+}
+
+fn native_dom_flush_layout(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    with_dom_host(shared, |host| host.flush_layout())
+}
+
+fn native_dom_bounds(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domBounds")?;
+    with_dom_host(shared, |host| host.bounds(&node))
+}
+
+fn native_dom_computed_style(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domComputedStyle")?;
+    with_dom_host(shared, |host| host.computed_style(&node))
+}
+
+fn native_dom_layout_passes(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    with_dom_host(shared, |host| host.layout_passes())
+}
+
+fn native_dom_paint_list(_call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    with_dom_host(shared, |host| host.paint_list())
 }
 
 fn type_error(message: impl Into<String>) -> JsError {

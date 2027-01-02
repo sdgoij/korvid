@@ -44,6 +44,8 @@ import {
 } from "korvid";
 import { dispatch, expect, render, test } from "korvid/test";
 import { getTheme, kit, onThemeChange, setTheme } from "korvid/kit";
+import { Comment, Document, Element, Node, Text, document, setViewport, window } from "korvid/dom";
+import type { ComputedStyle, DOMRect } from "korvid/dom";
 
 interface LabelProps {
   textContent: string;
@@ -432,6 +434,113 @@ test("the probe renders its props", () => {
   void items;
   expect(1).not.toBe(2);
 });
+
+function DomLayer(): void {
+  setViewport(720, 520);
+  const width: number = window.innerWidth;
+  const height: number = window.innerHeight;
+  const root: Element = document.body;
+  const panel = document.createElement("div");
+  panel.id = "panel";
+  panel.className = "panel";
+  panel.classList.add("active");
+  const hasActive: boolean = panel.classList.contains("active");
+  const toggled: boolean = panel.classList.toggle("open", true);
+  const replaced: boolean = panel.classList.replace("open", "closed");
+  panel.classList.remove("closed");
+  const second: string | null = panel.classList.item(1);
+  const count: number = panel.classList.length;
+  panel.style.setProperty("color", "red");
+  const inline: string = panel.style.getPropertyValue("color");
+  panel.style.cssText = "color: blue;";
+  const removedInline: string = panel.style.removeProperty("color");
+  panel.setAttribute("data-x", "1");
+  const attribute: string | null = panel.getAttribute("data-x");
+  const attrNames: string[] = panel.getAttributeNames();
+  const hasAttr: boolean = panel.hasAttribute("data-x");
+  panel.removeAttribute("data-x");
+  const text: Text = document.createTextNode("hello");
+  text.data = "hello";
+  const textLength: number = text.length;
+  const comment: Comment = document.createComment("note");
+  const inserted: Node = panel.appendChild(text);
+  panel.appendChild(comment);
+  panel.insertBefore(text, comment);
+  panel.replaceChild(text, comment);
+  panel.removeChild(comment);
+  root.appendChild(panel);
+  const nodes: Node[] = root.childNodes;
+  const children: Element[] = root.children;
+  const parent: Node | null = panel.parentNode;
+  const parentElement: Element | null = panel.parentElement;
+  const connected: boolean = panel.isConnected;
+  const content: string | null = panel.textContent;
+  panel.textContent = "replaced";
+  const rect: DOMRect = panel.getBoundingClientRect();
+  const box: number = rect.width + rect.height + panel.offsetWidth + panel.offsetHeight + panel.clientWidth;
+  const computed: ComputedStyle = window.getComputedStyle(panel);
+  const color: string = computed.getPropertyValue("color");
+  const found: Element | null = document.querySelector("#panel");
+  const all: Element[] = document.querySelectorAll(".panel");
+  const matches: boolean = panel.matches(".panel");
+  const byId: Element | null = document.getElementById("panel");
+  const child: Element | null = panel.querySelector(".child");
+  const byTag: Element[] = document.getElementsByTagName("div");
+  const title: string = document.title;
+  const htmlElement: Element = document.documentElement;
+  const docType: Node = document;
+  const documentProto: { prototype: Document } = Document;
+  const elementProto: { prototype: Element } = Element;
+  const nodeProto: { prototype: Node } = Node;
+  panel.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    void event.type;
+    void event.currentTarget;
+  });
+  panel.dispatchEvent(new Event("click", { bubbles: true, cancelable: true }));
+  void [
+    width,
+    height,
+    hasActive,
+    toggled,
+    replaced,
+    second,
+    count,
+    inline,
+    removedInline,
+    attribute,
+    attrNames,
+    hasAttr,
+    textLength,
+    inserted,
+    nodes,
+    children,
+    parent,
+    parentElement,
+    connected,
+    content,
+    box,
+    color,
+    found,
+    all,
+    matches,
+    byId,
+    child,
+    byTag,
+    title,
+    htmlElement,
+    docType,
+    documentProto,
+    elementProto,
+    nodeProto,
+    text,
+    comment,
+    document,
+  ];
+}
+
+void DomLayer;
 
 test("async tests type-check", async () => {
   await Promise.resolve();

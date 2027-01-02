@@ -77,6 +77,7 @@ ts.workspace = true
 thiserror.workspace = true
 ureq.workspace = true
 url.workspace = true
+web.workspace = true
 
 korvid-plugin.workspace = true
 libloading.workspace = true

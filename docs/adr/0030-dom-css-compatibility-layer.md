@@ -215,3 +215,24 @@ flowchart LR
    required.
 5. Write the separate Node/process/extension-host ADR in parallel; do not
    couple it to DOM/CSS delivery.
+
+## Amendment log
+
+- 2027-01-02: phase 1 implementation (`docs/dom-layer.md`) settled the decisions
+  this ADR left open. The opt-in surface is the built-in `"korvid/dom"` ES
+  module (registered like `"korvid/test"`/`"korvid/react"`); importing it
+  installs `document`, `window`, `getComputedStyle`, `Node`,
+  `Element`/`HTMLElement`, `Text`, `Comment`, `Document` and `DOMException` in
+  that realm and its named exports are `document`, `window`, `Node`,
+  `Element`, `Text`, `Comment`, `Document` and `setViewport`. Each realm owns
+  one host `Dom` (one document per realm), created by the first `dom*` bridge
+  call and released at realm teardown. `crates/web` stays the owner of the
+  retained tree, CSS cascade and Taffy layout; `crates/korvid` owns the bridge
+  and the JS wrappers. There is no CSSOM stylesheet API in phase 1: the
+  concatenated `text_content` of connected `<style>` elements drives
+  `StyleEngine::set_stylesheet`. Node handles are opaque strings allocated by
+  the host; `dom*` bridge functions answer the JSON envelope
+  `{"ok": true, ...}` / `{"ok": false, "error": {"name", "message"}}`.
+  Events reuse the prelude's `Event`/`CustomEvent` with a DOM-tree
+  `dispatchEvent` on `Node`; GPUI input routing remains task 3, and
+  `setViewport` stands in for the window resize feed until then.

@@ -145,6 +145,10 @@ gpui-kit-assets = { version = "=1.2.0", default-features = false, features = ["g
 # keeps a single Taffy version.
 taffy = "0.16"
 
+# Host-side DOM/CSS/layout model for the ADR 030 compatibility layer (workspace
+# crate, no external dependency beyond Taffy).
+web = { path = "crates/web" }
+
 # Window options and element descriptions cross the JS boundary as JSON.
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

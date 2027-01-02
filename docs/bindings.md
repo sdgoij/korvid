@@ -45,7 +45,8 @@ Owns one `slag::Context` per app and a GPUI `Application`. It:
 - installs native functions on a hidden `globalThis.__korvid` object;
 - registers the JS prelude as the built-in `"korvid"` ES module
   (`Context::add_module_source("korvid", include_str!(...), ModuleSourceKind::Js)`),
-  the `"korvid/react"` adapter, `"korvid/kit"` theme and component module and
+  the `"korvid/react"` adapter, `"korvid/kit"` theme and component module,
+  the opt-in `"korvid/dom"` DOM/CSS compatibility layer (ADR 030) and
   `"korvid/test"`
   modules, and the built-in
   `node:` modules (`node:assert`, `node:async_hooks`, `node:buffer`,
@@ -598,6 +599,80 @@ feature by default.
   `onCancel`, `onClose`, `onResize`, `onSelect`, `onToggle`, `onLayout`); see
   `docs/react.md`, "Kit host types".
 
+### DOM/CSS compatibility layer (`"korvid/dom"`, ADR 030)
+
+Importing the built-in `"korvid/dom"` module is the opt-in boundary for the
+compatibility layer ([`docs/dom-layer.md`](dom-layer.md)): a native Korvid app
+that never imports it has no `document`/`window` globals and its realm
+allocates no DOM host state. Evaluating the module installs `document`,
+`window`, `getComputedStyle`, `Node`, `Element`, `HTMLElement`, `Text`,
+`Comment`, `Document` and `DOMException` on `globalThis`; the named exports are
+`document`, `window`, `Node`, `Element`, `Text`, `Comment`, `Document` and
+`setViewport`. Each realm owns one `DomHost` (one document), created by the
+first `dom*` bridge call and released in `teardown_native`; the retained tree,
+cascade and Taffy layout live in `crates/web`. Phase 1 task 2 (the host bridge,
+JS wrappers and headless readback) is implemented; the GPUI paint element,
+GPUI-backed text measurement, window resize and pointer/key input routing are
+task 3.
+
+Phase-1 supported subset (the first entry in the ADR 030 compatibility matrix):
+
+- **Tree and wrappers.** `createElement`/`createTextNode`/`createComment`,
+  `appendChild`/`insertBefore`/`removeChild`/`replaceChild`/`remove` with the
+  DOM tree rules and named `HierarchyRequestError`/`NotFoundError`/
+  `WrongDocumentError`/`NotSupportedError` exceptions; wrapper identity is
+  cached per host node (`el.parentNode === el.parentNode`).
+- **Node/Element API.** `nodeType`/`nodeName`/`tagName`/`localName`,
+  `parentNode`/`parentElement`, `childNodes`/`children`/`childElementCount`/
+  `firstChild`/`lastChild`/`firstElementChild`/`lastElementChild`/
+  `nextSibling`/`previousSibling`/`nextElementSibling`/`previousElementSibling`,
+  `textContent` getter/setter (element replace-children semantics),
+  `isConnected`, `contains`; `id`/`className`/`classList`
+  (`add`/`remove`/`toggle`/`contains`/`replace`/`item`/`length`/iteration), the
+  attribute methods (`getAttribute`/`setAttribute`/`removeAttribute`/
+  `hasAttribute`/`getAttributeNames`), inline `style` (`setProperty`/
+  `getPropertyValue`/`removeProperty`/`cssText` and camelCase accessors over
+  the `style` attribute), `querySelector`/`querySelectorAll`/`matches`/
+  `getElementsByTagName`, `getBoundingClientRect` (a `DOMRect`-shaped object),
+  `offsetWidth`/`offsetHeight`/`offsetLeft`/`offsetTop` and
+  `clientWidth`/`clientHeight` (the padding box: border box minus computed
+  border widths; no scrollbar gutter yet).
+- **Document.** Initial `<html>`/`<head>`/`<body>` tree built on first use;
+  `documentElement`/`head`/`body`/`title`/`defaultView`; `createElement`/
+  `createTextNode`/`createComment`/`getElementById`/`querySelector`/
+  `querySelectorAll`/`getElementsByTagName`; `nodeType` 9, `nodeName`
+  `#document`.
+- **CSS.** `<style>` elements drive the cascade: every connected `style`
+  element's `text_content` is concatenated in document order and re-parsed
+  with `parse_stylesheet` when a style element is connected, removed or its
+  text changes (parse warnings are dropped in phase 1). Type, universal,
+  `.class`, `#id`, compound selectors, descendant and child combinators and
+  selector lists; the property subset in `crates/web/src/style.rs`; UA
+  defaults, inheritance, specificity and `!important`; inline style
+  overrides. Invalid selectors raise `SyntaxError`. `getComputedStyle(el)`
+  returns a read-only object with `getPropertyValue(name)` serializing the
+  phase-1 property set (colours `rgb()`/`rgba()` with rounded 8-bit channels,
+  lengths `<n>px`/`<n>%`/`auto`, lowercase keywords, numeric `font-weight`).
+- **Synchronous layout readback and batching.** `setViewport(width, height)`
+  and `window.innerWidth`/`innerHeight` read the host viewport. Any bounds or
+  style read forces pending stylesheet and layout work to a coherent flush: N
+  mutations between two reads cost one layout pass, a second clean read costs
+  none (`domLayoutPasses` on the bridge exposes the counter for headless
+  tests). `globalThis.__korvid.domPaintList()` returns the paint display list
+  JSON (fill/border/text items with clips) for headless paint assertions.
+- **Events.** `addEventListener`/`removeEventListener`/`dispatchEvent` with
+  capture (document to the target's parent), target and bubble phases,
+  `capture`/`once` options, `bubbles`, `preventDefault`, `stopPropagation`
+  and `stopImmediatePropagation`, reusing the prelude's `Event`/`CustomEvent`
+  classes (`DomWindow` is a plain event target; no `resize` event yet).
+
+Not supported yet (omitted rather than stubbed): `focus`/`blur`, `innerText`,
+`NodeList`/`HTMLCollection` objects (`childNodes`/`children` are snapshot
+arrays), HTML parsing/`innerHTML`/`document.write`, CSSOM stylesheet mutation,
+CSS custom properties, `@media`/animations/transforms/`box-shadow`,
+`ResizeObserver`/`MutationObserver`, pointer/key/focus routing, the GPUI paint
+element, scroll metrics, `contenteditable`/IME and 2D canvas.
+
 ### Host bridge surface
 
 `globalThis.__korvid` is installed by the Rust host before the prelude module is
@@ -651,6 +726,20 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `storageKeys(area)` | JSON array of keys in sorted order (`Storage.length`/`key(index)`). |
 | `fetchStart(requestJson)` | Validate a normalized fetch request and capability, queue it off the UI thread, and return its numeric id; throws a `TypeError` for capability/scheme/argument failures. |
 | `fetchAbort(id)` | Mark an in-flight request abandoned (the promise already rejected in JS). |
+| `domDocument()` | The realm's document node handle (`"korvid/dom"`; the first call creates the realm's `DomHost`). |
+| `domCreateElement(tag)` / `domCreateText(text)` / `domCreateComment(text)` | Create a detached node and return its opaque handle. |
+| `domAppendChild(parent, child)` / `domInsertBefore(parent, node, reference)` / `domRemoveChild(parent, child)` / `domReplaceChild(parent, newChild, oldChild)` / `domRemove(node)` | Tree mutations applied synchronously (DOM exceptions raise at the call); children are marked dirty for style and layout. |
+| `domSetAttribute(node, name, value)` / `domRemoveAttribute(node, name)` / `domGetAttribute(node, name)` / `domAttributeNames(node)` / `domSetTextData(node, data)` / `domGetTextContent(node)` / `domSetTextContent(node, text)` | Attributes, character data and `textContent` (element replace-children semantics). |
+| `domParent(node)` / `domChildren(node)` / `domChildNodes(node)` / `domKind(node)` / `domIsConnected(node)` | Read tree links, the node kind/tag and connectivity. |
+| `domFindById(id)` / `domQuerySelector(root, selector)` / `domQuerySelectorAll(root, selector)` / `domMatches(node, selector)` / `domElementsByTag(root, tag)` | Selector queries against the host tree (invalid selectors raise `SyntaxError`). |
+| `domSetViewport(width, height)` / `domViewport()` | Set or read the layout viewport in px (`setViewport`, `window.innerWidth`/`innerHeight`). |
+| `domFlushLayout()` / `domBounds(node)` / `domComputedStyle(node)` / `domLayoutPasses()` / `domPaintList()` | Style/layout readback: flush, border-box bounds, computed style map, layout-pass counter and the paint display list (headless assertions). |
+
+Every `dom*` function returns the JSON envelope `{"ok": true, ...}` on success
+and `{"ok": false, "error": {"name": "...", "message": "..."}}` on failure;
+the `"korvid/dom"` wrappers turn a failed envelope into a thrown
+`DOMException(message, name)`. An unknown or stale node handle is a
+`NotFoundError` naming the handle, never a panic.
 
 Binary asset data crosses the JSON bridge as base64 text because the pinned
 Slag callback surface has no ergonomic way to hand a Rust-owned buffer to a

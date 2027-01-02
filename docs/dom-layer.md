@@ -28,7 +28,17 @@ joins them.
   and inheritance, UA defaults, the Taffy layout mapping (box model, flex,
   absolute positioning, text leaves, one layout pass per dirty flush) and the
   paint display list (fills, borders, text, overflow clips, visibility).
-- Tasks 2 and 3 are next.
+- Task 2 (`crates/korvid`: `DomHost` in `HostState`, the `dom*` bridge
+  functions, the opt-in `"korvid/dom"` module with JS wrappers and installed
+  globals, and a deterministic headless readback path) is implemented. Nine
+  headless tests (`crates/korvid/tests/dom.rs`) cover the opt-in boundary, tree
+  rules and wrapper identity, attributes/classes/inline style, the `<style>`
+  cascade and specificity, synchronous layout readback with one layout pass per
+  dirty read, the paint list JSON, capture/target/bubble dispatch and realm
+  teardown; a CLI conformance case compiles `"korvid/dom"` through
+  `korvid check`/`build` and runs it headlessly. GPUI-backed text measurement,
+  the paint element, window resize and pointer/key input routing remain.
+- Task 3 is next.
 
 ## Boundaries
 
@@ -123,38 +133,89 @@ naming the DOM exception (`HierarchyRequestError`, `NotFoundError`,
 
 ## `crates/korvid` bridge and JS surface
 
-- A `Dom` + `StyleEngine` + `LayoutEngine` + paint list live in `HostState`
-  behind `Option<DomHost>` (created when `"korvid/dom"` is imported).
-- Bridge functions (prefixed `dom`): `domCreateElement`, `domCreateText`,
-  `domCreateComment`, `domAppendChild`, `domInsertBefore`, `domRemoveChild`,
-  `domSetAttribute`, `domRemoveAttribute`, `domSetText`, `domGetText`,
-  `domAddStyleSheet`/`domAddRule` (or `domParseStylesheet`), `domFlushLayout`,
-  `domBounds`, `domComputedStyle`, `domPaintList` (the last is for headless
-  assertions; the GPUI element reads the host tree directly).
-- **Batching:** JS wrappers enqueue mutation ops per JS turn; the host applies
-  the batch before any layout read (`domFlushLayout`/`domBounds`/
-  `domComputedStyle`), before paint, and at the end of the turn. Reads force a
-  coherent flush first, so `getBoundingClientRect` never returns last frame's
-  bounds.
+- A `Dom` + `StyleEngine` + `LayoutEngine` + deterministic
+  `FixedWidthMeasure` live in `HostState` behind `Option<DomHost>`, created by
+  the first `dom*` bridge call (so an app that never imports `"korvid/dom"`
+  allocates nothing) and released in `teardown_native`. Each realm owns its
+  own `DomHost` and therefore its own single document.
+- Nodes cross the bridge as opaque string ids allocated by `DomHost`; an
+  unknown or stale id is a named `NotFoundError` naming the handle, never a
+  panic. Every bridge function returns the JSON envelope `{"ok": true, ...}`
+  or `{"ok": false, "error": {"name", "message"}}`; the JS wrapper throws
+  `DOMException(message, name)` on failure.
+- `<style>` elements drive the cascade like a browser: connecting, removing or
+  changing a `<style>` element (including text inside it) marks the stylesheet
+  dirty and the next style read or layout flush concatenates every connected
+  `style` element's `text_content` in document order, parses it with
+  `parse_stylesheet` and installs it with `set_stylesheet`. Parse warnings are
+  dropped in phase 1. There is no CSSOM stylesheet mutation API.
+- Bridge functions (prefixed `dom`): `domDocument`, `domCreateElement`,
+  `domCreateText`, `domCreateComment`, `domAppendChild`, `domInsertBefore`,
+  `domRemoveChild`, `domReplaceChild`, `domRemove`, `domSetAttribute`,
+  `domRemoveAttribute`, `domGetAttribute`, `domAttributeNames`,
+  `domSetTextData`, `domGetTextContent`, `domSetTextContent`, `domParent`,
+  `domChildren`, `domChildNodes`, `domKind`, `domIsConnected`, `domFindById`,
+  `domQuerySelector`, `domQuerySelectorAll`, `domMatches`, `domElementsByTag`,
+  `domSetViewport`, `domViewport`, `domFlushLayout`, `domBounds`,
+  `domComputedStyle`, `domLayoutPasses`, `domPaintList` (the last two are for
+  headless assertions; the GPUI element reads the host tree directly).
+- **Batching:** a mutation call applies to the host tree synchronously (so a
+  DOM exception such as `HierarchyRequestError` is raised at the call, exactly
+  as in a browser); style and layout recomputation is what is deferred and
+  coalesced. Any number of mutations between two reads costs one style/layout
+  flush at the next read (`getBoundingClientRect`, `getComputedStyle`,
+  `offsetWidth`…), before paint, and at the end of the turn; a second read with
+  no mutations in between runs no layout pass. Reads force a coherent flush
+  first, so layout reads never return last frame's bounds.
 - **JS wrappers** (`crates/korvid/src/dom_module.js`): `Node`/`Element`/`Text`/
   `Comment`/`Document` with stable host ids, `nodeType`/`nodeName`/`tagName`,
-  `parentNode`/`parentElement`, `children`/`childNodes`, `firstChild`/
-  `lastChild`/`nextSibling`/`previousSibling`, `appendChild`/`insertBefore`/
-  `removeChild`/`remove`/`replaceChild`, `textContent`, `id`/`className`/
-  `classList`, `getAttribute`/`setAttribute`/`removeAttribute`/`hasAttribute`,
-  `style` (a proxy over `setProperty`/`getPropertyValue`/`removeProperty` and
-  camelCase accessors), `document.createElement`/`createTextNode`/
-  `createComment`/`getElementById`/`querySelector`/`querySelectorAll`/
+  `parentNode`/`parentElement`, `children`/`childNodes`,
+  `firstChild`/`lastChild`/`nextSibling`/`previousSibling`,
+  `appendChild`/`insertBefore`/`removeChild`/`remove`/`replaceChild`,
+  `textContent`, `id`/`className`/`classList`,
+  `getAttribute`/`setAttribute`/`removeAttribute`/`hasAttribute`/
+  `getAttributeNames`, `style` (a proxy over
+  `setProperty`/`getPropertyValue`/`removeProperty`, `cssText` and camelCase
+  accessors over the inline `style` attribute),
+  `document.createElement`/`createTextNode`/`createComment`/`getElementById`/
+  `querySelector`/`querySelectorAll`/`getElementsByTagName`/
   `documentElement`/`body`/`head`/`title`, `getBoundingClientRect`,
   `offsetWidth`/`offsetHeight`/`offsetLeft`/`offsetTop`, `clientWidth`/
   `clientHeight`, `getComputedStyle().getPropertyValue`, `window.document`,
-  `window.innerWidth`/`innerHeight`, `window.addEventListener('resize')`, and
+  `window.innerWidth`/`innerHeight`, and
   `Node.prototype.addEventListener`/`removeEventListener`/`dispatchEvent` with
   capture/target/bubble order.
+- **Deviation and limitations recorded while implementing task 2:**
+  - Module evaluation is host-free (ADR 017) so a compiled build can carry
+    `"korvid/dom"` in the snapshot: the module installs the wrapper classes and
+    the singleton `document`/`window` wrappers, while the initial
+    `<html>`/`<head>`/`<body>` tree and the host document id are resolved on
+    first document use.
+  - `childNodes`/`children`/`querySelectorAll`/`getElementsByTagName` return
+    snapshot `Array`s, not live `NodeList`/`HTMLCollection` objects (`item()` is
+    not provided).
+  - `clientWidth`/`clientHeight` are the padding box (border box minus computed
+    border widths); there is no scrollbar gutter in phase 1.
+  - Events reuse the prelude's `Event`/`CustomEvent`/`EventTarget` classes:
+    `Node` inherits the prelude's listener storage and overrides
+    `dispatchEvent` with DOM capture/target/bubble dispatch over the host-backed
+    parent chain (driving the prelude event's internal `_target`/`_currentTarget`
+    fields). `window` is a plain event target; no `resize` event is dispatched
+    yet.
+  - `setViewport(width, height)` is exported by `"korvid/dom"` (and
+    `window.innerWidth`/`innerHeight` read the host viewport), because the GPUI
+    window that will feed resize events is task 3.
+  - `domComputedStyle`/`getComputedStyle` serializes the phase-1 property set
+    as CSS strings; `style` camelCase properties round-trip through the `style`
+    attribute but are not typed in the contract (`setProperty`/
+    `getPropertyValue`/`removeProperty`/`cssText` are).
+  - Not exposed in phase 1: `focus`/`blur`, `innerText`, `NodeList.item`,
+    `contenteditable`, observers (`ResizeObserver`/`MutationObserver`, pointer/
+    key/focus routing), CSSOM stylesheet mutation, `innerHTML`/HTML parser and
+    `document.write`.
 - Events and observers (`ResizeObserver`/`MutationObserver`, pointer/key/focus
-  routing) follow in phase 1.3/2; a surface that is not implemented throws a
-  named `korvid: "... is not supported by the DOM layer yet"` error rather
-  than silently doing nothing.
+  routing) follow in task 3 and phase 2; a surface that is not implemented is
+  omitted rather than stubbed.
 
 ## Task order
 
@@ -166,7 +227,7 @@ naming the DOM exception (`HierarchyRequestError`, `NotFoundError`,
    JS wrappers, `"korvid/dom"` registration, a deterministic headless text
    measure and headless tests (`korvid::Headless`): create a tree, mutate it,
    read bounds/computed style synchronously, assert one layout pass per dirty
-   read, and assert a second identical read is free.
+   read, and assert a second identical read is free. (Implemented; see Status.)
 3. GPUI: `DomView`-style element painting a `PaintList` (backgrounds, borders,
    text via `Window::text_system()`/`App::text_system()`), text measure backed
    by GPUI, window resize feeding the viewport, event routing from pointer/key

@@ -617,6 +617,56 @@ export default async function main(app) {
 }
 
 #[test]
+fn dom_module_compiles_and_runs_headlessly() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| format!("temp dir: {error}"))?;
+    write(
+        dir.path(),
+        "korvid.toml",
+        b"[package]\nname = \"dom-demo\"\nversion = \"0.1.0\"\nentry = \"src/main.js\"\n\n[build]\ninclude = [\"src/**\"]\n",
+    );
+    write(
+        dir.path(),
+        "src/main.js",
+        br##"import { div } from "korvid";
+import { setViewport } from "korvid/dom";
+
+export default async function main(app) {
+  setViewport(400, 300);
+  const style = document.createElement("style");
+  style.textContent = "body { margin: 0; } #box { width: 120px; height: 40px; background-color: #112233; }";
+  document.head.appendChild(style);
+  const box = document.createElement("div");
+  box.id = "box";
+  document.body.appendChild(box);
+  const rect = box.getBoundingClientRect();
+  const color = getComputedStyle(box).getPropertyValue("background-color");
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () =>
+    div().child("rect=" + [rect.x, rect.y, rect.width, rect.height].join(",")).child("color=" + color),
+  );
+}
+"##,
+    );
+    check::check(dir.path()).map_err(|error| format!("check failed: {error}"))?;
+    let project = Project::load(dir.path()).map_err(|error| error.to_string())?;
+    let program = compile::compile_project(&project).map_err(|error| error.to_string())?;
+    let snapshot = snapshot::encode_snapshot(&project, "x86_64-pc-windows-msvc", Some(&program))
+        .map_err(|error| error.to_string())?;
+    let payload = &snapshot[..snapshot.len() - snapshot::FOOTER_LEN];
+    let parsed = Snapshot::parse(payload).map_err(|error| error.to_string())?;
+    let bundle = parsed.into_bundle(dir.path(), Vec::new());
+    let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
+    let window = app
+        .window_ids()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the dom project must open a window".to_owned())?;
+    let tree = app.render(window)?;
+    assert!(tree.contains("rect=0,0,120,40"), "{tree}");
+    assert!(tree.contains("color=rgb(17, 34, 51)"), "{tree}");
+    Ok(())
+}
+
+#[test]
 fn compiled_errors_keep_project_relative_paths() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
     write(

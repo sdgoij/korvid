@@ -5,7 +5,8 @@
  *
  * This file is the contract for the built-in `"korvid"` ES module that the
  * host installs into every Slag realm in a Korvid app, the `"korvid/react"`
- * adapter, the `"korvid/kit"` theme module, and the `"korvid/test"` module used
+ * adapter, the `"korvid/kit"` theme module, the opt-in `"korvid/dom"` DOM/CSS
+ * compatibility layer (ADR 030) and the `"korvid/test"` module used
  * by `korvid test` (declared at the end of this file). It is
  * generated from the Rust contract schema in `crates/contract/src/korvid.rs`
  * (run `just types-fix`). The bindings' test suite compiles a fixture against
@@ -2901,4 +2902,467 @@ declare module "korvid/kit" {
    * Create a gpui-kit component element; re-exported from `"korvid"` (see `Kit`).
    */
   export function kit(component: KitComponent, props?: KitProps): Kit;
+}
+
+declare module "korvid/dom" {
+  /**
+   * Options accepted by `addEventListener`/`removeEventListener` (a boolean is `capture`).
+   */
+  export interface EventListenerOptions {
+    /**
+     * Run the listener during the capture phase.
+     */
+    capture?: boolean;
+
+    /**
+     * Remove the listener after its first call.
+     */
+    once?: boolean;
+  }
+
+  /**
+   * An event listener callback.
+   */
+  export type EventListener = (event: DomEvent) => void | { handleEvent(event: DomEvent): void };
+
+  /**
+   * The prelude's `Event`/`CustomEvent` instances travel through DOM dispatch.
+   * `korvid/dom` does not define a second event class; declare events with the
+   * global `Event`/`CustomEvent` constructors.
+   */
+  export interface DomEvent {
+    /**
+     * The event type.
+     */
+    readonly type: string;
+
+    /**
+     * Whether the event bubbles after the target phase.
+     */
+    readonly bubbles: boolean;
+
+    /**
+     * Whether `preventDefault` can cancel the event.
+     */
+    readonly cancelable: boolean;
+
+    /**
+     * Whether `preventDefault` was called.
+     */
+    readonly defaultPrevented: boolean;
+
+    /**
+     * 0 none, 1 capture, 2 at target, 3 bubble.
+     */
+    readonly eventPhase: number;
+
+    /**
+     * The node the event was dispatched on.
+     */
+    readonly target: DomEventTarget | null;
+
+    /**
+     * The node whose listener is running.
+     */
+    readonly currentTarget: DomEventTarget | null;
+
+    /**
+     * Cancel a cancelable event.
+     */
+    preventDefault(): void;
+
+    /**
+     * Stop after the current listener returns.
+     */
+    stopPropagation(): void;
+
+    /**
+     * Stop the remaining listeners and further propagation.
+     */
+    stopImmediatePropagation(): void;
+  }
+
+  /**
+   * Shared event-listener surface of nodes and the DOM window.
+   */
+  export interface DomEventTarget {
+    /**
+     * Register a listener. On nodes it participates in capture/target/bubble dispatch.
+     */
+    addEventListener(
+      type: string,
+      listener: EventListener,
+      options?: EventListenerOptions | boolean,
+    ): void;
+
+    /**
+     * Remove a previously registered listener.
+     */
+    removeEventListener(
+      type: string,
+      listener: EventListener,
+      options?: EventListenerOptions | boolean,
+    ): void;
+
+    /**
+     * On `Node`/`Element`/`Document` this dispatches capture (document down to the
+     * target's parent), target, then bubble (when the event bubbles); `DomWindow` is
+     * a plain target.
+     */
+    dispatchEvent(event: DomEvent): boolean;
+  }
+
+  /**
+   * The error class the DOM wrappers throw for failed host operations (host
+   * failures carry the DOM exception name; invalid selectors are `SyntaxError`).
+   */
+  export interface DOMException extends Error {
+    /**
+     * The DOM exception name, e.g. `HierarchyRequestError`.
+     */
+    name: string;
+  }
+
+  /**
+   * A laid-out border box in viewport pixels (like `getBoundingClientRect`).
+   */
+  export interface DOMRect {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+    readonly top: number;
+    readonly right: number;
+    readonly bottom: number;
+    readonly left: number;
+  }
+
+  /**
+   * A live view over an element's `class` attribute (iterable at runtime).
+   */
+  export interface ClassList {
+    /**
+     * Number of class tokens.
+     */
+    readonly length: number;
+    item(index: number): string | null;
+    contains(token: string): boolean;
+    add(...tokens: string[]): void;
+    remove(...tokens: string[]): void;
+    toggle(token: string, force?: boolean): boolean;
+    replace(oldToken: string, newToken: string): boolean;
+
+    /**
+     * The class tokens joined by spaces.
+     */
+    toString(): string;
+  }
+
+  /**
+   * An element's inline `style` attribute. At runtime the object also accepts
+   * camelCase property access (`style.backgroundColor` ↔ `background-color`); those
+   * dynamic properties are not typed in phase 1.
+   */
+  export interface CSSStyleDeclaration {
+    /**
+     * The serialized inline declarations (`color: red;`).
+     */
+    cssText: string;
+
+    /**
+     * Set an inline declaration (`"important"` is honoured); an empty value removes it.
+     */
+    setProperty(
+      name: string,
+      value: string,
+      priority?: string,
+    ): void;
+    getPropertyValue(name: string): string;
+    removeProperty(name: string): string;
+  }
+
+  /**
+   * A read-only computed style view returned by `getComputedStyle`.
+   */
+  export interface ComputedStyle {
+    /**
+     * The computed value of a phase-1 CSS property (`rgb(...)`, `<n>px`,
+     * `<n>%`, `auto`, lowercase keywords); `\"\"` for a property outside the subset.
+     */
+    getPropertyValue(name: string): string;
+  }
+
+  /**
+   * The shared node wrapper. Wrappers are cached per host node, so
+   * `a.parentNode === a.parentNode` and `node.firstChild === node` hold.
+   */
+  export interface Node extends DomEventTarget {
+    /**
+     * 1 element, 3 text, 8 comment, 9 document.
+     */
+    readonly nodeType: number;
+
+    /**
+     * `#document`/`#text`/`#comment` or the tag name.
+     */
+    readonly nodeName: string;
+    readonly parentNode: Node | null;
+    readonly parentElement: Element | null;
+
+    /**
+     * A snapshot array of every child (not a live `NodeList` in phase 1).
+     */
+    readonly childNodes: Node[];
+
+    /**
+     * A snapshot array of the element children.
+     */
+    readonly children: Element[];
+    readonly childElementCount: number;
+    readonly firstChild: Node | null;
+    readonly lastChild: Node | null;
+    readonly firstElementChild: Element | null;
+    readonly lastElementChild: Element | null;
+    readonly nextSibling: Node | null;
+    readonly previousSibling: Node | null;
+    readonly nextElementSibling: Element | null;
+    readonly previousElementSibling: Element | null;
+
+    /**
+     * `null` for the document; on an element the getter concatenates descendant
+     * text nodes and the setter replaces all children with one text node (or none
+     * when empty); on a text/comment node it reads or replaces its data.
+     */
+    textContent: string | null;
+
+    /**
+     * Whether the node is attached to the document.
+     */
+    readonly isConnected: boolean;
+    appendChild(child: Node): Node;
+    insertBefore(node: Node, reference: Node | null): Node;
+    replaceChild(newChild: Node, oldChild: Node): Node;
+    removeChild(child: Node): Node;
+
+    /**
+     * Detach this node from its parent, if any.
+     */
+    remove(): void;
+    contains(other: Node): boolean;
+  }
+
+  /**
+   * An element node. `HTMLElement` is an alias of this class at runtime and in
+   * the declaration.
+   */
+  export interface Element extends Node {
+    /**
+     * The tag name in uppercase (`DIV`).
+     */
+    readonly tagName: string;
+
+    /**
+     * The tag name in lowercase (`div`).
+     */
+    readonly localName: string;
+
+    /**
+     * The `id` attribute (an empty string when absent).
+     */
+    id: string;
+
+    /**
+     * The `class` attribute (an empty string when absent).
+     */
+    className: string;
+    readonly classList: ClassList;
+    readonly style: CSSStyleDeclaration;
+    getAttribute(name: string): string | null;
+    setAttribute(name: string, value: string): void;
+    removeAttribute(name: string): void;
+    hasAttribute(name: string): boolean;
+
+    /**
+     * Attribute names in insertion order.
+     */
+    getAttributeNames(): string[];
+
+    /**
+     * Forces pending style/layout work and returns the border box (zeros when unlaid out).
+     */
+    getBoundingClientRect(): DOMRect;
+    readonly offsetWidth: number;
+    readonly offsetHeight: number;
+    readonly offsetLeft: number;
+    readonly offsetTop: number;
+
+    /**
+     * The padding box (border box minus computed border widths; no scrollbar gutter).
+     */
+    readonly clientWidth: number;
+    readonly clientHeight: number;
+
+    /**
+     * First matching descendant.
+     */
+    querySelector(selector: string): Element | null;
+
+    /**
+     * Every matching descendant in document order.
+     */
+    querySelectorAll(selector: string): Element[];
+    matches(selector: string): boolean;
+
+    /**
+     * Matching descendants in document order (`*` matches every element).
+     */
+    getElementsByTagName(tag: string): Element[];
+  }
+
+  /**
+   * Alias of `Element` (installed as `globalThis.HTMLElement`).
+   */
+  export type HTMLElement = Element;
+
+  /**
+   * A text node.
+   */
+  export interface Text extends Node {
+    /**
+     * The character data.
+     */
+    data: string;
+
+    /**
+     * Alias of `data`.
+     */
+    nodeValue: string;
+
+    /**
+     * Character count of `data`.
+     */
+    readonly length: number;
+  }
+
+  /**
+   * A comment node.
+   */
+  export interface Comment extends Node {
+    /**
+     * The comment text.
+     */
+    data: string;
+
+    /**
+     * Alias of `data`.
+     */
+    nodeValue: string;
+  }
+
+  /**
+   * The DOM window object installed as `globalThis.window` (not the Korvid
+   * `Window` handle returned by `app.openWindow`). It is a plain event target; no
+   * `resize` event is dispatched yet in phase 1.
+   */
+  export interface DomWindow extends DomEventTarget {
+    /**
+     * The realm's document.
+     */
+    readonly document: Document;
+
+    /**
+     * Viewport width in px (`setViewport`).
+     */
+    readonly innerWidth: number;
+
+    /**
+     * Viewport height in px (`setViewport`).
+     */
+    readonly innerHeight: number;
+
+    /**
+     * The same function as the `getComputedStyle` global.
+     */
+    getComputedStyle(element: Element): ComputedStyle;
+  }
+
+  /**
+   * The document wrapper. The initial tree is built on first use: `<html>`
+   * under the document node, `<head>` then `<body>` under `<html>`.
+   */
+  export interface Document extends Node {
+    /**
+     * The `<html>` element.
+     */
+    readonly documentElement: Element;
+
+    /**
+     * The `<head>` element.
+     */
+    readonly head: Element;
+
+    /**
+     * The `<body>` element.
+     */
+    readonly body: Element;
+
+    /**
+     * The DOM window object.
+     */
+    readonly defaultView: DomWindow;
+
+    /**
+     * The text of the first `<title>` element; setting it creates one in `head`.
+     */
+    title: string;
+    createElement(tag: string): Element;
+    createTextNode(text: string): Text;
+    createComment(text: string): Comment;
+    getElementById(id: string): Element | null;
+    querySelector(selector: string): Element | null;
+    querySelectorAll(selector: string): Element[];
+    getElementsByTagName(tag: string): Element[];
+  }
+
+  /**
+   * The realm's document; also installed as `globalThis.document`.
+   */
+  export const document: Document;
+
+  /**
+   * The DOM window; also installed as `globalThis.window`.
+   */
+  export const window: DomWindow;
+
+  /**
+   * The node base class constructor (installed as `globalThis.Node`).
+   */
+  export const Node: { prototype: Node };
+
+  /**
+   * The element class constructor (installed as `globalThis.Element` and `globalThis.HTMLElement`).
+   */
+  export const Element: { prototype: Element };
+
+  /**
+   * The text node constructor (installed as `globalThis.Text`).
+   */
+  export const Text: { prototype: Text };
+
+  /**
+   * The comment node constructor (installed as `globalThis.Comment`).
+   */
+  export const Comment: { prototype: Comment };
+
+  /**
+   * The document class constructor (installed as `globalThis.Document`).
+   */
+  export const Document: { prototype: Document };
+
+  /**
+   * Set the layout viewport in pixels (the host marks layout dirty; the next
+   * `getBoundingClientRect`/paint read lays out against it). `window.innerWidth`/
+   * `innerHeight` read the viewport, so they stay in sync.
+   */
+  export function setViewport(width: number, height: number): void;
 }

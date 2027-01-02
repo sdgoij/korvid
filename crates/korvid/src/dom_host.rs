@@ -1,0 +1,1018 @@
+//! Host side of the DOM/CSS compatibility layer (`"korvid/dom"`, ADR 030).
+//!
+//! One [`DomHost`] lives in `HostState` for each realm that opts in; the first
+//! `dom*` bridge call creates it, so an app that never imports `"korvid/dom"`
+//! pays nothing. It owns the `web::Dom` tree, the stylesheet cascade, the Taffy
+//! layout engine and a deterministic [`FixedWidthMeasure`]; GPUI-backed text
+//! measurement and window/input routing are the next task in
+//! `docs/dom-layer.md`.
+//!
+//! Nodes cross the bridge as opaque string ids allocated by [`DomHost`]; the
+//! id table is what turns a JS handle back into a `DomId`, so a fabricated or
+//! stale handle is a named `NotFoundError` naming the handle, never a panic.
+//! `web::DomId` fields stay private, so `korvid` cannot construct one.
+//!
+//! **Bridge envelope.** Every `dom*` bridge function returns a JSON string:
+//! `{"ok": true, ...}` on success and
+//! `{"ok": false, "error": {"name": "...", "message": "..."}}` on failure.
+//! `name` is a DOM exception name (`HierarchyRequestError`, `NotFoundError`,
+//! `WrongDocumentError`, `NotSupportedError`, `SyntaxError`, `RangeError`); the
+//! `"korvid/dom"` module turns a `ok: false` reply into a thrown
+//! `DOMException(message, name)`.
+//!
+//! **Stylesheets.** `<style>` elements drive the cascade like a browser: when
+//! `stylesheet_dirty` is set, every connected `style` element's `text_content`
+//! is concatenated in document order, parsed with `web::css::parse_stylesheet`
+//! and installed with `StyleEngine::set_stylesheet`. Parse warnings are
+//! dropped in phase 1 (no per-frame console noise).
+//!
+//! **Batching.** Every mutation applies to the `web::Dom` synchronously, so a
+//! tree-rule violation (`HierarchyRequestError`) raises at the call. Style and
+//! layout work is deferred: the next read (`bounds`, `computed_style`,
+//! `paint_list`) refreshes the stylesheet and runs one layout pass for any
+//! number of pending mutations; a second read with no mutation in between runs
+//! none (`LayoutEngine::layout_passes()` counts them).
+
+use std::collections::HashMap;
+
+use serde_json::{Map, Value as Json, json};
+use web::{
+    AlignItems, AlignSelf, BorderStyle, BoxSizing, ComputedStyle, Display, Dom, DomError, DomId, Edges, FlexDirection,
+    FlexWrap, JustifyContent, LayoutEngine, LengthValue, LineHeight, NodeKind, Overflow, PaintItem, Position, Rgba,
+    SizeValue, StyleEngine, TextAlign, Visibility, WhiteSpace, build_paint_list, parse_selector_list, parse_stylesheet,
+};
+
+/// Viewport used until `domSetViewport` is called (headless and pre-window).
+const DEFAULT_VIEWPORT: (f32, f32) = (800.0, 600.0);
+
+/// A failed bridge operation: the DOM exception name plus a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DomHostError {
+    pub(crate) name: &'static str,
+    pub(crate) message: String,
+}
+
+impl DomHostError {
+    fn new(name: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            name,
+            message: message.into(),
+        }
+    }
+
+    fn dom(error: DomError) -> Self {
+        let name = match error {
+            DomError::NotFound => "NotFoundError",
+            DomError::HierarchyRequest => "HierarchyRequestError",
+            DomError::WrongDocument => "WrongDocumentError",
+            DomError::NotSupported => "NotSupportedError",
+        };
+        Self::new(name, error.to_string())
+    }
+
+    fn unknown_handle(handle: &str) -> Self {
+        Self::new("NotFoundError", format!("unknown node handle `{handle}`"))
+    }
+
+    fn selector(error: web::SelectorError) -> Self {
+        Self::new("SyntaxError", error.to_string())
+    }
+}
+
+pub(crate) type DomHostResult = Result<Json, DomHostError>;
+
+/// Per-realm DOM host state (ADR 030, `docs/dom-layer.md` task 2).
+pub(crate) struct DomHost {
+    dom: Dom,
+    styles: StyleEngine,
+    layout: LayoutEngine,
+    measure: web::FixedWidthMeasure,
+    viewport: (f32, f32),
+    stylesheet_dirty: bool,
+    next_js_id: u64,
+    js_ids: HashMap<DomId, String>,
+    dom_ids: HashMap<String, DomId>,
+}
+
+impl DomHost {
+    pub(crate) fn new() -> Self {
+        let dom = Dom::new();
+        let mut layout = LayoutEngine::new();
+        layout.set_viewport(DEFAULT_VIEWPORT.0, DEFAULT_VIEWPORT.1);
+        let mut host = Self {
+            dom,
+            styles: StyleEngine::new(),
+            layout,
+            measure: web::FixedWidthMeasure::default(),
+            viewport: DEFAULT_VIEWPORT,
+            stylesheet_dirty: false,
+            next_js_id: 1,
+            js_ids: HashMap::new(),
+            dom_ids: HashMap::new(),
+        };
+        let document = host.dom.document();
+        host.register(document);
+        host
+    }
+
+    /// Allocates (or returns) the opaque JS id for a node in this host.
+    fn register(&mut self, id: DomId) -> String {
+        if let Some(existing) = self.js_ids.get(&id) {
+            return existing.clone();
+        }
+        let handle = format!("n{}", self.next_js_id);
+        self.next_js_id = self.next_js_id.saturating_add(1);
+        self.js_ids.insert(id, handle.clone());
+        self.dom_ids.insert(handle.clone(), id);
+        handle
+    }
+
+    fn id_to_js(&self, id: DomId) -> Option<String> {
+        self.js_ids.get(&id).cloned()
+    }
+
+    fn require_js_id(&self, id: DomId) -> Result<String, DomHostError> {
+        self.id_to_js(id)
+            .ok_or_else(|| DomHostError::new("NotFoundError", "node has no handle in this realm"))
+    }
+
+    fn js_to_id(&self, handle: &str) -> Result<DomId, DomHostError> {
+        self.dom_ids
+            .get(handle)
+            .copied()
+            .ok_or_else(|| DomHostError::unknown_handle(handle))
+    }
+
+    fn ids_json(&self, ids: &[DomId]) -> Result<Json, DomHostError> {
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            out.push(Json::String(self.require_js_id(id)?));
+        }
+        Ok(Json::Array(out))
+    }
+
+    fn is_style_element(&self, node: DomId) -> bool {
+        self.dom.tag_name(node) == Some("style")
+    }
+
+    fn subtree_has_style(&self, node: DomId) -> bool {
+        self.is_style_element(node)
+            || self
+                .dom
+                .descendants(node)
+                .into_iter()
+                .any(|child| self.is_style_element(child))
+    }
+
+    fn has_style_ancestor(&self, node: DomId) -> bool {
+        let mut current = self.dom.parent(node);
+        while let Some(id) = current {
+            if self.is_style_element(id) {
+                return true;
+            }
+            current = self.dom.parent(id);
+        }
+        false
+    }
+
+    /// Whether a mutation of `node` (itself, its subtree or inside it) can
+    /// change the concatenated `<style>` text.
+    fn involves_style(&self, node: DomId) -> bool {
+        self.subtree_has_style(node) || self.has_style_ancestor(node)
+    }
+
+    fn mark_style_and_layout_dirty(&mut self, node: DomId) {
+        self.styles.mark_dirty(node);
+        self.layout.mark_dirty(node);
+    }
+
+    /// Rebuilds the author stylesheet when a `<style>` element was connected,
+    /// removed or changed. Parse warnings are dropped in phase 1.
+    fn refresh_stylesheets(&mut self) {
+        if !self.stylesheet_dirty {
+            return;
+        }
+        let mut css = String::new();
+        for style in self.dom.elements_by_tag("style") {
+            if let Some(text) = self.dom.text_content(style) {
+                css.push_str(&text);
+                css.push('\n');
+            }
+        }
+        let sheet = parse_stylesheet(&css);
+        self.styles.set_stylesheet(sheet);
+        self.stylesheet_dirty = false;
+    }
+
+    pub(crate) fn document(&self) -> DomHostResult {
+        let id = self.dom.document();
+        Ok(json!({ "id": self.require_js_id(id)? }))
+    }
+
+    pub(crate) fn create_element(&mut self, tag: &str) -> DomHostResult {
+        let id = self.dom.create_element(tag);
+        let handle = self.register(id);
+        self.layout.mark_dirty(self.dom.document());
+        Ok(json!({ "id": handle }))
+    }
+
+    pub(crate) fn create_text(&mut self, data: &str) -> DomHostResult {
+        let id = self.dom.create_text(data);
+        let handle = self.register(id);
+        self.layout.mark_dirty(self.dom.document());
+        Ok(json!({ "id": handle }))
+    }
+
+    pub(crate) fn create_comment(&mut self, data: &str) -> DomHostResult {
+        let id = self.dom.create_comment(data);
+        let handle = self.register(id);
+        self.layout.mark_dirty(self.dom.document());
+        Ok(json!({ "id": handle }))
+    }
+
+    pub(crate) fn append_child(&mut self, parent: &str, child: &str) -> DomHostResult {
+        let parent_id = self.js_to_id(parent)?;
+        let child_id = self.js_to_id(child)?;
+        let style_dirty = self.involves_style(parent_id) || self.involves_style(child_id);
+        let result = self.dom.append_child(parent_id, child_id).map_err(DomHostError::dom)?;
+        self.styles.mark_dirty(child_id);
+        self.layout.mark_dirty(child_id);
+        self.layout.mark_dirty(parent_id);
+        if style_dirty {
+            self.stylesheet_dirty = true;
+        }
+        Ok(json!({ "id": self.require_js_id(result)? }))
+    }
+
+    pub(crate) fn insert_before(&mut self, parent: &str, node: &str, reference: Option<&str>) -> DomHostResult {
+        let parent_id = self.js_to_id(parent)?;
+        let node_id = self.js_to_id(node)?;
+        let reference_id = match reference {
+            Some(handle) => Some(self.js_to_id(handle)?),
+            None => None,
+        };
+        let style_dirty = self.involves_style(parent_id)
+            || self.involves_style(node_id)
+            || reference_id.is_some_and(|reference| self.involves_style(reference));
+        let result = self
+            .dom
+            .insert_before(parent_id, node_id, reference_id)
+            .map_err(DomHostError::dom)?;
+        self.styles.mark_dirty(node_id);
+        self.layout.mark_dirty(node_id);
+        self.layout.mark_dirty(parent_id);
+        if style_dirty {
+            self.stylesheet_dirty = true;
+        }
+        Ok(json!({ "id": self.require_js_id(result)? }))
+    }
+
+    pub(crate) fn remove_child(&mut self, parent: &str, child: &str) -> DomHostResult {
+        let parent_id = self.js_to_id(parent)?;
+        let child_id = self.js_to_id(child)?;
+        let style_dirty = self.involves_style(parent_id) || self.involves_style(child_id);
+        let result = self.dom.remove_child(parent_id, child_id).map_err(DomHostError::dom)?;
+        self.styles.mark_dirty(child_id);
+        self.layout.mark_dirty(child_id);
+        self.layout.mark_dirty(parent_id);
+        if style_dirty {
+            self.stylesheet_dirty = true;
+        }
+        Ok(json!({ "id": self.require_js_id(result)? }))
+    }
+
+    pub(crate) fn replace_child(&mut self, parent: &str, new_child: &str, old_child: &str) -> DomHostResult {
+        let parent_id = self.js_to_id(parent)?;
+        let new_id = self.js_to_id(new_child)?;
+        let old_id = self.js_to_id(old_child)?;
+        let style_dirty = self.involves_style(parent_id) || self.involves_style(new_id) || self.involves_style(old_id);
+        let result = self
+            .dom
+            .replace_child(parent_id, new_id, old_id)
+            .map_err(DomHostError::dom)?;
+        self.styles.mark_dirty(new_id);
+        self.styles.mark_dirty(old_id);
+        self.layout.mark_dirty(new_id);
+        self.layout.mark_dirty(old_id);
+        self.layout.mark_dirty(parent_id);
+        if style_dirty {
+            self.stylesheet_dirty = true;
+        }
+        Ok(json!({ "id": self.require_js_id(result)? }))
+    }
+
+    pub(crate) fn remove(&mut self, node: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        let parent = self.dom.parent(id);
+        let style_dirty = self.involves_style(id);
+        self.dom.remove(id).map_err(DomHostError::dom)?;
+        self.styles.mark_dirty(id);
+        self.layout.mark_dirty(id);
+        if let Some(parent) = parent {
+            self.layout.mark_dirty(parent);
+        }
+        if style_dirty {
+            self.stylesheet_dirty = true;
+        }
+        Ok(json!({}))
+    }
+
+    pub(crate) fn set_attribute(&mut self, node: &str, name: &str, value: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        self.dom.set_attribute(id, name, value).map_err(DomHostError::dom)?;
+        if self.involves_style(id) {
+            self.stylesheet_dirty = true;
+        }
+        self.mark_style_and_layout_dirty(id);
+        Ok(json!({}))
+    }
+
+    pub(crate) fn remove_attribute(&mut self, node: &str, name: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        self.dom.remove_attribute(id, name).map_err(DomHostError::dom)?;
+        if self.involves_style(id) {
+            self.stylesheet_dirty = true;
+        }
+        self.mark_style_and_layout_dirty(id);
+        Ok(json!({}))
+    }
+
+    pub(crate) fn get_attribute(&self, node: &str, name: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        let value = match self.dom.get_attribute(id, name) {
+            Some(value) => Json::String(value.to_owned()),
+            None => Json::Null,
+        };
+        Ok(json!({ "value": value }))
+    }
+
+    pub(crate) fn attribute_names(&self, node: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        let node_ref = self
+            .dom
+            .node(id)
+            .ok_or_else(|| DomHostError::new("NotFoundError", "node has no handle in this realm"))?;
+        let names: Vec<Json> = node_ref
+            .attributes()
+            .iter()
+            .map(|(name, _)| Json::String(name.clone()))
+            .collect();
+        Ok(json!({ "names": names }))
+    }
+
+    pub(crate) fn set_text_data(&mut self, node: &str, data: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        self.dom.set_text_data(id, data).map_err(DomHostError::dom)?;
+        if self.involves_style(id) {
+            self.stylesheet_dirty = true;
+        }
+        self.mark_style_and_layout_dirty(id);
+        Ok(json!({}))
+    }
+
+    pub(crate) fn get_text_content(&self, node: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        let text = match self.dom.text_content(id) {
+            Some(text) => Json::String(text),
+            None => Json::Null,
+        };
+        Ok(json!({ "value": text }))
+    }
+
+    /// `Node.textContent` setter: an element's children are replaced by one
+    /// text node (or removed when `text` is empty); text and comment nodes get
+    /// their data replaced; the document node rejects the assignment.
+    pub(crate) fn set_text_content(&mut self, node: &str, text: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        let kind = self
+            .dom
+            .kind(id)
+            .cloned()
+            .ok_or_else(|| DomHostError::unknown_handle(node))?;
+        let style_dirty = self.involves_style(id);
+        match kind {
+            NodeKind::Text { .. } | NodeKind::Comment { .. } => {
+                self.dom.set_text_data(id, text).map_err(DomHostError::dom)?;
+            }
+            NodeKind::Element { .. } => {
+                let children: Vec<DomId> = self.dom.children(id).to_vec();
+                for child in children {
+                    self.dom.remove_child(id, child).map_err(DomHostError::dom)?;
+                    self.styles.mark_dirty(child);
+                    self.layout.mark_dirty(child);
+                }
+                if !text.is_empty() {
+                    let text_id = self.dom.create_text(text);
+                    self.register(text_id);
+                    self.dom.append_child(id, text_id).map_err(DomHostError::dom)?;
+                    self.styles.mark_dirty(text_id);
+                    self.layout.mark_dirty(text_id);
+                    self.layout.mark_dirty(id);
+                }
+            }
+            NodeKind::Document => {
+                return Err(DomHostError::new(
+                    "NotSupportedError",
+                    "the document node does not accept textContent",
+                ));
+            }
+        }
+        if style_dirty {
+            self.stylesheet_dirty = true;
+        }
+        self.mark_style_and_layout_dirty(id);
+        Ok(json!({}))
+    }
+
+    pub(crate) fn parent(&self, node: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        let parent = match self.dom.parent(id) {
+            Some(parent) => Json::String(self.require_js_id(parent)?),
+            None => Json::Null,
+        };
+        Ok(json!({ "id": parent }))
+    }
+
+    pub(crate) fn child_nodes(&self, node: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        let children: Vec<DomId> = self.dom.children(id).to_vec();
+        Ok(json!({ "ids": self.ids_json(&children)? }))
+    }
+
+    pub(crate) fn children(&self, node: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        let children: Vec<DomId> = self
+            .dom
+            .children(id)
+            .iter()
+            .copied()
+            .filter(|&child| matches!(self.dom.kind(child), Some(NodeKind::Element { .. })))
+            .collect();
+        Ok(json!({ "ids": self.ids_json(&children)? }))
+    }
+
+    pub(crate) fn kind(&self, node: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        let node_ref = self.dom.node(id).ok_or_else(|| DomHostError::unknown_handle(node))?;
+        let (kind, tag) = match node_ref.kind() {
+            NodeKind::Document => ("document", Json::Null),
+            NodeKind::Element { tag } => ("element", Json::String(tag.clone())),
+            NodeKind::Text { .. } => ("text", Json::Null),
+            NodeKind::Comment { .. } => ("comment", Json::Null),
+        };
+        Ok(json!({ "kind": kind, "tag": tag }))
+    }
+
+    pub(crate) fn is_connected(&self, node: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        Ok(json!({ "connected": self.dom.is_connected(id) }))
+    }
+
+    pub(crate) fn find_by_id(&self, id: &str) -> DomHostResult {
+        let found = match self.dom.find_by_id(id) {
+            Some(node) => Json::String(self.require_js_id(node)?),
+            None => Json::Null,
+        };
+        Ok(json!({ "id": found }))
+    }
+
+    pub(crate) fn query_selector(&self, root: &str, selector: &str) -> DomHostResult {
+        let root_id = self.js_to_id(root)?;
+        let list = parse_selector_list(selector).map_err(DomHostError::selector)?;
+        let found = self
+            .dom
+            .descendants(root_id)
+            .into_iter()
+            .find(|&node| list.matches(&self.dom, node));
+        let id = match found {
+            Some(node) => Json::String(self.require_js_id(node)?),
+            None => Json::Null,
+        };
+        Ok(json!({ "id": id }))
+    }
+
+    pub(crate) fn query_selector_all(&self, root: &str, selector: &str) -> DomHostResult {
+        let root_id = self.js_to_id(root)?;
+        let list = parse_selector_list(selector).map_err(DomHostError::selector)?;
+        let matches: Vec<DomId> = self
+            .dom
+            .descendants(root_id)
+            .into_iter()
+            .filter(|&node| list.matches(&self.dom, node))
+            .collect();
+        Ok(json!({ "ids": self.ids_json(&matches)? }))
+    }
+
+    pub(crate) fn matches(&self, node: &str, selector: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        let list = parse_selector_list(selector).map_err(DomHostError::selector)?;
+        Ok(json!({ "matches": list.matches(&self.dom, id) }))
+    }
+
+    pub(crate) fn elements_by_tag(&self, root: &str, tag: &str) -> DomHostResult {
+        let root_id = self.js_to_id(root)?;
+        let wanted = tag.to_ascii_lowercase();
+        let matches: Vec<DomId> = self
+            .dom
+            .descendants(root_id)
+            .into_iter()
+            .filter(|&node| match self.dom.kind(node) {
+                Some(NodeKind::Element { tag: node_tag }) => wanted == "*" || *node_tag == wanted,
+                _ => false,
+            })
+            .collect();
+        Ok(json!({ "ids": self.ids_json(&matches)? }))
+    }
+
+    pub(crate) fn set_viewport(&mut self, width: f32, height: f32) -> DomHostResult {
+        if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+            return Err(DomHostError::new(
+                "RangeError",
+                "viewport width and height must be non-negative finite numbers",
+            ));
+        }
+        self.viewport = (width, height);
+        self.layout.set_viewport(width, height);
+        Ok(json!({}))
+    }
+
+    pub(crate) fn viewport(&self) -> DomHostResult {
+        Ok(json!({ "width": self.viewport.0, "height": self.viewport.1 }))
+    }
+
+    pub(crate) fn flush_layout(&mut self) -> DomHostResult {
+        self.refresh_stylesheets();
+        let ran = self.layout.flush(&self.dom, &mut self.styles, &mut self.measure);
+        Ok(json!({ "ran": ran }))
+    }
+
+    pub(crate) fn bounds(&mut self, node: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        if self.dom.node(id).is_none() {
+            return Err(DomHostError::unknown_handle(node));
+        }
+        self.refresh_stylesheets();
+        let _ = self.layout.flush(&self.dom, &mut self.styles, &mut self.measure);
+        let bounds = match self.layout.bounds(&self.dom, id) {
+            Some(rect) => json!({
+                "x": rect.x,
+                "y": rect.y,
+                "width": rect.width,
+                "height": rect.height,
+            }),
+            None => Json::Null,
+        };
+        Ok(json!({ "bounds": bounds }))
+    }
+
+    pub(crate) fn computed_style(&mut self, node: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        if self.dom.node(id).is_none() {
+            return Err(DomHostError::unknown_handle(node));
+        }
+        self.refresh_stylesheets();
+        let style = self
+            .styles
+            .computed(&self.dom, id)
+            .ok_or_else(|| DomHostError::unknown_handle(node))?
+            .clone();
+        Ok(json!({ "style": computed_style_json(&style) }))
+    }
+
+    pub(crate) fn layout_passes(&self) -> DomHostResult {
+        Ok(json!({ "passes": self.layout.layout_passes() }))
+    }
+
+    pub(crate) fn paint_list(&mut self) -> DomHostResult {
+        self.refresh_stylesheets();
+        let _ = self.layout.flush(&self.dom, &mut self.styles, &mut self.measure);
+        let document = self.dom.document();
+        let list = build_paint_list(&self.dom, &mut self.styles, &self.layout, document);
+        let items: Vec<Json> = list.items.iter().map(paint_item_json).collect();
+        Ok(json!({ "items": items }))
+    }
+}
+
+/// Serializes a computed style as a CSS property map. The phase-1 property
+/// set is every property the `web` cascade computes:
+///
+/// `display`, `position`, `top`, `right`, `bottom`, `left`, `width`, `height`,
+/// `min-width`, `min-height`, `max-width`, `max-height`, `margin-top`,
+/// `margin-right`, `margin-bottom`, `margin-left`, `padding-top`,
+/// `padding-right`, `padding-bottom`, `padding-left`, `border-top-width`,
+/// `border-right-width`, `border-bottom-width`, `border-left-width`,
+/// `border-top-style`, `border-right-style`, `border-bottom-style`,
+/// `border-left-style`, `border-top-color`, `border-right-color`,
+/// `border-bottom-color`, `border-left-color`, `border-radius`, `box-sizing`,
+/// `overflow-x`, `overflow-y`, `flex-direction`, `flex-wrap`, `flex-grow`,
+/// `flex-shrink`, `flex-basis`, `justify-content`, `align-items`, `align-self`,
+/// `row-gap`, `column-gap`, `z-index`, `opacity`, `color`, `background-color`,
+/// `font-size`, `font-weight`, `font-family`, `line-height`, `text-align`,
+/// `white-space`, `visibility`.
+///
+/// Colours are `rgb(r, g, b)` / `rgba(r, g, b, a)` with 8-bit rounded channels
+/// and an alpha rounded to three decimals; lengths are `<n>px` / `<n>%` /
+/// `auto`; enums are lowercase CSS keywords; `font-weight` is numeric;
+/// `line-height` is `normal`, a unitless number or `<n>px`; an unset
+/// `font-family` is the empty string.
+fn computed_style_json(style: &ComputedStyle) -> Json {
+    let mut map = Map::new();
+    let mut put = |name: &str, value: String| {
+        map.insert(name.to_owned(), Json::String(value));
+    };
+    put(
+        "display",
+        match style.display {
+            Display::Block => "block",
+            Display::Inline => "inline",
+            Display::InlineBlock => "inline-block",
+            Display::Flex => "flex",
+            Display::None => "none",
+        }
+        .to_owned(),
+    );
+    put(
+        "position",
+        match style.position {
+            Position::Static => "static",
+            Position::Relative => "relative",
+            Position::Absolute => "absolute",
+        }
+        .to_owned(),
+    );
+    put("top", size_css(style.top));
+    put("right", size_css(style.right));
+    put("bottom", size_css(style.bottom));
+    put("left", size_css(style.left));
+    put("width", size_css(style.width));
+    put("height", size_css(style.height));
+    put("min-width", size_css(style.min_width));
+    put("min-height", size_css(style.min_height));
+    put("max-width", size_css(style.max_width));
+    put("max-height", size_css(style.max_height));
+    put("margin-top", size_css(style.margin.top));
+    put("margin-right", size_css(style.margin.right));
+    put("margin-bottom", size_css(style.margin.bottom));
+    put("margin-left", size_css(style.margin.left));
+    put("padding-top", length_css(style.padding.top));
+    put("padding-right", length_css(style.padding.right));
+    put("padding-bottom", length_css(style.padding.bottom));
+    put("padding-left", length_css(style.padding.left));
+    put("border-top-width", px_css(style.border_width.top));
+    put("border-right-width", px_css(style.border_width.right));
+    put("border-bottom-width", px_css(style.border_width.bottom));
+    put("border-left-width", px_css(style.border_width.left));
+    put("border-top-style", border_style_css(style.border_style.top).to_owned());
+    put(
+        "border-right-style",
+        border_style_css(style.border_style.right).to_owned(),
+    );
+    put(
+        "border-bottom-style",
+        border_style_css(style.border_style.bottom).to_owned(),
+    );
+    put(
+        "border-left-style",
+        border_style_css(style.border_style.left).to_owned(),
+    );
+    put("border-top-color", color_css(style.border_color.top));
+    put("border-right-color", color_css(style.border_color.right));
+    put("border-bottom-color", color_css(style.border_color.bottom));
+    put("border-left-color", color_css(style.border_color.left));
+    put("border-radius", px_css(style.border_radius));
+    put(
+        "box-sizing",
+        match style.box_sizing {
+            BoxSizing::ContentBox => "content-box",
+            BoxSizing::BorderBox => "border-box",
+        }
+        .to_owned(),
+    );
+    put("overflow-x", overflow_css(style.overflow_x).to_owned());
+    put("overflow-y", overflow_css(style.overflow_y).to_owned());
+    put(
+        "flex-direction",
+        match style.flex_direction {
+            FlexDirection::Row => "row",
+            FlexDirection::RowReverse => "row-reverse",
+            FlexDirection::Column => "column",
+            FlexDirection::ColumnReverse => "column-reverse",
+        }
+        .to_owned(),
+    );
+    put(
+        "flex-wrap",
+        match style.flex_wrap {
+            FlexWrap::NoWrap => "nowrap",
+            FlexWrap::Wrap => "wrap",
+            FlexWrap::WrapReverse => "wrap-reverse",
+        }
+        .to_owned(),
+    );
+    put("flex-grow", number_css(style.flex_grow));
+    put("flex-shrink", number_css(style.flex_shrink));
+    put("flex-basis", size_css(style.flex_basis));
+    put(
+        "justify-content",
+        match style.justify_content {
+            JustifyContent::FlexStart => "flex-start",
+            JustifyContent::FlexEnd => "flex-end",
+            JustifyContent::Center => "center",
+            JustifyContent::SpaceBetween => "space-between",
+            JustifyContent::SpaceAround => "space-around",
+            JustifyContent::SpaceEvenly => "space-evenly",
+        }
+        .to_owned(),
+    );
+    put(
+        "align-items",
+        match style.align_items {
+            AlignItems::Normal => "normal",
+            AlignItems::Start => "start",
+            AlignItems::End => "end",
+            AlignItems::FlexStart => "flex-start",
+            AlignItems::FlexEnd => "flex-end",
+            AlignItems::Center => "center",
+            AlignItems::Stretch => "stretch",
+        }
+        .to_owned(),
+    );
+    put(
+        "align-self",
+        match style.align_self {
+            AlignSelf::Auto => "auto",
+            AlignSelf::Normal => "normal",
+            AlignSelf::Start => "start",
+            AlignSelf::End => "end",
+            AlignSelf::FlexStart => "flex-start",
+            AlignSelf::FlexEnd => "flex-end",
+            AlignSelf::Center => "center",
+            AlignSelf::Stretch => "stretch",
+        }
+        .to_owned(),
+    );
+    put("row-gap", length_css(style.row_gap));
+    put("column-gap", length_css(style.column_gap));
+    put(
+        "z-index",
+        match style.z_index {
+            Some(index) => index.to_string(),
+            None => "auto".to_owned(),
+        },
+    );
+    put("opacity", number_css(style.opacity));
+    put("color", color_css(style.color));
+    put("background-color", color_css(style.background_color));
+    put("font-size", px_css(style.font_size));
+    put("font-weight", style.font_weight.to_string());
+    put("font-family", style.font_family.clone().unwrap_or_default());
+    put(
+        "line-height",
+        match style.line_height {
+            LineHeight::Normal => "normal".to_owned(),
+            LineHeight::Number(factor) => number_css(factor),
+            LineHeight::Px(px) => px_css(px),
+        },
+    );
+    put(
+        "text-align",
+        match style.text_align {
+            TextAlign::Left => "left",
+            TextAlign::Right => "right",
+            TextAlign::Center => "center",
+            TextAlign::Justify => "justify",
+        }
+        .to_owned(),
+    );
+    put(
+        "white-space",
+        match style.white_space {
+            WhiteSpace::Normal => "normal",
+            WhiteSpace::NoWrap => "nowrap",
+        }
+        .to_owned(),
+    );
+    put(
+        "visibility",
+        match style.visibility {
+            Visibility::Visible => "visible",
+            Visibility::Hidden => "hidden",
+        }
+        .to_owned(),
+    );
+    Json::Object(map)
+}
+
+fn number_css(value: f32) -> String {
+    // Rust's shortest float formatting prints whole numbers without a decimal
+    // point (`12` not `12.0`), which is what CSSOM serialization expects.
+    format!("{value}")
+}
+
+fn px_css(value: f32) -> String {
+    format!("{}px", number_css(value))
+}
+
+fn size_css(value: SizeValue) -> String {
+    match value {
+        SizeValue::Auto => "auto".to_owned(),
+        SizeValue::Px(px) => px_css(px),
+        SizeValue::Percent(percent) => format!("{}%", number_css(percent)),
+    }
+}
+
+fn length_css(value: LengthValue) -> String {
+    match value {
+        LengthValue::Px(px) => px_css(px),
+        LengthValue::Percent(percent) => format!("{}%", number_css(percent)),
+    }
+}
+
+fn border_style_css(style: BorderStyle) -> &'static str {
+    match style {
+        BorderStyle::None => "none",
+        BorderStyle::Solid => "solid",
+    }
+}
+
+fn overflow_css(overflow: Overflow) -> &'static str {
+    match overflow {
+        Overflow::Visible => "visible",
+        Overflow::Hidden => "hidden",
+        Overflow::Scroll => "scroll",
+        Overflow::Auto => "auto",
+    }
+}
+
+fn rgb8(value: f32) -> i64 {
+    let scaled = value * 255.0;
+    if scaled.is_finite() {
+        scaled.round().clamp(0.0, 255.0) as i64
+    } else {
+        0
+    }
+}
+
+fn color_css(color: Rgba) -> String {
+    let (r, g, b) = (rgb8(color.r), rgb8(color.g), rgb8(color.b));
+    if color.a >= 1.0 {
+        format!("rgb({r}, {g}, {b})")
+    } else {
+        let alpha = (color.a.clamp(0.0, 1.0) * 1000.0).round() / 1000.0;
+        format!("rgba({r}, {g}, {b}, {})", number_css(alpha))
+    }
+}
+
+fn rect_array(rect: web::Rect) -> Json {
+    json!([rect.x, rect.y, rect.width, rect.height])
+}
+
+fn clip_json(clip: Option<web::Rect>) -> Json {
+    match clip {
+        Some(rect) => rect_array(rect),
+        None => Json::Null,
+    }
+}
+
+fn color_array(color: Rgba) -> Json {
+    json!([rgb8(color.r), rgb8(color.g), rgb8(color.b), rgb8(color.a)])
+}
+
+fn paint_item_json(item: &PaintItem) -> Json {
+    match item {
+        PaintItem::Fill {
+            rect,
+            color,
+            radius,
+            clip,
+        } => json!({
+            "kind": "fill",
+            "rect": rect_array(*rect),
+            "color": color_array(*color),
+            "radius": radius,
+            "clip": clip_json(*clip),
+        }),
+        PaintItem::Border {
+            rect,
+            color,
+            widths,
+            radius,
+            clip,
+        } => json!({
+            "kind": "border",
+            "rect": rect_array(*rect),
+            "color": color_array(*color),
+            "widths": edge_array(*widths),
+            "radius": radius,
+            "clip": clip_json(*clip),
+        }),
+        PaintItem::Text {
+            rect,
+            text,
+            style,
+            color,
+            clip,
+        } => json!({
+            "kind": "text",
+            "rect": rect_array(*rect),
+            "text": text,
+            "color": color_array(*color),
+            "style": {
+                "fontSize": style.font_size,
+                "fontWeight": style.font_weight,
+                "fontFamily": style.font_family,
+                "lineHeight": style.line_height,
+            },
+            "clip": clip_json(*clip),
+        }),
+    }
+}
+
+fn edge_array(edges: Edges<f32>) -> Json {
+    json!([edges.top, edges.right, edges.bottom, edges.left])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_round_trip_and_unknown_handles_are_named_errors() {
+        let mut host = DomHost::new();
+        let created = host.create_element("div").unwrap_or_else(|error| panic!("{error:?}"));
+        let handle = created["id"].as_str().unwrap_or_default().to_owned();
+        let id = match host.js_to_id(&handle) {
+            Ok(id) => id,
+            Err(error) => panic!("expected the created handle to resolve: {error:?}"),
+        };
+        assert_eq!(host.id_to_js(id).as_deref(), Some(handle.as_str()));
+        let error = match host.js_to_id("bogus") {
+            Ok(_) => panic!("a bogus handle must not resolve"),
+            Err(error) => error,
+        };
+        assert_eq!(error.name, "NotFoundError");
+        assert!(error.message.contains("bogus"), "{}", error.message);
+        let missing = match host.bounds("bogus") {
+            Ok(_) => panic!("bounds on a bogus handle must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(missing.name, "NotFoundError");
+    }
+
+    #[test]
+    fn css_helpers_format_lengths_colors_and_numbers() {
+        assert_eq!(number_css(12.0), "12");
+        assert_eq!(number_css(0.5), "0.5");
+        assert_eq!(px_css(4.0), "4px");
+        assert_eq!(size_css(SizeValue::Auto), "auto");
+        assert_eq!(size_css(SizeValue::Px(12.0)), "12px");
+        assert_eq!(size_css(SizeValue::Percent(50.0)), "50%");
+        assert_eq!(length_css(LengthValue::Percent(25.0)), "25%");
+        assert_eq!(color_css(Rgba::from_rgba8([255, 0, 0, 255])), "rgb(255, 0, 0)");
+        assert_eq!(color_css(Rgba::from_rgba8([0, 0, 0, 128])), "rgba(0, 0, 0, 0.502)");
+        assert_eq!(color_css(Rgba::TRANSPARENT), "rgba(0, 0, 0, 0)");
+    }
+
+    #[test]
+    fn stylesheet_rebuild_uses_connected_style_elements_in_document_order() {
+        let mut host = DomHost::new();
+        let id = |value: &Json| value["id"].as_str().unwrap_or_default().to_owned();
+        let document_id = id(&host.document().unwrap_or_else(|error| panic!("{error:?}")));
+        let html_id = id(&host.create_element("html").unwrap_or_else(|error| panic!("{error:?}")));
+        let head_id = id(&host.create_element("head").unwrap_or_else(|error| panic!("{error:?}")));
+        let body_id = id(&host.create_element("body").unwrap_or_else(|error| panic!("{error:?}")));
+        let style_id = id(&host.create_element("style").unwrap_or_else(|error| panic!("{error:?}")));
+        let css_id = id(&host
+            .create_text("#app { color: red; }")
+            .unwrap_or_else(|error| panic!("{error:?}")));
+        for (parent, child) in [
+            (&document_id, &html_id),
+            (&html_id, &head_id),
+            (&html_id, &body_id),
+            (&head_id, &style_id),
+            (&style_id, &css_id),
+        ] {
+            host.append_child(parent, child)
+                .unwrap_or_else(|error| panic!("{error:?}"));
+        }
+        assert!(
+            host.stylesheet_dirty,
+            "connecting a style element must schedule a rebuild"
+        );
+        host.refresh_stylesheets();
+        assert!(!host.stylesheet_dirty);
+        assert_eq!(host.styles.rules().len(), 1, "the style text must become one rule");
+        host.set_text_data(&css_id, "body { color: blue; }")
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        assert!(host.stylesheet_dirty);
+        host.refresh_stylesheets();
+        assert_eq!(host.styles.rules().len(), 1);
+        let app_id = id(&host.create_element("div").unwrap_or_else(|error| panic!("{error:?}")));
+        host.set_attribute(&app_id, "id", "app")
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        host.append_child(&body_id, &app_id)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let style_json = host.computed_style(&app_id).unwrap_or_else(|error| panic!("{error:?}"));
+        assert_eq!(style_json["style"]["color"], "rgb(0, 0, 255)");
+    }
+}

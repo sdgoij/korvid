@@ -3928,6 +3928,7 @@ dependencies = [
  "ts",
  "ureq",
  "url",
+ "web",
  "webpki-roots",
  "windows-sys 0.61.2",
 ]

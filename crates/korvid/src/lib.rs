@@ -11,6 +11,7 @@ mod convert;
 pub mod dev;
 mod dgram;
 pub mod disk;
+mod dom_host;
 #[cfg(feature = "dynamic-plugin")]
 pub mod dynamic;
 mod fs_watch;

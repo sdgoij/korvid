@@ -465,6 +465,7 @@ fn verify_js(
         if specifier == "korvid"
             || specifier == "korvid/react"
             || specifier == "korvid/kit"
+            || specifier == "korvid/dom"
             || specifier == "korvid/test"
             || korvid::adapters::is_adapter_module(&specifier)
             || korvid::adapters::is_loader_module(&specifier)

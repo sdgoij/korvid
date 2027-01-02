@@ -14,7 +14,8 @@ API version: 0.1 (major.minor, carried in the snapshot footer; ADR 007).
 
 This file is the contract for the built-in `"korvid"` ES module that the
 host installs into every Slag realm in a Korvid app, the `"korvid/react"`
-adapter, the `"korvid/kit"` theme module, and the `"korvid/test"` module used
+adapter, the `"korvid/kit"` theme module, the opt-in `"korvid/dom"` DOM/CSS
+compatibility layer (ADR 030) and the `"korvid/test"` module used
 by `korvid test` (declared at the end of this file). It is
 generated from the Rust contract schema in `crates/contract/src/korvid.rs`
 (run `just types-fix`). The bindings' test suite compiles a fixture against
@@ -3122,6 +3123,467 @@ change while the mode is system). Returns an unsubscribe function."###,
                     &[param("component", "KitComponent"), opt_param("props", "KitProps")],
                     "Kit",
                     "Create a gpui-kit component element; re-exported from `\"korvid\"` (see `Kit`).",
+                ),
+            ],
+        ),
+        module(
+            "korvid/dom",
+            &[
+                interface(
+                    "EventListenerOptions",
+                    "",
+                    &[],
+                    &[
+                        opt_prop("capture", "boolean", "Run the listener during the capture phase."),
+                        opt_prop("once", "boolean", "Remove the listener after its first call."),
+                    ],
+                    "Options accepted by `addEventListener`/`removeEventListener` (a boolean is `capture`).",
+                ),
+                type_alias(
+                    "EventListener",
+                    "",
+                    "(event: DomEvent) => void | { handleEvent(event: DomEvent): void }",
+                    "An event listener callback.",
+                ),
+                interface(
+                    "DomEvent",
+                    "",
+                    &[],
+                    &[
+                        ro_prop("type", "string", "The event type."),
+                        ro_prop(
+                            "bubbles",
+                            "boolean",
+                            "Whether the event bubbles after the target phase.",
+                        ),
+                        ro_prop(
+                            "cancelable",
+                            "boolean",
+                            "Whether `preventDefault` can cancel the event.",
+                        ),
+                        ro_prop("defaultPrevented", "boolean", "Whether `preventDefault` was called."),
+                        ro_prop("eventPhase", "number", "0 none, 1 capture, 2 at target, 3 bubble."),
+                        ro_prop(
+                            "target",
+                            "DomEventTarget | null",
+                            "The node the event was dispatched on.",
+                        ),
+                        ro_prop(
+                            "currentTarget",
+                            "DomEventTarget | null",
+                            "The node whose listener is running.",
+                        ),
+                        method("preventDefault", "", &[], "void", "Cancel a cancelable event."),
+                        method(
+                            "stopPropagation",
+                            "",
+                            &[],
+                            "void",
+                            "Stop after the current listener returns.",
+                        ),
+                        method(
+                            "stopImmediatePropagation",
+                            "",
+                            &[],
+                            "void",
+                            "Stop the remaining listeners and further propagation.",
+                        ),
+                    ],
+                    r###"The prelude's `Event`/`CustomEvent` instances travel through DOM dispatch.
+`korvid/dom` does not define a second event class; declare events with the
+global `Event`/`CustomEvent` constructors."###,
+                ),
+                interface(
+                    "DomEventTarget",
+                    "",
+                    &[],
+                    &[
+                        method(
+                            "addEventListener",
+                            "",
+                            &[
+                                param("type", "string"),
+                                param("listener", "EventListener"),
+                                opt_param("options", "EventListenerOptions | boolean"),
+                            ],
+                            "void",
+                            "Register a listener. On nodes it participates in capture/target/bubble dispatch.",
+                        ),
+                        method(
+                            "removeEventListener",
+                            "",
+                            &[
+                                param("type", "string"),
+                                param("listener", "EventListener"),
+                                opt_param("options", "EventListenerOptions | boolean"),
+                            ],
+                            "void",
+                            "Remove a previously registered listener.",
+                        ),
+                        method(
+                            "dispatchEvent",
+                            "",
+                            &[param("event", "DomEvent")],
+                            "boolean",
+                            r###"On `Node`/`Element`/`Document` this dispatches capture (document down to the
+target's parent), target, then bubble (when the event bubbles); `DomWindow` is
+a plain target."###,
+                        ),
+                    ],
+                    "Shared event-listener surface of nodes and the DOM window.",
+                ),
+                interface(
+                    "DOMException",
+                    "",
+                    &["Error"],
+                    &[prop(
+                        "name",
+                        "string",
+                        "The DOM exception name, e.g. `HierarchyRequestError`.",
+                    )],
+                    r###"The error class the DOM wrappers throw for failed host operations (host
+failures carry the DOM exception name; invalid selectors are `SyntaxError`)."###,
+                ),
+                interface(
+                    "DOMRect",
+                    "",
+                    &[],
+                    &[
+                        ro_prop("x", "number", ""),
+                        ro_prop("y", "number", ""),
+                        ro_prop("width", "number", ""),
+                        ro_prop("height", "number", ""),
+                        ro_prop("top", "number", ""),
+                        ro_prop("right", "number", ""),
+                        ro_prop("bottom", "number", ""),
+                        ro_prop("left", "number", ""),
+                    ],
+                    "A laid-out border box in viewport pixels (like `getBoundingClientRect`).",
+                ),
+                interface(
+                    "ClassList",
+                    "",
+                    &[],
+                    &[
+                        ro_prop("length", "number", "Number of class tokens."),
+                        method("item", "", &[param("index", "number")], "string | null", ""),
+                        method("contains", "", &[param("token", "string")], "boolean", ""),
+                        method("add", "", &[rest_param("tokens", "string[]")], "void", ""),
+                        method("remove", "", &[rest_param("tokens", "string[]")], "void", ""),
+                        method(
+                            "toggle",
+                            "",
+                            &[param("token", "string"), opt_param("force", "boolean")],
+                            "boolean",
+                            "",
+                        ),
+                        method(
+                            "replace",
+                            "",
+                            &[param("oldToken", "string"), param("newToken", "string")],
+                            "boolean",
+                            "",
+                        ),
+                        method("toString", "", &[], "string", "The class tokens joined by spaces."),
+                    ],
+                    "A live view over an element's `class` attribute (iterable at runtime).",
+                ),
+                interface(
+                    "CSSStyleDeclaration",
+                    "",
+                    &[],
+                    &[
+                        prop(
+                            "cssText",
+                            "string",
+                            "The serialized inline declarations (`color: red;`).",
+                        ),
+                        method(
+                            "setProperty",
+                            "",
+                            &[
+                                param("name", "string"),
+                                param("value", "string"),
+                                opt_param("priority", "string"),
+                            ],
+                            "void",
+                            "Set an inline declaration (`\"important\"` is honoured); an empty value removes it.",
+                        ),
+                        method("getPropertyValue", "", &[param("name", "string")], "string", ""),
+                        method("removeProperty", "", &[param("name", "string")], "string", ""),
+                    ],
+                    r###"An element's inline `style` attribute. At runtime the object also accepts
+camelCase property access (`style.backgroundColor` ↔ `background-color`); those
+dynamic properties are not typed in phase 1."###,
+                ),
+                interface(
+                    "ComputedStyle",
+                    "",
+                    &[],
+                    &[method(
+                        "getPropertyValue",
+                        "",
+                        &[param("name", "string")],
+                        "string",
+                        r###"The computed value of a phase-1 CSS property (`rgb(...)`, `<n>px`,
+`<n>%`, `auto`, lowercase keywords); `\"\"` for a property outside the subset."###,
+                    )],
+                    "A read-only computed style view returned by `getComputedStyle`.",
+                ),
+                interface(
+                    "Node",
+                    "",
+                    &["DomEventTarget"],
+                    &[
+                        ro_prop("nodeType", "number", "1 element, 3 text, 8 comment, 9 document."),
+                        ro_prop("nodeName", "string", "`#document`/`#text`/`#comment` or the tag name."),
+                        ro_prop("parentNode", "Node | null", ""),
+                        ro_prop("parentElement", "Element | null", ""),
+                        ro_prop(
+                            "childNodes",
+                            "Node[]",
+                            "A snapshot array of every child (not a live `NodeList` in phase 1).",
+                        ),
+                        ro_prop("children", "Element[]", "A snapshot array of the element children."),
+                        ro_prop("childElementCount", "number", ""),
+                        ro_prop("firstChild", "Node | null", ""),
+                        ro_prop("lastChild", "Node | null", ""),
+                        ro_prop("firstElementChild", "Element | null", ""),
+                        ro_prop("lastElementChild", "Element | null", ""),
+                        ro_prop("nextSibling", "Node | null", ""),
+                        ro_prop("previousSibling", "Node | null", ""),
+                        ro_prop("nextElementSibling", "Element | null", ""),
+                        ro_prop("previousElementSibling", "Element | null", ""),
+                        prop(
+                            "textContent",
+                            "string | null",
+                            r###"`null` for the document; on an element the getter concatenates descendant
+text nodes and the setter replaces all children with one text node (or none
+when empty); on a text/comment node it reads or replaces its data."###,
+                        ),
+                        ro_prop(
+                            "isConnected",
+                            "boolean",
+                            "Whether the node is attached to the document.",
+                        ),
+                        method("appendChild", "", &[param("child", "Node")], "Node", ""),
+                        method(
+                            "insertBefore",
+                            "",
+                            &[param("node", "Node"), param("reference", "Node | null")],
+                            "Node",
+                            "",
+                        ),
+                        method(
+                            "replaceChild",
+                            "",
+                            &[param("newChild", "Node"), param("oldChild", "Node")],
+                            "Node",
+                            "",
+                        ),
+                        method("removeChild", "", &[param("child", "Node")], "Node", ""),
+                        method("remove", "", &[], "void", "Detach this node from its parent, if any."),
+                        method("contains", "", &[param("other", "Node")], "boolean", ""),
+                    ],
+                    r###"The shared node wrapper. Wrappers are cached per host node, so
+`a.parentNode === a.parentNode` and `node.firstChild === node` hold."###,
+                ),
+                interface(
+                    "Element",
+                    "",
+                    &["Node"],
+                    &[
+                        ro_prop("tagName", "string", "The tag name in uppercase (`DIV`)."),
+                        ro_prop("localName", "string", "The tag name in lowercase (`div`)."),
+                        prop("id", "string", "The `id` attribute (an empty string when absent)."),
+                        prop(
+                            "className",
+                            "string",
+                            "The `class` attribute (an empty string when absent).",
+                        ),
+                        ro_prop("classList", "ClassList", ""),
+                        ro_prop("style", "CSSStyleDeclaration", ""),
+                        method("getAttribute", "", &[param("name", "string")], "string | null", ""),
+                        method(
+                            "setAttribute",
+                            "",
+                            &[param("name", "string"), param("value", "string")],
+                            "void",
+                            "",
+                        ),
+                        method("removeAttribute", "", &[param("name", "string")], "void", ""),
+                        method("hasAttribute", "", &[param("name", "string")], "boolean", ""),
+                        method(
+                            "getAttributeNames",
+                            "",
+                            &[],
+                            "string[]",
+                            "Attribute names in insertion order.",
+                        ),
+                        method(
+                            "getBoundingClientRect",
+                            "",
+                            &[],
+                            "DOMRect",
+                            "Forces pending style/layout work and returns the border box (zeros when unlaid out).",
+                        ),
+                        ro_prop("offsetWidth", "number", ""),
+                        ro_prop("offsetHeight", "number", ""),
+                        ro_prop("offsetLeft", "number", ""),
+                        ro_prop("offsetTop", "number", ""),
+                        ro_prop(
+                            "clientWidth",
+                            "number",
+                            "The padding box (border box minus computed border widths; no scrollbar gutter).",
+                        ),
+                        ro_prop("clientHeight", "number", ""),
+                        method(
+                            "querySelector",
+                            "",
+                            &[param("selector", "string")],
+                            "Element | null",
+                            "First matching descendant.",
+                        ),
+                        method(
+                            "querySelectorAll",
+                            "",
+                            &[param("selector", "string")],
+                            "Element[]",
+                            "Every matching descendant in document order.",
+                        ),
+                        method("matches", "", &[param("selector", "string")], "boolean", ""),
+                        method(
+                            "getElementsByTagName",
+                            "",
+                            &[param("tag", "string")],
+                            "Element[]",
+                            "Matching descendants in document order (`*` matches every element).",
+                        ),
+                    ],
+                    r###"An element node. `HTMLElement` is an alias of this class at runtime and in
+the declaration."###,
+                ),
+                type_alias(
+                    "HTMLElement",
+                    "",
+                    "Element",
+                    "Alias of `Element` (installed as `globalThis.HTMLElement`).",
+                ),
+                interface(
+                    "Text",
+                    "",
+                    &["Node"],
+                    &[
+                        prop("data", "string", "The character data."),
+                        prop("nodeValue", "string", "Alias of `data`."),
+                        ro_prop("length", "number", "Character count of `data`."),
+                    ],
+                    "A text node.",
+                ),
+                interface(
+                    "Comment",
+                    "",
+                    &["Node"],
+                    &[
+                        prop("data", "string", "The comment text."),
+                        prop("nodeValue", "string", "Alias of `data`."),
+                    ],
+                    "A comment node.",
+                ),
+                interface(
+                    "DomWindow",
+                    "",
+                    &["DomEventTarget"],
+                    &[
+                        ro_prop("document", "Document", "The realm's document."),
+                        ro_prop("innerWidth", "number", "Viewport width in px (`setViewport`)."),
+                        ro_prop("innerHeight", "number", "Viewport height in px (`setViewport`)."),
+                        method(
+                            "getComputedStyle",
+                            "",
+                            &[param("element", "Element")],
+                            "ComputedStyle",
+                            "The same function as the `getComputedStyle` global.",
+                        ),
+                    ],
+                    r###"The DOM window object installed as `globalThis.window` (not the Korvid
+`Window` handle returned by `app.openWindow`). It is a plain event target; no
+`resize` event is dispatched yet in phase 1."###,
+                ),
+                interface(
+                    "Document",
+                    "",
+                    &["Node"],
+                    &[
+                        ro_prop("documentElement", "Element", "The `<html>` element."),
+                        ro_prop("head", "Element", "The `<head>` element."),
+                        ro_prop("body", "Element", "The `<body>` element."),
+                        ro_prop("defaultView", "DomWindow", "The DOM window object."),
+                        prop(
+                            "title",
+                            "string",
+                            "The text of the first `<title>` element; setting it creates one in `head`.",
+                        ),
+                        method("createElement", "", &[param("tag", "string")], "Element", ""),
+                        method("createTextNode", "", &[param("text", "string")], "Text", ""),
+                        method("createComment", "", &[param("text", "string")], "Comment", ""),
+                        method("getElementById", "", &[param("id", "string")], "Element | null", ""),
+                        method(
+                            "querySelector",
+                            "",
+                            &[param("selector", "string")],
+                            "Element | null",
+                            "",
+                        ),
+                        method("querySelectorAll", "", &[param("selector", "string")], "Element[]", ""),
+                        method("getElementsByTagName", "", &[param("tag", "string")], "Element[]", ""),
+                    ],
+                    r###"The document wrapper. The initial tree is built on first use: `<html>`
+under the document node, `<head>` then `<body>` under `<html>`."###,
+                ),
+                constant(
+                    "document",
+                    "Document",
+                    "The realm's document; also installed as `globalThis.document`.",
+                ),
+                constant(
+                    "window",
+                    "DomWindow",
+                    "The DOM window; also installed as `globalThis.window`.",
+                ),
+                constant(
+                    "Node",
+                    "{ prototype: Node }",
+                    "The node base class constructor (installed as `globalThis.Node`).",
+                ),
+                constant(
+                    "Element",
+                    "{ prototype: Element }",
+                    "The element class constructor (installed as `globalThis.Element` and `globalThis.HTMLElement`).",
+                ),
+                constant(
+                    "Text",
+                    "{ prototype: Text }",
+                    "The text node constructor (installed as `globalThis.Text`).",
+                ),
+                constant(
+                    "Comment",
+                    "{ prototype: Comment }",
+                    "The comment node constructor (installed as `globalThis.Comment`).",
+                ),
+                constant(
+                    "Document",
+                    "{ prototype: Document }",
+                    "The document class constructor (installed as `globalThis.Document`).",
+                ),
+                function(
+                    "setViewport",
+                    "",
+                    &[param("width", "number"), param("height", "number")],
+                    "void",
+                    r###"Set the layout viewport in pixels (the host marks layout dirty; the next
+`getBoundingClientRect`/paint read lays out against it). `window.innerWidth`/
+`innerHeight` read the viewport, so they stay in sync."###,
                 ),
             ],
         ),

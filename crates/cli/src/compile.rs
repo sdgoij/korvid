@@ -17,6 +17,7 @@ const PRELUDE_SOURCE: &str = include_str!("../../korvid/src/prelude.js");
 const TEST_MODULE_SOURCE: &str = include_str!("../../korvid/src/test_module.js");
 const REACT_MODULE_SOURCE: &str = include_str!("../../korvid/src/react_module.js");
 const KIT_MODULE_SOURCE: &str = include_str!("../../korvid/src/kit_module.js");
+const DOM_MODULE_SOURCE: &str = include_str!("../../korvid/src/dom_module.js");
 const LOADER_MODULE_SOURCES: &[(&str, &str)] =
     &[("korvid/napi-loader", include_str!("../../korvid/src/napi_loader.js"))];
 const NODE_MODULE_SOURCES: &[(&str, &str)] = &[
@@ -194,6 +195,39 @@ const BRIDGE_STUB_SOURCE: &str = r#"(() => {
     ipcDisconnect: "process.disconnect",
     ipcConnected: "process.connected",
     ipcRef: "process.channel",
+    domDocument: "the DOM layer (korvid/dom)",
+    domCreateElement: "the DOM layer (korvid/dom)",
+    domCreateText: "the DOM layer (korvid/dom)",
+    domCreateComment: "the DOM layer (korvid/dom)",
+    domAppendChild: "the DOM layer (korvid/dom)",
+    domInsertBefore: "the DOM layer (korvid/dom)",
+    domRemoveChild: "the DOM layer (korvid/dom)",
+    domReplaceChild: "the DOM layer (korvid/dom)",
+    domRemove: "the DOM layer (korvid/dom)",
+    domSetAttribute: "the DOM layer (korvid/dom)",
+    domRemoveAttribute: "the DOM layer (korvid/dom)",
+    domGetAttribute: "the DOM layer (korvid/dom)",
+    domAttributeNames: "the DOM layer (korvid/dom)",
+    domSetTextData: "the DOM layer (korvid/dom)",
+    domGetTextContent: "the DOM layer (korvid/dom)",
+    domSetTextContent: "the DOM layer (korvid/dom)",
+    domParent: "the DOM layer (korvid/dom)",
+    domChildren: "the DOM layer (korvid/dom)",
+    domChildNodes: "the DOM layer (korvid/dom)",
+    domKind: "the DOM layer (korvid/dom)",
+    domIsConnected: "the DOM layer (korvid/dom)",
+    domFindById: "the DOM layer (korvid/dom)",
+    domQuerySelector: "the DOM layer (korvid/dom)",
+    domQuerySelectorAll: "the DOM layer (korvid/dom)",
+    domMatches: "the DOM layer (korvid/dom)",
+    domElementsByTag: "the DOM layer (korvid/dom)",
+    domSetViewport: "the DOM layer (korvid/dom)",
+    domViewport: "the DOM layer (korvid/dom)",
+    domFlushLayout: "the DOM layer (korvid/dom)",
+    domBounds: "the DOM layer (korvid/dom)",
+    domComputedStyle: "the DOM layer (korvid/dom)",
+    domLayoutPasses: "the DOM layer (korvid/dom)",
+    domPaintList: "the DOM layer (korvid/dom)",
   };
   const stub = {};
   for (const name of Object.keys(labels)) {
@@ -349,6 +383,7 @@ impl HostHooks for CompileResolver {
         if specifier == "korvid"
             || specifier == "korvid/react"
             || specifier == "korvid/kit"
+            || specifier == "korvid/dom"
             || specifier == "korvid/test"
             || korvid::adapters::is_adapter_module(&specifier)
             || korvid::adapters::is_loader_module(&specifier)
@@ -470,6 +505,7 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
     context.add_module_source("korvid/test", TEST_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
     context.add_module_source("korvid/react", REACT_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
     context.add_module_source("korvid/kit", KIT_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
+    context.add_module_source("korvid/dom", DOM_MODULE_SOURCE.as_bytes(), ModuleSourceKind::Js);
     for (specifier, source) in korvid::adapters::ADAPTER_MODULE_SOURCES {
         context.add_module_source(specifier, source.as_bytes(), ModuleSourceKind::Js);
     }
@@ -536,6 +572,7 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
                     if specifier == "korvid"
                         || specifier == "korvid/react"
                         || specifier == "korvid/kit"
+                        || specifier == "korvid/dom"
                         || specifier == "korvid/test"
                         || korvid::adapters::is_adapter_module(&specifier)
                         || korvid::adapters::is_loader_module(&specifier)

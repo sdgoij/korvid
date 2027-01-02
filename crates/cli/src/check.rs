@@ -146,8 +146,8 @@ fn native_addon_paths(project: &Project) -> impl Iterator<Item = &str> {
 
 /// Validate the files that join the test snapshot (test modules and `tests/`
 /// helpers). Relative imports may target project files or other test files;
-/// the built-in `"korvid"`/`"korvid/react"`/`"korvid/kit"`/`"korvid/test"` modules are always
-/// allowed.
+/// the built-in `"korvid"`/`"korvid/react"`/`"korvid/kit"`/`"korvid/dom"`/
+/// `"korvid/test"` modules are always allowed.
 pub fn verify_test_files(project: &Project, tests: &[FileEntry]) -> Result<(), CheckError> {
     let combined = project.with_test_files(tests)?;
     let mut known: HashSet<&str> = combined.files.iter().map(|file| file.path.as_str()).collect();
@@ -249,6 +249,7 @@ fn verify_js(
         if specifier == "korvid"
             || specifier == "korvid/react"
             || specifier == "korvid/kit"
+            || specifier == "korvid/dom"
             || specifier == "korvid/test"
             || korvid::adapters::is_adapter_module(&specifier)
             || korvid::adapters::is_loader_module(&specifier)
@@ -586,7 +587,7 @@ mod tests {
             &[
                 (
                     "src/main.js",
-                    b"import { createReactRenderer } from \"korvid/react\";\nimport { setTheme } from \"korvid/kit\";\nexport default function main() { void createReactRenderer; void setTheme; }\n",
+                    b"import { createReactRenderer } from \"korvid/react\";\nimport { setTheme } from \"korvid/kit\";\nimport { document } from \"korvid/dom\";\nexport default function main() { void createReactRenderer; void setTheme; void document; }\n",
                 ),
                 (
                     "tests/react.test.js",
