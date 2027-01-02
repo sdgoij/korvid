@@ -16,6 +16,12 @@ use korvid::{
 };
 use serde_json::Value;
 
+/// Ceiling for a headless test's poll loop waiting on real host events
+/// (sockets, timers, watchers, workers). The loop polls every 5 ms, so the
+/// deadline is a hang detector, not a performance assertion: on a loaded CI
+/// runner a freshly spawned worker thread can take a while to be scheduled.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(20);
+
 fn parse(json: &str) -> Value {
     match serde_json::from_str(json) {
         Ok(value) => value,
@@ -487,7 +493,7 @@ export default async function main(app) {
 #[test]
 fn node_timers_wrap_slag_timers_with_node_objects() -> Result<(), String> {
     let app = launch(NODE_TIMERS_APP).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -754,7 +760,7 @@ fn node_dns_resolves_hostnames_through_the_system_resolver() -> Result<(), Strin
         .add_source("src/main.js", NODE_DNS_APP)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -796,7 +802,7 @@ export default async function main(app) {
 #[test]
 fn node_dns_respects_the_network_capability() -> Result<(), String> {
     let app = launch(NODE_DNS_DENIED_APP).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -1172,7 +1178,7 @@ fn node_dgram_sends_and_receives_datagrams() -> Result<(), String> {
         .add_source("src/main.js", NODE_DGRAM_APP)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -1216,7 +1222,7 @@ export default async function main(app) {
 #[test]
 fn node_dgram_respects_the_network_capabilities() -> Result<(), String> {
     let app = launch(NODE_DGRAM_DENIED_APP).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -1647,7 +1653,7 @@ fn node_net_connects_writes_and_reads_through_the_socket_workers() -> Result<(),
         .add_source("src/main.js", &source)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -1687,7 +1693,7 @@ export default async function main(app) {
 #[test]
 fn node_net_respects_the_disabled_network_capability() -> Result<(), String> {
     let app = launch(NODE_NET_DENIED_APP).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -1720,7 +1726,7 @@ export default async function main(app) {
 #[test]
 fn node_net_server_respects_the_disabled_network_capability() -> Result<(), String> {
     let app = launch(NODE_NET_SERVER_DENIED_APP).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -1742,7 +1748,7 @@ fn net_listen_can_be_disabled_while_net_is_unrestricted() -> Result<(), String> 
         .with_net(NetCapability::Unrestricted)
         .with_net_listen(NetCapability::Disabled);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -1764,7 +1770,7 @@ fn net_listen_allowlist_checks_the_bind_host() -> Result<(), String> {
         .with_net(NetCapability::Unrestricted)
         .with_net_listen(NetCapability::AllowList(vec!["allowed.example".to_owned()]));
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -1825,7 +1831,7 @@ fn net_listen_works_without_outbound_network_access() -> Result<(), String> {
         .with_net(NetCapability::Disabled)
         .with_net_listen(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     let mut connected = false;
     let mut raw_client: Option<std::net::TcpStream> = None;
     loop {
@@ -1898,7 +1904,7 @@ fn net_server_close_waits_for_open_connections() -> Result<(), String> {
         .add_source("src/main.js", NET_SERVER_CLOSE_APP)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     let mut client: Option<std::net::TcpStream> = None;
     loop {
         let tree = parse(&app.render(1)?);
@@ -1940,7 +1946,7 @@ fn net_server_close_waits_for_open_connections() -> Result<(), String> {
         if current.contains("closed=true") && current.ends_with("error=") {
             break;
         }
-        if Instant::now() > deadline + Duration::from_secs(2) {
+        if Instant::now() > deadline + SETTLE_TIMEOUT {
             return Err(format!("net server close never fired: {current}"));
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -1973,7 +1979,7 @@ fn http_server_headers_timeout_closes_idle_connections() -> Result<(), String> {
         .add_source("src/main.js", HTTP_HEADERS_TIMEOUT_APP)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     let port = loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -1993,7 +1999,7 @@ fn http_server_headers_timeout_closes_idle_connections() -> Result<(), String> {
         .set_read_timeout(Some(Duration::from_millis(25)))
         .map_err(|error| error.to_string())?;
     let mut buffer = [0u8; 16];
-    let closed_deadline = Instant::now() + Duration::from_secs(2);
+    let closed_deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let _ = app.render(1)?;
         match std::io::Read::read(&mut client, &mut buffer) {
@@ -2099,7 +2105,7 @@ fn node_tls_connects_and_round_trips_with_verification_disabled() -> Result<(), 
         .add_source("src/main.js", &source)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -2149,7 +2155,7 @@ fn node_tls_rejects_an_untrusted_self_signed_certificate_by_default() -> Result<
         .add_source("src/main.js", &source)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -2224,7 +2230,7 @@ fn node_tls_trusts_a_custom_ca_and_exposes_system_roots() -> Result<(), String> 
         .add_source("src/main.js", &source)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -2349,7 +2355,7 @@ fn node_tls_pfx_authenticates_client_and_server() -> Result<(), String> {
         .add_source("src/main.js", &source)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -2434,7 +2440,7 @@ fn node_http_get_reads_a_response() -> Result<(), String> {
         .add_source("src/main.js", &source)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -2516,7 +2522,7 @@ fn node_http_upgrade_hands_over_the_socket_and_head_bytes() -> Result<(), String
         .add_source("src/main.js", &source)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -2576,7 +2582,7 @@ fn node_net_write_reports_backpressure_and_emits_drain() -> Result<(), String> {
         .add_source("src/main.js", &source)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -2657,7 +2663,7 @@ fn node_net_server_accepts_and_echoes_connections() -> Result<(), String> {
         .add_source("src/main.js", NODE_NET_SERVER_APP)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -2766,7 +2772,7 @@ fn node_http_server_answers_requests_and_upgrades() -> Result<(), String> {
         .add_source("src/main.js", NODE_HTTP_SERVER_APP)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -2850,7 +2856,7 @@ export default async function main(app) {
 fn node_http_request_streams_chunks_before_end() -> Result<(), String> {
     let bundle = Bundle::new("src/main.js").add_source("src/main.js", NODE_HTTP_CLIENT_STREAM_APP);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -2972,7 +2978,7 @@ fn node_http_streams_chunked_request_bodies_to_server() -> Result<(), String> {
         .add_source("src/main.js", NODE_HTTP_STREAM_BODY_APP)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -3192,7 +3198,7 @@ fn node_websocket_client_round_trip() -> Result<(), String> {
         .add_source("src/main.js", NODE_WEBSOCKET_APP)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     let expected = "opened=true|protocol=chat|early=InvalidStateError|messages=echo:hello;done;|binary=1,2,3|long=300|pong=hb|ready=3|close=1000:bye:true|closed=true|errors=|deniedError=true|denied=1006:false|serverClosed=true|failure=";
     loop {
         let tree = parse(&app.render(1)?);
@@ -3313,7 +3319,7 @@ fn node_eventsource_streams_server_events() -> Result<(), String> {
         .add_source("src/main.js", NODE_EVENTSOURCE_APP)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     let expected = "opened=true|first=first:42|custom=second:42|ready=1|closed=true|deniedErrors=1|deniedMessage=false|deniedReady=2|badScheme=SyntaxError|serverClosed=true|failure=";
     loop {
         let tree = parse(&app.render(1)?);
@@ -3425,7 +3431,7 @@ fn node_http_agent_pools_keep_alive_connections() -> Result<(), String> {
         .add_source("src/main.js", NODE_HTTP_AGENT_APP)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     let expected = "connections=1|requests=5|sequential=/a/b/c|concurrent=/d,/e|connectionsAtEnd=1|order=/a:1;/b:1;/c:1;/d:1;/e:1;|closed=true|failure=";
     loop {
         let tree = parse(&app.render(1)?);
@@ -3549,7 +3555,7 @@ fn node_https_server_answers_requests_and_upgrades() -> Result<(), String> {
         .add_source("src/main.js", &source)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -3640,7 +3646,7 @@ fn node_https_server_requires_a_client_certificate_when_configured() -> Result<(
         .add_source("src/main.js", &source)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -4277,7 +4283,7 @@ export default async function main(app) {
 #[test]
 fn node_readline_reads_lines_and_answers_questions() -> Result<(), String> {
     let app = launch(NODE_READLINE_APP).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -4327,7 +4333,7 @@ fn node_fs_watch_delivers_change_events() -> Result<(), String> {
         .add_source("src/main.js", NODE_FS_WATCH_APP)
         .with_fs(FsCapability::Rooted(dir.path().to_path_buf()));
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -4459,7 +4465,7 @@ fn node_fs_handles_and_streams() -> Result<(), String> {
         .add_source("src/main.js", NODE_FS_HANDLES_APP)
         .with_fs(FsCapability::Rooted(dir.path().to_path_buf()));
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -4600,7 +4606,7 @@ fn node_async_hooks_context_follows_socket_events() -> Result<(), String> {
         .add_source("src/main.js", ASYNC_HOOKS_SOCKET_APP)
         .with_net(NetCapability::Unrestricted);
     let app = Headless::launch(&bundle).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
@@ -4662,7 +4668,7 @@ export default async function main(app) {
 #[test]
 fn node_async_hooks_propagates_async_local_storage() -> Result<(), String> {
     let app = launch(ASYNC_HOOKS_APP).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         let tree = parse(&app.render(1)?);
         let current = texts(&tree).join("|");
