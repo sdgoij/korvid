@@ -363,6 +363,46 @@ error is left for the next slice (inferred: monaco reads a null
 `document.currentScript` or similar during module evaluation — not yet
 traced). xterm `korvid check` is unchanged and still passes.
 
+**Follow-up (same day): matchMedia slice — `window.matchMedia`.**
+`window.matchMedia(query)` and `MediaQueryList` are now provided by
+`"korvid/dom"` (`crates/korvid/src/dom_module.js`): `media`/`matches`,
+`onchange`, `addEventListener("change")`, legacy `addListener`/`removeListener`,
+`matches` evaluated against the host viewport (1:1 CSS px, dpr 1) for a
+supported query subset (comma lists, `not`/`only`, media type `all`/`screen`,
+`width`/`height` min/max in px, `orientation`, `resolution` and the legacy
+`-webkit-*-device-pixel-ratio`, `prefers-color-scheme`; unknown features match
+nothing), `change` dispatched only when `matches` flips. Headless `setViewport`
+syncs synchronously; GPUI prepaint calls back into JS when the window viewport
+changed (only after the first `matchMedia` raises `domMediaQueryWatch`, so a
+window without media queries never calls into JS). `matchMedia` is
+build-time-safe: while the build stubs are active it evaluates against the
+host's default 800×600 viewport without touching the bridge, the watch is
+registered on the first runtime use (`ensureDocument` or a later call), and
+the list is re-evaluated against the real window viewport on first render
+(`module_top_level_match_media_compiles_and_syncs_to_the_runtime_viewport`
+conformance test). Not included: `@media` in the CSS cascade, boolean/range
+features, and `MediaQueryList` as a global constructor.
+
+With the rebuilt debug CLI, `scratch/dom-probe/xterm` headless `korvid test`
+now gets `Terminal.open()` and `write()` through (exit 0, 4 files, 4 passed):
+
+```
+XTERM_PROBE={"terminalCtor":"function","constructed":true,"opened":true,"wrote":true}
+XTERM_PROBE2={"constructed":true,"opened":true,"wrote":true}
+```
+
+The previous `XTERM_PROBE` failure (`_updateDpr` → `matchMedia` undefined) is
+gone. `korvid check` in the same probe still passes (payload grew with the
+`korvid/dom` module change):
+
+```
+ok: dom-probe-xterm (2 files, snapshot payload 4833525 bytes, 4 test files)
+```
+
+Monaco is unchanged (`evaluating src/main.js: TypeError: Cannot read
+properties of null` at build-time module evaluation). The DOM wrapper surface
+probe still reports the same gaps listed below.
+
 `korvid test` (exit 0, 4 test files, 4 passed):
 
 ```
@@ -399,12 +439,13 @@ methods, `cloneNode` and `compareDocumentPosition`. The probe tests only log
 these surfaces and do not assert native behaviour, so the 4 passed tests do not
 mean `open()` succeeded.
 
-Next batch candidates (ordered): `window.matchMedia`/`MediaQueryList` and its
-change events (the observed `open()` blocker, also needed by
-`@xterm/addon-fit` indirectly through layout reads), then `getSelection`/
-`Selection`/`Range` and CSS features as in the recommended order above.
-`document.queryCommandSupported` remains a soft, guarded gap; the Monaco ESM
-module-classification slice remains open (see the recommended order).
+Next batch candidates (ordered): `getSelection`/`Selection`/`Range` (phase 3's
+editing model), then CSS features as in the recommended order above. The
+`window.matchMedia` blocker is resolved (see the follow-ups above; `@media`
+in the CSS cascade is still open), as is the Monaco ESM module-classification
+slice. `document.queryCommandSupported` remains a soft, guarded gap; Monaco's
+`korvid check` next fails at build-time module evaluation
+(`evaluating src/main.js: TypeError: Cannot read properties of null`).
 
 ## Global conflict: `ResizeObserver` (observed, fixed)
 
@@ -595,6 +636,11 @@ Cross-referenced to the limitations already recorded in
    `matchMedia`/`MediaQueryList` and `@media` in the cascade. Both xterm and
    Monaco need them; they touch phase 3's editing model and the CSS engine
    respectively.
+   Status: `matchMedia`/`MediaQueryList` with change events is done (see the
+   "After batch 1" follow-up; `matches` evaluation, the viewport sync and the
+   tested query subset are recorded there and in `docs/dom-layer.md`).
+   `@media` in the CSS cascade and `getSelection`/`Selection`/`Range` remain
+   open.
 4. **CSS features the target uses:** `pointer-events`, `user-select`,
    `letter-spacing`, `box-shadow`, `outline`, `opacity` application,
    `position: fixed`, `display: grid` (if Monaco's diff editor is in the
