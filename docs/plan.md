@@ -268,7 +268,7 @@ stdio streams and `exit`/`close`/`error` events, `kill`, and the
 executable basenames). `fork` and IPC have landed for source bundles: the
 child reuses the current Korvid executable, loads the same bundle, and exchanges
 cloned values through `child.send`/`process.send` and `message`/`disconnect`
-events (Unix domain socket on Unix, loopback TCP on Windows, with a token
+events (Unix domain socket on Unix, named pipe on Windows, with a token
 handshake), including children from
 compiled snapshot builds. Synchronous `spawnSync`/`execFileSync`/`execSync` are
 implemented and block the calling realm's thread (documented for the main UI
@@ -279,7 +279,8 @@ writable streams, a minimal `process.stdin` readable stream, `process.ppid`
 and Unix `process.on('SIGINT')`-style signal listeners are available.
 `process.chdir` is gated by the fs capability and confined to a rooted fs.
 Process-tree teardown on Unix is implemented; worker `eval`/data-URL entries
-(including compiled builds), `resourceLimits.stackSizeMb` and
-`resourceLimits.maxOldGenerationSizeMb` are supported. Windows job objects,
-young-generation worker resource limits, `SharedArrayBuffer`/`sendHandle`
-and Windows named-pipe IPC remain open.
+(including compiled builds), `resourceLimits.stackSizeMb`,
+`resourceLimits.maxOldGenerationSizeMb` and
+`resourceLimits.maxYoungGenerationSizeMb` are supported. Windows job objects
+and named-pipe IPC are implemented. `SharedArrayBuffer` sharing and `sendHandle`
+remain open.

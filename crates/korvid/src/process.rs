@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -313,6 +313,11 @@ struct ProcessHandle {
     detached: bool,
     refed: bool,
     join: Option<JoinHandle<()>>,
+    /// The job object owning the child's process tree (Windows; non-detached
+    /// children only). Tree teardown and `process.kill(-pid)` terminate the
+    /// whole job so descendants the shell forked die too.
+    #[cfg(windows)]
+    job: Option<crate::win32::Job>,
 }
 
 impl Drop for ProcessHandle {
@@ -320,6 +325,12 @@ impl Drop for ProcessHandle {
         #[cfg(unix)]
         if !self.detached {
             unregister_child_group(self.pid);
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            // A child that exited on its own leaves descendants it spawned
+            // alive; teardown and tree kills already terminated the job.
+            job.disarm();
         }
     }
 }
@@ -335,7 +346,15 @@ fn terminate_child(handle: &ProcessHandle) {
     {
         signal_child_tree(handle.pid, "SIGTERM");
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if let Some(job) = &handle.job {
+            job.terminate();
+        } else {
+            let _ = handle.kill.send(ChildCommand::Kill);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = handle.kill.send(ChildCommand::Kill);
     }
@@ -345,6 +364,11 @@ fn force_kill_child(handle: &ProcessHandle) {
     #[cfg(unix)]
     {
         signal_child_tree(handle.pid, "SIGKILL");
+    }
+    #[cfg(windows)]
+    if let Some(job) = &handle.job {
+        job.terminate();
+        return;
     }
     let _ = handle.kill.send(ChildCommand::Kill);
 }
@@ -641,6 +665,13 @@ impl ProcessManager {
             .spawn()
             .map_err(|error| format!("child_process: cannot spawn `{}`: {error}", request.program))?;
         let pid = child.id();
+        #[cfg(windows)]
+        let job = if request.detached {
+            None
+        } else {
+            use std::os::windows::io::AsRawHandle;
+            crate::win32::Job::attach(child.as_raw_handle())
+        };
         #[cfg(unix)]
         if !request.detached {
             crate::signals::ensure_process_guard();
@@ -766,6 +797,8 @@ impl ProcessManager {
                 detached: request.detached,
                 refed: true,
                 join: Some(join),
+                #[cfg(windows)]
+                job,
             },
         );
         Ok(Spawned { id, pid })
@@ -832,9 +865,7 @@ impl ProcessManager {
         if tree {
             return send_signal_tree(handle.pid, signal);
         }
-        #[cfg(not(unix))]
-        let _ = tree;
-        kill_child_handle(handle, signal, false)
+        kill_child_handle(handle, signal, tree)
     }
 
     /// `process.kill(pid, signal)` for a child tracked by this realm. `0`
@@ -1117,6 +1148,13 @@ pub(crate) fn spawn_sync(
         }
     };
     let pid = child.id();
+    // A synchronous command is never detached: attach its tree to a job on
+    // Windows so a timeout kills the command the shell forked too.
+    #[cfg(windows)]
+    let job = {
+        use std::os::windows::io::AsRawHandle;
+        crate::win32::Job::attach(child.as_raw_handle())
+    };
     let stdin = child.stdin.take();
     let stdout_reader = child
         .stdout
@@ -1148,7 +1186,18 @@ pub(crate) fn spawn_sync(
                     && started.elapsed() >= limit
                 {
                     timed_out = true;
-                    let _ = child.kill();
+                    #[cfg(windows)]
+                    {
+                        if let Some(job) = &job {
+                            job.terminate();
+                        } else {
+                            let _ = child.kill();
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = child.kill();
+                    }
                     break child.wait().ok();
                 }
                 thread::sleep(WATCH_POLL_INTERVAL);
@@ -1158,6 +1207,13 @@ pub(crate) fn spawn_sync(
     };
     if let Some(join) = input_writer {
         let _ = join.join();
+    }
+    #[cfg(windows)]
+    if let Some(job) = &job
+        && !timed_out
+    {
+        // The command exited on its own: leave its descendants alive.
+        job.disarm();
     }
     let stdout = stdout_reader.and_then(|join| join.join().ok()).unwrap_or_default();
     let stderr = stderr_reader.and_then(|join| join.join().ok()).unwrap_or_default();
@@ -1228,7 +1284,20 @@ fn kill_child_handle(handle: &ProcessHandle, signal: &str, group: bool) -> Resul
     {
         send_unix_signal(handle.pid, signal, group)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if signal == "0" {
+            return Ok(true);
+        }
+        // A process-group kill (`process.kill(-pid)`) terminates the child's
+        // whole job on Windows; `child.kill()` still targets the direct child.
+        if group && let Some(job) = &handle.job {
+            job.terminate();
+            return Ok(true);
+        }
+        Ok(handle.kill.send(ChildCommand::Kill).is_ok())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = group;
         if signal == "0" {
@@ -1390,9 +1459,13 @@ struct IpcSetup {
 type IpcListener = UnixListener;
 #[cfg(unix)]
 type IpcStream = UnixStream;
-#[cfg(not(unix))]
+#[cfg(windows)]
+type IpcListener = crate::win32::PipeListener;
+#[cfg(windows)]
+type IpcStream = crate::win32::PipeStream;
+#[cfg(not(any(unix, windows)))]
 type IpcListener = TcpListener;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 type IpcStream = TcpStream;
 
 impl Drop for IpcSetup {
@@ -1444,7 +1517,18 @@ fn bind_ipc_listener(token: String) -> Result<IpcSetup, String> {
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn bind_ipc_listener(token: String) -> Result<IpcSetup, String> {
+    let listener = crate::win32::PipeListener::bind()?;
+    let address = listener.name().to_owned();
+    Ok(IpcSetup {
+        listener,
+        token,
+        address,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
 fn bind_ipc_listener(token: String) -> Result<IpcSetup, String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| format!("cannot bind the IPC channel: {error}"))?;
     let address = listener
@@ -1471,7 +1555,12 @@ fn connect_ipc_stream(address: &str) -> std::io::Result<IpcStream> {
     UnixStream::connect(address)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn connect_ipc_stream(address: &str) -> std::io::Result<IpcStream> {
+    crate::win32::PipeStream::connect(address)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn connect_ipc_stream(address: &str) -> std::io::Result<IpcStream> {
     TcpStream::connect(address)
 }
@@ -1536,21 +1625,28 @@ fn take_ipc_frame(buffer: &mut Vec<u8>) -> Option<Result<String, String>> {
 }
 
 fn accept_ipc_connection(setup: &IpcSetup, stop: &AtomicBool) -> Result<IpcStream, String> {
-    loop {
-        if stop.load(Ordering::SeqCst) {
-            return Err("IPC channel closed".to_owned());
-        }
-        match setup.listener.accept() {
-            Ok((stream, _)) => {
-                stream
-                    .set_nonblocking(false)
-                    .map_err(|error| format!("cannot configure the IPC stream: {error}"))?;
-                return Ok(stream);
+    #[cfg(windows)]
+    {
+        setup.listener.accept(stop)
+    }
+    #[cfg(not(windows))]
+    {
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return Err("IPC channel closed".to_owned());
             }
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5));
+            match setup.listener.accept() {
+                Ok((stream, _)) => {
+                    stream
+                        .set_nonblocking(false)
+                        .map_err(|error| format!("cannot configure the IPC stream: {error}"))?;
+                    return Ok(stream);
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(format!("IPC accept failed: {error}")),
             }
-            Err(error) => return Err(format!("IPC accept failed: {error}")),
         }
     }
 }
@@ -1872,6 +1968,55 @@ mod tests {
         assert!(authorize_spawn(&capability, "git").is_err());
         assert!(authorize_spawn(&ProcessCapability::Disabled, "sh").is_err());
         assert!(authorize_spawn(&ProcessCapability::Unrestricted, "git").is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ipc_named_pipe_round_trips_and_disconnects() {
+        let listener = match crate::win32::PipeListener::bind() {
+            Ok(listener) => listener,
+            Err(error) => panic!("PipeListener::bind failed: {error}"),
+        };
+        let name = listener.name().to_owned();
+        assert!(
+            name.starts_with("\\\\.\\pipe\\korvid-ipc-"),
+            "unexpected pipe name `{name}`"
+        );
+        let client_thread = thread::spawn(move || -> Vec<String> {
+            let mut client = match crate::win32::PipeStream::connect(&name) {
+                Ok(client) => client,
+                Err(error) => panic!("connect failed: {error}"),
+            };
+            if let Err(error) = write_ipc_frame(&mut client, "ping") {
+                panic!("client write failed: {error}");
+            }
+            let mut got = Vec::new();
+            while let Ok(Some(frame)) = read_ipc_frame_blocking(&mut client) {
+                got.push(frame);
+            }
+            got
+        });
+        let stop = AtomicBool::new(false);
+        let mut server = match listener.accept(&stop) {
+            Ok(server) => server,
+            Err(error) => panic!("accept failed: {error}"),
+        };
+        match read_ipc_frame_blocking(&mut server) {
+            Ok(Some(frame)) => assert_eq!(frame, "ping"),
+            other => panic!("server read failed: {other:?}"),
+        }
+        if let Err(error) = write_ipc_frame(&mut server, "pong") {
+            panic!("server write failed: {error}");
+        }
+        if let Err(error) = write_ipc_frame(&mut server, "bye") {
+            panic!("server write failed: {error}");
+        }
+        let _ = server.shutdown(Shutdown::Both);
+        let got = match client_thread.join() {
+            Ok(got) => got,
+            Err(_) => panic!("client thread panicked"),
+        };
+        assert_eq!(got, vec!["pong".to_owned(), "bye".to_owned()]);
     }
 
     #[cfg(unix)]

@@ -36,6 +36,8 @@ mod sockets;
 mod stdin;
 mod storage;
 mod view;
+#[cfg(windows)]
+mod win32;
 mod workers;
 
 pub mod headless;

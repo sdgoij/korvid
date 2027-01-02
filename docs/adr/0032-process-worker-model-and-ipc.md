@@ -1,6 +1,9 @@
 # ADR 032 — Process and worker model with IPC
 
-- Status: Proposed
+- Status: Accepted; phases 1–4 landed (phases 1–3 and the sync/kill/lifecycle
+  part of phase 4 plus Windows job objects, named-pipe IPC and worker
+  young-generation limits); `SharedArrayBuffer` sharing and `sendHandle`
+  remain open
 - Date: 2026-12-31
 - Related: ADR 015 (host plugins), ADR 016 (disk execution and live reload),
   ADR 019 (state-preserving reload), ADR 021 (network capability), ADR 023
@@ -331,8 +334,8 @@ payloads).
   dropped by id just like late socket events.
 - App quit waits for referenced children/workers to exit only while the event
   queue still has events; `unref()`ed handles never block exit. Windows child
-  trees use job objects where available (a follow-up; initial `kill` targets
-  the direct child).
+  trees use job objects: a `tree` kill and realm teardown terminate the job, so
+  descendants die with the child.
 
 ### 8. JS module and host surface
 
@@ -390,11 +393,13 @@ payloads).
   the bytes cross as base64, and `structuredClone` supports the same transfer
   list. Cycles and shared references are preserved. `SharedArrayBuffer` is
   rejected with `DataCloneError` (true cross-realm shared memory is not
-  exposed), and `sendHandle` plus Windows named-pipe IPC remain for later
-  phases.
+  exposed), and `sendHandle` remains for a later phase.
 - **Windows process and IPC primitives.** Named pipes, handle inheritance and
-  process-tree termination need a platform module; job objects and console
-  signal behavior (Ctrl-C) need explicit tests. POSIX `signals` map to
+  process-tree termination live in `crates/korvid/src/win32.rs` (an audited
+  FFI module). Job objects terminate a child's whole tree (realm teardown,
+  `kill` with `tree`, `spawnSync` timeout), and `spawnSync`/`execFileSync`
+  job-object tests assert that a shell-forked descendant dies too. Console
+  signal behavior (Ctrl-C) still needs explicit tests. POSIX `signals` map to
   `TerminateProcess` on Windows with documented differences.
 - **Fork compatibility with external Node.** `fork(..., { execPath: node })`
   or spawning an external Node script that expects `NODE_CHANNEL_FD` is not
@@ -445,7 +450,8 @@ Worker entries may be bundle modules, `data:` URLs or `eval: true` inline
 sources (compiled builds compile the inline source into the restored realm),
 and `resourceLimits.stackSizeMb` sizes the worker thread stack while
 `resourceLimits.maxOldGenerationSizeMb` sets Slag's max-old-space heap ceiling
-(the other limit fields are accepted but not enforced). Messages use a JSON clone subset
+and `resourceLimits.maxYoungGenerationSizeMb` the young-generation byte ceiling
+(`codeRangeSizeMb` is accepted but not enforced). Messages use a JSON clone subset
 (primitives, arrays, plain objects, Date/RegExp/Error with `cause`, Map/Set,
 `DataView` and binary views as base64, with shared references and cycles
 preserved through reference tags; `SharedArrayBuffer` is rejected with
@@ -486,9 +492,10 @@ instead of inheriting the parent's disk config. `process.send`/`process.connecte
 clone subset (buffers/typed arrays as base64, shared references and cycles
 preserved) are available. On Unix the IPC transport is a mode-0600 Unix
 domain socket in the temp directory (falling back to `/tmp` when the temp path
-is too long), authenticated with the same random token handshake; Windows keeps
-a loopback TCP listener on `127.0.0.1:0` pending named pipes. Transfer lists
-and `sendHandle` are rejected or ignored.
+is too long), authenticated with the same random token handshake; Windows uses
+a named pipe (`\\.\pipe\korvid-ipc-<random>`, overlapped I/O, the same token
+handshake) and other platforms a loopback TCP listener. Transfer lists and
+`sendHandle` are rejected or ignored.
 
 Phase 4 (sync APIs) has started: `spawnSync`, `execFileSync` and `execSync` run
 a child to completion on the calling realm's thread with the same capability
@@ -523,8 +530,12 @@ the tracked non-detached child groups, so descendants are torn down too. On Unix
 listeners subscribe through one process-wide signal thread (`signals.rs`) that
 queues events per realm and emulates the default action when no realm listens;
 unknown names (and all names on Windows) stay ordinary process events, and a
-realm with a signal listener counts as active work. Windows job objects remain
-open.
+realm with a signal listener counts as active work. Windows job objects kill
+the child's tree on `kill` with `tree` and on realm teardown, and
+`worker_threads` `resourceLimits.maxYoungGenerationSizeMb` sets the realm's
+young-generation byte ceiling through Slag's `set_max_young_space`
+(`young_generation_limit`). `SharedArrayBuffer` sharing and `sendHandle`
+remain open.
 
 ## Files likely touched
 

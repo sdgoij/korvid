@@ -488,6 +488,7 @@ impl WorkerManager {
         worker_data_json: String,
         stack_size: usize,
         max_old_generation_bytes: Option<usize>,
+        max_young_generation_bytes: Option<usize>,
     ) -> Result<WorkerSpawned, String> {
         let worker_queue = EventQueue::new();
         let terminated = Arc::new(AtomicBool::new(false));
@@ -519,6 +520,7 @@ impl WorkerManager {
                     parent_events,
                     terminated: thread_terminated,
                     max_old_generation_bytes,
+                    max_young_generation_bytes,
                 });
             })
             .map_err(|error| format!("cannot start worker thread: {error}"));
@@ -592,6 +594,7 @@ struct WorkerThread {
     parent_events: Arc<EventQueue>,
     terminated: Arc<AtomicBool>,
     max_old_generation_bytes: Option<usize>,
+    max_young_generation_bytes: Option<usize>,
 }
 
 enum WorkerOutcome {
@@ -632,6 +635,9 @@ fn run_worker_realm(thread: &WorkerThread) -> WorkerOutcome {
     };
     if let Some(bytes) = thread.max_old_generation_bytes {
         shared.set_heap_limit(bytes);
+    }
+    if let Some(bytes) = thread.max_young_generation_bytes {
+        shared.set_young_generation_limit(bytes);
     }
     shared.set_worker_manager(WorkerManager::in_realm(
         RealmId::Worker(thread.id),

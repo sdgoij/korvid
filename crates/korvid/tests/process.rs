@@ -692,6 +692,148 @@ export default async function main(app) {{
     Ok(())
 }
 
+#[cfg(windows)]
+/// Whether `tasklist` reports `pid` as a live process.
+fn windows_process_alive(pid: u32) -> bool {
+    let output = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output();
+    let Ok(output) = output else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.split_whitespace().any(|token| token == pid.to_string())
+}
+
+/// A `cmd.exe` batch that starts a long-sleeping PowerShell grandchild (which
+/// writes its own pid to `grandchild.pid`) and then blocks in `ping`, so the
+/// direct child and its grandchild are both alive until the tree is killed.
+#[cfg(windows)]
+fn windows_tree_helper(dir: &std::path::Path) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let marker = dir.join("grandchild.pid");
+    let script = dir.join("sleepy.ps1");
+    let batch = dir.join("spawn.bat");
+    std::fs::write(
+        &script,
+        format!(
+            "Set-Content -Path '{}' -Value $PID -Encoding Ascii\nStart-Sleep -Seconds 60\n",
+            marker.display()
+        ),
+    )
+    .map_err(|error| error.to_string())?;
+    std::fs::write(
+        &batch,
+        format!(
+            "@echo off\r\nstart \"\" /B powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"\r\nping -n 60 127.0.0.1 > NUL\r\n",
+            script.display()
+        ),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok((batch, marker))
+}
+
+/// Read the grandchild pid the helper writes, waiting for the file to appear.
+#[cfg(windows)]
+fn read_grandchild_pid(marker: &std::path::Path) -> Result<u32, String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(marker)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            return Ok(pid);
+        }
+        if Instant::now() > deadline {
+            return Err("the grandchild did not record its pid".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Wait until `pid` is gone (or fail after five seconds).
+#[cfg(windows)]
+fn wait_windows_process_gone(pid: u32) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while windows_process_alive(pid) {
+        if Instant::now() > deadline {
+            return Err(format!("process {pid} survived its process tree kill"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn realm_teardown_kills_the_whole_process_tree_on_windows() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let (batch, marker) = windows_tree_helper(dir.path())?;
+    let args = vec!["/C".to_owned(), batch.to_string_lossy().into_owned()];
+    let main = format!(
+        r#"
+import {{ div }} from "korvid";
+import {{ spawn }} from "node:child_process";
+
+export default async function main(app) {{
+  let out = "pending";
+  const child = spawn("cmd.exe", {});
+  child.on("spawn", () => {{
+    out = "spawned";
+  }});
+  await app.openWindow({{}}, () => div().child(out));
+}}
+"#,
+        js_strings(&args)
+    );
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", main)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    wait_for(&app, "spawned")?;
+    let grandchild = read_grandchild_pid(&marker)?;
+    if !windows_process_alive(grandchild) {
+        return Err("the grandchild exited before teardown".to_owned());
+    }
+    drop(app);
+    wait_windows_process_gone(grandchild)
+}
+
+#[cfg(windows)]
+const EXEC_TIMEOUT_WINDOWS_MAIN: &str = r#"
+import { div } from "korvid";
+import { execFile } from "node:child_process";
+
+export default async function main(app) {
+  let out = "pending";
+  execFile("cmd.exe", __ARGS__, { timeout: 400, killSignal: "SIGTERM" }, (error, stdout, stderr) => {
+    out =
+      error === null
+        ? "none"
+        : "killed=" + error.killed + "|signal=" + error.signal + "|stdout=" + String(stdout) + "|stderr=" + String(stderr);
+  });
+  await app.openWindow({}, () => div().child(out));
+}
+"#;
+
+#[cfg(windows)]
+#[test]
+fn exec_timeout_kills_a_command_the_shell_forked_on_windows() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let (batch, marker) = windows_tree_helper(dir.path())?;
+    let args = vec!["/C".to_owned(), batch.to_string_lossy().into_owned()];
+    let main = EXEC_TIMEOUT_WINDOWS_MAIN.replace("__ARGS__", &js_strings(&args));
+    let app = Headless::launch(
+        &Bundle::new("src/main.js")
+            .add_source("src/main.js", main)
+            .with_process(ProcessCapability::Unrestricted),
+    )
+    .map_err(|error| error.to_string())?;
+    let grandchild = read_grandchild_pid(&marker)?;
+    wait_for(&app, "killed=true|signal=null|stdout=|stderr=")?;
+    wait_windows_process_gone(grandchild)
+}
+
 #[cfg(unix)]
 #[test]
 fn realm_teardown_kills_the_whole_process_tree() -> Result<(), String> {

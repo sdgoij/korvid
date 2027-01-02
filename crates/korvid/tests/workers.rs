@@ -624,6 +624,56 @@ fn worker_resource_limits_enforce_the_old_generation_heap() -> Result<(), String
     wait_for(&app, "RangeError,TypeError|error|1")
 }
 
+const YOUNG_LIMIT_MAIN: &str = r#"
+import { div } from "korvid";
+import { Worker } from "node:worker_threads";
+
+export default async function main(app) {
+  let out = "pending";
+  const errors = [];
+  for (const resourceLimits of [{ maxYoungGenerationSizeMb: 0 }, { maxYoungGenerationSizeMb: "big" }]) {
+    try {
+      new Worker("src/worker.js", { resourceLimits: resourceLimits });
+      errors.push("none");
+    } catch (error) {
+      errors.push(error.name);
+    }
+  }
+  let exitCode = -1;
+  const worker = new Worker("src/worker.js", { resourceLimits: { maxYoungGenerationSizeMb: 1 } });
+  worker.on("message", (message) => {
+    out = String(message);
+  });
+  worker.on("error", (error) => {
+    out = "error:" + error.message;
+  });
+  worker.on("exit", (code) => {
+    exitCode = code;
+  });
+  await app.openWindow({}, () => div().child(errors.join(",") + "|" + out + "|" + exitCode));
+}
+"#;
+
+const YOUNG_LIMIT_WORKER: &str = r#"
+import { parentPort } from "node:worker_threads";
+
+let total = 0;
+for (let round = 0; round < 40; round += 1) {
+  const batch = [];
+  for (let index = 0; index < 500; index += 1) {
+    batch.push({ index: index, text: "y".repeat(32) + index });
+  }
+  total += batch.length;
+}
+parentPort.postMessage("done:" + total);
+"#;
+
+#[test]
+fn worker_resource_limits_enforce_the_young_generation_ceiling() -> Result<(), String> {
+    let app = launch(YOUNG_LIMIT_MAIN, YOUNG_LIMIT_WORKER).map_err(|error| error.to_string())?;
+    wait_for(&app, "RangeError,TypeError|done:20000|0")
+}
+
 const CYCLIC_MAIN: &str = r#"
 import { div } from "korvid";
 import { Worker } from "node:worker_threads";

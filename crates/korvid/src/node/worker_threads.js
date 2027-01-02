@@ -586,6 +586,7 @@ export class Worker extends EventEmitter {
     }
     let stackSizeMb;
     let maxOldGenerationSizeMb;
+    let maxYoungGenerationSizeMb;
     if (normalized.resourceLimits !== undefined && normalized.resourceLimits !== null) {
       if (typeof normalized.resourceLimits !== "object" || Array.isArray(normalized.resourceLimits)) {
         throw new TypeError("Worker: resourceLimits must be an object");
@@ -610,6 +611,16 @@ export class Worker extends EventEmitter {
         }
         maxOldGenerationSizeMb = value;
       }
+      if (normalized.resourceLimits.maxYoungGenerationSizeMb !== undefined) {
+        const value = normalized.resourceLimits.maxYoungGenerationSizeMb;
+        if (typeof value !== "number" || !Number.isFinite(value)) {
+          throw new TypeError("Worker: resourceLimits.maxYoungGenerationSizeMb must be a finite number");
+        }
+        if (value <= 0) {
+          throw new RangeError("Worker: resourceLimits.maxYoungGenerationSizeMb must be positive");
+        }
+        maxYoungGenerationSizeMb = value;
+      }
     }
     const encodedData = encodeClone(normalized.workerData, [], new Map());
     const payload = JSON.stringify({
@@ -618,6 +629,7 @@ export class Worker extends EventEmitter {
       code: code === null ? undefined : code,
       stackSizeMb: stackSizeMb,
       maxOldGenerationSizeMb: maxOldGenerationSizeMb,
+      maxYoungGenerationSizeMb: maxYoungGenerationSizeMb,
     });
     const info = JSON.parse(bridge().workerSpawn(source, payload));
     this._id = info.id;

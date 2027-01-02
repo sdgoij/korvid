@@ -1087,8 +1087,8 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   stock and test runs, or from the snapshot appended to the executable in a
   packaged build; `options.execPath` runs that executable's own snapshot.
   IPC uses a mode-0600 Unix domain socket in the temp directory on Unix, and a
-  loopback TCP listener on Windows, with a random token handshake (no Windows
-  named pipes, transfer lists or `sendHandle`; the structured-clone subset
+  named pipe on Windows (`\\.\pipe\korvid-ipc-<random>`), with a random token
+  handshake (no transfer lists or `sendHandle`; the structured-clone subset
   preserves shared references and cycles).
   `spawnSync`/`execFileSync`/`execSync` are available and block the calling
   realm's thread until the child exits (in the main UI realm that blocks the
@@ -1101,7 +1101,7 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   children tracked by the current realm (it does not signal arbitrary PIDs);
   on Unix named/numeric signals are forwarded to the child and a negative pid
   targets the child's process group (every child leads its own group), while
-  Windows terminates directly;
+  Windows terminates the child's job object (its whole process tree);
   `process.exit`/`process.exitCode` record the exit status used by fork
   children and worker realms (the main realm quits after the current turn).
   `process.on('exit')` listeners run once with the exit code when a realm
@@ -1119,9 +1119,10 @@ Child processes are gated by `[capabilities] process` (ADR 032):
   Windows, remain ordinary process events.
   On realm teardown non-detached children receive `SIGTERM` for their whole
   process group first, then `SIGKILL` after a short grace period on Unix
-  (Windows terminates directly); terminal termination signals received by the
+  (Windows terminates the child's job object, so its descendants die too);
+  terminal termination signals received by the
   parent (`SIGHUP`/`SIGINT`/`SIGQUIT`/`SIGTERM`) are forwarded to those groups
-  so descendants are torn down too. Windows job objects remain a later phase.
+  so descendants are torn down too.
   Spawned processes are ordinary OS processes under the user's account, so the
   allowlist is a guardrail, not a sandbox.
 

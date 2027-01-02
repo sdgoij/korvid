@@ -172,8 +172,9 @@ The relevant current capabilities, from the Korvid design documents:
   (worker core: `Worker`, `MessageChannel`/`MessagePort`, `parentPort`,
   `workerData`, `terminate`, `ref`/`unref`, `receiveMessageOnPort`, nested and
   compiled-snapshot workers, `eval`/data-URL entries, port/`ArrayBuffer`
-  transfer, `resourceLimits.stackSizeMb` and heap ceiling via
-  `maxOldGenerationSizeMb`), `vm` (`Script`, sandbox contexts
+  transfer, `resourceLimits.stackSizeMb`, the heap ceiling via
+  `maxOldGenerationSizeMb` and the young-generation ceiling via
+  `maxYoungGenerationSizeMb`), `vm` (`Script`, sandbox contexts
   and `compileFunction` over global `eval`/`Function`; not separate realms and
   no timeout), `v8` (`serialize`/`deserialize` over the structured-clone
   encoding, `getHeapStatistics`; minimal space/code statistics), `zlib`;
@@ -214,12 +215,12 @@ The relevant current capabilities, from the Korvid design documents:
   message ports and no shared heap. `node:child_process` spawns OS processes
   with pipe stdio streams, exit/close events and kill, and `fork` boots a fresh
   realm from the same bundle with an IPC channel (`process.send`/`child.send`,
-  structured-clone subset, Unix domain socket on Unix / loopback TCP on
+  structured-clone subset, Unix domain socket on Unix / named pipe on
   Windows); spawning and fork are
   gated by `[capabilities] process`. Timers/promises run on their realm's
   thread; `fetch` runs its Rust exchange off-thread and settles back on the UI
-  thread. Unix signal listeners and process-tree teardown are implemented
-  (Windows job objects remain open), and the sync child-process variants block
+  thread. Unix signal listeners, Unix process-tree teardown and Windows job
+  objects are implemented, and the sync child-process variants block
   the calling realm's thread.
 - **Development:** in-process disk loading and reload driven by Korvid's own
   watcher; the watcher is an internal dev mechanism, not an API for apps.
@@ -1131,7 +1132,8 @@ builds, not snapshot size, and is the lowest-priority item below.
    [ADR 032](adr/0032-process-worker-model-and-ipc.md) (`worker_threads`,
    `child_process`/`fork`/IPC, `[capabilities] process`): worker threads,
    child processes, source-bundle fork IPC, sync spawn/exec variants, Unix
-   signal listeners and process-tree teardown have landed; Windows job objects,
-   young-generation worker limits and handle passing remain.
+   signal listeners, process-tree teardown, Windows job objects, Windows
+   named-pipe IPC and worker young-generation limits have landed;
+   `SharedArrayBuffer` sharing and handle passing remain.
 5. Start the P0 Node stdlib work using real package acceptance cases; this work
    is shared by options C and D.

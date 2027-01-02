@@ -776,15 +776,17 @@ sender's buffer is detached via `ArrayBuffer.prototype.transfer`), and
 `receiveMessageOnPort` dequeues a pending message synchronously. Worker
 entries may be bundle modules, `data:` URLs or `eval: true` inline sources
 (compiled builds compile the inline source into the restored realm), and
-`resourceLimits.stackSizeMb` sizes the worker thread stack and
+`resourceLimits.stackSizeMb` sizes the worker thread stack,
 `resourceLimits.maxOldGenerationSizeMb` sets Slag's max-old-space heap ceiling
-(worker execution terminates with an error when exceeded; the other limit
-fields are accepted but not enforced). One shared
+(worker execution terminates with an error when exceeded) and
+`resourceLimits.maxYoungGenerationSizeMb` sets the young-generation byte
+ceiling that paces minor collections (`codeRangeSizeMb` is accepted but not
+enforced). One shared
 reader thread
 fans `process.stdin` chunks out to realms that started consuming stdin.
 `node:child_process` runs children as OS processes with pipe stdio and, for
 `fork`, an IPC channel (a mode-0600 Unix domain socket in the temp directory on
-Unix, a loopback TCP listener on Windows, with a random token handshake). A
+Unix, a named pipe on Windows, with a random token handshake). A
 fork child boots a fresh realm from the same bundle, evaluates the requested
 module, and pumps its IPC queue in a headless loop until the channel closes or
 no referenced work remains; its structured clone subset covers primitives,
@@ -794,7 +796,8 @@ cycles; `SharedArrayBuffer` is rejected with `DataCloneError` (no
 transferables for fork IPC). Async `exec`/`execFile`
 honor `maxBuffer`, `timeout`, `killSignal`, `encoding` and an `AbortSignal`;
 a timeout, `maxBuffer` overflow or abort signals the child's process group on
-Unix, so a command the shell forked instead of exec'ing dies too.
+Unix (on Windows the child's job object), so a command the shell forked
+instead of exec'ing dies too.
 `spawnSync`/`execFileSync`/`execSync` run inline on the
 calling realm's thread and block it until the child exits; use them from tests,
 worker threads or fork children rather than the main UI realm. Spawning, fork
