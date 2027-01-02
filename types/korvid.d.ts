@@ -2946,10 +2946,11 @@ declare module "korvid/dom" {
   /**
    * The prelude's `Event`/`CustomEvent` instances travel through DOM dispatch.
    * `korvid/dom` does not define a second event class; declare events with the
-   * global `Event`/`CustomEvent` constructors. Host-dispatched pointer and key
-   * events additionally carry `clientX`/`clientY`/`offsetX`/`offsetY`/`button`/
-   * `detail` or `key`, plus the four modifier booleans; a plain `new Event(type)`
-   * does not.
+   * global `Event`/`CustomEvent` constructors. Host-dispatched pointer, wheel and
+   * key events additionally carry `clientX`/`clientY`/`offsetX`/`offsetY`/`button`/
+   * `detail`, `deltaX`/`deltaY` or `key`, plus the four modifier booleans; a plain
+   * `new Event(type)` does not. `wheel` bubbles and is cancelable; `scroll` is
+   * dispatched synchronously (the renderer's simplification) and does not bubble.
    */
   export interface DomEvent {
     /**
@@ -3006,6 +3007,16 @@ declare module "korvid/dom" {
      * Pointer events: the click count (0 for moves); also the `CustomEvent` detail.
      */
     detail?: number;
+
+    /**
+     * Wheel events: horizontal delta in CSS pixels (`Lines` deltas use 20px/line).
+     */
+    deltaX?: number;
+
+    /**
+     * Wheel events: vertical delta in CSS pixels.
+     */
+    deltaY?: number;
 
     /**
      * Key events: the key name (`a`, `enter`, `escape`, `left`, ...).
@@ -3137,7 +3148,8 @@ declare module "korvid/dom" {
   /**
    * An element's inline `style` attribute. At runtime the object also accepts
    * camelCase property access (`style.backgroundColor` ↔ `background-color`); those
-   * dynamic properties are not typed in phase 1.
+   * dynamic properties are not typed. Custom properties (`style.setProperty("--x", "red")`)
+   * round-trip through the `style` attribute with their exact case.
    */
   export interface CSSStyleDeclaration {
     /**
@@ -3146,7 +3158,7 @@ declare module "korvid/dom" {
     cssText: string;
 
     /**
-     * Set an inline declaration (`"important"` is honoured); an empty value removes it.
+     * Set an inline declaration (`"important"` is honoured; an empty value removes it). Custom property names (`--name`) keep their case.
      */
     setProperty(
       name: string,
@@ -3162,10 +3174,54 @@ declare module "korvid/dom" {
    */
   export interface ComputedStyle {
     /**
-     * The computed value of a phase-1 CSS property (`rgb(...)`, `<n>px`,
-     * `<n>%`, `auto`, lowercase keywords); `\"\"` for a property outside the subset.
+     * The computed value of a supported CSS property (`rgb(...)`, `<n>px`,
+     * `<n>%`, `auto`, lowercase keywords), or of a custom property (`--name`, exact
+     * case) with its `var()` functions substituted; `\"\"` for an unknown property,
+     * a guaranteed-invalid custom property or a property outside the subset.
      */
     getPropertyValue(name: string): string;
+  }
+
+  /**
+   * A snapshot list of nodes returned by `childNodes`/`querySelectorAll`. At
+   * runtime it is an `Array` subclass: numeric indices, iteration and
+   * `Array.isArray` work (it is not live: it does not update on later mutations).
+   */
+  export interface NodeList {
+    /**
+     * Number of nodes in the snapshot.
+     */
+    readonly length: number;
+
+    /**
+     * The node at `index`, or `null` when out of range.
+     */
+    item(index: number): Node | null;
+  }
+
+  /**
+   * A snapshot list of elements (`children`/`getElementsByTagName`), an `Array` subclass like `NodeList`.
+   */
+  export interface HTMLCollection extends NodeList {}
+
+  /**
+   * Options accepted by `scrollTo`/`scrollBy`.
+   */
+  export interface ScrollToOptions {
+    /**
+     * Target horizontal offset in px; omitted keeps the current value.
+     */
+    left?: number;
+
+    /**
+     * Target vertical offset in px; omitted keeps the current value.
+     */
+    top?: number;
+
+    /**
+     * Ignored in phase 2 (`"auto"`/`"instant"`/`"smooth"` scroll instantly).
+     */
+    behavior?: string;
   }
 
   /**
@@ -3186,14 +3242,14 @@ declare module "korvid/dom" {
     readonly parentElement: Element | null;
 
     /**
-     * A snapshot array of every child (not a live `NodeList` in phase 1).
+     * A snapshot `NodeList` of every child (not live in phase 2).
      */
-    readonly childNodes: Node[];
+    readonly childNodes: NodeList;
 
     /**
-     * A snapshot array of the element children.
+     * A snapshot `HTMLCollection` of the element children.
      */
-    readonly children: Element[];
+    readonly children: HTMLCollection;
     readonly childElementCount: number;
     readonly firstChild: Node | null;
     readonly lastChild: Node | null;
@@ -3264,12 +3320,22 @@ declare module "korvid/dom" {
     getAttributeNames(): string[];
 
     /**
-     * Forces pending style/layout work and returns the border box (zeros when unlaid out).
+     * Forces pending style/layout work and returns the border box (zeros when
+     * unlaid out). Like a browser it reflects ancestor scroll offsets, so it matches
+     * what is painted.
      */
     getBoundingClientRect(): DOMRect;
     readonly offsetWidth: number;
     readonly offsetHeight: number;
+
+    /**
+     * The un-scrolled layout box's x in viewport px (no `offsetParent` in phase 2).
+     */
     readonly offsetLeft: number;
+
+    /**
+     * The un-scrolled layout box's y in viewport px (no `offsetParent` in phase 2).
+     */
     readonly offsetTop: number;
 
     /**
@@ -3279,14 +3345,56 @@ declare module "korvid/dom" {
     readonly clientHeight: number;
 
     /**
+     * The horizontal scroll offset in px (clamped; `0` when `overflow-x: visible`).
+     * Setting it clamps to the scrollable range and dispatches `scroll` on change.
+     */
+    scrollLeft: number;
+
+    /**
+     * The vertical scroll offset in px (clamped; `0` when `overflow-y: visible`).
+     * Setting it clamps to the scrollable range and dispatches `scroll` on change.
+     */
+    scrollTop: number;
+
+    /**
+     * The content width: descendant border boxes from the padding-box origin, at least `clientWidth`.
+     */
+    readonly scrollWidth: number;
+
+    /**
+     * The content height: descendant border boxes from the padding-box origin, at least `clientHeight`.
+     */
+    readonly scrollHeight: number;
+
+    /**
+     * Sets the scroll offset, clamped. `scrollTo(x, y)` treats a missing `y` as
+     * `0`; `scrollTo({ left?, top? })` leaves absent axes unchanged. `behavior` is
+     * ignored (instant scroll). Non-finite numbers throw `TypeError`.
+     */
+    scrollTo(x: number | ScrollToOptions, y?: number): void;
+
+    /**
+     * Adds to the scroll offset, clamped; same argument forms and `TypeError` rule as `scrollTo`.
+     */
+    scrollBy(x: number | ScrollToOptions, y?: number): void;
+
+    /**
+     * Minimal phase-2 behaviour: walks ancestor scroll containers nearest first
+     * and, when this element's border box is not fully inside the ancestor's padding
+     * box, scrolls so its top/left edge sits at the padding-box origin (clamped).
+     * `options` are ignored.
+     */
+    scrollIntoView(options?: { block?: string; inline?: string; behavior?: string }): void;
+
+    /**
      * First matching descendant.
      */
     querySelector(selector: string): Element | null;
 
     /**
-     * Every matching descendant in document order.
+     * Every matching descendant in document order (a snapshot `NodeList`).
      */
-    querySelectorAll(selector: string): Element[];
+    querySelectorAll(selector: string): NodeList;
     matches(selector: string): boolean;
 
     /**
@@ -3306,7 +3414,7 @@ declare module "korvid/dom" {
     /**
      * Matching descendants in document order (`*` matches every element).
      */
-    getElementsByTagName(tag: string): Element[];
+    getElementsByTagName(tag: string): HTMLCollection;
   }
 
   /**
@@ -3417,15 +3525,16 @@ declare module "korvid/dom" {
     createComment(text: string): Comment;
     getElementById(id: string): Element | null;
     querySelector(selector: string): Element | null;
-    querySelectorAll(selector: string): Element[];
-    getElementsByTagName(tag: string): Element[];
+    querySelectorAll(selector: string): NodeList;
+    getElementsByTagName(tag: string): HTMLCollection;
 
     /**
      * The topmost element whose border box contains the viewport point `(x, y)`,
      * or `null` outside every element. Forces pending style/layout work first. Uses the
-     * paint order (later siblings and descendants win, `display: none` subtrees are
-     * skipped, `visibility: hidden` nodes are skipped, `overflow` clips apply) and maps
-     * text points to the enclosing element.
+     * paint order and the same scroll translation: later siblings and descendants win,
+     * `display: none` subtrees are skipped, `visibility: hidden` nodes are skipped,
+     * `overflow` clips and scroll offsets apply, and text points map to the enclosing
+     * element.
      */
     elementFromPoint(x: number, y: number): Element | null;
   }

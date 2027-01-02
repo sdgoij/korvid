@@ -1131,10 +1131,14 @@ builds, not snapshot size, and is the lowest-priority item below.
    (`crates/korvid`), and the GPUI integration (`domView()` root element, paint
    element, GPUI text measure, window resize, host-side hit testing, pointer/
    key/focus routing and repaint scheduling) are implemented and covered by
-   headless and GPUI `test-support` tests. Next: phase 2 (CSS/layout toward the
-   target — cascade and selectors/custom properties, measurement/readback,
-   overflow/scroll, transforms, observers) and the text-editing/2D-canvas
-   prototype.
+   headless and GPUI `test-support` tests. Phase 2 slice 1 is implemented too:
+   CSS custom properties with `var()` substitution and computed-value rules,
+   scrollable overflow (clamped offsets, content metrics, scroll translation in
+   paint/hit test/`getBoundingClientRect`, `scrollTop`/`scrollLeft`/
+   `scrollTo`/`scrollBy`/`scrollIntoView`), GPUI wheel routing with a host
+   default scroll and synchronous `wheel`/`scroll` events, and
+   `NodeList`/`HTMLCollection` with `item()`. Next: the next phase-2 slices
+   (transforms/stacking, observers) and the text-editing/2D-canvas prototype.
 4. Continue the process/worker work from
    [ADR 032](adr/0032-process-worker-model-and-ipc.md) (`worker_threads`,
    `child_process`/`fork`/IPC, `[capabilities] process`): worker threads,

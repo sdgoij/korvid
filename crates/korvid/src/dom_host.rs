@@ -46,8 +46,8 @@ use serde_json::{Map, Value as Json, json};
 use web::{
     AlignItems, AlignSelf, BorderStyle, BoxSizing, ComputedStyle, Display, Dom, DomError, DomId, Edges, FlexDirection,
     FlexWrap, JustifyContent, LayoutEngine, LengthValue, LineHeight, NodeKind, Overflow, PaintItem, Position, Rgba,
-    SizeValue, StyleEngine, TextAlign, TextMeasure, Visibility, WhiteSpace, build_paint_list, hit_test,
-    parse_selector_list, parse_stylesheet,
+    ScrollMetrics, ScrollState, SizeValue, StyleEngine, TextAlign, TextMeasure, Visibility, WhiteSpace,
+    build_paint_list, hit_test, parse_selector_list, parse_stylesheet,
 };
 
 /// Viewport used until `domSetViewport` is called (headless and pre-window).
@@ -94,6 +94,7 @@ pub(crate) struct DomHost {
     dom: Dom,
     styles: StyleEngine,
     layout: LayoutEngine,
+    scroll: ScrollState,
     measure: Box<dyn TextMeasure>,
     gpui_measure: bool,
     viewport: (f32, f32),
@@ -111,6 +112,9 @@ pub(crate) struct DomHost {
     /// styles so the bridge can tell mutations from reads and schedule a
     /// repaint.
     dirty_generation: u64,
+    /// Number of [`DomHost::prepare_paint`] calls (one per GPUI `DomView`
+    /// prepaint); tests assert that a DOM window repainted after an event.
+    paint_count: u64,
 }
 
 impl DomHost {
@@ -122,6 +126,7 @@ impl DomHost {
             dom,
             styles: StyleEngine::new(),
             layout,
+            scroll: ScrollState::new(),
             measure: Box::new(web::FixedWidthMeasure::default()),
             gpui_measure: false,
             viewport: DEFAULT_VIEWPORT,
@@ -132,6 +137,7 @@ impl DomHost {
             windows: BTreeSet::new(),
             focused: None,
             dirty_generation: 0,
+            paint_count: 0,
         };
         let document = host.dom.document();
         host.register(document);
@@ -142,6 +148,12 @@ impl DomHost {
     /// styles (reads never bump it).
     pub(crate) fn dirty_generation(&self) -> u64 {
         self.dirty_generation
+    }
+
+    /// Number of display lists built for painting so far.
+    #[cfg(test)]
+    pub(crate) fn paint_count(&self) -> u64 {
+        self.paint_count
     }
 
     fn mark_changed(&mut self) {
@@ -189,10 +201,11 @@ impl DomHost {
 
     /// Flushes styles and layout and returns the display list for painting.
     pub(crate) fn prepare_paint(&mut self) -> web::PaintList {
+        self.paint_count = self.paint_count.saturating_add(1);
         self.refresh_stylesheets();
         let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
         let document = self.dom.document();
-        build_paint_list(&self.dom, &mut self.styles, &self.layout, document)
+        build_paint_list(&self.dom, &mut self.styles, &self.layout, &self.scroll, document)
     }
 
     /// Flushes styles and layout and returns the topmost element at `(x, y)`.
@@ -200,7 +213,7 @@ impl DomHost {
         self.refresh_stylesheets();
         let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
         let document = self.dom.document();
-        hit_test(&self.dom, &mut self.styles, &self.layout, document, x, y)
+        hit_test(&self.dom, &mut self.styles, &self.layout, &self.scroll, document, x, y)
     }
 
     /// The focused element, falling back to `<body>` when the focused node was
@@ -671,6 +684,31 @@ impl DomHost {
         }
         self.refresh_stylesheets();
         let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
+        // `getBoundingClientRect` reflects ancestor scroll offsets, matching
+        // what paint draws; `layoutBounds` keeps the un-scrolled layout box
+        // behind `offsetLeft`/`offsetTop`.
+        let bounds = match web::translated_bounds(&self.dom, &mut self.styles, &self.layout, &self.scroll, id) {
+            Some(rect) => json!({
+                "x": rect.x,
+                "y": rect.y,
+                "width": rect.width,
+                "height": rect.height,
+            }),
+            None => Json::Null,
+        };
+        Ok(json!({ "bounds": bounds }))
+    }
+
+    /// `domLayoutBounds(node)`: the un-scrolled layout border box (the box
+    /// `offsetLeft`/`offsetTop` read; they are viewport-relative in phase 2,
+    /// with no `offsetParent`).
+    pub(crate) fn layout_bounds(&mut self, node: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        if self.dom.node(id).is_none() {
+            return Err(DomHostError::unknown_handle(node));
+        }
+        self.refresh_stylesheets();
+        let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
         let bounds = match self.layout.bounds(&self.dom, id) {
             Some(rect) => json!({
                 "x": rect.x,
@@ -681,6 +719,108 @@ impl DomHost {
             None => Json::Null,
         };
         Ok(json!({ "bounds": bounds }))
+    }
+
+    /// `domScrollTo(node, left, top)`: clamps `(left, top)` to the node's
+    /// scrollable range (per axis, with `overflow: visible` axes pinned at 0)
+    /// and stores the result. A change bumps the dirty generation so DOM
+    /// windows repaint.
+    pub(crate) fn scroll_to(&mut self, node: &str, left: f32, top: f32) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        if self.dom.node(id).is_none() {
+            return Err(DomHostError::unknown_handle(node));
+        }
+        self.refresh_stylesheets();
+        let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
+        let result = web::scroll_to(
+            &self.dom,
+            &mut self.styles,
+            &self.layout,
+            &mut self.scroll,
+            id,
+            left,
+            top,
+        );
+        let Some(result) = result else {
+            return Ok(json!({ "changed": false, "scrollLeft": 0.0, "scrollTop": 0.0 }));
+        };
+        if result.changed {
+            self.mark_changed();
+        }
+        Ok(json!({
+            "changed": result.changed,
+            "scrollLeft": result.metrics.scroll_left,
+            "scrollTop": result.metrics.scroll_top,
+        }))
+    }
+
+    /// `domScrollMetrics(node)`: the node's scroll and client metrics, flushing
+    /// styles and layout first. A node without a layout box reports zeros.
+    pub(crate) fn scroll_metrics(&mut self, node: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        if self.dom.node(id).is_none() {
+            return Err(DomHostError::unknown_handle(node));
+        }
+        self.refresh_stylesheets();
+        let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
+        let metrics =
+            web::scroll_metrics(&self.dom, &mut self.styles, &self.layout, &self.scroll, id).unwrap_or(ScrollMetrics {
+                scroll_width: 0.0,
+                scroll_height: 0.0,
+                client_width: 0.0,
+                client_height: 0.0,
+                scroll_left: 0.0,
+                scroll_top: 0.0,
+            });
+        Ok(json!({
+            "scrollWidth": metrics.scroll_width,
+            "scrollHeight": metrics.scroll_height,
+            "clientWidth": metrics.client_width,
+            "clientHeight": metrics.client_height,
+            "scrollLeft": metrics.scroll_left,
+            "scrollTop": metrics.scroll_top,
+        }))
+    }
+
+    /// `domScrollIntoView(node)`: minimal scroll-into-view (see
+    /// [`web::scroll_into_view`]); returns the scrolled ancestor handles so JS
+    /// can dispatch `scroll` on each.
+    pub(crate) fn scroll_into_view(&mut self, node: &str) -> DomHostResult {
+        let id = self.js_to_id(node)?;
+        if self.dom.node(id).is_none() {
+            return Err(DomHostError::unknown_handle(node));
+        }
+        self.refresh_stylesheets();
+        let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
+        let scrolled = web::scroll_into_view(&self.dom, &mut self.styles, &self.layout, &mut self.scroll, id);
+        if !scrolled.is_empty() {
+            self.mark_changed();
+        }
+        let handles = self.ids_json(&scrolled)?;
+        Ok(json!({ "scrolled": handles }))
+    }
+
+    /// Wheel default action: scrolls the nearest wheel-scrollable ancestor-or-
+    /// self of `target` by `(delta_x, delta_y)`; returns the scrolled node when
+    /// its offset changed (bumping the dirty generation).
+    pub(crate) fn wheel_scroll_at(&mut self, target: DomId, delta_x: f32, delta_y: f32) -> Option<DomId> {
+        self.refresh_stylesheets();
+        let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
+        let (node, result) = web::wheel_scroll(
+            &self.dom,
+            &mut self.styles,
+            &self.layout,
+            &mut self.scroll,
+            target,
+            delta_x,
+            delta_y,
+        )?;
+        if result.changed {
+            self.mark_changed();
+            Some(node)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn computed_style(&mut self, node: &str) -> DomHostResult {
@@ -705,7 +845,7 @@ impl DomHost {
         self.refresh_stylesheets();
         let _ = self.layout.flush(&self.dom, &mut self.styles, self.measure.as_mut());
         let document = self.dom.document();
-        let list = build_paint_list(&self.dom, &mut self.styles, &self.layout, document);
+        let list = build_paint_list(&self.dom, &mut self.styles, &self.layout, &self.scroll, document);
         let items: Vec<Json> = list.items.iter().map(paint_item_json).collect();
         Ok(json!({ "items": items }))
     }
@@ -772,7 +912,8 @@ impl DomHost {
 }
 
 /// Serializes a computed style as a CSS property map. The phase-1 property
-/// set is every property the `web` cascade computes:
+/// set is every property the `web` cascade computes, plus the element's
+/// resolved custom properties keyed by their exact `--name`:
 ///
 /// `display`, `position`, `top`, `right`, `bottom`, `left`, `width`, `height`,
 /// `min-width`, `min-height`, `max-width`, `max-height`, `margin-top`,
@@ -978,6 +1119,12 @@ fn computed_style_json(style: &ComputedStyle) -> Json {
         }
         .to_owned(),
     );
+    // Resolved custom properties are exposed under their exact case-sensitive
+    // `--name` keys; a guaranteed-invalid property is absent (so
+    // `getPropertyValue` returns `""`).
+    for (name, value) in &style.custom_properties {
+        map.insert(name.clone(), Json::String(value.clone()));
+    }
     Json::Object(map)
 }
 

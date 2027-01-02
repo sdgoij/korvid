@@ -1204,3 +1204,360 @@ export default async function main(app) {
     assert!(tree["children"][0]["id"].as_str().is_some_and(|id| !id.is_empty()));
     assert_eq!(tree["children"][1], "export=function");
 }
+
+#[test]
+fn custom_properties_resolve_and_inherit_through_the_js_api() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  const style = document.createElement("style");
+  style.textContent = [
+    "#outer { --color: red; --pad: 4px 8px; --alias: var(--color); color: var(--alias); padding: var(--pad); }",
+    "#inner { --color: green; color: var(--color); }",
+    "#cased { --Foo: 1px; --foo: 2px; width: var(--Foo); height: var(--foo); }",
+    "#missing { color: red; color: var(--nope); background-color: var(--nope, #010203); }",
+    "#cycle { --a: var(--b); --b: var(--a); color: var(--a, blue); }",
+    "#important { --color: red !important; --color: blue; color: var(--color); }",
+  ].join("\n");
+  document.head.appendChild(style);
+  const make = (id, parent) => {
+    const element = document.createElement("div");
+    element.id = id;
+    parent.appendChild(element);
+    return element;
+  };
+  const outer = make("outer", document.body);
+  const inner = make("inner", outer);
+  const cased = make("cased", document.body);
+  const missing = make("missing", document.body);
+  const cycle = make("cycle", document.body);
+  const important = make("important", document.body);
+
+  eq("computedColor", getComputedStyle(outer).getPropertyValue("color"), "rgb(255, 0, 0)");
+  eq("customMap", getComputedStyle(outer).getPropertyValue("--color"), "red");
+  eq("customAlias", getComputedStyle(outer).getPropertyValue("--alias"), "red");
+  eq("customShorthandTop", getComputedStyle(outer).getPropertyValue("padding-top"), "4px");
+  eq("customShorthandRight", getComputedStyle(outer).getPropertyValue("padding-right"), "8px");
+  eq("customInherit", getComputedStyle(inner).getPropertyValue("--pad"), "4px 8px");
+  eq("customOverride", getComputedStyle(inner).getPropertyValue("color"), "rgb(0, 128, 0)");
+  eq(
+    "customCaseSensitive",
+    getComputedStyle(cased).getPropertyValue("width") + "," + getComputedStyle(cased).getPropertyValue("height"),
+    "1px,2px",
+  );
+  eq(
+    "customCaseLookup",
+    getComputedStyle(cased).getPropertyValue("--Foo") + "," + getComputedStyle(cased).getPropertyValue("--foo"),
+    "1px,2px",
+  );
+  eq("customUnknown", getComputedStyle(cased).getPropertyValue("--nope"), "");
+  eq("customUnset", getComputedStyle(missing).getPropertyValue("color"), "rgb(0, 0, 0)");
+  eq("customFallback", getComputedStyle(missing).getPropertyValue("background-color"), "rgb(1, 2, 3)");
+  eq("customCycleFallback", getComputedStyle(cycle).getPropertyValue("color"), "rgb(0, 0, 255)");
+  eq("customCycleInvalid", getComputedStyle(cycle).getPropertyValue("--a"), "");
+  eq("customImportant", getComputedStyle(important).getPropertyValue("color"), "rgb(255, 0, 0)");
+
+  // Inline custom properties round-trip through the style attribute and
+  // propagate to descendants after the ancestor's custom property changes.
+  outer.style.setProperty("--color", "purple");
+  eq("inlineCustomRoundTrip", outer.style.getPropertyValue("--color"), "purple");
+  eq("inlineCustomApplied", getComputedStyle(outer).getPropertyValue("color"), "rgb(128, 0, 128)");
+  const reader = document.createElement("span");
+  reader.id = "reader";
+  outer.appendChild(reader);
+  style.textContent += "\n#reader { color: var(--color); }";
+  eq("descendantReadsUpdatedCustom", getComputedStyle(reader).getPropertyValue("color"), "rgb(128, 0, 128)");
+  const inlineVar = make("inlinevar", outer);
+  inlineVar.style.color = "var(--color)";
+  eq("inlineVarResolves", getComputedStyle(inlineVar).getPropertyValue("color"), "rgb(128, 0, 128)");
+  outer.style.removeProperty("--color");
+  eq("inlineCustomRemoved", outer.style.getPropertyValue("--color"), "");
+  eq("descendantRevertsCustom", getComputedStyle(reader).getPropertyValue("color"), "rgb(255, 0, 0)");
+  const attr = make("attr", document.body);
+  attr.setAttribute("style", "--x: 12px; width: var(--x);");
+  eq("styleAttributeCustom", getComputedStyle(attr).getPropertyValue("width"), "12px");
+  eq("styleAttributeCustomMap", getComputedStyle(attr).getPropertyValue("--x"), "12px");
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "custom property test failed: {out:#?}"
+    );
+    for expected in [
+        "customAlias",
+        "customShorthandRight",
+        "customInherit",
+        "customCaseLookup",
+        "customFallback",
+        "customCycleInvalid",
+        "customImportant",
+        "inlineCustomApplied",
+        "descendantReadsUpdatedCustom",
+        "inlineVarResolves",
+        "descendantRevertsCustom",
+        "styleAttributeCustomMap",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn node_list_and_html_collection_expose_item_and_iteration() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  eq("globals", typeof NodeList + "," + typeof HTMLCollection, "function,function");
+  const a = document.createElement("div");
+  const b = document.createElement("div");
+  const text = document.createTextNode("x");
+  document.body.appendChild(a);
+  a.appendChild(b);
+  a.appendChild(text);
+  const all = document.querySelectorAll("div");
+  eq("querySelectorAllNodeList", all instanceof NodeList, true);
+  eq("querySelectorAllIsArray", Array.isArray(all), true);
+  eq("querySelectorAllLength", all.length, 2);
+  eq("querySelectorAllItem", all.item(0), a);
+  eq("querySelectorAllItemOut", all.item(5), null);
+  eq("querySelectorAllIterable", [...all].join(",") === [a, b].join(","), true);
+  const elementAll = a.querySelectorAll("div");
+  eq("elementQuerySelectorAllNodeList", elementAll instanceof NodeList, true);
+  eq("elementQuerySelectorAllItem", elementAll.item(0), b);
+  const children = a.children;
+  eq("childrenCollection", children instanceof HTMLCollection, true);
+  eq("childrenLength", children.length, 1);
+  eq("childrenItem", children.item(0), b);
+  eq("childrenItemOut", children.item(1), null);
+  const nodes = a.childNodes;
+  eq("childNodesList", nodes instanceof NodeList, true);
+  eq("childNodesLength", nodes.length, 2);
+  eq("childNodesItem", nodes.item(1), text);
+  eq("childNodesItemOut", nodes.item(-1), null);
+  const byTag = document.getElementsByTagName("div");
+  eq("byTagCollection", byTag instanceof HTMLCollection, true);
+  eq("byTagItem", byTag.item(1), b);
+  eq("byTagStringIndex", byTag.item("0"), a);
+  const documents = document.getElementsByTagName("div");
+  eq("byTagIterable", [...documents].length, 2);
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "NodeList test failed: {out:#?}"
+    );
+    for expected in [
+        "globals",
+        "querySelectorAllNodeList",
+        "querySelectorAllItem",
+        "querySelectorAllItemOut",
+        "childrenCollection",
+        "childrenItemOut",
+        "childNodesItem",
+        "byTagCollection",
+        "byTagStringIndex",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn scroll_offsets_metrics_events_and_hit_testing() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import { setViewport } from "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  setViewport(400, 600);
+  const style = document.createElement("style");
+  style.textContent = [
+    "html, body { margin: 0; }",
+    "#scroller { width: 100px; height: 100px; overflow: auto; }",
+    "#child { width: 50px; height: 50px; }",
+    "#below { width: 50px; height: 150px; }",
+    "#hidden { width: 100px; height: 100px; overflow: hidden; }",
+    "#hchild { width: 50px; height: 200px; }",
+    "#visible { width: 100px; height: 100px; }",
+    "#vchild { width: 50px; height: 200px; }",
+    "#sv { width: 100px; height: 100px; overflow: auto; }",
+    "#sv1 { width: 50px; height: 100px; }",
+    "#sv2 { width: 50px; height: 100px; }",
+  ].join("\n");
+  document.head.appendChild(style);
+  const make = (id, parent) => {
+    const element = document.createElement("div");
+    element.id = id;
+    parent.appendChild(element);
+    return element;
+  };
+  const rect = (element) => {
+    const box = element.getBoundingClientRect();
+    return [box.x, box.y, box.width, box.height].join(",");
+  };
+  const scroller = make("scroller", document.body);
+  const child = make("child", scroller);
+  const below = make("below", scroller);
+  const hidden = make("hidden", document.body);
+  const hchild = make("hchild", hidden);
+  const visible = make("visible", document.body);
+  make("vchild", visible);
+  const sv = make("sv", document.body);
+  make("sv1", sv);
+  const sv2 = make("sv2", sv);
+
+  eq("scrollWidth", scroller.scrollWidth, 100);
+  eq("scrollHeight", scroller.scrollHeight, 200);
+  eq("clientWidth", scroller.clientWidth, 100);
+  eq("clientHeight", scroller.clientHeight, 100);
+  eq("initialScrollTop", scroller.scrollTop, 0);
+  eq("initialChildRect", rect(child), "0,0,50,50", );
+
+  const log = [];
+  scroller.addEventListener("scroll", (event) => log.push("scroller:" + event.bubbles + ":" + event.cancelable));
+  document.addEventListener("scroll", () => log.push("doc-capture"), true);
+  document.addEventListener("scroll", () => log.push("doc-bubble"));
+
+  scroller.scrollTop = 30;
+  eq("scrollTopSet", scroller.scrollTop, 30);
+  eq("childRectScrolled", rect(child), "0,-30,50,50");
+  eq("offsetTopUnscrolled", child.offsetTop, 0);
+  eq("scrollEventFired", log.join(","), "doc-capture,scroller:false:false");
+  eq("hitBeforeScroll", document.elementFromPoint(10, 10), child);
+
+  log.length = 0;
+  scroller.scrollTop = 999;
+  eq("scrollTopClamped", scroller.scrollTop, 100);
+  eq("clampFiredEvent", log.length === 2, true);
+  log.length = 0;
+  scroller.scrollTop = 999;
+  eq("clampedNoOpNoEvent", log.length, 0);
+  scroller.scrollLeft = 20;
+  eq("scrollLeftNoOverflow", scroller.scrollLeft, 0);
+  eq("scrollLeftNoEvent", log.length, 0);
+
+  // After scrolling to the bottom the child is clipped out and the next
+  // sibling is hit at the top of the scroller.
+  eq("hitAfterScroll", document.elementFromPoint(10, 10), below);
+
+  scroller.scrollTo(0, 10);
+  eq("scrollToArgs", scroller.scrollTop, 10);
+  scroller.scrollTo({ top: 20 });
+  eq("scrollToOptions", scroller.scrollTop, 20);
+  scroller.scrollBy(0, 5);
+  eq("scrollByArgs", scroller.scrollTop, 25);
+  scroller.scrollBy({ top: -5 });
+  eq("scrollByOptions", scroller.scrollTop, 20);
+  scroller.scrollTo({ left: 3 });
+  eq("scrollToLeftOnlyKeepsTop", scroller.scrollTop, 20);
+
+  let nanError = "none";
+  try {
+    scroller.scrollTo(NaN, 0);
+  } catch (error) {
+    nanError = error.name;
+  }
+  eq("scrollToNaN", nanError, "TypeError");
+  let setterError = "none";
+  try {
+    scroller.scrollTop = Infinity;
+  } catch (error) {
+    setterError = error.name;
+  }
+  eq("scrollTopInfinity", setterError, "TypeError");
+
+  // overflow: hidden scrolls programmatically (not by wheel).
+  hidden.scrollTop = 40;
+  eq("hiddenProgrammatic", hidden.scrollTop, 40);
+  eq("hiddenScrollHeight", hidden.scrollHeight, 200);
+  eq("hiddenChildScrolled", rect(hchild), "0,60,50,200");
+
+  // overflow: visible never scrolls.
+  visible.scrollTop = 30;
+  eq("visibleNoScroll", visible.scrollTop, 0);
+  eq("visibleScrollHeight", visible.scrollHeight, 200);
+
+  // Minimal scrollIntoView aligns an outside element to the padding origin.
+  const svLog = [];
+  sv.addEventListener("scroll", () => svLog.push("sv-scroll"));
+  sv2.scrollIntoView();
+  eq("scrollIntoViewTop", sv.scrollTop, 100);
+  eq("scrollIntoViewEvent", svLog.join(","), "sv-scroll");
+  eq("scrollIntoViewRect", rect(sv2), "0,300,50,100");
+  svLog.length = 0;
+  sv2.scrollIntoView({ block: "start" });
+  eq("scrollIntoViewNoOp", svLog.length, 0);
+
+  await app.openWindow({ title: "DOM", width: 400, height: 600 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "scroll test failed: {out:#?}"
+    );
+    for expected in [
+        "scrollWidth",
+        "scrollHeight",
+        "scrollTopClamped",
+        "clampedNoOpNoEvent",
+        "scrollLeftNoOverflow",
+        "childRectScrolled",
+        "offsetTopUnscrolled",
+        "scrollEventFired",
+        "hitAfterScroll",
+        "scrollToOptions",
+        "scrollByOptions",
+        "scrollToNaN",
+        "hiddenProgrammatic",
+        "visibleNoScroll",
+        "scrollIntoViewTop",
+        "scrollIntoViewEvent",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}

@@ -93,12 +93,24 @@ function wrap(id) {
   return wrapper;
 }
 
-function wrapAll(ids) {
-  const out = [];
-  for (const id of ids) {
-    out.push(wrap(id));
+// `NodeList` and `HTMLCollection` are `Array` subclasses: numeric indices,
+// `length`, iteration and `Array.isArray` work, and `item(i)` returns `null`
+// out of range. They are snapshots, not live collections.
+class NodeList extends Array {
+  item(index) {
+    const value = this[Number(index)];
+    return value === undefined ? null : value;
   }
-  return out;
+}
+
+class HTMLCollection extends NodeList {}
+
+function wrapList(ids, Collection) {
+  const list = new Collection();
+  for (const id of ids) {
+    list.push(wrap(id));
+  }
+  return list;
 }
 
 function reportListenerError(error) {
@@ -178,11 +190,11 @@ class Node extends PRELUDE_EVENT_TARGET {
   }
 
   get childNodes() {
-    return wrapAll(call("domChildNodes", this._handle()).ids);
+    return wrapList(call("domChildNodes", this._handle()).ids, NodeList);
   }
 
   get children() {
-    return wrapAll(call("domChildren", this._handle()).ids);
+    return wrapList(call("domChildren", this._handle()).ids, HTMLCollection);
   }
 
   get childElementCount() {
@@ -473,11 +485,13 @@ class Element extends Node {
   }
 
   get offsetLeft() {
-    return this.getBoundingClientRect().left;
+    const bounds = call("domLayoutBounds", this._handle()).bounds;
+    return bounds === null || bounds === undefined ? 0 : bounds.x;
   }
 
   get offsetTop() {
-    return this.getBoundingClientRect().top;
+    const bounds = call("domLayoutBounds", this._handle()).bounds;
+    return bounds === null || bounds === undefined ? 0 : bounds.y;
   }
 
   // Phase 1 defines the client box as the padding box: the border box minus
@@ -499,12 +513,80 @@ class Element extends Node {
     );
   }
 
+  get scrollTop() {
+    return call("domScrollMetrics", this._handle()).scrollTop;
+  }
+
+  set scrollTop(value) {
+    const top = scrollNumber(value, "Element.scrollTop");
+    const metrics = call("domScrollMetrics", this._handle());
+    this._applyScroll(metrics.scrollLeft, top);
+  }
+
+  get scrollLeft() {
+    return call("domScrollMetrics", this._handle()).scrollLeft;
+  }
+
+  set scrollLeft(value) {
+    const left = scrollNumber(value, "Element.scrollLeft");
+    const metrics = call("domScrollMetrics", this._handle());
+    this._applyScroll(left, metrics.scrollTop);
+  }
+
+  get scrollWidth() {
+    return call("domScrollMetrics", this._handle()).scrollWidth;
+  }
+
+  get scrollHeight() {
+    return call("domScrollMetrics", this._handle()).scrollHeight;
+  }
+
+  // A changed offset dispatches `scroll` synchronously here; browsers queue it
+  // to the next frame (documented phase-2 simplification).
+  _applyScroll(left, top) {
+    const result = call("domScrollTo", this._handle(), left, top);
+    if (result.changed === true) {
+      this.dispatchEvent(makeDomEvent("scroll", false, false));
+    }
+    return result;
+  }
+
+  scrollTo(first, second) {
+    const target = parseScrollArguments(first, second, "Element.scrollTo");
+    const metrics = call("domScrollMetrics", this._handle());
+    const left = target.left === undefined ? metrics.scrollLeft : target.left;
+    const top = target.top === undefined ? metrics.scrollTop : target.top;
+    this._applyScroll(left, top);
+  }
+
+  scrollBy(first, second) {
+    const delta = parseScrollArguments(first, second, "Element.scrollBy");
+    const metrics = call("domScrollMetrics", this._handle());
+    const left = metrics.scrollLeft + (delta.left === undefined ? 0 : delta.left);
+    const top = metrics.scrollTop + (delta.top === undefined ? 0 : delta.top);
+    this._applyScroll(left, top);
+  }
+
+  scrollIntoView(options) {
+    // Minimal phase-2 behaviour: `block`/`inline`/`behavior` are ignored and
+    // an element outside a scroller's padding box is aligned to its top/left
+    // origin; already visible elements do not scroll.
+    void options;
+    const result = call("domScrollIntoView", this._handle());
+    for (const id of result.scrolled) {
+      const node = wrap(id);
+      if (node !== null) {
+        node.dispatchEvent(makeDomEvent("scroll", false, false));
+      }
+    }
+  }
+
   querySelector(selector) {
     return wrap(call("domQuerySelector", this._handle(), String(selector)).id);
   }
 
   querySelectorAll(selector) {
-    return wrapAll(call("domQuerySelectorAll", this._handle(), String(selector)).ids);
+    return wrapList(call("domQuerySelectorAll", this._handle(), String(selector)).ids, NodeList);
   }
 
   matches(selector) {
@@ -512,7 +594,7 @@ class Element extends Node {
   }
 
   getElementsByTagName(tag) {
-    return wrapAll(call("domElementsByTag", this._handle(), String(tag)).ids);
+    return wrapList(call("domElementsByTag", this._handle(), String(tag)).ids, HTMLCollection);
   }
 }
 
@@ -679,11 +761,11 @@ class Document extends Node {
   }
 
   querySelectorAll(selector) {
-    return wrapAll(call("domQuerySelectorAll", this._handle(), String(selector)).ids);
+    return wrapList(call("domQuerySelectorAll", this._handle(), String(selector)).ids, NodeList);
   }
 
   getElementsByTagName(tag) {
-    return wrapAll(call("domElementsByTag", this._handle(), String(tag)).ids);
+    return wrapList(call("domElementsByTag", this._handle(), String(tag)).ids, HTMLCollection);
   }
 
   get title() {
@@ -829,7 +911,7 @@ function parseDeclarations(text) {
     if (colon === -1) {
       continue;
     }
-    const name = part.slice(0, colon).trim().toLowerCase();
+    const name = normalizePropertyName(part.slice(0, colon));
     if (name.length === 0) {
       continue;
     }
@@ -839,7 +921,7 @@ function parseDeclarations(text) {
       important = true;
       value = value.replace(/!important\s*$/i, "").trim();
     }
-    if (value.length === 0) {
+    if (value.length === 0 && !name.startsWith("--")) {
       continue;
     }
     const declaration = { name: name, value: value, important: important };
@@ -851,6 +933,13 @@ function parseDeclarations(text) {
     }
   }
   return declarations;
+}
+
+// CSS property names are ASCII case-insensitive, except custom properties
+// (`--name`), which keep their exact case.
+function normalizePropertyName(name) {
+  const text = String(name).trim();
+  return text.startsWith("--") ? text : text.toLowerCase();
 }
 
 function serializeDeclarations(declarations) {
@@ -886,7 +975,7 @@ function createStyleDeclaration(element) {
     },
 
     setProperty(name, value, priority = "") {
-      const property = String(name).trim().toLowerCase();
+      const property = normalizePropertyName(name);
       if (property.length === 0) {
         return;
       }
@@ -913,7 +1002,7 @@ function createStyleDeclaration(element) {
     },
 
     getPropertyValue(name) {
-      const property = String(name).trim().toLowerCase();
+      const property = normalizePropertyName(name);
       const declaration = parseDeclarations(element.getAttribute("style") ?? "").find(
         (entry) => entry.name === property,
       );
@@ -921,7 +1010,7 @@ function createStyleDeclaration(element) {
     },
 
     removeProperty(name) {
-      const property = String(name).trim().toLowerCase();
+      const property = normalizePropertyName(name);
       const declarations = parseDeclarations(element.getAttribute("style") ?? "");
       const index = declarations.findIndex((declaration) => declaration.name === property);
       if (index === -1) {
@@ -941,7 +1030,7 @@ function createStyleDeclaration(element) {
       if (key in object) {
         return object[key];
       }
-      return object.getPropertyValue(camelToKebab(key));
+      return object.getPropertyValue(key.startsWith("--") ? key : camelToKebab(key));
     },
     set(object, key, value) {
       if (key === "cssText") {
@@ -955,17 +1044,20 @@ function createStyleDeclaration(element) {
       if (typeof key !== "string") {
         return false;
       }
-      object.setProperty(camelToKebab(key), value === null || value === undefined ? "" : String(value));
+      const property = key.startsWith("--") ? key : camelToKebab(key);
+      object.setProperty(property, value === null || value === undefined ? "" : String(value));
       return true;
     },
   });
 }
 
-// Read-only computed style view over the host's serialized property map.
+// Read-only computed style view over the host's serialized property map,
+// which includes the element's resolved custom properties under their exact
+// `--name` keys.
 function createComputedStyle(styleMap) {
   const target = {
     getPropertyValue(name) {
-      const property = String(name).trim().toLowerCase();
+      const property = normalizePropertyName(name);
       return Object.prototype.hasOwnProperty.call(styleMap, property) ? styleMap[property] : "";
     },
   };
@@ -977,7 +1069,7 @@ function createComputedStyle(styleMap) {
       if (key in object) {
         return object[key];
       }
-      const property = camelToKebab(key);
+      const property = key.startsWith("--") ? key : camelToKebab(key);
       return Object.prototype.hasOwnProperty.call(styleMap, property) ? styleMap[property] : "";
     },
   });
@@ -1053,21 +1145,37 @@ function focusableAncestor(node) {
 
 // Host-dispatched input event (installed on globalThis by the module). The
 // payload carries the hit-tested target handle, DOM-local coordinates,
-// button/clickCount/modifiers for pointer events and key/modifiers for key
-// events.
+// button/clickCount/modifiers for pointer events, key/modifiers for key
+// events and deltaX/deltaY for wheel events. Returns a JSON string
+// `{"prevented": boolean}` so the host can run the wheel default scroll only
+// when `preventDefault()` was not called.
 function dispatchHostDomEvent(json) {
   const payload = JSON.parse(String(json));
   const kind = String(payload.kind);
   const target = wrap(payload.target);
   if (target === null || target === undefined) {
-    return;
+    return JSON.stringify({ prevented: false });
+  }
+  if (kind === "scroll") {
+    // `scroll` does not bubble and is not cancelable; capture listeners on
+    // ancestors still run through the DOM dispatcher.
+    target.dispatchEvent(makeDomEvent("scroll", false, false));
+    return JSON.stringify({ prevented: false });
   }
   if (kind === "keydown" || kind === "keyup") {
     const event = makeDomEvent(kind, true, true);
     event.key = payload.key === undefined || payload.key === null ? "" : String(payload.key);
     applyModifiers(event, payload.modifiers);
     target.dispatchEvent(event);
-    return;
+    return JSON.stringify({ prevented: event.defaultPrevented === true });
+  }
+  if (kind === "wheel") {
+    const event = makeDomEvent("wheel", true, true);
+    event.deltaX = Number.isFinite(payload.deltaX) ? payload.deltaX : 0;
+    event.deltaY = Number.isFinite(payload.deltaY) ? payload.deltaY : 0;
+    applyPointerFields(event, payload, target);
+    target.dispatchEvent(event);
+    return JSON.stringify({ prevented: event.defaultPrevented === true });
   }
   const event = makeDomEvent(kind, true, true);
   applyPointerFields(event, payload, target);
@@ -1082,6 +1190,33 @@ function dispatchHostDomEvent(json) {
     applyPointerFields(click, payload, target);
     target.dispatchEvent(click);
   }
+  return JSON.stringify({ prevented: event.defaultPrevented === true });
+}
+
+// CSSOM View `double` coercion: `Number(value)`, then non-finite values are a
+// `TypeError` (documented phase-2 rule; browsers normalise some non-finite
+// coordinates instead). A missing second coordinate of the two-argument form is
+// 0; absent `left`/`top` in the options form leave the current offset.
+function scrollNumber(value, method) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) {
+    throw new TypeError(`${method}: expected a finite number`);
+  }
+  return number;
+}
+
+function parseScrollArguments(first, second, method) {
+  if (first !== null && typeof first === "object") {
+    const options = first;
+    return {
+      left: options.left === undefined ? undefined : scrollNumber(options.left, method),
+      top: options.top === undefined ? undefined : scrollNumber(options.top, method),
+    };
+  }
+  return {
+    left: scrollNumber(first, method),
+    top: second === undefined ? 0 : scrollNumber(second, method),
+  };
 }
 
 function domRect(x, y, width, height) {
@@ -1164,6 +1299,8 @@ function installGlobals() {
   defineGlobal("Comment", Comment);
   defineGlobal("Document", Document);
   defineGlobal("DOMException", DOMException);
+  defineGlobal("NodeList", NodeList);
+  defineGlobal("HTMLCollection", HTMLCollection);
   if (globalThis.getComputedStyle !== getComputedStyle) {
     defineGlobal("getComputedStyle", getComputedStyle);
   }

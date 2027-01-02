@@ -1,4 +1,4 @@
-# DOM/CSS compatibility layer: phase 1 implementation plan
+# DOM/CSS compatibility layer: phase 1 implementation plan and phase 2 progress
 
 [ADR 030](adr/0030-dom-css-compatibility-layer.md) accepts an opt-in,
 host-owned DOM/CSS layer over GPUI and names five delivery phases. This note
@@ -60,13 +60,18 @@ joins them.
   the host dispatch entry and the `domView()` descriptor; GPUI `test-support`
   tests cover render/layout/resize, the GPUI measure, pointer/key routing,
   focus and timer-driven repaint.
+- Phase 2 slice 1 (CSS custom properties, scrollable overflow with `wheel` and
+  `scroll` events, `NodeList`/`HTMLCollection.item`) is implemented; see
+  "Phase 2" below for the decisions and the remaining limitations. Transforms/
+  stacking and observers are the next slices.
 
 **Phase-1 limitations recorded while implementing task 3:**
 
 - **DPI/scale:** the DOM viewport is the element's bounds in GPUI `Pixels` used
   as CSS px 1:1; there is no scale-factor conversion.
-- **No scroll state or wheel:** `overflow` only clips (no scroll offset), and no
-  wheel/scroll listener is attached; scroll metrics stay out of phase 1.
+- **No scroll state or wheel in phase 1:** `overflow` only clipped (no scroll
+  offset) and no wheel/scroll listener was attached; phase 2 slice 1 added both
+  (see "Phase 2" below).
 - **No pointer capture, hover/active state or `pointer-events`:** only
   `mousedown`/`mouseup`/`mousemove` are forwarded; `click` is dispatched on the
   mouseup hit target (no common-ancestor synthesis of the down/up targets) and
@@ -194,6 +199,13 @@ naming the DOM exception (`HierarchyRequestError`, `NotFoundError`,
     `Text { rect, text, style, color }`, each with the accumulated `clip:
     Option<Rect>` from `overflow: hidden|scroll|auto` ancestors. Later phases
     add stacking contexts, transforms and canvas items.
+- `scroll.rs` (phase 2)
+  - `ScrollState` (per-`DomId` `scroll_left`/`scroll_top`), `content_size`,
+    `metrics`, `scroll_to`, `wheel_scroll`, `effective_offset`,
+    `ancestor_scroll_translation`, `translated_bounds`, `scroll_into_view`,
+    `padding_box` and the `scrolls_programmatically`/`scrolls_by_wheel`
+    classification; `paint::build` and `paint::hit_test` take `&ScrollState`
+    and apply the same translation and clip.
 
 ## `crates/korvid` bridge and JS surface
 
@@ -273,15 +285,89 @@ naming the DOM exception (`HierarchyRequestError`, `NotFoundError`,
     as CSS strings; `style` camelCase properties round-trip through the `style`
     attribute but are not typed in the contract (`setProperty`/
     `getPropertyValue`/`removeProperty`/`cssText` are).
-  - Not exposed in phase 1: `innerText`, `NodeList.item`, `contenteditable`,
-    observers (`ResizeObserver`/`MutationObserver`), `tabIndex` accessors, CSSOM
-    stylesheet mutation, `innerHTML`/HTML parser, `document.write` and wheel
-    events. Task 3 added `focus`/`blur`/`document.activeElement`,
-    `document.elementFromPoint`, `domView()` and pointer/key event routing
-    through GPUI.
-- Pooled `NodeList`/HTMLCollection objects, observers and wheel/scroll state
-  follow in phase 2; a surface that is not implemented is omitted rather than
-  stubbed.
+  - Not exposed in phase 1: `innerText`, `contenteditable`, observers
+    (`ResizeObserver`/`MutationObserver`), `tabIndex` accessors, CSSOM
+    stylesheet mutation, `innerHTML`/HTML parser and `document.write`. Task 3
+    added `focus`/`blur`/`document.activeElement`, `document.elementFromPoint`,
+    `domView()` and pointer/key event routing through GPUI; phase 2 slice 1
+    added `NodeList`/`HTMLCollection`, custom properties, scroll and wheel.
+- Phase 2 slice 1 (custom properties, scrollable overflow, `NodeList.item`)
+  landed — see "Phase 2" below; transforms/stacking and observers are the next
+  slices.
+
+## Phase 2
+
+ADR 030's phase 2 is "CSS and layout toward the target". Slice 1 is
+implemented and covers CSS custom properties, scrollable overflow and
+`NodeList`/`HTMLCollection`; slice 2 (transforms/stacking contexts) and slice 3
+(observers) are next.
+
+- **CSS custom properties.** Declarations whose name starts with `--` parse
+  into raw token text with the name's case preserved and `!important` split
+  off (`--x:;` is a valid empty value; `--` alone is reserved and names with
+  non-identifier characters warn and drop). The cascade resolves custom
+  properties per element before normal declarations: inheritance from the
+  parent's computed map, lazy `var()` substitution (`var(--name, fallback)`
+  with nested fallbacks and balanced parentheses), dependency-cycle detection
+  (references inside fallbacks count) making cycle members
+  guaranteed-invalid, and re-parsing of substituted normal declarations so
+  shorthands expand after substitution (`padding: var(--p)` with `--p: 4px 8px`
+  works). A failed substitution or an unparseable substituted value makes the
+  property *unset* (inherit for inherited properties, initial otherwise) and
+  does not fall back to an earlier declaration. `ComputedStyle.custom_properties`
+  is exposed through `getComputedStyle(el).getPropertyValue("--name")` (exact
+  case; unknown → `""`); inline `style="--x: …"` and
+  `style.setProperty("--x", …)` keep case and propagate to descendants when
+  an ancestor's custom property changes (lazy parent-epoch invalidation).
+  Approximations: quoted strings are not scanned for `var()`, `url()` is not
+  special-cased, escapes are literal, `revert` is unsupported.
+- **Overflow and scrolling.** `web::ScrollState` (per-node offsets in px)
+  sits beside the layout engine; offsets never change layout sizes. A node's
+  content size is the union of its laid-out descendants' border boxes measured
+  from the padding-box origin and at least the padding-box (client) size;
+  offsets clamp per axis to `[0, max(0, scroll_size - client_size)]`.
+  `overflow: hidden` scrolls programmatically but not by wheel; `auto`/`scroll`
+  do both; `visible` never scrolls. Paint, `paint::hit_test` (backing
+  `elementFromPoint` and pointer routing) and `getBoundingClientRect`
+  (`domBounds`) translate descendants by each scrolling ancestor's offset and
+  clip to the scroller's padding box; `offsetLeft`/`offsetTop`
+  (`domLayoutBounds`) stay the un-scrolled viewport-relative layout box. New
+  bridge functions: `domScrollTo`, `domScrollMetrics`, `domScrollIntoView`,
+  `domLayoutBounds`. `Element` gains `scrollTop`/`scrollLeft` (clamped),
+  `scrollWidth`/`scrollHeight`, `scrollTo`/`scrollBy` (x/y or
+  `{ left?, top?, behavior? }`, `behavior` ignored, non-finite numbers throw
+  `TypeError`) and minimal `scrollIntoView`. The GPUI root attaches `on_scroll`:
+  `wheel` events bubble and are cancelable, carry `deltaX`/`deltaY` in CSS px
+  (`ScrollDelta::Lines` × 20 px/line) and `clientX`/`clientY`, and without
+  `preventDefault()` the host scrolls the nearest wheel-scrollable ancestor-or-
+  self and dispatches `scroll` on it (marking DOM windows dirty and bumping the
+  dirty generation). `scroll` does not bubble and is dispatched synchronously.
+- **`NodeList`/`HTMLCollection`.** `childNodes`/`querySelectorAll` return
+  `NodeList`; `children`/`getElementsByTagName` return `HTMLCollection`. Both
+  are `Array` subclasses (snapshot, not live) with `item(i)` returning `null`
+  out of range, installed as globals and declared in the contract.
+
+**Phase-2 limitations (slice 1):**
+
+- No scrollbars are drawn and there is no scrollbar gutter: `clientWidth`/
+  `clientHeight` remain the padding box.
+- `scroll` events are synchronous (end of the offset setter / wheel default
+  action), not queued to the next frame as in browsers.
+- Wheel `Lines` deltas convert at a fixed 20 CSS px per line; there is no
+  scroll chaining when the nearest wheel-scrollable ancestor is already
+  clamped; `overflow: hidden` is skipped by the wheel.
+- `scrollTo`/`scrollBy` ignore `behavior`; non-finite coordinates throw
+  `TypeError` (the chosen rule, not browser normalisation).
+- `scrollIntoView` ignores `block`/`inline`/`behavior` and only aligns top/left
+  to a scroller's padding-box origin when the element is outside the visible
+  area; there is no `offsetParent`.
+- A nested scroll container's scroll offset does not contribute to an
+  ancestor's content extent, and overflow clipped by a nested scroller still
+  counts in the outer extent.
+- Custom property escapes are literal, `var()` inside quoted strings is not
+  recognised, `url()` is not special-cased, and `revert` is unsupported.
+- Still ahead for phase 2: transforms/stacking (`z-index`, `opacity`) and
+  observers (`ResizeObserver`/`MutationObserver`).
 
 ## Task order
 

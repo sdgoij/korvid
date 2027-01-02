@@ -11,6 +11,17 @@
 //! Invalid declarations (unknown properties, unsupported units, malformed
 //! values) are dropped individually and reported as [`StyleParseWarning`]s;
 //! the rest of the rule still applies, matching CSS error recovery.
+//!
+//! **Custom properties.** A declaration whose name starts with `--` is a custom
+//! property: the name is kept exactly as written (case-sensitive), its value is
+//! stored as raw token text (trimmed, `!important` split off and recorded) and
+//! an empty value (`--x:;`) is valid. `--` alone is reserved by CSS Variables
+//! and rejected; escapes in names and values are not supported (the input is
+//! taken literally). A normal property whose value contains a `var()` function
+//! token is kept as an [`PropertyName::Unresolved`] declaration with its raw
+//! text; the cascade substitutes the `var()` functions and re-parses it (so a
+//! shorthand like `padding: var(--p)` expands after substitution). `var()`
+//! inside quoted strings is not recognised, and `url()` is not special-cased.
 
 use std::fmt;
 
@@ -368,11 +379,46 @@ pub enum Value {
     Visibility(Visibility),
 }
 
-/// One longhand declaration.
+/// What a declaration targets: a typed longhand, a case-sensitive custom
+/// property (`--name`), or a supported property whose raw value contains
+/// `var()` and is re-parsed in the cascade after substitution.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PropertyName {
+    Longhand(Property),
+    /// A custom property name including the leading `--`, case preserved.
+    Custom(String),
+    /// The lowercased name of a supported (shorthand or longhand) property
+    /// whose declaration value contains `var()`.
+    Unresolved(String),
+}
+
+/// A declaration value: parsed for plain declarations, raw token text for
+/// custom properties and `var()` declarations.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeclarationValue {
+    Typed(Value),
+    Raw(String),
+}
+
+// Ergonomic comparisons so tests can assert a declaration's longhand and typed
+// value directly (`assert_eq!(declaration.property, Property::Color)`).
+impl PartialEq<Property> for PropertyName {
+    fn eq(&self, other: &Property) -> bool {
+        matches!(self, Self::Longhand(property) if property == other)
+    }
+}
+
+impl PartialEq<Value> for DeclarationValue {
+    fn eq(&self, other: &Value) -> bool {
+        matches!(self, Self::Typed(value) if value == other)
+    }
+}
+
+/// One longhand, custom-property or unresolved (`var()`) declaration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Declaration {
-    pub property: Property,
-    pub value: Value,
+    pub property: PropertyName,
+    pub value: DeclarationValue,
     pub important: bool,
 }
 
@@ -404,7 +450,7 @@ fn invalid(property: &str, value: &str, detail: &str) -> String {
 
 /// The longhands a property name maps to, or `None` for an unsupported name.
 /// Shorthands list their expansion order; single properties list themselves.
-fn longhand_properties(name: &str) -> Option<&'static [Property]> {
+pub(crate) fn longhand_properties(name: &str) -> Option<&'static [Property]> {
     Some(match name {
         "display" => &[Property::Display],
         "position" => &[Property::Position],
@@ -1251,6 +1297,65 @@ fn find_declaration_colon(text: &str) -> Option<usize> {
     None
 }
 
+/// Whether `name` is a valid `<custom-property-name>`: `--` followed by at
+/// least one identifier character. `--` alone is reserved by CSS Variables;
+/// escapes are not supported and non-identifier characters are rejected.
+pub(crate) fn is_valid_custom_property_name(name: &str) -> bool {
+    match name.strip_prefix("--") {
+        Some(rest) => !rest.is_empty() && rest.chars().all(is_ident_char),
+        None => false,
+    }
+}
+
+/// Whether `text` contains a `var(` function token outside quoted strings. The
+/// token must not be preceded by an identifier character (`myvar(` is not a
+/// `var()`), and `var` is matched ASCII case-insensitively.
+fn contains_var_function(text: &str) -> bool {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut index = 0usize;
+    let mut quote: Option<char> = None;
+    while index < chars.len() {
+        let (byte_index, character) = chars[index];
+        if let Some(active) = quote {
+            if character == '\\' {
+                index += 2;
+                continue;
+            }
+            if character == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match character {
+            '"' | '\'' => {
+                quote = Some(character);
+                index += 1;
+            }
+            _ => {
+                if is_var_function_at(text, byte_index) {
+                    return true;
+                }
+                index += 1;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a `var(` function token starts at `byte_index` (the `v`), not
+/// preceded by an identifier character.
+pub(crate) fn is_var_function_at(text: &str, byte_index: usize) -> bool {
+    let bytes = text.as_bytes();
+    if byte_index + 4 > bytes.len() {
+        return false;
+    }
+    if !bytes[byte_index..byte_index + 3].eq_ignore_ascii_case(b"var") || bytes[byte_index + 3] != b'(' {
+        return false;
+    }
+    !text[..byte_index].chars().next_back().is_some_and(is_ident_char)
+}
+
 fn parse_declarations_at(source: &str, start_line: u32) -> ParsedDeclarations {
     let cleaned = strip_comments_preserving_lines(source);
     let mut declarations = Vec::new();
@@ -1266,18 +1371,38 @@ fn parse_declarations_at(source: &str, start_line: u32) -> ParsedDeclarations {
             });
             continue;
         };
-        let name = text[..colon].trim().to_ascii_lowercase();
+        let raw_name = text[..colon].trim();
         let raw_value = text[colon + 1..].trim();
         let (value_text, important) = split_important(raw_value);
-        if name.is_empty() {
+        if raw_name.is_empty() {
             warnings.push(StyleParseWarning {
                 line,
-                property: name,
+                property: String::new(),
                 value: value_text.to_owned(),
                 reason: "declaration has an empty property name".to_owned(),
             });
             continue;
         }
+        if raw_name.starts_with("--") {
+            if !is_valid_custom_property_name(raw_name) {
+                warnings.push(StyleParseWarning {
+                    line,
+                    property: raw_name.to_owned(),
+                    value: value_text.to_owned(),
+                    reason: "invalid custom property name".to_owned(),
+                });
+                continue;
+            }
+            // Custom properties are case-sensitive keyed and accept any
+            // (including empty) value text.
+            declarations.push(Declaration {
+                property: PropertyName::Custom(raw_name.to_owned()),
+                value: DeclarationValue::Raw(value_text.to_owned()),
+                important,
+            });
+            continue;
+        }
+        let name = raw_name.to_ascii_lowercase();
         if value_text.is_empty() {
             warnings.push(StyleParseWarning {
                 line,
@@ -1287,12 +1412,29 @@ fn parse_declarations_at(source: &str, start_line: u32) -> ParsedDeclarations {
             });
             continue;
         }
+        if contains_var_function(value_text) {
+            if longhand_properties(&name).is_none() {
+                warnings.push(StyleParseWarning {
+                    line,
+                    property: name.clone(),
+                    value: value_text.to_owned(),
+                    reason: format!("`{name}` is not a supported property"),
+                });
+                continue;
+            }
+            declarations.push(Declaration {
+                property: PropertyName::Unresolved(name),
+                value: DeclarationValue::Raw(value_text.to_owned()),
+                important,
+            });
+            continue;
+        }
         match parse_property_declaration(&name, value_text) {
             Ok(pairs) => {
                 for (property, value) in pairs {
                     declarations.push(Declaration {
-                        property,
-                        value,
+                        property: PropertyName::Longhand(property),
+                        value: DeclarationValue::Typed(value),
                         important,
                     });
                 }
@@ -1958,7 +2100,10 @@ mod tests {
             parsed
                 .declarations
                 .into_iter()
-                .map(|declaration| (declaration.property, declaration.value))
+                .map(|declaration| match (declaration.property, declaration.value) {
+                    (PropertyName::Longhand(property), DeclarationValue::Typed(value)) => (property, value),
+                    other => panic!("expected a typed longhand declaration, got {other:?}"),
+                })
                 .collect()
         }
         let one = values("5px", "margin");
@@ -2023,17 +2168,17 @@ mod tests {
             let parsed = parse_declarations(&format!("flex: {text};"));
             assert!(parsed.warnings.is_empty(), "unexpected warnings: {:?}", parsed.warnings);
             assert_eq!(parsed.declarations.len(), 3);
-            let grow = match parsed.declarations[0].value {
-                Value::Number(number) => number,
-                _ => panic!("flex-grow should be a number"),
+            let grow = match &parsed.declarations[0].value {
+                DeclarationValue::Typed(Value::Number(number)) => *number,
+                other => panic!("flex-grow should be a number, got {other:?}"),
             };
-            let shrink = match parsed.declarations[1].value {
-                Value::Number(number) => number,
-                _ => panic!("flex-shrink should be a number"),
+            let shrink = match &parsed.declarations[1].value {
+                DeclarationValue::Typed(Value::Number(number)) => *number,
+                other => panic!("flex-shrink should be a number, got {other:?}"),
             };
-            let basis = match parsed.declarations[2].value {
-                Value::Size(size) => size,
-                _ => panic!("flex-basis should be a size"),
+            let basis = match &parsed.declarations[2].value {
+                DeclarationValue::Typed(Value::Size(size)) => *size,
+                other => panic!("flex-basis should be a size, got {other:?}"),
             };
             (grow, shrink, basis)
         }
@@ -2056,7 +2201,10 @@ mod tests {
         let properties: Vec<Property> = parsed
             .declarations
             .iter()
-            .map(|declaration| declaration.property)
+            .map(|declaration| match declaration.property {
+                PropertyName::Longhand(property) => property,
+                ref other => panic!("expected a longhand declaration, got {other:?}"),
+            })
             .collect();
         assert_eq!(
             properties,
@@ -2133,7 +2281,11 @@ mod tests {
         assert!(parsed.warnings.is_empty(), "unexpected warnings: {:?}", parsed.warnings);
         assert_eq!(parsed.declarations.len(), 8);
         for declaration in &parsed.declarations[0..4] {
-            assert!(!declaration.property.is_inherited());
+            let property = match declaration.property {
+                PropertyName::Longhand(property) => property,
+                ref other => panic!("expected a longhand declaration, got {other:?}"),
+            };
+            assert!(!property.is_inherited());
             assert_eq!(declaration.value, Value::Inherit);
         }
         for declaration in &parsed.declarations[4..8] {
@@ -2183,7 +2335,10 @@ mod tests {
                 .declarations
                 .iter()
                 .filter(|declaration| declaration.property == property)
-                .map(|declaration| declaration.value.clone())
+                .map(|declaration| match &declaration.value {
+                    DeclarationValue::Typed(value) => value.clone(),
+                    other => panic!("expected a typed value, got {other:?}"),
+                })
                 .skip(index)
                 .collect()
         };
@@ -2231,7 +2386,10 @@ mod tests {
                 .iter()
                 .rev()
                 .find(|declaration| declaration.property == property)
-                .map(|declaration| declaration.value.clone())
+                .map(|declaration| match &declaration.value {
+                    DeclarationValue::Typed(value) => value.clone(),
+                    other => panic!("expected a typed value, got {other:?}"),
+                })
         };
         let important_top = parsed
             .declarations
@@ -2300,5 +2458,99 @@ mod tests {
         assert_eq!(parsed.declarations[0].value, Value::FontSize(FontSizeValue::Px(12.0)));
         assert_eq!(parsed.declarations[1].value, Value::FontSize(FontSizeValue::Rem(2.0)));
         assert_eq!(parsed.declarations[2].value, Value::FontSize(FontSizeValue::Em(1.5)));
+    }
+
+    #[test]
+    fn custom_properties_keep_case_raw_values_and_importance() {
+        let parsed = parse_declarations("--Foo: 1px; --foo: red; --empty:; --spaced: 4px   8px !important;");
+        assert!(parsed.warnings.is_empty(), "unexpected warnings: {:?}", parsed.warnings);
+        assert_eq!(parsed.declarations.len(), 4);
+        match (&parsed.declarations[0].property, &parsed.declarations[0].value) {
+            (PropertyName::Custom(name), DeclarationValue::Raw(raw)) => {
+                assert_eq!(name, "--Foo", "custom property names are case-sensitive");
+                assert_eq!(raw, "1px");
+            }
+            other => panic!("expected a custom property, got {other:?}"),
+        }
+        match &parsed.declarations[1].property {
+            PropertyName::Custom(name) => assert_eq!(name, "--foo"),
+            other => panic!("expected a custom property, got {other:?}"),
+        }
+        match &parsed.declarations[2].value {
+            DeclarationValue::Raw(raw) => assert_eq!(raw, "", "an empty custom property value is valid"),
+            other => panic!("expected a raw value, got {other:?}"),
+        }
+        assert!(!parsed.declarations[2].important);
+        match &parsed.declarations[3].value {
+            DeclarationValue::Raw(raw) => assert_eq!(raw, "4px   8px", "raw token text keeps inner whitespace"),
+            other => panic!("expected a raw value, got {other:?}"),
+        }
+        assert!(parsed.declarations[3].important, "!important is stripped and recorded");
+        assert_ne!(parsed.declarations[0].property, parsed.declarations[1].property);
+    }
+
+    #[test]
+    fn reserved_and_malformed_custom_property_names_warn_and_drop() {
+        let parsed = parse_declarations("--: red; --has space: red; ---: blue; color: green;");
+        assert_eq!(
+            parsed.declarations.len(),
+            2,
+            "only `---` and `color` survive: {parsed:?}"
+        );
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.property == "--" && warning.reason.contains("invalid custom property name"))
+        );
+        assert!(parsed.warnings.iter().any(
+            |warning| warning.property == "--has space" && warning.reason.contains("invalid custom property name")
+        ));
+        match &parsed.declarations[0].property {
+            PropertyName::Custom(name) => assert_eq!(name, "---"),
+            other => panic!("expected a custom property, got {other:?}"),
+        }
+        assert_eq!(parsed.declarations[1].property, Property::Color);
+    }
+
+    #[test]
+    fn var_declarations_stay_unresolved_with_raw_text() {
+        let parsed =
+            parse_declarations("padding: var(--p); color: red; width: calc(var(--w) * 2); font-family: \"var(--x)\";");
+        assert!(parsed.warnings.is_empty(), "unexpected warnings: {:?}", parsed.warnings);
+        assert_eq!(parsed.declarations.len(), 4);
+        match (&parsed.declarations[0].property, &parsed.declarations[0].value) {
+            (PropertyName::Unresolved(name), DeclarationValue::Raw(raw)) => {
+                assert_eq!(name, "padding", "the source shorthand name is kept for re-parsing");
+                assert_eq!(raw, "var(--p)");
+            }
+            other => panic!("expected an unresolved declaration, got {other:?}"),
+        }
+        assert_eq!(parsed.declarations[1].property, Property::Color);
+        match &parsed.declarations[2].property {
+            PropertyName::Unresolved(name) => assert_eq!(name, "width"),
+            other => panic!("expected an unresolved declaration, got {other:?}"),
+        }
+        // var() inside a quoted string is not recognised (the string parses as
+        // a normal font-family value).
+        match &parsed.declarations[3].property {
+            PropertyName::Longhand(property) => assert_eq!(*property, Property::FontFamily),
+            other => panic!("expected font-family to parse as a longhand, got {other:?}"),
+        }
+        // `myvar(` is not a var() function token: the declaration parses as a
+        // normal margin value and fails with a warning.
+        let not_a_var = parse_declarations("margin: myvar(--x);");
+        assert_eq!(not_a_var.warnings.len(), 1, "{not_a_var:?}");
+        assert_eq!(not_a_var.warnings[0].property, "margin");
+    }
+
+    #[test]
+    fn var_in_unsupported_property_warns_and_drops() {
+        let parsed = parse_declarations("foo: var(--x); color: var(--y);");
+        assert_eq!(parsed.declarations.len(), 1);
+        assert_eq!(parsed.warnings.len(), 1);
+        assert_eq!(parsed.warnings[0].property, "foo");
+        assert!(parsed.warnings[0].reason.contains("not a supported property"));
+        assert!(matches!(parsed.declarations[0].property, PropertyName::Unresolved(ref name) if name == "color"));
     }
 }

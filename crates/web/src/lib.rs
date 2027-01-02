@@ -11,22 +11,29 @@
 //! - [`css`]: selector, stylesheet and declaration parsing into typed values.
 //! - [`style`]: colours, computed styles, UA defaults and the cascade engine.
 //! - [`layout`]: DOM-to-Taffy mapping, dirty tracking and viewport bounds.
+//! - [`scroll`]: per-node scroll offsets, content extent and scroll classification.
 //! - [`paint`]: the paint display list built from a flushed layout.
 
 pub mod css;
 pub mod dom;
 pub mod layout;
 pub mod paint;
+pub mod scroll;
 pub mod style;
 
 pub use crate::css::{
-    Combinator, CompoundSelector, Declaration, ParsedDeclarations, ParsedStylesheet, Property, Selector, SelectorError,
-    SelectorList, Specificity, StyleParseWarning, StyleRule, Value, parse_declarations, parse_selector_list,
-    parse_stylesheet,
+    Combinator, CompoundSelector, Declaration, DeclarationValue, ParsedDeclarations, ParsedStylesheet, Property,
+    PropertyName, Selector, SelectorError, SelectorList, Specificity, StyleParseWarning, StyleRule, Value,
+    parse_declarations, parse_selector_list, parse_stylesheet,
 };
 pub use crate::dom::{Dom, DomError, DomId, Node, NodeKind};
 pub use crate::layout::{FixedWidthMeasure, LayoutEngine, Rect, TextMeasure, TextStyle};
 pub use crate::paint::{PaintItem, PaintList, build as build_paint_list, hit_test};
+pub use crate::scroll::{
+    ScrollMetrics, ScrollOffset, ScrollResult, ScrollState, ancestor_scroll_translation, content_size,
+    effective_offset, metrics as scroll_metrics, padding_box, scroll_into_view, scroll_to, translated_bounds,
+    wheel_scroll,
+};
 pub use crate::style::{
     AddedRule, AlignItems, AlignSelf, BorderStyle, BoxSizing, ComputedStyle, Display, Edges, FlexDirection, FlexWrap,
     FontSizeValue, JustifyContent, LengthValue, LineHeight, Overflow, Position, ROOT_FONT_SIZE_PX, Rgba, RuleId,

@@ -10,11 +10,32 @@
 //! Cascade order (lowest to highest): UA normal, author normal (sorted by
 //! specificity then source order), inline normal, author `!important`, inline
 //! `!important`, UA `!important`. There are no animations or transitions.
+//!
+//! **Custom properties and `var()`.** A custom property (`--name`) is
+//! case-sensitive, inherits by default and keeps raw token text. The cascade
+//! resolves an element's custom properties first: parent values are inherited,
+//! winning local declarations override them (or remove them when the value is
+//! the guaranteed-invalid value), `var()` functions inside custom values are
+//! substituted lazily, and any set of custom properties that forms a
+//! dependency cycle (references count in fallbacks too) computes to the
+//! guaranteed-invalid value. A normal declaration whose raw value contains
+//! `var()` is substituted against the resolved custom map and re-parsed after
+//! substitution, so shorthands expand then (`padding: var(--p)` with
+//! `--p: 4px 8px` works). A `var()` referencing an undefined or
+//! guaranteed-invalid custom property without a fallback, or a substituted
+//! value that does not parse, makes the declaration invalid at computed-value
+//! time: the longhand becomes *unset* (inherited properties inherit, others
+//! revert to initial) and it does not fall back to an earlier declaration.
+//!
+//! Approximations (documented in the ADR 030 amendment): escapes are treated
+//! literally, `var()` inside quoted strings is ignored, `url()` is not
+//! special-cased, and `revert` is not a supported CSS-wide keyword.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::css::{
-    Declaration, ParsedStylesheet, Property, SelectorError, StyleParseWarning, StyleRule, Value, parse_declarations,
+    Declaration, DeclarationValue, ParsedStylesheet, Property, PropertyName, SelectorError, StyleParseWarning,
+    StyleRule, Value, is_valid_custom_property_name, is_var_function_at, longhand_properties, parse_declarations,
     parse_selector_list,
 };
 use crate::dom::{Dom, DomId, NodeKind};
@@ -459,6 +480,11 @@ pub struct ComputedStyle {
     pub text_align: TextAlign,
     pub white_space: WhiteSpace,
     pub visibility: Visibility,
+    /// The element's resolved custom properties (`--name` → substituted value
+    /// text). Custom properties inherit; a name absent from the map has the
+    /// CSS guaranteed-invalid value (undefined, or invalid at computed-value
+    /// time).
+    pub custom_properties: BTreeMap<String, String>,
 }
 
 impl ComputedStyle {
@@ -509,6 +535,7 @@ impl ComputedStyle {
             text_align: TextAlign::Left,
             white_space: WhiteSpace::Normal,
             visibility: Visibility::Visible,
+            custom_properties: BTreeMap::new(),
         }
     }
 }
@@ -558,8 +585,8 @@ const HIDDEN_TAGS: &[&str] = &["head", "script", "style", "title", "meta", "link
 
 fn ua(property: Property, value: Value) -> Declaration {
     Declaration {
-        property,
-        value,
+        property: PropertyName::Longhand(property),
+        value: DeclarationValue::Typed(value),
         important: false,
     }
 }
@@ -757,6 +784,18 @@ impl<'a> StyleBuild<'a> {
         }
     }
 
+    /// CSS `unset`: inherited properties take the parent value, every other
+    /// property reverts to its initial value. A declaration that is invalid at
+    /// computed-value time (a failed `var()` or an unparseable substitution)
+    /// leaves its longhand unset.
+    fn apply_unset(&mut self, property: Property) {
+        if INHERITED_PROPERTIES.contains(&property) {
+            self.inherit(property);
+        } else {
+            self.initial(property);
+        }
+    }
+
     /// Writes a typed value onto its property. A (property, value) pair from a
     /// different property kind is ignored; the parser only produces matching
     /// pairs.
@@ -857,12 +896,382 @@ impl<'a> StyleBuild<'a> {
 }
 
 #[derive(Debug, Clone)]
+enum CascadeTarget {
+    Longhand { property: Property, value: Value },
+    Custom { name: String, raw: String },
+    Unresolved { name: String, raw: String },
+}
+
+#[derive(Debug, Clone)]
 struct Candidate {
-    property: Property,
-    value: Value,
+    target: CascadeTarget,
     tier: u8,
     specificity: crate::css::Specificity,
     order: u32,
+}
+
+fn cascade_target(declaration: &Declaration) -> Option<CascadeTarget> {
+    match (&declaration.property, &declaration.value) {
+        (PropertyName::Longhand(property), DeclarationValue::Typed(value)) => Some(CascadeTarget::Longhand {
+            property: *property,
+            value: value.clone(),
+        }),
+        (PropertyName::Custom(name), DeclarationValue::Raw(raw)) => Some(CascadeTarget::Custom {
+            name: name.clone(),
+            raw: raw.clone(),
+        }),
+        (PropertyName::Unresolved(name), DeclarationValue::Raw(raw)) => Some(CascadeTarget::Unresolved {
+            name: name.clone(),
+            raw: raw.clone(),
+        }),
+        _ => None,
+    }
+}
+
+enum WinnerValue {
+    Typed(Value),
+    Unresolved { name: String, raw: String },
+}
+
+#[derive(Clone)]
+enum DeclaredCustom {
+    Value(String),
+    Inherit,
+    Initial,
+}
+
+/// Resolves the custom properties of one element: the parent's computed map
+/// with this element's winning `--name` declarations applied and substituted.
+/// A declaration whose value is invalid at computed-value time (a failed
+/// `var()` or a dependency cycle) removes an inherited entry: the element's
+/// custom property then has the guaranteed-invalid value.
+fn resolve_custom_properties(
+    parent: Option<&BTreeMap<String, String>>,
+    winners: &[(String, String)],
+) -> BTreeMap<String, String> {
+    let mut declared: HashMap<String, DeclaredCustom> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for (name, raw) in winners {
+        let trimmed = raw.trim();
+        let entry = if trimmed.eq_ignore_ascii_case("inherit") || trimmed.eq_ignore_ascii_case("unset") {
+            DeclaredCustom::Inherit
+        } else if trimmed.eq_ignore_ascii_case("initial") {
+            DeclaredCustom::Initial
+        } else {
+            DeclaredCustom::Value(raw.clone())
+        };
+        if !declared.contains_key(name) {
+            order.push(name.clone());
+        }
+        declared.insert(name.clone(), entry);
+    }
+    // Dependency graph over this element's declarations. References inside
+    // fallbacks count as edges (CSS Variables), so a cycle through a fallback
+    // makes every member guaranteed-invalid even when the fallback is unused.
+    let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+    for (name, declared_value) in &declared {
+        if let DeclaredCustom::Value(raw) = declared_value {
+            let mut references = Vec::new();
+            collect_var_references(raw, &mut references);
+            let local: Vec<String> = references
+                .into_iter()
+                .filter(|reference| declared.contains_key(reference))
+                .collect();
+            edges.insert(name.clone(), local);
+        }
+    }
+    let cyclic = find_cycles(&order, &edges);
+    let mut scope = CustomScope {
+        declared,
+        cyclic,
+        parent,
+        memo: HashMap::new(),
+    };
+    let mut map: BTreeMap<String, String> = parent.cloned().unwrap_or_default();
+    for name in &order {
+        match scope.resolve(name) {
+            Some(value) => {
+                map.insert(name.clone(), value);
+            }
+            None => {
+                map.remove(name);
+            }
+        }
+    }
+    map
+}
+
+struct CustomScope<'a> {
+    declared: HashMap<String, DeclaredCustom>,
+    cyclic: HashSet<String>,
+    parent: Option<&'a BTreeMap<String, String>>,
+    memo: HashMap<String, Option<String>>,
+}
+
+impl CustomScope<'_> {
+    fn resolve(&mut self, name: &str) -> Option<String> {
+        if let Some(cached) = self.memo.get(name) {
+            return cached.clone();
+        }
+        let entry = self.declared.get(name).cloned();
+        let resolved = if self.cyclic.contains(name) {
+            None
+        } else {
+            match entry {
+                Some(DeclaredCustom::Value(raw)) => {
+                    substitute_var_functions(&raw, &mut |referenced| self.resolve(referenced))
+                }
+                Some(DeclaredCustom::Inherit) => self.parent.and_then(|map| map.get(name).cloned()),
+                Some(DeclaredCustom::Initial) => None,
+                None => self.parent.and_then(|map| map.get(name).cloned()),
+            }
+        };
+        self.memo.insert(name.to_owned(), resolved.clone());
+        resolved
+    }
+}
+
+/// Finds every local custom property that takes part in a dependency cycle.
+fn find_cycles(order: &[String], edges: &HashMap<String, Vec<String>>) -> HashSet<String> {
+    fn visit(
+        node: &str,
+        edges: &HashMap<String, Vec<String>>,
+        state: &mut HashMap<String, u8>,
+        stack: &mut Vec<String>,
+        members: &mut HashSet<String>,
+    ) {
+        let current = state.get(node).copied().unwrap_or(0);
+        if current == 2 {
+            return;
+        }
+        if current == 1 {
+            if let Some(start) = stack.iter().position(|entry| entry == node) {
+                for member in &stack[start..] {
+                    members.insert(member.clone());
+                }
+            }
+            return;
+        }
+        state.insert(node.to_owned(), 1);
+        stack.push(node.to_owned());
+        if let Some(targets) = edges.get(node) {
+            for target in targets {
+                visit(target, edges, state, stack, members);
+            }
+        }
+        stack.pop();
+        state.insert(node.to_owned(), 2);
+    }
+    let mut state = HashMap::new();
+    let mut members = HashSet::new();
+    for node in order {
+        let mut stack = Vec::new();
+        visit(node, edges, &mut state, &mut stack, &mut members);
+    }
+    members
+}
+
+/// Collects every custom property name referenced by a `var()` function in
+/// `text` (outside quoted strings), descending into fallbacks.
+fn collect_var_references(text: &str, out: &mut Vec<String>) {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut index = 0usize;
+    let mut quote: Option<char> = None;
+    while index < chars.len() {
+        let (byte_index, character) = chars[index];
+        if let Some(active) = quote {
+            if character == '\\' {
+                index += 2;
+                continue;
+            }
+            if character == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match character {
+            '"' | '\'' => {
+                quote = Some(character);
+                index += 1;
+            }
+            _ => {
+                if is_var_function_at(text, byte_index) {
+                    let open = byte_index + 3;
+                    if let Some(close) = closing_paren(text, open) {
+                        let inner = &text[open + 1..close];
+                        let (name, fallback) = split_var_arguments(inner);
+                        if is_valid_custom_property_name(name) {
+                            out.push(name.to_owned());
+                        }
+                        if let Some(fallback) = fallback {
+                            collect_var_references(fallback, out);
+                        }
+                        while index < chars.len() && chars[index].0 <= close {
+                            index += 1;
+                        }
+                        continue;
+                    }
+                }
+                index += 1;
+            }
+        }
+    }
+}
+
+/// The byte index of the `)` matching the `(` at `open_byte`, respecting
+/// nested parentheses and quoted strings.
+fn closing_paren(text: &str, open_byte: usize) -> Option<usize> {
+    if text.as_bytes().get(open_byte) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 1u32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (offset, character) in text[open_byte + 1..].char_indices() {
+        let index = open_byte + 1 + offset;
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == active {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '"' | '\'' => quote = Some(character),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Splits the argument list of a `var()` function at its first top-level comma
+/// into the custom property name and the optional fallback text.
+fn split_var_arguments(inner: &str) -> (&str, Option<&str>) {
+    let mut depth = 0u32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, character) in inner.char_indices() {
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == active {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '"' | '\'' => quote = Some(character),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => return (inner[..index].trim(), Some(&inner[index + 1..])),
+            _ => {}
+        }
+    }
+    (inner.trim(), None)
+}
+
+/// Replaces every `var()` function in `text` with the value returned by
+/// `resolve` (or its fallback when `resolve` returns `None`). Returns `None`
+/// when a `var()` has no usable fallback or is malformed.
+fn substitute_var_functions(text: &str, resolve: &mut dyn FnMut(&str) -> Option<String>) -> Option<String> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    let mut quote: Option<char> = None;
+    while index < chars.len() {
+        let (byte_index, character) = chars[index];
+        if let Some(active) = quote {
+            out.push(character);
+            if character == '\\' {
+                if let Some(&(_, escaped)) = chars.get(index + 1) {
+                    out.push(escaped);
+                    index += 2;
+                    continue;
+                }
+            } else if character == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match character {
+            '"' | '\'' => {
+                quote = Some(character);
+                out.push(character);
+                index += 1;
+            }
+            _ => {
+                if is_var_function_at(text, byte_index) {
+                    let open = byte_index + 3;
+                    let close = closing_paren(text, open)?;
+                    let inner = &text[open + 1..close];
+                    let substituted = resolve_var_arguments(inner, resolve)?;
+                    out.push_str(&substituted);
+                    while index < chars.len() && chars[index].0 <= close {
+                        index += 1;
+                    }
+                    continue;
+                }
+                out.push(character);
+                index += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn resolve_var_arguments(inner: &str, resolve: &mut dyn FnMut(&str) -> Option<String>) -> Option<String> {
+    let (name, fallback) = split_var_arguments(inner);
+    if !is_valid_custom_property_name(name) {
+        return None;
+    }
+    if let Some(value) = resolve(name) {
+        return Some(value);
+    }
+    match fallback {
+        Some(fallback) => substitute_var_functions(fallback.trim(), resolve),
+        None => None,
+    }
+}
+
+/// Parsed longhands of one substituted `var()` declaration, or `None` when the
+/// declaration is invalid at computed-value time.
+type ResolvedUnresolved = Option<Vec<(Property, Value)>>;
+
+/// Substitutes `var()` in an unresolved declaration and parses the result.
+/// `None` means the declaration is invalid at computed-value time.
+fn resolve_unresolved_declaration(
+    name: &str,
+    raw: &str,
+    custom: &BTreeMap<String, String>,
+) -> Option<Vec<(Property, Value)>> {
+    let substituted = substitute_var_functions(raw, &mut |referenced| custom.get(referenced).cloned())?;
+    let parsed = parse_declarations(&format!("{name}: {substituted}"));
+    if !parsed.warnings.is_empty() || parsed.declarations.is_empty() {
+        return None;
+    }
+    let mut pairs = Vec::with_capacity(parsed.declarations.len());
+    for declaration in parsed.declarations {
+        if let (PropertyName::Longhand(property), DeclarationValue::Typed(value)) =
+            (declaration.property, declaration.value)
+        {
+            pairs.push((property, value));
+        }
+    }
+    if pairs.is_empty() { None } else { Some(pairs) }
 }
 
 /// Computes one node's style from UA defaults, matching author rules (sorted
@@ -887,14 +1296,15 @@ fn compute_style(
             } else {
                 TIER_UA_NORMAL
             };
-            candidates.push(Candidate {
-                property: declaration.property,
-                value: declaration.value,
-                tier,
-                specificity: crate::css::Specificity::default(),
-                order,
-            });
-            order = order.saturating_add(1);
+            if let Some(target) = cascade_target(&declaration) {
+                candidates.push(Candidate {
+                    target,
+                    tier,
+                    specificity: crate::css::Specificity::default(),
+                    order,
+                });
+                order = order.saturating_add(1);
+            }
         }
         for rule in rules {
             let Some(specificity) = rule.selector.matching_specificity(dom, node) else {
@@ -906,46 +1316,107 @@ fn compute_style(
                 } else {
                     TIER_AUTHOR_NORMAL
                 };
-                candidates.push(Candidate {
-                    property: declaration.property,
-                    value: declaration.value.clone(),
-                    tier,
-                    specificity,
-                    order,
-                });
-                order = order.saturating_add(1);
+                if let Some(target) = cascade_target(declaration) {
+                    candidates.push(Candidate {
+                        target,
+                        tier,
+                        specificity,
+                        order,
+                    });
+                    order = order.saturating_add(1);
+                }
             }
         }
         if let Some(style_attribute) = dom.get_attribute(node, "style") {
             let parsed = parse_declarations(style_attribute);
             warnings.extend(parsed.warnings);
-            for declaration in parsed.declarations {
+            for declaration in &parsed.declarations {
                 let tier = if declaration.important {
                     TIER_INLINE_IMPORTANT
                 } else {
                     TIER_INLINE_NORMAL
                 };
-                candidates.push(Candidate {
-                    property: declaration.property,
-                    value: declaration.value,
-                    tier,
-                    specificity: crate::css::Specificity::default(),
-                    order,
-                });
-                order = order.saturating_add(1);
+                if let Some(target) = cascade_target(declaration) {
+                    candidates.push(Candidate {
+                        target,
+                        tier,
+                        specificity: crate::css::Specificity::default(),
+                        order,
+                    });
+                    order = order.saturating_add(1);
+                }
             }
         }
     }
 
     candidates.sort_by_key(|candidate| (candidate.tier, candidate.specificity, candidate.order));
+
+    // Custom properties resolve first: their substituted values feed the
+    // normal declarations whose raw text contains `var()`.
+    let mut custom_winners: Vec<(String, String)> = Vec::new();
+    for candidate in &candidates {
+        if let CascadeTarget::Custom { name, raw } = &candidate.target {
+            match custom_winners.iter_mut().find(|(existing, _)| existing == name) {
+                Some(entry) => entry.1 = raw.clone(),
+                None => custom_winners.push((name.clone(), raw.clone())),
+            }
+        }
+    }
+    let custom_map = resolve_custom_properties(parent.map(|style| &style.custom_properties), &custom_winners);
+
+    // The winning declaration per longhand (the last candidate in cascade
+    // order). A `var()` declaration claims every longhand its source name
+    // expands to, so a later longhand declaration still wins its own axis.
+    let mut winners: HashMap<Property, WinnerValue> = HashMap::new();
+    for candidate in candidates {
+        match candidate.target {
+            CascadeTarget::Longhand { property, value } => {
+                winners.insert(property, WinnerValue::Typed(value));
+            }
+            CascadeTarget::Unresolved { name, raw } => {
+                let Some(longhands) = longhand_properties(&name) else {
+                    continue;
+                };
+                for &property in longhands {
+                    winners.insert(
+                        property,
+                        WinnerValue::Unresolved {
+                            name: name.clone(),
+                            raw: raw.clone(),
+                        },
+                    );
+                }
+            }
+            CascadeTarget::Custom { .. } => {}
+        }
+    }
+
     let mut build = StyleBuild::new(parent);
+    build.style.custom_properties = custom_map.clone();
     if is_document {
         // The document node is not an element, so no UA or author rule styles
         // it; the layout root is always a block box.
         build.style.display = Display::Block;
     }
-    for candidate in &candidates {
-        build.apply(candidate.property, &candidate.value);
+    let mut resolved_cache: HashMap<(String, String), ResolvedUnresolved> = HashMap::new();
+    for (property, winner) in winners {
+        match winner {
+            WinnerValue::Typed(value) => build.apply(property, &value),
+            WinnerValue::Unresolved { name, raw } => {
+                let key = (name.clone(), raw.clone());
+                let parsed = resolved_cache
+                    .entry(key)
+                    .or_insert_with(|| resolve_unresolved_declaration(&name, &raw, &custom_map));
+                let value = parsed
+                    .as_ref()
+                    .and_then(|pairs| pairs.iter().find(|(candidate, _)| *candidate == property))
+                    .map(|(_, value)| value.clone());
+                match value {
+                    Some(value) => build.apply(property, &value),
+                    None => build.apply_unset(property),
+                }
+            }
+        }
     }
     Some((build.finish(), warnings))
 }
@@ -1615,5 +2086,226 @@ mod tests {
         assert_eq!(text_style.color, Rgba::parse("green").unwrap_or(Rgba::BLACK));
         assert!(approx(text_style.font_size, 18.0));
         assert_eq!(text_style.display, Display::Inline);
+    }
+
+    fn custom(style: &ComputedStyle, name: &str) -> Option<String> {
+        style.custom_properties.get(name).cloned()
+    }
+
+    #[test]
+    fn custom_properties_inherit_substitute_fallbacks_and_nest() {
+        let (mut dom, _, body) = tree();
+        let outer = child(&mut dom, body, "div", Some("outer"));
+        let inner = child(&mut dom, outer, "div", Some("inner"));
+        let mut engine = engine_with(
+            "#outer { --color: red; --size: 4px; --alias: var(--color); color: var(--alias); }
+             #inner { --color: blue; color: var(--color); --comma: var(--missing, 1px, 2px);
+                      --nested: var(--missing, var(--size, 9px)); }",
+        );
+        let outer_style = style_of(&mut engine, &dom, outer);
+        assert_eq!(outer_style.color, Rgba::parse("red").unwrap_or(Rgba::BLACK));
+        assert_eq!(custom(&outer_style, "--color").as_deref(), Some("red"));
+        assert_eq!(
+            custom(&outer_style, "--alias").as_deref(),
+            Some("red"),
+            "custom property values substitute var() at computed-value time"
+        );
+        let inner_style = style_of(&mut engine, &dom, inner);
+        assert_eq!(
+            inner_style.color,
+            Rgba::parse("blue").unwrap_or(Rgba::BLACK),
+            "the descendant override changes the resolved value"
+        );
+        assert_eq!(
+            custom(&inner_style, "--size").as_deref(),
+            Some("4px"),
+            "custom properties inherit by default"
+        );
+        assert_eq!(custom(&inner_style, "--color").as_deref(), Some("blue"));
+        assert_eq!(
+            custom(&inner_style, "--comma").as_deref(),
+            Some("1px, 2px"),
+            "a fallback may contain commas"
+        );
+        assert_eq!(
+            custom(&inner_style, "--nested").as_deref(),
+            Some("4px"),
+            "fallbacks nest var() references"
+        );
+    }
+
+    #[test]
+    fn undefined_and_invalid_var_make_the_property_unset() {
+        let (mut dom, _, body) = tree();
+        let outer = child(&mut dom, body, "div", Some("outer"));
+        let mut engine =
+            engine_with("#outer { color: red; color: var(--undefined); background-color: var(--undefined); }");
+        let style = style_of(&mut engine, &dom, outer);
+        assert_eq!(
+            style.color,
+            Rgba::BLACK,
+            "a failed var() unsets an inherited property (inherit from parent) instead of keeping red"
+        );
+        assert_eq!(
+            style.background_color,
+            Rgba::TRANSPARENT,
+            "non-inherited reverts to initial"
+        );
+        // A fallback with a usable value keeps the declaration valid.
+        let fallback = child(&mut dom, body, "div", Some("fallback"));
+        engine.set_stylesheet(crate::css::parse_stylesheet(
+            "#fallback { color: var(--missing, orange); background-color: var(--missing, #010203); }",
+        ));
+        let style = style_of(&mut engine, &dom, fallback);
+        assert_eq!(style.color, Rgba::parse("orange").unwrap_or(Rgba::BLACK));
+        assert_eq!(style.background_color, Rgba::from_rgba8([1, 2, 3, 255]));
+        // A substituted value that does not parse is invalid at computed-value time.
+        let bad = child(&mut dom, body, "div", Some("bad"));
+        engine.set_stylesheet(crate::css::parse_stylesheet(
+            "#bad { --bad: 4px solid; color: red; color: var(--bad); }",
+        ));
+        assert_eq!(style_of(&mut engine, &dom, bad).color, Rgba::BLACK);
+    }
+
+    #[test]
+    fn shorthands_with_var_expand_after_substitution() {
+        let (mut dom, _, body) = tree();
+        let node = child(&mut dom, body, "div", Some("padded"));
+        let mut engine = engine_with("#padded { --p: 4px 8px; padding: var(--p); }");
+        let style = style_of(&mut engine, &dom, node);
+        assert_eq!(style.padding.top, LengthValue::Px(4.0));
+        assert_eq!(style.padding.right, LengthValue::Px(8.0));
+        assert_eq!(style.padding.bottom, LengthValue::Px(4.0));
+        assert_eq!(style.padding.left, LengthValue::Px(8.0));
+        // A later longhand declaration still wins its own longhand.
+        let node = child(&mut dom, body, "div", Some("override"));
+        engine.set_stylesheet(crate::css::parse_stylesheet(
+            "#override { --p: 4px 8px; padding: var(--p); padding-top: 1px; }",
+        ));
+        let style = style_of(&mut engine, &dom, node);
+        assert_eq!(style.padding.top, LengthValue::Px(1.0));
+        assert_eq!(style.padding.left, LengthValue::Px(8.0));
+    }
+
+    #[test]
+    fn custom_property_names_are_case_sensitive_and_important_follows_the_cascade() {
+        let (mut dom, _, body) = tree();
+        let node = child(&mut dom, body, "div", Some("cased"));
+        let mut engine = engine_with(
+            "#cased { --Foo: 1px; --foo: 2px; width: var(--Foo); height: var(--foo);
+                      --color: red !important; --color: blue; }",
+        );
+        let style = style_of(&mut engine, &dom, node);
+        assert_eq!(style.width, SizeValue::Px(1.0));
+        assert_eq!(style.height, SizeValue::Px(2.0));
+        assert_eq!(custom(&style, "--Foo").as_deref(), Some("1px"));
+        assert_eq!(custom(&style, "--foo").as_deref(), Some("2px"));
+        assert_eq!(custom(&style, "--color").as_deref(), Some("red"));
+
+        // Inline normal loses to author !important; inline !important wins.
+        if let Err(error) = dom.set_attribute(node, "style", "--color: green;") {
+            panic!("set style failed: {error}");
+        }
+        engine.set_stylesheet(crate::css::parse_stylesheet("#cased { --color: red !important; }"));
+        assert_eq!(
+            custom(&style_of(&mut engine, &dom, node), "--color").as_deref(),
+            Some("red")
+        );
+        if let Err(error) = dom.set_attribute(node, "style", "--color: green !important;") {
+            panic!("set style failed: {error}");
+        }
+        engine.mark_dirty(node);
+        assert_eq!(
+            custom(&style_of(&mut engine, &dom, node), "--color").as_deref(),
+            Some("green")
+        );
+    }
+
+    #[test]
+    fn custom_property_cycles_and_self_references_are_guaranteed_invalid() {
+        let (mut dom, _, body) = tree();
+        let cycle = child(&mut dom, body, "div", Some("cycle"));
+        let self_ref = child(&mut dom, body, "div", Some("self"));
+        let via_fallback = child(&mut dom, body, "div", Some("fallback-cycle"));
+        let mut engine = engine_with(
+            "#cycle { --a: var(--b); --b: var(--a); color: var(--a, green); background-color: var(--a); }
+             #self { --self: var(--self); color: var(--self, blue); }
+             #fallback-cycle { --p: var(--q, var(--p)); --q: 5px; width: var(--p, 3px); height: var(--q); }",
+        );
+        let style = style_of(&mut engine, &dom, cycle);
+        assert_eq!(custom(&style, "--a"), None, "cycle members are guaranteed-invalid");
+        assert_eq!(custom(&style, "--b"), None);
+        assert_eq!(
+            style.color,
+            Rgba::parse("green").unwrap_or(Rgba::BLACK),
+            "a var() falling back to a constant survives an invalid custom property"
+        );
+        assert_eq!(style.background_color, Rgba::TRANSPARENT);
+
+        let style = style_of(&mut engine, &dom, self_ref);
+        assert_eq!(custom(&style, "--self"), None);
+        assert_eq!(style.color, Rgba::parse("blue").unwrap_or(Rgba::BLACK));
+
+        let style = style_of(&mut engine, &dom, via_fallback);
+        assert_eq!(
+            custom(&style, "--p"),
+            None,
+            "a reference in a fallback counts as a dependency"
+        );
+        assert_eq!(custom(&style, "--q").as_deref(), Some("5px"));
+        assert_eq!(style.width, SizeValue::Px(3.0));
+        assert_eq!(style.height, SizeValue::Px(5.0));
+    }
+
+    #[test]
+    fn custom_property_empty_and_css_wide_keywords_work() {
+        let (mut dom, _, body) = tree();
+        let node = child(&mut dom, body, "div", Some("empty"));
+        let mut engine = engine_with(
+            "#empty { --empty:; --reset: initial; --inherit: inherit; background-color: var(--empty, red); }",
+        );
+        let style = style_of(&mut engine, &dom, node);
+        assert_eq!(custom(&style, "--empty").as_deref(), Some(""));
+        assert_eq!(custom(&style, "--reset"), None);
+        assert_eq!(custom(&style, "--inherit"), None);
+        assert_eq!(
+            style.background_color,
+            Rgba::TRANSPARENT,
+            "an empty custom value substitutes empty and fails to parse"
+        );
+        // `initial` on a custom property removes an inherited value.
+        let parent = child(&mut dom, body, "div", Some("parent"));
+        let kid = child(&mut dom, parent, "div", Some("kid"));
+        engine.set_stylesheet(crate::css::parse_stylesheet(
+            "#parent { --keep: red; --drop: blue; } #kid { --drop: initial; color: var(--drop, green); background-color: var(--keep); }",
+        ));
+        let _ = style_of(&mut engine, &dom, parent);
+        let style = style_of(&mut engine, &dom, kid);
+        assert_eq!(custom(&style, "--keep").as_deref(), Some("red"));
+        assert_eq!(custom(&style, "--drop"), None);
+        assert_eq!(style.color, Rgba::parse("green").unwrap_or(Rgba::BLACK));
+        assert_eq!(style.background_color, Rgba::parse("red").unwrap_or(Rgba::BLACK));
+    }
+
+    #[test]
+    fn changing_an_ancestor_custom_property_recomputes_descendants() {
+        let (mut dom, _, body) = tree();
+        let outer = child(&mut dom, body, "div", Some("outer"));
+        let kid = child(&mut dom, outer, "div", Some("kid"));
+        let mut engine =
+            engine_with("#outer { --color: red; } #kid { color: var(--color); background-color: var(--color); }");
+        let style = style_of(&mut engine, &dom, kid);
+        assert_eq!(style.color, Rgba::parse("red").unwrap_or(Rgba::BLACK));
+        if let Err(error) = dom.set_attribute(outer, "style", "--color: blue;") {
+            panic!("set style failed: {error}");
+        }
+        engine.mark_dirty(outer);
+        let style = style_of(&mut engine, &dom, kid);
+        assert_eq!(
+            style.color,
+            Rgba::parse("blue").unwrap_or(Rgba::BLACK),
+            "an ancestor's custom property override lazily invalidates descendants"
+        );
+        assert_eq!(style.background_color, Rgba::parse("blue").unwrap_or(Rgba::BLACK));
     }
 }

@@ -28,7 +28,7 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, ContentMask, DefiniteLength, Element, ElementId, Font, FontWeight, GlobalElementId, Hsla,
     InspectorElementId, LayoutId, Length, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    SharedString, Style, TextAlign, TextRun, Window, div, fill, point, px,
+    ScrollDelta, ScrollEvent, SharedString, Style, TextAlign, TextRun, Window, div, fill, point, px,
 };
 use web::{PaintItem, TextMeasure, TextStyle};
 
@@ -37,6 +37,11 @@ use crate::host::Shared;
 /// Line height used when CSS `line-height` is `normal`: a 1.2 × font-size
 /// multiple applied identically by [`GpuiTextMeasure`] and the painter.
 pub(crate) const DOM_LINE_HEIGHT_FACTOR: f32 = 1.2;
+
+/// CSS pixels per line when GPUI reports an inexact `ScrollDelta::Lines`
+/// delta (wheel notches on a non-precise device); `ScrollDelta::Pixels` is
+/// already in CSS px.
+pub(crate) const WHEEL_LINE_PX: f32 = 20.0;
 
 /// The focus-handle slot the DOM root element uses in a window's focus map.
 const DOM_ROOT_FOCUS_ID: &str = "korvid:dom-root";
@@ -411,6 +416,30 @@ fn key_payload(kind: &str, keystroke: &gpui::Keystroke) -> String {
     .to_string()
 }
 
+/// The wheel payload: CSS px deltas (`Lines` converted at [`WHEEL_LINE_PX`])
+/// and DOM-local (window minus the element origin) CSS px coordinates.
+fn wheel_payload(
+    origin: &Rc<RefCell<Point<Pixels>>>,
+    position: Point<Pixels>,
+    delta: ScrollDelta,
+    modifiers: gpui::Modifiers,
+) -> String {
+    let (x, y) = local_position(origin, position);
+    let (delta_x, delta_y) = match delta {
+        ScrollDelta::Pixels(delta) => (f32::from(delta.x), f32::from(delta.y)),
+        ScrollDelta::Lines(delta) => (delta.x * WHEEL_LINE_PX, delta.y * WHEEL_LINE_PX),
+    };
+    serde_json::json!({
+        "kind": "wheel",
+        "x": x,
+        "y": y,
+        "deltaX": delta_x,
+        "deltaY": delta_y,
+        "modifiers": modifiers_json(modifiers),
+    })
+    .to_string()
+}
+
 /// Builds the GPUI element for a `domView()` descriptor: a focusable root that
 /// fills the available space, forwards pointer and key events to the host's
 /// DOM dispatch and paints the document through [`DomView`].
@@ -472,12 +501,20 @@ pub(crate) fn build(shared: &Shared, window_id: u64, cx: &mut App) -> AnyElement
         key_up_shared.dispatch_dom_event(window_id, "keyup", &payload, cx);
     };
 
+    let wheel_origin = origin.clone();
+    let wheel_shared = shared.clone();
+    let wheel = move |event: &ScrollEvent, _window: &mut Window, cx: &mut App| {
+        let payload = wheel_payload(&wheel_origin, event.position, event.delta, event.modifiers);
+        wheel_shared.dispatch_dom_event(window_id, "wheel", &payload, cx);
+    };
+
     let mut root = div()
         .id("korvid-dom-root")
         .size_full()
         .track_focus(&focus_handle)
         .on_any_mouse_down(down)
         .on_mouse_move(moved)
+        .on_scroll(wheel)
         .on_key_down(key_down)
         .on_key_up(key_up);
     root.interactivity().on_any_mouse_up(up);
@@ -517,6 +554,8 @@ export default async function main(app) {
     "#pane { width: 100px; height: 100px; }",
     "#cover { position: absolute; left: 0; top: 0; width: 100px; height: 50px; }",
     "#field { position: absolute; left: 300px; top: 32px; width: 50px; height: 20px; }",
+    "#scroller { position: absolute; left: 0; top: 150px; width: 200px; height: 100px; overflow: auto; }",
+    "#tall { width: 100px; height: 300px; }",
   ].join("\n");
   document.head.appendChild(style);
   const header = document.createElement("div");
@@ -533,6 +572,11 @@ export default async function main(app) {
   const field = document.createElement("div");
   field.id = "field";
   field.setAttribute("tabindex", "0");
+  const scroller = document.createElement("div");
+  scroller.id = "scroller";
+  const tall = document.createElement("div");
+  tall.id = "tall";
+  scroller.appendChild(tall);
   content.appendChild(sidebar);
   content.appendChild(pane);
   content.appendChild(cover);
@@ -540,6 +584,7 @@ export default async function main(app) {
   document.body.appendChild(header);
   document.body.appendChild(content);
   document.body.appendChild(field);
+  document.body.appendChild(scroller);
 
   const events = [];
   globalThis.__domEvents = events;
@@ -625,6 +670,49 @@ export default async function main(app) {
     return true;
   };
 
+  let preventWheel = false;
+  let scrollEvents = 0;
+  let lastWheel = null;
+  scroller.addEventListener("wheel", (event) => {
+    lastWheel = {
+      target: targetName(event.target),
+      currentIsScroller: event.currentTarget === scroller,
+      deltaX: event.deltaX,
+      deltaY: event.deltaY,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      bubbles: event.bubbles,
+      cancelable: event.cancelable,
+    };
+    if (preventWheel) {
+      event.preventDefault();
+    }
+  });
+  scroller.addEventListener("scroll", () => {
+    scrollEvents += 1;
+  });
+  globalThis.__domScroll = function () {
+    const box = tall.getBoundingClientRect();
+    return JSON.stringify({
+      top: scroller.scrollTop,
+      height: scroller.scrollHeight,
+      client: scroller.clientHeight,
+      tall: [box.x, box.y, box.width, box.height],
+      scrollEvents: scrollEvents,
+      lastWheel: lastWheel,
+    });
+  };
+  globalThis.__domPreventWheel = function (flag) {
+    preventWheel = Boolean(flag);
+    return true;
+  };
+  globalThis.__domResetScroll = function () {
+    scroller.scrollTop = 0;
+    scrollEvents = 0;
+    lastWheel = null;
+    return true;
+  };
+
   await app.openWindow({ title: "DOM", width: 400, height: 300 }, App);
 }
 "##;
@@ -643,6 +731,31 @@ export default async function main(app) {
         match shared.call_global(name, &[]) {
             Ok(value) => value.as_boolean().unwrap_or(false),
             Err(error) => panic!("{name} failed: {error}"),
+        }
+    }
+
+    fn call_bool_with(shared: &Shared, name: &str, argument: bool) -> bool {
+        match shared.call_global(name, &[slag::JsValue::boolean(argument)]) {
+            Ok(value) => value.as_boolean().unwrap_or(false),
+            Err(error) => panic!("{name} failed: {error}"),
+        }
+    }
+
+    fn scroll_state(shared: &Shared) -> serde_json::Value {
+        let text = call_string(shared, "__domScroll");
+        match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(error) => panic!("bad scroll JSON: {error}: {text}"),
+        }
+    }
+
+    fn scroll_event(position: Point<Pixels>, delta: ScrollDelta) -> ScrollEvent {
+        ScrollEvent {
+            position,
+            delta,
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
         }
     }
 
@@ -958,6 +1071,113 @@ export default async function main(app) {
             after_timer["passes"].as_u64().unwrap_or(0) > passes_before_timer,
             "the timer mutation ran a layout pass: {after_timer}"
         );
+        drop(visual);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn dom_window_wheel_scrolls_routes_wheel_and_scroll_events_and_repaints(cx: &mut TestAppContext) {
+        let (shared, mut visual) = open_dom_app(cx);
+        let initial = scroll_state(&shared);
+        assert_eq!(initial["top"].as_f64(), Some(0.0), "{initial}");
+        assert_eq!(initial["height"].as_f64(), Some(300.0), "content height: {initial}");
+        assert_eq!(initial["client"].as_f64(), Some(100.0), "padding box height: {initial}");
+        assert_eq!(initial["tall"][1].as_f64(), Some(150.0), "child layout top: {initial}");
+        assert_eq!(initial["tall"][3].as_f64(), Some(300.0), "child height: {initial}");
+
+        let dirty_before = shared.dom_dirty_generation();
+        visual.simulate_event(scroll_event(
+            point(px(50.0), px(180.0)),
+            ScrollDelta::Pixels(point(px(0.0), px(30.0))),
+        ));
+        visual.run_until_parked();
+        cx.run_until_parked();
+        let scrolled = scroll_state(&shared);
+        assert_eq!(scrolled["top"].as_f64(), Some(30.0), "wheel default scroll: {scrolled}");
+        assert_eq!(
+            scrolled["scrollEvents"].as_u64(),
+            Some(1),
+            "scroll fired once on the container: {scrolled}"
+        );
+        let wheel = &scrolled["lastWheel"];
+        assert_eq!(wheel["target"], "tall", "wheel targets the hit node: {scrolled}");
+        assert_eq!(
+            wheel["currentIsScroller"], true,
+            "wheel bubbles to the scroll container: {scrolled}"
+        );
+        assert_eq!(wheel["deltaX"].as_f64(), Some(0.0), "{scrolled}");
+        assert_eq!(wheel["deltaY"].as_f64(), Some(30.0), "{scrolled}");
+        assert_eq!(wheel["clientX"].as_f64(), Some(50.0), "DOM-local x: {scrolled}");
+        assert_eq!(wheel["clientY"].as_f64(), Some(180.0), "DOM-local y: {scrolled}");
+        assert_eq!(wheel["bubbles"], true, "{scrolled}");
+        assert_eq!(wheel["cancelable"], true, "{scrolled}");
+        assert_eq!(
+            scrolled["tall"][1].as_f64(),
+            Some(120.0),
+            "the child's border box moved up by the scroll offset: {scrolled}"
+        );
+        assert!(
+            shared.dom_dirty_generation() > dirty_before,
+            "the wheel default scroll marks DOM windows dirty"
+        );
+        let paints_before = shared.dom_paint_count();
+        redraw(&mut visual);
+        assert!(
+            shared.dom_paint_count() > paints_before,
+            "the scrolled frame was rendered again"
+        );
+
+        // Clamped at the content end: 300 content - 100 client = 200.
+        visual.simulate_event(scroll_event(
+            point(px(50.0), px(180.0)),
+            ScrollDelta::Pixels(point(px(0.0), px(500.0))),
+        ));
+        visual.run_until_parked();
+        cx.run_until_parked();
+        let capped = scroll_state(&shared);
+        assert_eq!(
+            capped["top"].as_f64(),
+            Some(200.0),
+            "scroll caps at the content: {capped}"
+        );
+
+        // Line deltas convert at 20 CSS px per line.
+        visual.simulate_event(scroll_event(
+            point(px(50.0), px(180.0)),
+            ScrollDelta::Lines(point(0.0, -2.0)),
+        ));
+        visual.run_until_parked();
+        cx.run_until_parked();
+        let lined = scroll_state(&shared);
+        assert_eq!(
+            lined["lastWheel"]["deltaY"].as_f64(),
+            Some(-40.0),
+            "2 lines up converts to -40px: {lined}"
+        );
+        assert_eq!(lined["top"].as_f64(), Some(160.0), "{lined}");
+
+        // preventDefault suppresses the default scroll and the scroll event.
+        assert!(call_bool_with(&shared, "__domPreventWheel", true));
+        assert!(call_bool(&shared, "__domResetScroll"));
+        visual.simulate_event(scroll_event(
+            point(px(50.0), px(180.0)),
+            ScrollDelta::Pixels(point(px(0.0), px(30.0))),
+        ));
+        visual.run_until_parked();
+        cx.run_until_parked();
+        let prevented = scroll_state(&shared);
+        assert_eq!(
+            prevented["top"].as_f64(),
+            Some(0.0),
+            "preventDefault suppresses the default scroll: {prevented}"
+        );
+        assert_eq!(prevented["scrollEvents"].as_u64(), Some(0), "{prevented}");
+        assert_eq!(
+            prevented["lastWheel"]["deltaY"].as_f64(),
+            Some(30.0),
+            "the wheel event still fired: {prevented}"
+        );
+        assert!(call_bool_with(&shared, "__domPreventWheel", false));
         drop(visual);
         cx.run_until_parked();
     }

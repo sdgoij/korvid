@@ -13,12 +13,19 @@
 //! only one axis has a non-visible overflow, the padding box clips both axes;
 //! a single `Option<Rect>` cannot express per-axis clipping.
 //!
+//! **Scroll offsets.** A scrolled node translates its descendants by
+//! `-scroll_left`/`-scroll_top` (the node's own background and border do not
+//! move) and clips them to its padding box. The translation comes from
+//! [`crate::scroll::ScrollState`], matches [`hit_test`] and backs
+//! `getBoundingClientRect`.
+//!
 //! `visibility: hidden` suppresses the node's own items but its children are
 //! still visited because they can override `visibility: visible`. A
 //! `display: none` subtree has no layout and contributes nothing.
 
 use crate::dom::{Dom, DomId, NodeKind};
 use crate::layout::{LayoutEngine, Rect, TextStyle};
+use crate::scroll::{ScrollState, effective_offset, padding_box, scrolls_programmatically};
 use crate::style::{BorderStyle, ComputedStyle, Display, Edges, Overflow, Rgba, StyleEngine, Visibility};
 
 /// One drawing primitive in the paint list.
@@ -59,15 +66,23 @@ pub struct PaintList {
 
 /// Walks the laid-out subtree rooted at `root` and produces its [`PaintList`].
 /// Styles must have been flushed (a flush before painting computes every
-/// connected node).
-pub fn build(dom: &Dom, styles: &mut StyleEngine, layout: &LayoutEngine, root: DomId) -> PaintList {
+/// connected node). `scroll` supplies the scroll offsets applied to scrolled
+/// containers' descendants.
+pub fn build(
+    dom: &Dom,
+    styles: &mut StyleEngine,
+    layout: &LayoutEngine,
+    scroll: &ScrollState,
+    root: DomId,
+) -> PaintList {
     let mut list = PaintList::default();
-    walk(dom, styles, layout, root, None, &mut list.items);
+    walk(dom, styles, layout, scroll, root, 0.0, 0.0, None, &mut list.items);
     list
 }
 
 /// Returns the topmost element whose border box contains `(x, y)` in viewport
-/// coordinates, using the same paint order and clip rules as [`build`].
+/// coordinates, using the same paint order, scroll translation and clip rules as
+/// [`build`].
 ///
 /// Later siblings paint over earlier siblings and descendants paint over their
 /// ancestors, so children are searched in reverse document order before the
@@ -75,26 +90,31 @@ pub fn build(dom: &Dom, styles: &mut StyleEngine, layout: &LayoutEngine, root: D
 /// node is not hit by the point itself, though a visible descendant still is
 /// (the property inherits, so a descendant opts back in with
 /// `visibility: visible`). An `overflow: hidden|scroll|auto` ancestor clips
-/// its descendants to its padding box. Text and comment nodes are not hit
-/// targets: a point over text hits its nearest enclosing element because the
-/// parent's box is tested after its children. The root document node is not an
-/// element and is never returned.
+/// its descendants to its padding box and translates them by its scroll
+/// offset. Text and comment nodes are not hit targets: a point over text hits
+/// its nearest enclosing element because the parent's box is tested after its
+/// children. The root document node is not an element and is never returned.
 pub fn hit_test(
     dom: &Dom,
     styles: &mut StyleEngine,
     layout: &LayoutEngine,
+    scroll: &ScrollState,
     root: DomId,
     x: f32,
     y: f32,
 ) -> Option<DomId> {
-    hit_test_node(dom, styles, layout, root, None, x, y)
+    hit_test_node(dom, styles, layout, scroll, root, 0.0, 0.0, None, x, y)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hit_test_node(
     dom: &Dom,
     styles: &mut StyleEngine,
     layout: &LayoutEngine,
+    scroll: &ScrollState,
     node: DomId,
+    tx: f32,
+    ty: f32,
     clip: Option<Rect>,
     x: f32,
     y: f32,
@@ -117,13 +137,23 @@ fn hit_test_node(
     if display == Display::None {
         return None;
     }
-    let rect = layout.bounds(dom, node)?;
+    let layout_rect = layout.bounds(dom, node)?;
+    let rect = Rect {
+        x: layout_rect.x + tx,
+        y: layout_rect.y + ty,
+        ..layout_rect
+    };
     let mut child_clip = clip;
+    let mut child_tx = tx;
+    let mut child_ty = ty;
     if is_element && (clips(overflow_x) || clips(overflow_y)) {
         child_clip = intersect(clip, padding_box(rect, &border_width));
+        let offset = effective_offset(dom, layout, scroll, node, overflow_x, overflow_y, border_width);
+        child_tx -= offset.left;
+        child_ty -= offset.top;
     }
     for &child in node_ref.children().iter().rev() {
-        if let Some(hit) = hit_test_node(dom, styles, layout, child, child_clip, x, y) {
+        if let Some(hit) = hit_test_node(dom, styles, layout, scroll, child, child_tx, child_ty, child_clip, x, y) {
             return Some(hit);
         }
     }
@@ -140,11 +170,15 @@ fn in_clip(clip: Option<Rect>, x: f32, y: f32) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk(
     dom: &Dom,
     styles: &mut StyleEngine,
     layout: &LayoutEngine,
+    scroll: &ScrollState,
     node: DomId,
+    tx: f32,
+    ty: f32,
     clip: Option<Rect>,
     items: &mut Vec<PaintItem>,
 ) {
@@ -162,8 +196,13 @@ fn walk(
     if style.display == Display::None {
         return;
     }
-    let Some(rect) = layout.bounds(dom, node) else {
+    let Some(layout_rect) = layout.bounds(dom, node) else {
         return;
+    };
+    let rect = Rect {
+        x: layout_rect.x + tx,
+        y: layout_rect.y + ty,
+        ..layout_rect
     };
     let visible = style.visibility == Visibility::Visible;
     if let Some(text) = text {
@@ -178,8 +217,12 @@ fn walk(
         }
         return;
     }
+    let is_element = matches!(node_ref.kind(), NodeKind::Element { .. });
+    // Scroll offsets can only be non-zero on an element whose overflow clips.
     let mut child_clip = clip;
-    if matches!(node_ref.kind(), NodeKind::Element { .. }) {
+    let mut child_tx = tx;
+    let mut child_ty = ty;
+    if is_element {
         if visible {
             if style.background_color.a > 0.0 {
                 items.push(PaintItem::Fill {
@@ -191,12 +234,18 @@ fn walk(
             }
             emit_borders(style, rect, clip, items);
         }
-        if clips(style.overflow_x) || clips(style.overflow_y) {
-            child_clip = intersect(clip, padding_box(rect, &style.border_width));
+        let (overflow_x, overflow_y, border_width) = (style.overflow_x, style.overflow_y, style.border_width);
+        if scrolls_programmatically(overflow_x) || scrolls_programmatically(overflow_y) {
+            child_clip = intersect(clip, padding_box(rect, &border_width));
+            let offset = effective_offset(dom, layout, scroll, node, overflow_x, overflow_y, border_width);
+            child_tx -= offset.left;
+            child_ty -= offset.top;
         }
     }
     for &child in node_ref.children() {
-        walk(dom, styles, layout, child, child_clip, items);
+        walk(
+            dom, styles, layout, scroll, child, child_tx, child_ty, child_clip, items,
+        );
     }
 }
 
@@ -273,15 +322,6 @@ fn clips(overflow: Overflow) -> bool {
     matches!(overflow, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
 }
 
-fn padding_box(rect: Rect, border_width: &Edges<f32>) -> Rect {
-    Rect {
-        x: rect.x + border_width.left,
-        y: rect.y + border_width.top,
-        width: (rect.width - border_width.left - border_width.right).max(0.0),
-        height: (rect.height - border_width.top - border_width.bottom).max(0.0),
-    }
-}
-
 fn intersect(outer: Option<Rect>, inner: Rect) -> Option<Rect> {
     let Some(outer) = outer else {
         return Some(inner);
@@ -309,6 +349,7 @@ mod tests {
         dom: Dom,
         styles: StyleEngine,
         layout: LayoutEngine,
+        scroll: ScrollState,
         measure: FixedWidthMeasure,
     }
 
@@ -328,6 +369,7 @@ mod tests {
                 dom: Dom::new(),
                 styles,
                 layout,
+                scroll: ScrollState::new(),
                 measure: FixedWidthMeasure::default(),
             }
         }
@@ -347,13 +389,29 @@ mod tests {
 
         fn paint(&mut self, root: DomId) -> PaintList {
             let _ = self.layout.flush(&self.dom, &mut self.styles, &mut self.measure);
-            build(&self.dom, &mut self.styles, &self.layout, root)
+            build(&self.dom, &mut self.styles, &self.layout, &self.scroll, root)
         }
 
         fn hit(&mut self, x: f32, y: f32) -> Option<DomId> {
             let _ = self.layout.flush(&self.dom, &mut self.styles, &mut self.measure);
             let document = self.dom.document();
-            hit_test(&self.dom, &mut self.styles, &self.layout, document, x, y)
+            hit_test(&self.dom, &mut self.styles, &self.layout, &self.scroll, document, x, y)
+        }
+
+        fn scroll_to(&mut self, node: DomId, left: f32, top: f32) -> bool {
+            let _ = self.layout.flush(&self.dom, &mut self.styles, &mut self.measure);
+            match crate::scroll::scroll_to(
+                &self.dom,
+                &mut self.styles,
+                &self.layout,
+                &mut self.scroll,
+                node,
+                left,
+                top,
+            ) {
+                Some(result) => result.changed,
+                None => panic!("node has no layout box to scroll"),
+            }
         }
     }
 
@@ -757,5 +815,151 @@ mod tests {
         let x = text_bounds.x + text_bounds.width / 2.0;
         let y = text_bounds.y + text_bounds.height / 2.0;
         assert_eq!(fixture.hit(x, y), Some(label));
+    }
+
+    fn scroll_fixture() -> (Fixture, DomId, DomId, DomId) {
+        let css = "
+            html, body { margin: 0; }
+            #scroller { width: 100px; height: 100px; overflow: scroll; background-color: blue; }
+            #child { width: 50px; height: 50px; background-color: red; }
+            #below { width: 50px; height: 150px; background-color: green; }
+        ";
+        let mut fixture = Fixture::new(css);
+        let document = fixture.dom.document();
+        let html = fixture.element(document, "html", None);
+        let body = fixture.element(html, "body", None);
+        let scroller = fixture.element(body, "div", Some("scroller"));
+        let child = fixture.element(scroller, "div", Some("child"));
+        let below = fixture.element(scroller, "div", Some("below"));
+        (fixture, scroller, child, below)
+    }
+
+    #[test]
+    fn scroll_translates_and_clips_descendants_but_not_the_scroller() {
+        let (mut fixture, scroller, _child, _below) = scroll_fixture();
+        assert!(
+            fixture.scroll_to(scroller, 0.0, 30.0),
+            "scrolling by 30px inside 200px of content changes the offset"
+        );
+        let list = fixture.paint(fixture.dom.document());
+        assert_eq!(list.items.len(), 3, "scroller fill, child fill, below fill: {list:?}");
+        match &list.items[0] {
+            PaintItem::Fill { rect: item_rect, .. } => {
+                assert_rect(*item_rect, rect(0.0, 0.0, 100.0, 100.0), "scroller fill stays put");
+            }
+            other => panic!("expected the scroller fill first, got {other:?}"),
+        }
+        match &list.items[1] {
+            PaintItem::Fill {
+                rect: item_rect, clip, ..
+            } => {
+                // The child (layout y 0..50) is painted 30px higher.
+                assert_rect(
+                    *item_rect,
+                    rect(0.0, -30.0, 50.0, 50.0),
+                    "child moves up by the scroll offset",
+                );
+                assert_eq!(
+                    *clip,
+                    Some(rect(0.0, 0.0, 100.0, 100.0)),
+                    "child is clipped to the padding box"
+                );
+            }
+            other => panic!("expected the child fill second, got {other:?}"),
+        }
+        match &list.items[2] {
+            PaintItem::Fill { rect: item_rect, .. } => {
+                assert_rect(
+                    *item_rect,
+                    rect(0.0, 20.0, 50.0, 150.0),
+                    "the following sibling moves up too",
+                );
+            }
+            other => panic!("expected the below fill third, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scroll_offsets_clamp_to_the_scrollable_range() {
+        let (mut fixture, scroller, _child, _below) = scroll_fixture();
+        let _ = fixture
+            .layout
+            .flush(&fixture.dom, &mut fixture.styles, &mut fixture.measure);
+        let metrics = crate::scroll::metrics(
+            &fixture.dom,
+            &mut fixture.styles,
+            &fixture.layout,
+            &fixture.scroll,
+            scroller,
+        )
+        .unwrap_or_else(|| panic!("the scroller has metrics"));
+        assert_approx(metrics.scroll_width, 100.0, "scroll width");
+        assert_approx(metrics.scroll_height, 200.0, "scroll height");
+        assert_approx(metrics.client_width, 100.0, "client width");
+        assert_approx(metrics.client_height, 100.0, "client height");
+        assert!(
+            crate::scroll::scroll_to(
+                &fixture.dom,
+                &mut fixture.styles,
+                &fixture.layout,
+                &mut fixture.scroll,
+                scroller,
+                1000.0,
+                1000.0,
+            )
+            .is_some_and(|result| result.changed)
+        );
+        let clamped = fixture.scroll.offset(scroller);
+        assert_approx(clamped.left, 0.0, "no horizontal overflow clamps left to 0");
+        assert_approx(
+            clamped.top,
+            100.0,
+            "vertical offset clamps to scroll_height - client_height",
+        );
+        assert!(!fixture.scroll_to(scroller, 0.0, 100.0), "same offset is not a change");
+    }
+
+    #[test]
+    fn visible_overflow_does_not_scroll() {
+        let css = "
+            html, body { margin: 0; }
+            #visible { width: 100px; height: 100px; }
+            #child { width: 50px; height: 200px; }
+        ";
+        let mut fixture = Fixture::new(css);
+        let document = fixture.dom.document();
+        let html = fixture.element(document, "html", None);
+        let body = fixture.element(html, "body", None);
+        let container = fixture.element(body, "div", Some("visible"));
+        let _child = fixture.element(container, "div", Some("child"));
+        assert!(
+            !fixture.scroll_to(container, 0.0, 30.0),
+            "overflow: visible never scrolls"
+        );
+        assert_eq!(fixture.scroll.offset(container).top, 0.0);
+    }
+
+    #[test]
+    fn hit_test_applies_scroll_translation_and_clips_scrolled_children() {
+        let (mut fixture, scroller, child, below) = scroll_fixture();
+        assert!(fixture.scroll_to(scroller, 0.0, 30.0));
+        // After scrolling by 30, #child occupies y=-30..20 and #below y=20..170.
+        assert_eq!(
+            fixture.hit(25.0, 10.0),
+            Some(child),
+            "the scrolled child is hit at its new position"
+        );
+        assert_eq!(
+            fixture.hit(25.0, 25.0),
+            Some(below),
+            "the original child box now belongs to the next sibling"
+        );
+        assert_eq!(fixture.hit(25.0, 50.0), Some(below));
+        // Below the body's laid-out box nothing is hit (html/body are 100px tall).
+        assert_eq!(fixture.hit(25.0, 150.0), None);
+        // Scroll to the bottom: #child is clipped out entirely at y=-100..-50,
+        // and the top of the box now shows #below.
+        assert!(fixture.scroll_to(scroller, 0.0, 100.0));
+        assert_eq!(fixture.hit(25.0, 10.0), Some(below));
     }
 }

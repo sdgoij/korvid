@@ -263,3 +263,53 @@ flowchart LR
   `HostState.dirty`, drained by `process_effects_app`, so handler/timer/promise
   mutations schedule a repaint; headless hosts register no windows and keep the
   fixed-width measure. No wheel listener or scroll state in phase 1.
+- 2027-01-02: phase 2 slice 1 (`docs/dom-layer.md` "Phase 2") landed CSS custom
+  properties, scrollable overflow and `NodeList`/`HTMLCollection.item`.
+  Decisions settled:
+  - **Custom properties resolve in `crates/web::style`.** Declarations parse
+    into `PropertyName::{Longhand, Custom, Unresolved}` and
+    `DeclarationValue::{Typed, Raw}`: `--name` keeps its exact case and raw
+    token text (an empty value is valid; `--` alone is reserved and
+    non-identifier names warn and drop); a supported property whose value
+    contains a `var(` token stays unresolved with its source shorthand name.
+    Per element the cascade picks the winning custom declarations, inherits
+    the parent's computed map, substitutes `var()` lazily (fallbacks included,
+    balanced parentheses, quoted strings skipped, escapes/`url()` taken
+    literally), marks every member of a dependency cycle (fallback references
+    count) guaranteed-invalid, then substitutes and re-parses the winning
+    normal declarations. A failed substitution or unparseable substituted
+    value makes the longhand *unset* (inherit for inherited properties,
+    initial otherwise) without falling back to an earlier declaration.
+    `ComputedStyle.custom_properties` carries the resolved map, merged into
+    `domComputedStyle` under exact `--name` keys; inline `style="--x: …"` and
+    `style.setProperty("--x", …)` keep case and propagate through the existing
+    parent-epoch invalidation.
+  - **Scroll model.** Offsets live in `web::ScrollState` (per `DomId`, px)
+    beside the layout engine and never change layout sizes. `scroll_width`/
+    `scroll_height` are the union of descendant border boxes measured from the
+    node's padding-box origin, clamped from below by the padding-box (client)
+    size; offsets clamp per axis to `[0, max(0, scroll_size - client_size)]`.
+    Programmatic scrolling (`scrollTop`/`scrollLeft`/`scrollTo`/`scrollBy`/
+    `scrollIntoView`) works on `hidden`, `scroll` and `auto` axes; wheel input
+    targets only `scroll`/`auto`; `visible` never scrolls. Paint, `hit_test`
+    (backing `elementFromPoint` and pointer routing) and
+    `getBoundingClientRect` (`domBounds`) translate descendants by each
+    scrolling ancestor's offset and clip to its padding box; `offsetLeft`/
+    `offsetTop` (`domLayoutBounds`) stay the un-scrolled viewport-relative
+    layout box (no `offsetParent`).
+  - **Wheel and scroll events.** The DOM root attaches GPUI `on_scroll`
+    (`ScrollEvent`): `Pixels` deltas pass through as CSS px and `Lines`
+    convert at 20 px/line. `wheel` bubbles, is cancelable, and
+    `__korvid_dom_dispatch` returns `{"prevented": bool}`; without
+    `preventDefault()` the host scrolls the nearest wheel-scrollable
+    ancestor-or-self (no chaining when already clamped) and dispatches
+    `scroll` on the scrolled node. `scroll` does not bubble, is not
+    cancelable, and fires synchronously at the end of the offset setter or
+    wheel default action rather than at the next frame — a recorded
+    simplification. Both paths bump the dirty generation and mark DOM windows
+    dirty. `scrollTo`/`scrollBy`/`scrollTop`/`scrollLeft` coerce with
+    `Number(value)` and throw `TypeError` for non-finite values.
+  - **`NodeList`/`HTMLCollection`.** `childNodes`/`querySelectorAll` return a
+    `NodeList` and `children`/`getElementsByTagName` an `HTMLCollection`, both
+    snapshots implemented as `Array` subclasses with `item(i)` returning
+    `null` out of range; installed as globals and declared in the contract.

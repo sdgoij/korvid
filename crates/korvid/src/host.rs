@@ -2045,6 +2045,30 @@ impl Shared {
             .unwrap_or_default()
     }
 
+    /// The DOM host's dirty generation, for tests asserting that a bridge call
+    /// or host event marked DOM windows dirty.
+    #[cfg(test)]
+    pub(crate) fn dom_dirty_generation(&self) -> u64 {
+        self.state()
+            .borrow()
+            .dom
+            .as_ref()
+            .map(|host| host.dirty_generation())
+            .unwrap_or(0)
+    }
+
+    /// The number of DOM display lists rendered, for tests asserting that a
+    /// DOM window repainted.
+    #[cfg(test)]
+    pub(crate) fn dom_paint_count(&self) -> u64 {
+        self.state()
+            .borrow()
+            .dom
+            .as_ref()
+            .map(|host| host.paint_count())
+            .unwrap_or(0)
+    }
+
     /// Builds the document's initial `<html>`/`<head>`/`<body>` tree when no DOM
     /// host exists yet (the JS module creates it lazily on first document use).
     pub(crate) fn ensure_dom_document(&self) -> Result<(), String> {
@@ -2097,17 +2121,100 @@ impl Shared {
 
     /// Dispatch a host-routed DOM input event (`mousedown`/`mouseup`/`mousemove`
     /// hit-tested against the document, `keydown`/`keyup` targeted at
-    /// `document.activeElement`). One document exists per realm, so the window
-    /// id only names the source of the event. JS sees the payload with the
-    /// resolved `target` handle; mutations made by listeners schedule a repaint
-    /// through [`Shared::process_effects_app`].
+    /// `document.activeElement`, `wheel` hit-tested with the default scroll
+    /// action). One document exists per realm, so the window id only names the
+    /// source of the event. JS sees the payload with the resolved `target`
+    /// handle; mutations made by listeners schedule a repaint through
+    /// [`Shared::process_effects_app`].
     pub(crate) fn dispatch_dom_event(&self, _window_id: u64, kind: &str, payload_json: &str, cx: &mut App) {
-        if let Some(json) = self.resolve_dom_target(kind, payload_json)
+        if kind == "wheel" {
+            self.dispatch_dom_wheel(payload_json);
+        } else if let Some(json) = self.resolve_dom_target(kind, payload_json)
             && let Err(error) = self.call_global("__korvid_dom_dispatch", &[JsValue::string(json)])
         {
             eprintln!("korvid: error in DOM event handler: {error}");
         }
         self.process_effects_app(cx);
+    }
+
+    /// Wheel routing: dispatch a bubbling, cancelable `wheel` event to the hit
+    /// node; when JS did not call `preventDefault()`, apply the default scroll
+    /// to the nearest wheel-scrollable (`overflow: auto|scroll`)
+    /// ancestor-or-self by `(deltaX, deltaY)`, mark every DOM window dirty and
+    /// dispatch `scroll` on the scrolled node.
+    fn dispatch_dom_wheel(&self, payload_json: &str) {
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(payload_json) else {
+            return;
+        };
+        let (Some(x), Some(y), Some(delta_x), Some(delta_y)) = (
+            payload.get("x").and_then(serde_json::Value::as_f64),
+            payload.get("y").and_then(serde_json::Value::as_f64),
+            payload.get("deltaX").and_then(serde_json::Value::as_f64),
+            payload.get("deltaY").and_then(serde_json::Value::as_f64),
+        ) else {
+            return;
+        };
+        let (target_id, target_handle) = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            let Some(host) = state.dom.as_mut() else {
+                return;
+            };
+            let Some(id) = host.hit_element(x as f32, y as f32) else {
+                return;
+            };
+            let handle = host.handle_for(id);
+            (id, handle)
+        };
+        let Some(target_handle) = target_handle else {
+            return;
+        };
+        let mut dispatch_payload = payload;
+        if let Some(object) = dispatch_payload.as_object_mut() {
+            object.insert("kind".to_owned(), serde_json::Value::String("wheel".to_owned()));
+            object.insert("target".to_owned(), serde_json::Value::String(target_handle));
+        }
+        let prevented = match self.call_global(
+            "__korvid_dom_dispatch",
+            &[JsValue::string(dispatch_payload.to_string())],
+        ) {
+            Ok(value) => value
+                .as_string()
+                .and_then(|reply| serde_json::from_str::<serde_json::Value>(&reply).ok())
+                .and_then(|reply| reply.get("prevented").and_then(serde_json::Value::as_bool))
+                .unwrap_or(false),
+            Err(error) => {
+                eprintln!("korvid: error in DOM wheel handler: {error}");
+                false
+            }
+        };
+        if prevented {
+            return;
+        }
+        let (scrolled_handle, windows) = {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            let Some(host) = state.dom.as_mut() else {
+                return;
+            };
+            let Some(node) = host.wheel_scroll_at(target_id, delta_x as f32, delta_y as f32) else {
+                return;
+            };
+            let handle = host.handle_for(node);
+            let windows = host.window_ids();
+            (handle, windows)
+        };
+        {
+            let state_rc = self.state();
+            let mut state = state_rc.borrow_mut();
+            state.dirty.extend(windows);
+        }
+        if let Some(handle) = scrolled_handle {
+            let scroll_payload = serde_json::json!({ "kind": "scroll", "target": handle }).to_string();
+            if let Err(error) = self.call_global("__korvid_dom_dispatch", &[JsValue::string(scroll_payload)]) {
+                eprintln!("korvid: error in DOM scroll handler: {error}");
+            }
+        }
     }
 
     fn resolve_dom_target(&self, kind: &str, payload_json: &str) -> Option<String> {
@@ -5188,6 +5295,24 @@ fn install_dom_bridge(context: &mut JsContext, bridge: &JsObject, shared: &Share
     register_dom_fn(context, bridge, "domViewport", 0, shared, native_dom_viewport)?;
     register_dom_fn(context, bridge, "domFlushLayout", 0, shared, native_dom_flush_layout)?;
     register_dom_fn(context, bridge, "domBounds", 1, shared, native_dom_bounds)?;
+    register_dom_fn(context, bridge, "domLayoutBounds", 1, shared, native_dom_layout_bounds)?;
+    register_dom_fn(context, bridge, "domScrollTo", 3, shared, native_dom_scroll_to)?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domScrollMetrics",
+        1,
+        shared,
+        native_dom_scroll_metrics,
+    )?;
+    register_dom_fn(
+        context,
+        bridge,
+        "domScrollIntoView",
+        1,
+        shared,
+        native_dom_scroll_into_view,
+    )?;
     register_dom_fn(
         context,
         bridge,
@@ -5457,6 +5582,28 @@ fn native_dom_flush_layout(_call: &FunctionCall<'_>, shared: &Shared) -> Result<
 fn native_dom_bounds(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
     let node = dom_arg(call, 0, "domBounds")?;
     with_dom_host(shared, |host| host.bounds(&node))
+}
+
+fn native_dom_layout_bounds(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domLayoutBounds")?;
+    with_dom_host(shared, |host| host.layout_bounds(&node))
+}
+
+fn native_dom_scroll_to(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domScrollTo")?;
+    let left = dom_arg_number(call, 1, "domScrollTo")?;
+    let top = dom_arg_number(call, 2, "domScrollTo")?;
+    with_dom_host(shared, |host| host.scroll_to(&node, left, top))
+}
+
+fn native_dom_scroll_metrics(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domScrollMetrics")?;
+    with_dom_host(shared, |host| host.scroll_metrics(&node))
+}
+
+fn native_dom_scroll_into_view(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {
+    let node = dom_arg(call, 0, "domScrollIntoView")?;
+    with_dom_host(shared, |host| host.scroll_into_view(&node))
 }
 
 fn native_dom_computed_style(call: &FunctionCall<'_>, shared: &Shared) -> Result<JsValue, JsError> {

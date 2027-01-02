@@ -3211,6 +3211,12 @@ change while the mode is system). Returns an unsubscribe function."###,
                             "Pointer events: the click count (0 for moves); also the `CustomEvent` detail.",
                         ),
                         opt_prop(
+                            "deltaX",
+                            "number",
+                            "Wheel events: horizontal delta in CSS pixels (`Lines` deltas use 20px/line).",
+                        ),
+                        opt_prop("deltaY", "number", "Wheel events: vertical delta in CSS pixels."),
+                        opt_prop(
                             "key",
                             "string",
                             "Key events: the key name (`a`, `enter`, `escape`, `left`, ...).",
@@ -3251,10 +3257,11 @@ change while the mode is system). Returns an unsubscribe function."###,
                     ],
                     r###"The prelude's `Event`/`CustomEvent` instances travel through DOM dispatch.
 `korvid/dom` does not define a second event class; declare events with the
-global `Event`/`CustomEvent` constructors. Host-dispatched pointer and key
-events additionally carry `clientX`/`clientY`/`offsetX`/`offsetY`/`button`/
-`detail` or `key`, plus the four modifier booleans; a plain `new Event(type)`
-does not."###,
+global `Event`/`CustomEvent` constructors. Host-dispatched pointer, wheel and
+key events additionally carry `clientX`/`clientY`/`offsetX`/`offsetY`/`button`/
+`detail`, `deltaX`/`deltaY` or `key`, plus the four modifier booleans; a plain
+`new Event(type)` does not. `wheel` bubbles and is cancelable; `scroll` is
+dispatched synchronously (the renderer's simplification) and does not bubble."###,
                 ),
                 interface(
                     "DomEventTarget",
@@ -3370,14 +3377,15 @@ failures carry the DOM exception name; invalid selectors are `SyntaxError`)."###
                                 opt_param("priority", "string"),
                             ],
                             "void",
-                            "Set an inline declaration (`\"important\"` is honoured); an empty value removes it.",
+                            "Set an inline declaration (`\"important\"` is honoured; an empty value removes it). Custom property names (`--name`) keep their case.",
                         ),
                         method("getPropertyValue", "", &[param("name", "string")], "string", ""),
                         method("removeProperty", "", &[param("name", "string")], "string", ""),
                     ],
                     r###"An element's inline `style` attribute. At runtime the object also accepts
 camelCase property access (`style.backgroundColor` ↔ `background-color`); those
-dynamic properties are not typed in phase 1."###,
+dynamic properties are not typed. Custom properties (`style.setProperty("--x", "red")`)
+round-trip through the `style` attribute with their exact case."###,
                 ),
                 interface(
                     "ComputedStyle",
@@ -3388,10 +3396,60 @@ dynamic properties are not typed in phase 1."###,
                         "",
                         &[param("name", "string")],
                         "string",
-                        r###"The computed value of a phase-1 CSS property (`rgb(...)`, `<n>px`,
-`<n>%`, `auto`, lowercase keywords); `\"\"` for a property outside the subset."###,
+                        r###"The computed value of a supported CSS property (`rgb(...)`, `<n>px`,
+`<n>%`, `auto`, lowercase keywords), or of a custom property (`--name`, exact
+case) with its `var()` functions substituted; `\"\"` for an unknown property,
+a guaranteed-invalid custom property or a property outside the subset."###,
                     )],
                     "A read-only computed style view returned by `getComputedStyle`.",
+                ),
+                interface(
+                    "NodeList",
+                    "",
+                    &[],
+                    &[
+                        ro_prop("length", "number", "Number of nodes in the snapshot."),
+                        method(
+                            "item",
+                            "",
+                            &[param("index", "number")],
+                            "Node | null",
+                            "The node at `index`, or `null` when out of range.",
+                        ),
+                    ],
+                    r###"A snapshot list of nodes returned by `childNodes`/`querySelectorAll`. At
+runtime it is an `Array` subclass: numeric indices, iteration and
+`Array.isArray` work (it is not live: it does not update on later mutations)."###,
+                ),
+                interface(
+                    "HTMLCollection",
+                    "",
+                    &["NodeList"],
+                    &[],
+                    "A snapshot list of elements (`children`/`getElementsByTagName`), an `Array` subclass like `NodeList`.",
+                ),
+                interface(
+                    "ScrollToOptions",
+                    "",
+                    &[],
+                    &[
+                        opt_prop(
+                            "left",
+                            "number",
+                            "Target horizontal offset in px; omitted keeps the current value.",
+                        ),
+                        opt_prop(
+                            "top",
+                            "number",
+                            "Target vertical offset in px; omitted keeps the current value.",
+                        ),
+                        opt_prop(
+                            "behavior",
+                            "string",
+                            "Ignored in phase 2 (`\"auto\"`/`\"instant\"`/`\"smooth\"` scroll instantly).",
+                        ),
+                    ],
+                    "Options accepted by `scrollTo`/`scrollBy`.",
                 ),
                 interface(
                     "Node",
@@ -3404,10 +3462,14 @@ dynamic properties are not typed in phase 1."###,
                         ro_prop("parentElement", "Element | null", ""),
                         ro_prop(
                             "childNodes",
-                            "Node[]",
-                            "A snapshot array of every child (not a live `NodeList` in phase 1).",
+                            "NodeList",
+                            "A snapshot `NodeList` of every child (not live in phase 2).",
                         ),
-                        ro_prop("children", "Element[]", "A snapshot array of the element children."),
+                        ro_prop(
+                            "children",
+                            "HTMLCollection",
+                            "A snapshot `HTMLCollection` of the element children.",
+                        ),
                         ro_prop("childElementCount", "number", ""),
                         ro_prop("firstChild", "Node | null", ""),
                         ro_prop("lastChild", "Node | null", ""),
@@ -3488,18 +3550,79 @@ when empty); on a text/comment node it reads or replaces its data."###,
                             "",
                             &[],
                             "DOMRect",
-                            "Forces pending style/layout work and returns the border box (zeros when unlaid out).",
+                            r###"Forces pending style/layout work and returns the border box (zeros when
+unlaid out). Like a browser it reflects ancestor scroll offsets, so it matches
+what is painted."###,
                         ),
                         ro_prop("offsetWidth", "number", ""),
                         ro_prop("offsetHeight", "number", ""),
-                        ro_prop("offsetLeft", "number", ""),
-                        ro_prop("offsetTop", "number", ""),
+                        ro_prop(
+                            "offsetLeft",
+                            "number",
+                            "The un-scrolled layout box's x in viewport px (no `offsetParent` in phase 2).",
+                        ),
+                        ro_prop(
+                            "offsetTop",
+                            "number",
+                            "The un-scrolled layout box's y in viewport px (no `offsetParent` in phase 2).",
+                        ),
                         ro_prop(
                             "clientWidth",
                             "number",
                             "The padding box (border box minus computed border widths; no scrollbar gutter).",
                         ),
                         ro_prop("clientHeight", "number", ""),
+                        prop(
+                            "scrollLeft",
+                            "number",
+                            r###"The horizontal scroll offset in px (clamped; `0` when `overflow-x: visible`).
+Setting it clamps to the scrollable range and dispatches `scroll` on change."###,
+                        ),
+                        prop(
+                            "scrollTop",
+                            "number",
+                            r###"The vertical scroll offset in px (clamped; `0` when `overflow-y: visible`).
+Setting it clamps to the scrollable range and dispatches `scroll` on change."###,
+                        ),
+                        ro_prop(
+                            "scrollWidth",
+                            "number",
+                            "The content width: descendant border boxes from the padding-box origin, at least `clientWidth`.",
+                        ),
+                        ro_prop(
+                            "scrollHeight",
+                            "number",
+                            "The content height: descendant border boxes from the padding-box origin, at least `clientHeight`.",
+                        ),
+                        method(
+                            "scrollTo",
+                            "",
+                            &[param("x", "number | ScrollToOptions"), opt_param("y", "number")],
+                            "void",
+                            r###"Sets the scroll offset, clamped. `scrollTo(x, y)` treats a missing `y` as
+`0`; `scrollTo({ left?, top? })` leaves absent axes unchanged. `behavior` is
+ignored (instant scroll). Non-finite numbers throw `TypeError`."###,
+                        ),
+                        method(
+                            "scrollBy",
+                            "",
+                            &[param("x", "number | ScrollToOptions"), opt_param("y", "number")],
+                            "void",
+                            "Adds to the scroll offset, clamped; same argument forms and `TypeError` rule as `scrollTo`.",
+                        ),
+                        method(
+                            "scrollIntoView",
+                            "",
+                            &[opt_param(
+                                "options",
+                                "{ block?: string; inline?: string; behavior?: string }",
+                            )],
+                            "void",
+                            r###"Minimal phase-2 behaviour: walks ancestor scroll containers nearest first
+and, when this element's border box is not fully inside the ancestor's padding
+box, scrolls so its top/left edge sits at the padding-box origin (clamped).
+`options` are ignored."###,
+                        ),
                         method(
                             "querySelector",
                             "",
@@ -3511,8 +3634,8 @@ when empty); on a text/comment node it reads or replaces its data."###,
                             "querySelectorAll",
                             "",
                             &[param("selector", "string")],
-                            "Element[]",
-                            "Every matching descendant in document order.",
+                            "NodeList",
+                            "Every matching descendant in document order (a snapshot `NodeList`).",
                         ),
                         method("matches", "", &[param("selector", "string")], "boolean", ""),
                         method(
@@ -3537,7 +3660,7 @@ fire `blur` on this element; otherwise a no-op."###,
                             "getElementsByTagName",
                             "",
                             &[param("tag", "string")],
-                            "Element[]",
+                            "HTMLCollection",
                             "Matching descendants in document order (`*` matches every element).",
                         ),
                     ],
@@ -3623,8 +3746,14 @@ Moved by `Element.focus()`/`blur()` and by a `mousedown` on an element inside a
                             "Element | null",
                             "",
                         ),
-                        method("querySelectorAll", "", &[param("selector", "string")], "Element[]", ""),
-                        method("getElementsByTagName", "", &[param("tag", "string")], "Element[]", ""),
+                        method("querySelectorAll", "", &[param("selector", "string")], "NodeList", ""),
+                        method(
+                            "getElementsByTagName",
+                            "",
+                            &[param("tag", "string")],
+                            "HTMLCollection",
+                            "",
+                        ),
                         method(
                             "elementFromPoint",
                             "",
@@ -3632,9 +3761,10 @@ Moved by `Element.focus()`/`blur()` and by a `mousedown` on an element inside a
                             "Element | null",
                             r###"The topmost element whose border box contains the viewport point `(x, y)`,
 or `null` outside every element. Forces pending style/layout work first. Uses the
-paint order (later siblings and descendants win, `display: none` subtrees are
-skipped, `visibility: hidden` nodes are skipped, `overflow` clips apply) and maps
-text points to the enclosing element."###,
+paint order and the same scroll translation: later siblings and descendants win,
+`display: none` subtrees are skipped, `visibility: hidden` nodes are skipped,
+`overflow` clips and scroll offsets apply, and text points map to the enclosing
+element."###,
                         ),
                     ],
                     r###"The document wrapper. The initial tree is built on first use: `<html>`

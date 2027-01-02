@@ -46,7 +46,7 @@ import {
 import { dispatch, expect, render, test } from "korvid/test";
 import { getTheme, kit, onThemeChange, setTheme } from "korvid/kit";
 import { Comment, Document, Element, Node, Text, document, domView as domRoot, setViewport, window } from "korvid/dom";
-import type { ComputedStyle, DOMRect } from "korvid/dom";
+import type { ComputedStyle, DOMRect, HTMLCollection, NodeList } from "korvid/dom";
 
 interface LabelProps {
   textContent: string;
@@ -453,7 +453,10 @@ function DomLayer(): void {
   const count: number = panel.classList.length;
   panel.style.setProperty("color", "red");
   const inline: string = panel.style.getPropertyValue("color");
-  panel.style.cssText = "color: blue;";
+  panel.style.setProperty("--accent", "red");
+  const customInline: string = panel.style.getPropertyValue("--accent");
+  const removedCustom: string = panel.style.removeProperty("--accent");
+  panel.style.cssText = "--accent: blue; color: blue;";
   const removedInline: string = panel.style.removeProperty("color");
   panel.setAttribute("data-x", "1");
   const attribute: string | null = panel.getAttribute("data-x");
@@ -470,8 +473,10 @@ function DomLayer(): void {
   panel.replaceChild(text, comment);
   panel.removeChild(comment);
   root.appendChild(panel);
-  const nodes: Node[] = root.childNodes;
-  const children: Element[] = root.children;
+  const childNodes: NodeList = root.childNodes;
+  const firstNode: Node | null = childNodes.item(0);
+  const children: HTMLCollection = root.children;
+  const firstElement: Element | null = panel.firstElementChild;
   const parent: Node | null = panel.parentNode;
   const parentElement: Element | null = panel.parentElement;
   const connected: boolean = panel.isConnected;
@@ -481,12 +486,28 @@ function DomLayer(): void {
   const box: number = rect.width + rect.height + panel.offsetWidth + panel.offsetHeight + panel.clientWidth;
   const computed: ComputedStyle = window.getComputedStyle(panel);
   const color: string = computed.getPropertyValue("color");
+  const customComputed: string = computed.getPropertyValue("--accent");
   const found: Element | null = document.querySelector("#panel");
-  const all: Element[] = document.querySelectorAll(".panel");
+  const all: NodeList = document.querySelectorAll(".panel");
+  const allFirst: Node | null = all.item(0);
   const matches: boolean = panel.matches(".panel");
   const byId: Element | null = document.getElementById("panel");
   const child: Element | null = panel.querySelector(".child");
-  const byTag: Element[] = document.getElementsByTagName("div");
+  const byTag: HTMLCollection = document.getElementsByTagName("div");
+  panel.scrollTop = 12;
+  panel.scrollLeft = 4;
+  const scrollTop: number = panel.scrollTop;
+  const scrollLeft: number = panel.scrollLeft;
+  const scrollWidth: number = panel.scrollWidth;
+  const scrollHeight: number = panel.scrollHeight;
+  panel.scrollTo(0, 24);
+  panel.scrollTo(0);
+  panel.scrollTo({ top: 10, left: 0, behavior: "instant" });
+  panel.scrollTo({ top: 5 });
+  panel.scrollBy(0, -4);
+  panel.scrollBy({ top: 8, left: 2 });
+  panel.scrollIntoView();
+  panel.scrollIntoView({ block: "nearest", behavior: "auto" });
   const title: string = document.title;
   const htmlElement: Element = document.documentElement;
   const active: Element = document.activeElement;
@@ -512,11 +533,21 @@ function DomLayer(): void {
     void event.offsetY;
     void event.button;
     void event.detail;
+    void event.deltaX;
+    void event.deltaY;
     void event.key;
     void event.shiftKey;
     void event.ctrlKey;
     void event.altKey;
     void event.metaKey;
+  });
+  panel.addEventListener("wheel", (event) => {
+    void event.deltaX;
+    void event.deltaY;
+    event.preventDefault();
+  });
+  panel.addEventListener("scroll", () => {
+    void panel.scrollTop;
   });
   panel.dispatchEvent(new Event("click", { bubbles: true, cancelable: true }));
   void [
@@ -534,20 +565,30 @@ function DomLayer(): void {
     hasAttr,
     textLength,
     inserted,
-    nodes,
+    childNodes,
+    firstNode,
     children,
+    firstElement,
     parent,
     parentElement,
     connected,
     content,
     box,
     color,
+    customInline,
+    removedCustom,
+    customComputed,
     found,
     all,
+    allFirst,
     matches,
     byId,
     child,
     byTag,
+    scrollTop,
+    scrollLeft,
+    scrollWidth,
+    scrollHeight,
     title,
     htmlElement,
     active,

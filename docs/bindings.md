@@ -614,9 +614,13 @@ in `teardown_native`; the retained tree, cascade and Taffy layout live in
 `crates/web`. Phase 1 is complete: task 2 (the host bridge, JS wrappers and
 headless readback) and task 3 (the `domView()` root element, GPUI paint
 `Element`, GPUI-backed text measure, window resize and pointer/key/focus
-routing) are implemented.
+routing) are implemented. Phase 2 slice 1 is implemented too: CSS custom
+properties with `var()` substitution, scrollable overflow with `scrollTop`/
+`scrollLeft`/`scrollTo`/`scrollBy`/`scrollIntoView`, wheel and `scroll` events,
+and `NodeList`/`HTMLCollection` with `item`.
 
-Phase-1 supported subset (the first entry in the ADR 030 compatibility matrix):
+Phase-1/2 slice-1 supported subset (the first entry in the ADR 030
+compatibility matrix):
 
 - **Tree and wrappers.** `createElement`/`createTextNode`/`createComment`,
   `appendChild`/`insertBefore`/`removeChild`/`replaceChild`/`remove` with the
@@ -626,18 +630,26 @@ Phase-1 supported subset (the first entry in the ADR 030 compatibility matrix):
 - **Node/Element API.** `nodeType`/`nodeName`/`tagName`/`localName`,
   `parentNode`/`parentElement`, `childNodes`/`children`/`childElementCount`/
   `firstChild`/`lastChild`/`firstElementChild`/`lastElementChild`/
-  `nextSibling`/`previousSibling`/`nextElementSibling`/`previousElementSibling`,
+  `nextSibling`/`previousSibling`/`nextElementSibling`/`previousElementSibling`
+  (`childNodes`/`querySelectorAll` return a snapshot `NodeList`;
+  `children`/`getElementsByTagName` return a snapshot `HTMLCollection`; both are
+  `Array` subclasses with `item(i)` → `null` out of range),
   `textContent` getter/setter (element replace-children semantics),
   `isConnected`, `contains`; `id`/`className`/`classList`
   (`add`/`remove`/`toggle`/`contains`/`replace`/`item`/`length`/iteration), the
   attribute methods (`getAttribute`/`setAttribute`/`removeAttribute`/
   `hasAttribute`/`getAttributeNames`), inline `style` (`setProperty`/
   `getPropertyValue`/`removeProperty`/`cssText` and camelCase accessors over
-  the `style` attribute), `querySelector`/`querySelectorAll`/`matches`/
-  `getElementsByTagName`, `getBoundingClientRect` (a `DOMRect`-shaped object),
-  `offsetWidth`/`offsetHeight`/`offsetLeft`/`offsetTop` and
-  `clientWidth`/`clientHeight` (the padding box: border box minus computed
-  border widths; no scrollbar gutter yet).
+  the `style` attribute; custom property names keep their case),
+  `querySelector`/`querySelectorAll`/`matches`/`getElementsByTagName`,
+  `getBoundingClientRect` (a `DOMRect`-shaped object reflecting ancestor scroll
+  offsets, matching paint), `offsetWidth`/`offsetHeight`, `offsetLeft`/
+  `offsetTop` (the un-scrolled layout box, viewport-relative; no
+  `offsetParent`), `clientWidth`/`clientHeight` (the padding box: border box
+  minus computed border widths; no scrollbar gutter), `scrollTop`/`scrollLeft`
+  (clamped getters/setters), `scrollWidth`/`scrollHeight`, `scrollTo`/
+  `scrollBy` (x/y or `{ left?, top?, behavior? }`, `behavior` ignored,
+  non-finite numbers throw `TypeError`) and minimal `scrollIntoView`.
 - **Document.** Initial `<html>`/`<head>`/`<body>` tree built on first use;
   `documentElement`/`head`/`body`/`title`/`defaultView`; `createElement`/
   `createTextNode`/`createComment`/`getElementById`/`querySelector`/
@@ -652,8 +664,30 @@ Phase-1 supported subset (the first entry in the ADR 030 compatibility matrix):
   defaults, inheritance, specificity and `!important`; inline style
   overrides. Invalid selectors raise `SyntaxError`. `getComputedStyle(el)`
   returns a read-only object with `getPropertyValue(name)` serializing the
-  phase-1 property set (colours `rgb()`/`rgba()` with rounded 8-bit channels,
-  lengths `<n>px`/`<n>%`/`auto`, lowercase keywords, numeric `font-weight`).
+  supported property set (colours `rgb()`/`rgba()` with rounded 8-bit
+  channels, lengths `<n>px`/`<n>%`/`auto`, lowercase keywords, numeric
+  `font-weight`) plus the element's resolved custom properties under their
+  exact `--name` keys. **Custom properties:** `--name` declarations keep their
+  case and raw token text (`--x:;` is a valid empty value; `--` alone is
+  reserved); they inherit and `var(--name)` / `var(--name, fallback)` substitute
+  lazily with nested fallbacks, cycles (including fallback references) become
+  guaranteed-invalid, and `var()` in normal declarations substitutes then
+  re-parses (shorthands expand after substitution); a failed `var()` makes the
+  property unset. Quoted strings are not scanned for `var()`, `url()` is not
+  special-cased, escapes are literal and `revert` is unsupported.
+- **Overflow and scrolling.** `overflow: hidden`/`scroll`/`auto` clip to the
+  padding box; `hidden`/`scroll`/`auto` scroll programmatically
+  (`scrollTop`/`scrollLeft`/`scrollTo`/`scrollBy`/`scrollIntoView`), wheel
+  input scrolls only `scroll`/`auto`, and `visible` never scrolls. Content
+  size is the union of descendant border boxes from the padding-box origin (at
+  least the client size). Paint, hit testing and `getBoundingClientRect`
+  translate descendants by `-scrollLeft`/`-scrollTop` and clip to the
+  scroller's padding box. A `wheel` event (bubbling, cancelable, `deltaX`/
+  `deltaY` in CSS px with `Lines` at 20 px/line, `clientX`/`clientY`) targets
+  the hit node; unless `preventDefault()` was called the host scrolls the
+  nearest wheel-scrollable ancestor-or-self and dispatches a non-bubbling
+  `scroll` event on it. `scroll` is also fired synchronously by offset
+  setters; no scrollbars are drawn.
 - **Synchronous layout readback and batching.** `setViewport(width, height)`
   and `window.innerWidth`/`innerHeight` read the host viewport. Any bounds or
   style read forces pending stylesheet and layout work to a coherent flush: N
@@ -680,14 +714,15 @@ Phase-1 supported subset (the first entry in the ADR 030 compatibility matrix):
   the mouseup hit target. The viewport follows the DOM element's bounds (window
   resize relayouts); text is measured and painted with GPUI's text system using
   a shared line-height rule (`line-height`, else `font_size * 1.2`). Successful
-  mutations mark every window painting a DOM root dirty for repaint.
+  mutations mark every window painting a DOM root dirty for repaint; scrolling
+  (bridge or wheel default action) bumps the dirty generation and marks DOM
+  windows dirty too.
 
 Not supported yet (omitted rather than stubbed): `innerText`, `tabIndex`
-accessors, `NodeList`/`HTMLCollection` objects (`childNodes`/`children` are
-snapshot arrays), HTML parsing/`innerHTML`/`document.write`, CSSOM stylesheet
-mutation, CSS custom properties, `@media`/animations/transforms/`box-shadow`,
-`ResizeObserver`/`MutationObserver`, wheel/scroll events and scroll metrics,
-pointer capture, DPI scaling, `contenteditable`/IME and 2D canvas.
+accessors, HTML parsing/`innerHTML`/`document.write`, CSSOM stylesheet
+mutation, `@media`/animations/transforms/`box-shadow`, scrollbar drawing,
+`ResizeObserver`/`MutationObserver`, pointer capture, DPI scaling,
+`contenteditable`/IME and 2D canvas.
 
 ### Host bridge surface
 
@@ -749,8 +784,9 @@ the bridge up lazily at call time and only talks to GPUI through it:
 | `domParent(node)` / `domChildren(node)` / `domChildNodes(node)` / `domKind(node)` / `domIsConnected(node)` | Read tree links, the node kind/tag and connectivity. |
 | `domFindById(id)` / `domQuerySelector(root, selector)` / `domQuerySelectorAll(root, selector)` / `domMatches(node, selector)` / `domElementsByTag(root, tag)` | Selector queries against the host tree (invalid selectors raise `SyntaxError`). |
 | `domSetViewport(width, height)` / `domViewport()` | Set or read the layout viewport in px (`setViewport`, `window.innerWidth`/`innerHeight`). |
-| `domFlushLayout()` / `domBounds(node)` / `domComputedStyle(node)` / `domLayoutPasses()` / `domPaintList()` | Style/layout readback: flush, border-box bounds, computed style map, layout-pass counter and the paint display list (headless assertions). |
-| `domElementFromPoint(x, y)` / `domSetFocus(node \| null)` / `domActiveElement()` | Host hit testing (flushes style/layout) and the host focus slot behind `document.elementFromPoint`, `Element.focus()`/`blur()` and `document.activeElement`; `domSetFocus` returns the previous/current handles and whether the previous focus was explicit. |
+| `domFlushLayout()` / `domBounds(node)` / `domComputedStyle(node)` / `domLayoutPasses()` / `domPaintList()` | Style/layout readback: flush, border-box bounds (with ancestor scroll offsets applied, matching paint), computed style map (including resolved `--name` custom properties), layout-pass counter and the paint display list (headless assertions). |
+| `domLayoutBounds(node)` / `domScrollTo(node, left, top)` / `domScrollMetrics(node)` / `domScrollIntoView(node)` | The un-scrolled layout box behind `offsetLeft`/`offsetTop`; clamped scrolling (returns `changed` and the clamped offsets, bumping the dirty generation); scroll/client metrics (`scrollWidth`/`scrollHeight`/`clientWidth`/`clientHeight`/`scrollLeft`/`scrollTop`); minimal scroll-into-view returning the scrolled ancestor handles. |
+| `domElementFromPoint(x, y)` / `domSetFocus(node \| null)` / `domActiveElement()` | Host hit testing with scroll translation and clipping (flushes style/layout) and the host focus slot behind `document.elementFromPoint`, `Element.focus()`/`blur()` and `document.activeElement`; `domSetFocus` returns the previous/current handles and whether the previous focus was explicit. |
 
 Every `dom*` function returns the JSON envelope `{"ok": true, ...}` on success
 and `{"ok": false, "error": {"name": "...", "message": "..."}}` on failure;
