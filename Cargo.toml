@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/korvid", "crates/glob", "crates/contract", "crates/macros", "crates/plugin", "crates/runner", "crates/cli", "crates/ts", "crates/deps"]
+members = ["crates/korvid", "crates/glob", "crates/contract", "crates/macros", "crates/plugin", "crates/runner", "crates/cli", "crates/ts", "crates/deps", "crates/web"]
 exclude = ["examples/host"]
 # A plain `cargo build` or `cargo run` at the root targets the bindings crate.
 # Commands that must cover everything pass `--workspace`, as the Justfile does.
@@ -139,6 +139,11 @@ gpui_platform_linux = { version = "0.3", features = ["wayland", "x11"] }
 gpui-base = { version = "=1.2.0", default-features = false, features = ["gpui-pre"] }
 gpui-component = { version = "=1.2.0", default-features = false, features = ["gpui-pre"] }
 gpui-kit-assets = { version = "=1.2.0", default-features = false, features = ["gpui-pre", "bundled"] }
+
+# Layout engine for `crates/web` (ADR 030, MIT). Pinned to the 0.16 line that
+# GPUI already resolves transitively (0.16.1 is in Cargo.lock) so the lock
+# keeps a single Taffy version.
+taffy = "0.16"
 
 # Window options and element descriptions cross the JS boundary as JSON.
 serde = { version = "1", features = ["derive"] }
