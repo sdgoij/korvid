@@ -66,8 +66,16 @@ joins them.
 - Phase 2 slice 2 (`MutationObserver` and `ResizeObserver`) is implemented;
   `crates/korvid/tests/dom.rs` covers both observers headless and
   `dom_view.rs`'s `test-support` tests cover GPUI prepaint delivery. See
-  "Phase 2" below for the decisions and the remaining limitations;
-  transforms/z-index stacking are the next slice.
+  "Phase 2" below for the decisions and the remaining limitations.
+- Phase 2 slice 3 (axis-aligned `transform`/`transform-origin` and `z-index`
+  stacking order) is implemented and **phase 2 is complete**; the next work is
+  the early text-editing/IME + 2D-canvas prototype (phase 3). `crates/web`
+  covers parsing, composition, paint, clips, hit testing, bounds and scrolling
+  with transforms plus the stacking-order and hit-order cases;
+  `crates/korvid/tests/dom.rs` covers the JS faces (`getComputedStyle`,
+  `getBoundingClientRect` vs `offsetWidth`, `elementFromPoint`,
+  `domPaintList`) and `dom_view.rs` paints a transformed, scaled-text window
+  over GPUI.
 
 **Phase-1 limitations recorded while implementing task 3:**
 
@@ -99,8 +107,9 @@ joins them.
   logged. The GPUI test platform's stub text system is fixed-width 0.6em, so
   proportional metrics are a property of the real platform font, not asserted
   in the test platform.
-- **Paint:** `opacity` and `z-index` remain unapplied (document order only); no
-  transforms, shadows or images.
+- **Paint:** `opacity` remains unapplied and there are no shadows or images;
+  phase 2 slice 3 added axis-aligned transforms and a simplified `z-index`
+  stacking order (see "Phase 2").
 - **`domView()` rules:** the descriptor rejects style, events, props and
   children (named `ConvertError`) and requires the `"korvid/dom"` module to be
   imported; without it the render fails with
@@ -172,7 +181,8 @@ naming the DOM exception (`HierarchyRequestError`, `NotFoundError`,
     - visual/text: `color`, `background-color` (`background` color part),
       `border-color`/`border-*-color`/`border-style`, `border-radius`,
       `font-size`, `font-weight`, `font-family`, `line-height`, `text-align`,
-      `white-space`, `visibility`.
+      `white-space`, `visibility`, `transform` (`translate`/`translateX`/
+      `translateY`/`scale`/`scaleX`/`scaleY`/`none`), `transform-origin`.
   - `ComputedStyle` with typed values; inherited properties (`color`,
     `font-size`, `font-weight`, `font-family`, `line-height`, `text-align`,
     `white-space`, `visibility`); UA defaults (block tags, inline tags,
@@ -198,18 +208,34 @@ naming the DOM exception (`HierarchyRequestError`, `NotFoundError`,
   - Dependency: `taffy = "0.16"` (already in `Cargo.lock` through GPUI; no new
     lock entry).
 - `paint.rs`
-  - `PaintList`/`PaintItem` produced from a flushed layout in DOM order:
-    `Fill { rect, color, radius }`, `Border { rect, color, widths, radius }`,
-    `Text { rect, text, style, color }`, each with the accumulated `clip:
-    Option<Rect>` from `overflow: hidden|scroll|auto` ancestors. Later phases
-    add stacking contexts, transforms and canvas items.
+  - `PaintList`/`PaintItem` produced from a flushed layout in the simplified
+    CSS stacking order: within a stacking context (the root and every
+    positioned element with a numeric `z-index`) the context element's own
+    fill/border paints first, then negative-z descendant contexts ascending,
+    then in-flow content in document order (a `z-index: 0` context paints
+    atomically where it appears), then positive-z contexts ascending. `build`
+    and `hit_test` share one ordering walk.
+  - `PaintItem` variants: `Fill { rect, color, radius }`, `Border { rect,
+    color, widths, radius }`, `Text { rect, text, style, color }`, each with
+    the accumulated `clip: Option<Rect>` from `overflow: hidden|scroll|auto`
+    ancestors. Rectangles, border radii/widths, text font sizes/line heights
+    and clips carry the accumulated axis-aligned transform; a non-uniform
+    scale scales the text box on both axes and the font size by the vertical
+    factor (no horizontal glyph stretch).
+- `transform.rs` (phase 2)
+  - `Affine2D` (axis-aligned `scale_x`/`scale_y`/`offset_x`/`offset_y`; no
+    rotation or shear terms) and `element_transform` resolving the supported
+    `transform` ops around `transform-origin` against the element's own border
+    box.
 - `scroll.rs` (phase 2)
   - `ScrollState` (per-`DomId` `scroll_left`/`scroll_top`), `content_size`,
     `metrics`, `scroll_to`, `wheel_scroll`, `effective_offset`,
     `ancestor_scroll_translation`, `translated_bounds`, `scroll_into_view`,
     `padding_box` and the `scrolls_programmatically`/`scrolls_by_wheel`
     classification; `paint::build` and `paint::hit_test` take `&ScrollState`
-    and apply the same translation and clip.
+    and apply the same translation and clip. `translated_bounds` composes
+    ancestor scroll offsets, ancestor transforms and the node's own transform
+    for `getBoundingClientRect`.
 
 ## `crates/korvid` bridge and JS surface
 
@@ -305,16 +331,19 @@ naming the DOM exception (`HierarchyRequestError`, `NotFoundError`,
     `domView()` and pointer/key event routing through GPUI; phase 2 slice 1
     added `NodeList`/`HTMLCollection`, custom properties, scroll and wheel;
     phase 2 slice 2 added `MutationObserver` and `ResizeObserver`.
-  - Phase 2 slice 1 (custom properties, scrollable overflow, `NodeList.item`)
-    and slice 2 (`MutationObserver`/`ResizeObserver`) landed — see "Phase 2"
-    below; transforms/z-index stacking are the next slice.
+  - Phase 2 slice 1 (custom properties, scrollable overflow, `NodeList.item`),
+    slice 2 (`MutationObserver`/`ResizeObserver`) and slice 3 (axis-aligned
+    `transform`/`transform-origin` and `z-index` stacking order) landed — see
+    "Phase 2" below; phase 2 is complete.
 
 ## Phase 2
 
 ADR 030's phase 2 is "CSS and layout toward the target". Slice 1 is
 implemented and covers CSS custom properties, scrollable overflow and
 `NodeList`/`HTMLCollection`; slice 2 adds `MutationObserver` and
-`ResizeObserver`. Transforms/z-index stacking are the next slice.
+`ResizeObserver`; slice 3 adds axis-aligned `transform`/`transform-origin` and
+a simplified `z-index` stacking order, completing phase 2. The next work is
+the text-editing/IME + 2D-canvas prototype (phase 3).
 
 - **CSS custom properties.** Declarations whose name starts with `--` parse
   into raw token text with the name's case preserved and `!important` split
@@ -422,6 +451,56 @@ implemented and covers CSS custom properties, scrollable overflow and
   their initial entry from the microtask drain. Callback exceptions are
   logged with `console.error` and delivery continues; `disconnect` drops
   pending entries and stops delivery, `unobserve` stops one target.
+- **Transforms and stacking order.** GPUI 0.3 paints axis-aligned quads,
+  clipped masks and glyphs at an origin (its `PaintQuad` has no rotation or
+  affine transform), so the transform subset is exactly what that layer can
+  draw honestly. `transform` accepts a left-to-right list (CSS matrix order) of
+  `translate(x[, y])`/`translateX`/`translateY` (px or `%` against the
+  element's own border box width/height) and `scale(s)`/`scale(sx, sy)`/
+  `scaleX`/`scaleY` (unitless), plus `none`. Any other function (`rotate`,
+  `skew`, `matrix`, 3D functions, `perspective`) invalidates the whole
+  declaration with a named `StyleParseWarning` listing every offending
+  function (`transform `rotate()` is not supported by the paint layer`);
+  rotation is never faked. `transform-origin` takes one or two keywords
+  (`left`/`center`/`right`, `top`/`center`/`bottom`), px or `%` (default
+  `50% 50%`; there is no z offset). Both properties live typed on
+  `ComputedStyle` (`Transform`/`TransformOrigin`), are not inherited and
+  resolve `var()` like any other property. Because percentage translates and
+  origins need the border box, transforms resolve at paint/bounds time into an
+  accumulated axis-aligned map (`crates/web/src/transform.rs`: `x' = sx*x +
+  tx`, `y' = sy*y + ty` with no shear/rotation terms) built as `translate(origin)
+  · ops · translate(-origin)` and composed parent-outermost down the subtree.
+  Paint transforms every item in the subtree (fills, borders, texts and the
+  transformed padding-box clip of a scrolling/clipping element); border radii
+  scale by `min(|sx|, |sy|)` and border widths by their axis factor. Uniform
+  scale is exact for both rects and text; a non-uniform `scale(sx, sy)` scales
+  the text box on both axes and the font size (and an explicit `line-height`)
+  by `sy` only, because GPUI cannot stretch glyphs horizontally — a recorded
+  approximation. `paint::hit_test` shares the same ordering/transform walk and
+  checks the transformed border box, so hit testing matches what is painted.
+  Transforms are paint-only: layout bounds and `offsetWidth`/`offsetHeight`/
+  `clientWidth`/`clientHeight` stay untransformed while `getBoundingClientRect`
+  (`domBounds`) returns the transformed border box including ancestors.
+  `getComputedStyle` serializes `transform` (`none` or the function list) and
+  `transform-origin` (`<x> <y>`). Scroll composes with transforms as CSS does:
+  scroll offsets move the scrolled content in the scroller's local space and
+  the scroller's transform then applies to both itself and its content; a
+  transformed scroller's overflow clip is its transformed padding box.
+  **Stacking order** is a documented simplification of the CSS model: the
+  root and every positioned (`relative`/`absolute`) element with a numeric
+  `z-index` form a stacking context, and within a context the walk paints the
+  context element's own background/border, then negative-z descendant contexts
+  ascending (`z-index` order, document order on ties, each as its own context),
+  then in-flow content in document order (non-positioned and `z-index: auto`
+  positioned elements, with a `z-index: 0` context painted atomically where it
+  appears), then positive-z descendant contexts ascending. A nested context is
+  collected by its nearest ancestor context only. `z-index` on a non-positioned
+  element is ignored, and `opacity`/`transform` do not create stacking contexts
+  in this layer (`opacity` remains unapplied). `paint::build` and
+  `paint::hit_test` share this single ordering walk (an internal ordered-entry
+  list of drawable items and element hit records), so the topmost painted
+  element is the one hit tested. `getComputedStyle(...)` still serializes
+  `z-index` as `auto` or the number.
 
 **Phase-2 limitations (slice 1):**
 
@@ -474,7 +553,27 @@ implemented and covers CSS custom properties, scrollable overflow and
   `"korvid/dom"` replaces the prelude's descriptor `ResizeObserver` global.
   Observations made before the first GPUI frame may report their initial entry
   from the microtask drain instead of prepaint.
-- Still ahead for phase 2: transforms/stacking (`z-index`, `opacity`).
+**Phase-2 limitations (slice 3, transforms and stacking):**
+
+- Transforms are limited to the axis-aligned translate/scale families GPUI can
+  paint; `rotate`, `skew`, `matrix`, 3D functions and `perspective` are
+  rejected with a named parse warning and the declaration is dropped (a
+  companion declaration or `transform: none` is not synthesized). There are no
+  transitions or animations, and `transform-origin`/`perspective-origin` have
+  no z component.
+- A non-uniform `scale(sx, sy)` scales the text box by both axes but lays the
+  glyphs out at a uniform `font_size * |sy|` (and an explicit `line-height` by
+  `|sy|`); horizontal glyph stretching is not expressible in GPUI. Negative
+  scales mirror the rectangle but font size uses the absolute factor.
+- Border radius scales by `min(|sx|, |sy|)`; per-side border widths scale by
+  their axis factor.
+- `opacity` is still unapplied, and neither `opacity` nor `transform` creates a
+  stacking context in this simplified order. `position: fixed` does not exist
+  in this layer, and `z-index` only applies to positioned elements.
+- `position: relative`/`absolute` elements with a transform keep their layout
+  position (transforms are paint-only); `getBoundingClientRect` reflects the
+  transform while `offsetLeft`/`offsetTop`/`offsetWidth`/`offsetHeight` stay
+  layout metrics.
 
 ## Task order
 
@@ -495,8 +594,10 @@ implemented and covers CSS custom properties, scrollable overflow and
 ## What phase 1 deliberately does not do
 
 - No text editing/IME/`contenteditable`, no 2D canvas, no transforms or
-  stacking contexts beyond document order, no `innerHTML` parser (the HTML
-  parser is its own slice; DOM construction is programmatic in phase 1).
+  stacking contexts beyond document order (phase 2 slice 3 adds axis-aligned
+  transforms and a simplified `z-index` stacking order), no `innerHTML` parser
+  (the HTML parser is its own slice; DOM construction is programmatic in
+  phase 1).
 - No observers, scroll state or wheel events in phase 1; no CSS custom
   properties (phase 2), no `box-shadow`/`outline`/animations.
 - No JS GC hook for detached nodes and no wrapper finalizers; the realm

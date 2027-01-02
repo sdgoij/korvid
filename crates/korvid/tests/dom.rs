@@ -2479,3 +2479,173 @@ export default async function main(app) {
         );
     }
 }
+
+#[test]
+fn transforms_round_trip_through_computed_style_bounds_paint_and_hit_testing() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import { setViewport } from "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  const rect = (element) => {
+    const box = element.getBoundingClientRect();
+    return [box.x, box.y, box.width, box.height].join(",");
+  };
+  setViewport(400, 300);
+  const style = document.createElement("style");
+  style.textContent = [
+    "html, body { margin: 0; }",
+    "#parent { width: 100px; height: 100px; background-color: red; --dx: 50px;",
+    "  transform: translate(var(--dx), 0px) scale(0.5); transform-origin: 0 0; }",
+    "#child { width: 40px; height: 40px; background-color: blue; font-size: 10px; }",
+    "#unsupported { transform: rotate(45deg); }",
+  ].join("\n");
+  document.head.appendChild(style);
+  const parent = document.createElement("div");
+  parent.id = "parent";
+  const child = document.createElement("div");
+  child.id = "child";
+  child.textContent = "hi";
+  parent.appendChild(child);
+  document.body.appendChild(parent);
+  const unsupported = document.createElement("div");
+  unsupported.id = "unsupported";
+  document.body.appendChild(unsupported);
+
+  const computed = getComputedStyle(parent);
+  eq("transformComputed", computed.getPropertyValue("transform"), "translate(50px, 0px) scale(0.5)");
+  eq("originComputed", computed.getPropertyValue("transform-origin"), "0px 0px");
+  eq("zIndexAuto", computed.getPropertyValue("z-index"), "auto");
+  eq("childTransform", getComputedStyle(child).getPropertyValue("transform"), "none");
+  eq("unsupportedTransform", getComputedStyle(unsupported).getPropertyValue("transform"), "none");
+  eq("parentRect", rect(parent), "50,0,50,50");
+  eq("parentOffsetWidth", parent.offsetWidth, 100);
+  eq("parentOffsetHeight", parent.offsetHeight, 100);
+  eq("childRect", rect(child), "50,0,20,20");
+  eq("childOffsetWidth", child.offsetWidth, 40);
+  eq("childClientWidth", child.clientWidth, 40);
+  eq("hitChild", document.elementFromPoint(60, 10), child);
+  eq("hitParent", document.elementFromPoint(95, 45), parent);
+  eq("vacatedHit", document.elementFromPoint(10, 10), document.body);
+
+  const paint = JSON.parse(globalThis.__korvid.domPaintList());
+  eq("paintOk", paint.ok, true);
+  const fills = paint.items.filter((item) => item.kind === "fill");
+  eq("paintFillCount", fills.length, 2);
+  eq("parentPaintRect", fills[0].rect.join(","), "50,0,50,50");
+  eq("childPaintRect", fills[1].rect.join(","), "50,0,20,20");
+  const text = paint.items.find((item) => item.kind === "text");
+  eq("textPaintFontSize", text.style.fontSize, 5);
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "transform test failed: {out:#?}"
+    );
+    for expected in [
+        "transformComputed",
+        "originComputed",
+        "parentRect",
+        "parentOffsetWidth",
+        "childRect",
+        "vacatedHit",
+        "childPaintRect",
+        "textPaintFontSize",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn z_index_orders_the_paint_list_and_hit_testing_through_the_js_api() {
+    let out = lines(
+        r##"
+import { div } from "korvid";
+import { setViewport } from "korvid/dom";
+
+export default async function main(app) {
+  const out = [];
+  const eq = (name, actual, expected) => {
+    out.push(name + "=" + (actual === expected ? "ok" : "FAIL(" + String(actual) + " != " + String(expected) + ")"));
+  };
+  const fillColors = () => {
+    const paint = JSON.parse(globalThis.__korvid.domPaintList());
+    return paint.items
+      .filter((item) => item.kind === "fill")
+      .map((item) => item.color.slice(0, 3).join(","))
+      .join(";");
+  };
+  setViewport(400, 300);
+  const style = document.createElement("style");
+  style.textContent = [
+    "html, body { margin: 0; }",
+    "#wrapper { position: relative; width: 100px; height: 100px; }",
+    "#neg { position: absolute; left: 0; top: 0; z-index: -1; width: 200px; height: 200px; background-color: red; }",
+    "#flow { width: 50px; height: 50px; background-color: blue; }",
+    "#pos { position: absolute; left: 0; top: 0; z-index: 2; width: 100px; height: 100px; background-color: green; }",
+    "#static-a { width: 10px; height: 10px; background-color: black; z-index: 9; }",
+    "#static-b { width: 10px; height: 10px; margin-top: -10px; background-color: white; z-index: 1; }",
+  ].join("\n");
+  document.head.appendChild(style);
+  const make = (id, parent) => {
+    const element = document.createElement("div");
+    element.id = id;
+    parent.appendChild(element);
+    return element;
+  };
+  const wrapper = make("wrapper", document.body);
+  const neg = make("neg", wrapper);
+  const flow = make("flow", wrapper);
+  make("static-a", document.body);
+  make("static-b", document.body);
+
+  eq("paintBeforePos", fillColors(), "255,0,0;0,0,255;0,0,0;255,255,255");
+  eq("hitFlowOverNeg", document.elementFromPoint(25, 25), flow);
+  eq("hitNegAlone", document.elementFromPoint(150, 150), neg);
+  eq("staticZComputed", getComputedStyle(document.getElementById("static-a")).getPropertyValue("z-index"), "9");
+
+  const pos = make("pos", wrapper);
+  eq("paintWithPos", fillColors(), "255,0,0;0,0,255;0,0,0;255,255,255;0,128,0");
+  eq("hitPosOverFlow", document.elementFromPoint(25, 25), pos);
+
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, () => {
+    const root = div();
+    for (const line of out) root.child(line);
+    return root;
+  });
+}
+"##,
+    );
+    assert!(
+        out.iter().all(|line| line.ends_with("=ok")),
+        "z-index test failed: {out:#?}"
+    );
+    for expected in [
+        "paintBeforePos",
+        "hitFlowOverNeg",
+        "hitNegAlone",
+        "staticZComputed",
+        "paintWithPos",
+        "hitPosOverFlow",
+    ] {
+        assert!(
+            out.iter().any(|line| line.starts_with(&format!("{expected}="))),
+            "{out:?}"
+        );
+    }
+}

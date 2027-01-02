@@ -1141,9 +1141,12 @@ builds, not snapshot size, and is the lowest-priority item below.
    too: `MutationObserver` (records built in JS after each wrapper mutation,
    microtask delivery) and `ResizeObserver` (host-computed sizes on layout
    flushes, GPUI prepaint delivery before paint with an 8-round per-frame cap,
-   coalesced microtask drain headless). Next: the remaining phase-2 work
-   (transforms/z-index stacking) and the text-editing/IME + 2D-canvas
-   prototype.
+   coalesced microtask drain headless). Phase 2 slice 3 completes phase 2:
+   axis-aligned `transform`/`transform-origin` (`translate*`/`scale*`; rotation,
+   skew, matrix and 3D functions are rejected with a named parse warning because
+   GPUI paints axis-aligned quads only), transformed paint/hit testing/bounds,
+   and a simplified `z-index` stacking order shared by paint and hit testing.
+   Next: the early text-editing/IME + 2D-canvas prototype (phase 3).
 4. Continue the process/worker work from
    [ADR 032](adr/0032-process-worker-model-and-ipc.md) (`worker_threads`,
    `child_process`/`fork`/IPC, `[capabilities] process`): worker threads,

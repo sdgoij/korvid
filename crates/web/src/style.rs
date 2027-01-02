@@ -290,6 +290,100 @@ impl Default for LengthValue {
     }
 }
 
+/// One 2D transform function supported by the axis-aligned paint layer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TransformOp {
+    /// `translate(x[, y])` / `translateX` / `translateY`; percentages resolve
+    /// against the element's own border box width (x) and height (y).
+    Translate { x: LengthValue, y: LengthValue },
+    /// `scale(s)` / `scale(sx, sy)` / `scaleX` / `scaleY`.
+    Scale { x: f32, y: f32 },
+}
+
+/// A CSS `transform` value: an ordered list of axis-aligned operations. An
+/// empty list is `none` (the identity). The list multiplies left to right
+/// (`M = F1 · F2 · …`) as CSS Transforms specifies: the first function is the
+/// outermost map and the last function transforms points first. Rotation,
+/// skew, matrix and 3D functions are rejected at parse time because GPUI 0.3
+/// paints axis-aligned quads and glyphs only.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Transform {
+    pub ops: Vec<TransformOp>,
+}
+
+impl Transform {
+    pub fn is_none(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// The CSS string `getComputedStyle(el).getPropertyValue("transform")`
+    /// returns: `none`, or the supported functions in source order.
+    pub fn css_string(&self) -> String {
+        if self.ops.is_empty() {
+            return "none".to_owned();
+        }
+        let parts: Vec<String> = self
+            .ops
+            .iter()
+            .map(|op| match op {
+                TransformOp::Translate { x, y } => {
+                    format!("translate({}, {})", format_css_length(*x), format_css_length(*y))
+                }
+                TransformOp::Scale { x, y } => {
+                    if *x == *y {
+                        format!("scale({})", format_css_number(*x))
+                    } else {
+                        format!("scale({}, {})", format_css_number(*x), format_css_number(*y))
+                    }
+                }
+            })
+            .collect();
+        parts.join(" ")
+    }
+}
+
+/// The CSS `transform-origin` centre point, relative to the element's border
+/// box. There is no z-offset in this layer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransformOrigin {
+    pub x: LengthValue,
+    pub y: LengthValue,
+}
+
+impl Default for TransformOrigin {
+    fn default() -> Self {
+        Self {
+            x: LengthValue::Percent(50.0),
+            y: LengthValue::Percent(50.0),
+        }
+    }
+}
+
+impl TransformOrigin {
+    /// The CSS string `getComputedStyle(el).getPropertyValue("transform-origin")`
+    /// returns (`<x> <y>`, keywords resolved to percentages).
+    pub fn css_string(&self) -> String {
+        format!("{} {}", format_css_length(self.x), format_css_length(self.y))
+    }
+}
+
+fn format_css_number(value: f32) -> String {
+    if value == 0.0 {
+        "0".to_owned()
+    } else {
+        // Rust's shortest float formatting prints whole numbers without a
+        // decimal point, matching CSSOM serialization.
+        format!("{value}")
+    }
+}
+
+fn format_css_length(value: LengthValue) -> String {
+    match value {
+        LengthValue::Px(px) => format!("{}px", format_css_number(px)),
+        LengthValue::Percent(percent) => format!("{}%", format_css_number(percent)),
+    }
+}
+
 /// A sizing value: `auto`, px or a percentage.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum SizeValue {
@@ -471,6 +565,8 @@ pub struct ComputedStyle {
     pub column_gap: LengthValue,
     pub z_index: Option<i32>,
     pub opacity: f32,
+    pub transform: Transform,
+    pub transform_origin: TransformOrigin,
     pub color: Rgba,
     pub background_color: Rgba,
     pub font_size: f32,
@@ -526,6 +622,8 @@ impl ComputedStyle {
             column_gap: LengthValue::Px(0.0),
             z_index: None,
             opacity: 1.0,
+            transform: Transform::default(),
+            transform_origin: TransformOrigin::default(),
             color: Rgba::BLACK,
             background_color: Rgba::TRANSPARENT,
             font_size: ROOT_FONT_SIZE_PX,
@@ -703,6 +801,8 @@ fn computed_value(style: &ComputedStyle, property: Property) -> Value {
         Property::ColumnGap => Value::Length(style.column_gap),
         Property::ZIndex => Value::ZIndex(style.z_index),
         Property::Opacity => Value::Number(style.opacity),
+        Property::Transform => Value::Transform(style.transform.clone()),
+        Property::TransformOrigin => Value::TransformOrigin(style.transform_origin),
         Property::Color => Value::Color(style.color),
         Property::BackgroundColor => Value::Color(style.background_color),
         Property::FontSize => Value::FontSize(FontSizeValue::Px(style.font_size)),
@@ -849,6 +949,8 @@ impl<'a> StyleBuild<'a> {
             (Property::ColumnGap, Value::Length(value)) => self.style.column_gap = *value,
             (Property::ZIndex, Value::ZIndex(value)) => self.style.z_index = *value,
             (Property::Opacity, Value::Number(value)) => self.style.opacity = *value,
+            (Property::Transform, Value::Transform(value)) => self.style.transform = value.clone(),
+            (Property::TransformOrigin, Value::TransformOrigin(value)) => self.style.transform_origin = *value,
             (Property::Color, Value::Color(value)) => self.style.color = *value,
             (Property::BackgroundColor, Value::Color(value)) => self.style.background_color = *value,
             (Property::FontSize, Value::FontSize(value)) => {
@@ -2307,5 +2409,65 @@ mod tests {
             "an ancestor's custom property override lazily invalidates descendants"
         );
         assert_eq!(style.background_color, Rgba::parse("blue").unwrap_or(Rgba::BLACK));
+    }
+
+    #[test]
+    fn transform_and_transform_origin_are_not_inherited_and_var_substitutes() {
+        let (mut dom, _, body) = tree();
+        let parent = child(&mut dom, body, "div", Some("parent"));
+        let kid = child(&mut dom, parent, "div", Some("kid"));
+        let mut engine =
+            engine_with("#parent { --dx: 10px; transform: translate(var(--dx), 0); transform-origin: left top; }");
+        let parent_style = style_of(&mut engine, &dom, parent);
+        assert_eq!(
+            parent_style.transform.ops,
+            vec![TransformOp::Translate {
+                x: LengthValue::Px(10.0),
+                y: LengthValue::Px(0.0),
+            }],
+            "var() substitution feeds transform parsing"
+        );
+        assert_eq!(parent_style.transform.css_string(), "translate(10px, 0px)");
+        assert_eq!(
+            parent_style.transform_origin,
+            TransformOrigin {
+                x: LengthValue::Percent(0.0),
+                y: LengthValue::Percent(0.0),
+            }
+        );
+        assert_eq!(parent_style.transform_origin.css_string(), "0% 0%");
+        let kid_style = style_of(&mut engine, &dom, kid);
+        assert!(kid_style.transform.is_none(), "transform is not inherited");
+        assert_eq!(kid_style.transform.css_string(), "none");
+        assert_eq!(
+            kid_style.transform_origin,
+            TransformOrigin::default(),
+            "transform-origin is not inherited"
+        );
+    }
+
+    #[test]
+    fn transform_none_and_initial_and_inherit_keywords_apply() {
+        let (mut dom, _, body) = tree();
+        let parent = child(&mut dom, body, "div", Some("parent"));
+        let kid = child(&mut dom, parent, "div", Some("kid"));
+        let mut engine = engine_with(
+            "#parent { transform: scale(2); } #kid { transform: none; } #parent { transform-origin: 10px 20px; } #kid { transform-origin: inherit; }",
+        );
+        let parent_style = style_of(&mut engine, &dom, parent);
+        assert_eq!(parent_style.transform.ops, vec![TransformOp::Scale { x: 2.0, y: 2.0 }]);
+        assert_eq!(
+            parent_style.transform_origin,
+            TransformOrigin {
+                x: LengthValue::Px(10.0),
+                y: LengthValue::Px(20.0),
+            }
+        );
+        let kid_style = style_of(&mut engine, &dom, kid);
+        assert!(kid_style.transform.is_none(), "none resets to the identity");
+        assert_eq!(
+            kid_style.transform_origin, parent_style.transform_origin,
+            "explicit inherit copies the parent's transform-origin"
+        );
     }
 }

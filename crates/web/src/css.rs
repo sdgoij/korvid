@@ -28,8 +28,8 @@ use std::fmt;
 use crate::dom::{Dom, DomId, NodeKind};
 use crate::style::{
     AlignItems, AlignSelf, BorderStyle, BoxSizing, Display, FlexDirection, FlexWrap, FontSizeValue, JustifyContent,
-    LengthValue, LineHeight, Overflow, Position, Rgba, SizeValue, TextAlign, Visibility, WhiteSpace,
-    parse_number_token,
+    LengthValue, LineHeight, Overflow, Position, Rgba, SizeValue, TextAlign, Transform, TransformOp, TransformOrigin,
+    Visibility, WhiteSpace, parse_number_token,
 };
 
 /// A selector combinator between two compound selectors.
@@ -250,6 +250,8 @@ pub enum Property {
     ColumnGap,
     ZIndex,
     Opacity,
+    Transform,
+    TransformOrigin,
     Color,
     BackgroundColor,
     FontSize,
@@ -313,6 +315,8 @@ impl Property {
             Self::ColumnGap => "column-gap",
             Self::ZIndex => "z-index",
             Self::Opacity => "opacity",
+            Self::Transform => "transform",
+            Self::TransformOrigin => "transform-origin",
             Self::Color => "color",
             Self::BackgroundColor => "background-color",
             Self::FontSize => "font-size",
@@ -369,6 +373,8 @@ pub enum Value {
     AlignSelf(AlignSelf),
     /// `None` is `auto`.
     ZIndex(Option<i32>),
+    Transform(Transform),
+    TransformOrigin(TransformOrigin),
     FontSize(FontSizeValue),
     FontWeight(u16),
     /// `None` is the initial "no family specified" value.
@@ -533,6 +539,8 @@ pub(crate) fn longhand_properties(name: &str) -> Option<&'static [Property]> {
         "column-gap" => &[Property::ColumnGap],
         "z-index" => &[Property::ZIndex],
         "opacity" => &[Property::Opacity],
+        "transform" => &[Property::Transform],
+        "transform-origin" => &[Property::TransformOrigin],
         "color" => &[Property::Color],
         "background" => &[Property::BackgroundColor],
         "background-color" => &[Property::BackgroundColor],
@@ -750,6 +758,207 @@ fn parse_overflow_keyword(name: &str, raw: &str, keyword: &str) -> Result<Overfl
     }
 }
 
+fn split_transform_args(args: &str) -> Vec<&str> {
+    args.split(|character: char| character == ',' || character.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+// Only translate/scale families are accepted: GPUI 0.3 paints axis-aligned
+// quads and glyphs, so rotation, skew, matrix and 3D functions cannot be
+// represented honestly. Per CSS, any unsupported function makes the whole
+// declaration invalid; the warning names every offending function.
+fn parse_transform(property: &str, raw: &str) -> Result<Transform, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Ok(Transform::default());
+    }
+    let tokens = split_value_tokens(trimmed);
+    if tokens.is_empty() {
+        return Err(invalid(
+            property,
+            raw,
+            "expected `none` or a list of transform functions",
+        ));
+    }
+    let mut ops = Vec::new();
+    let mut unsupported: Vec<String> = Vec::new();
+    for token in tokens {
+        let Some(open) = token.find('(') else {
+            return Err(invalid(
+                property,
+                raw,
+                &format!("expected a transform function, found `{token}`"),
+            ));
+        };
+        let Some(body) = token[open + 1..].strip_suffix(')') else {
+            return Err(invalid(
+                property,
+                raw,
+                &format!("unterminated transform function `{token}`"),
+            ));
+        };
+        let function = token[..open].trim().to_ascii_lowercase();
+        let args = split_transform_args(body);
+        match function.as_str() {
+            "translate" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err(invalid(property, raw, "`translate()` takes one or two lengths"));
+                }
+                let x = parse_length_value(property, args[0], true)?;
+                let y = match args.get(1) {
+                    Some(token) => parse_length_value(property, token, true)?,
+                    None => LengthValue::Px(0.0),
+                };
+                ops.push(TransformOp::Translate { x, y });
+            }
+            "translatex" | "translatey" => {
+                if args.len() != 1 {
+                    return Err(invalid(property, raw, &format!("`{function}()` takes one length")));
+                }
+                let value = parse_length_value(property, args[0], true)?;
+                ops.push(if function == "translatex" {
+                    TransformOp::Translate {
+                        x: value,
+                        y: LengthValue::Px(0.0),
+                    }
+                } else {
+                    TransformOp::Translate {
+                        x: LengthValue::Px(0.0),
+                        y: value,
+                    }
+                });
+            }
+            "scale" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err(invalid(property, raw, "`scale()` takes one or two numbers"));
+                }
+                let x = parse_scale_factor(property, raw, args[0])?;
+                let y = match args.get(1) {
+                    Some(token) => parse_scale_factor(property, raw, token)?,
+                    None => x,
+                };
+                ops.push(TransformOp::Scale { x, y });
+            }
+            "scalex" | "scaley" => {
+                if args.len() != 1 {
+                    return Err(invalid(property, raw, &format!("`{function}()` takes one number")));
+                }
+                let factor = parse_scale_factor(property, raw, args[0])?;
+                ops.push(if function == "scalex" {
+                    TransformOp::Scale { x: factor, y: 1.0 }
+                } else {
+                    TransformOp::Scale { x: 1.0, y: factor }
+                });
+            }
+            _ => unsupported.push(format!("`{function}()`")),
+        }
+    }
+    if !unsupported.is_empty() {
+        let reason = if unsupported.len() == 1 {
+            format!("transform {} is not supported by the paint layer", unsupported[0])
+        } else {
+            format!(
+                "transform functions {} are not supported by the paint layer",
+                unsupported.join(", ")
+            )
+        };
+        return Err(reason);
+    }
+    Ok(Transform { ops })
+}
+
+fn parse_scale_factor(property: &str, raw: &str, token: &str) -> Result<f32, String> {
+    parse_number_token(token).ok_or_else(|| invalid(property, raw, "scale factors must be unitless numbers"))
+}
+
+#[derive(Clone, Copy)]
+enum OriginComponent {
+    Length(LengthValue),
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Center,
+}
+
+fn parse_origin_component(property: &str, token: &str) -> Result<OriginComponent, String> {
+    let lower = token.to_ascii_lowercase();
+    match lower.as_str() {
+        "left" => return Ok(OriginComponent::Left),
+        "right" => return Ok(OriginComponent::Right),
+        "top" => return Ok(OriginComponent::Top),
+        "bottom" => return Ok(OriginComponent::Bottom),
+        "center" => return Ok(OriginComponent::Center),
+        _ => {}
+    }
+    Ok(OriginComponent::Length(parse_length_value(property, token, true)?))
+}
+
+fn origin_x(component: OriginComponent) -> Option<LengthValue> {
+    match component {
+        OriginComponent::Left => Some(LengthValue::Percent(0.0)),
+        OriginComponent::Right => Some(LengthValue::Percent(100.0)),
+        OriginComponent::Center => Some(LengthValue::Percent(50.0)),
+        OriginComponent::Length(value) => Some(value),
+        OriginComponent::Top | OriginComponent::Bottom => None,
+    }
+}
+
+fn origin_y(component: OriginComponent) -> Option<LengthValue> {
+    match component {
+        OriginComponent::Top => Some(LengthValue::Percent(0.0)),
+        OriginComponent::Bottom => Some(LengthValue::Percent(100.0)),
+        OriginComponent::Center => Some(LengthValue::Percent(50.0)),
+        OriginComponent::Length(value) => Some(value),
+        OriginComponent::Left | OriginComponent::Right => None,
+    }
+}
+
+fn parse_transform_origin(property: &str, raw: &str) -> Result<TransformOrigin, String> {
+    let tokens = split_value_tokens(raw.trim());
+    if tokens.is_empty() || tokens.len() > 2 {
+        return Err(invalid(property, raw, "expected one or two origin values"));
+    }
+    let mut components = Vec::with_capacity(tokens.len());
+    for token in &tokens {
+        components.push(parse_origin_component(property, token)?);
+    }
+    match components.as_slice() {
+        [single] => {
+            let single = *single;
+            match single {
+                OriginComponent::Top | OriginComponent::Bottom => Ok(TransformOrigin {
+                    x: LengthValue::Percent(50.0),
+                    y: origin_y(single).unwrap_or(LengthValue::Percent(50.0)),
+                }),
+                other => Ok(TransformOrigin {
+                    x: origin_x(other).unwrap_or(LengthValue::Percent(50.0)),
+                    y: LengthValue::Percent(50.0),
+                }),
+            }
+        }
+        [first, second] => {
+            let (first, second) = (*first, *second);
+            if let (Some(x), Some(y)) = (origin_x(first), origin_y(second)) {
+                return Ok(TransformOrigin { x, y });
+            }
+            let keyword_swap = (matches!(first, OriginComponent::Top | OriginComponent::Bottom)
+                && matches!(
+                    second,
+                    OriginComponent::Left | OriginComponent::Right | OriginComponent::Center
+                ))
+                || (matches!(first, OriginComponent::Center)
+                    && matches!(second, OriginComponent::Left | OriginComponent::Right));
+            if keyword_swap && let (Some(x), Some(y)) = (origin_x(second), origin_y(first)) {
+                return Ok(TransformOrigin { x, y });
+            }
+            Err(invalid(property, raw, "expected an x value and a y value"))
+        }
+        _ => Err(invalid(property, raw, "expected one or two origin values")),
+    }
+}
+
 fn parse_single_value(property: Property, value: &str) -> Result<Value, String> {
     let name = property.as_str();
     let trimmed = value.trim();
@@ -920,6 +1129,8 @@ fn parse_single_value(property: Property, value: &str) -> Result<Value, String> 
             let number = parse_number_token(trimmed).ok_or_else(|| invalid(name, value, "expected a number"))?;
             Ok(Value::Number(number.clamp(0.0, 1.0)))
         }
+        Property::Transform => Ok(Value::Transform(parse_transform(name, value)?)),
+        Property::TransformOrigin => Ok(Value::TransformOrigin(parse_transform_origin(name, value)?)),
         Property::FontSize => Ok(Value::FontSize(parse_font_size(name, trimmed)?)),
         Property::FontWeight => {
             let weight = match keyword {
@@ -2552,5 +2763,176 @@ mod tests {
         assert_eq!(parsed.warnings[0].property, "foo");
         assert!(parsed.warnings[0].reason.contains("not a supported property"));
         assert!(matches!(parsed.declarations[0].property, PropertyName::Unresolved(ref name) if name == "color"));
+    }
+
+    #[test]
+    fn transform_parses_the_supported_functions_in_order() {
+        let parsed = parse_declarations(
+            "transform: translate(10px, 5%) translateX(-3px) translateY(2%) \
+             scale(2) scale(1.5, 2) scaleX(3) scaleY(0.5);",
+        );
+        assert!(parsed.warnings.is_empty(), "unexpected warnings: {:?}", parsed.warnings);
+        assert_eq!(parsed.declarations.len(), 1);
+        let expected = Transform {
+            ops: vec![
+                TransformOp::Translate {
+                    x: LengthValue::Px(10.0),
+                    y: LengthValue::Percent(5.0),
+                },
+                TransformOp::Translate {
+                    x: LengthValue::Px(-3.0),
+                    y: LengthValue::Px(0.0),
+                },
+                TransformOp::Translate {
+                    x: LengthValue::Px(0.0),
+                    y: LengthValue::Percent(2.0),
+                },
+                TransformOp::Scale { x: 2.0, y: 2.0 },
+                TransformOp::Scale { x: 1.5, y: 2.0 },
+                TransformOp::Scale { x: 3.0, y: 1.0 },
+                TransformOp::Scale { x: 1.0, y: 0.5 },
+            ],
+        };
+        assert_eq!(parsed.declarations[0].property, Property::Transform);
+        assert_eq!(parsed.declarations[0].value, Value::Transform(expected));
+        let none = parse_declarations("transform: none;");
+        assert!(none.warnings.is_empty(), "unexpected warnings: {:?}", none.warnings);
+        assert_eq!(none.declarations[0].value, Value::Transform(Transform::default()));
+    }
+
+    #[test]
+    fn unsupported_transform_functions_drop_the_declaration_with_a_named_warning() {
+        let rotate = parse_declarations("width: 10px; transform: rotate(45deg); height: 20px;");
+        assert_eq!(
+            rotate.declarations.len(),
+            2,
+            "the declaration is dropped, not the rest: {rotate:?}"
+        );
+        assert_eq!(rotate.warnings.len(), 1);
+        assert_eq!(rotate.warnings[0].property, "transform");
+        assert_eq!(rotate.warnings[0].value, "rotate(45deg)");
+        assert_eq!(
+            rotate.warnings[0].reason,
+            "transform `rotate()` is not supported by the paint layer"
+        );
+
+        let mixed = parse_declarations("transform: translate(10px, 0) scale(2) skew(10deg);");
+        assert!(
+            mixed.declarations.is_empty(),
+            "one unsupported function invalidates the whole declaration: {mixed:?}"
+        );
+        assert_eq!(mixed.warnings.len(), 1);
+        assert_eq!(
+            mixed.warnings[0].reason,
+            "transform `skew()` is not supported by the paint layer"
+        );
+
+        let several = parse_declarations(
+            "transform: translate(10px, 0) rotate(1deg) matrix(1, 0, 0, 1, 0, 0) translate3d(1px, 2px, 0) perspective(10px);",
+        );
+        assert!(several.declarations.is_empty());
+        assert_eq!(several.warnings.len(), 1);
+        let reason = &several.warnings[0].reason;
+        for name in ["`rotate()`", "`matrix()`", "`translate3d()`", "`perspective()`"] {
+            assert!(reason.contains(name), "warning names {name}: {reason}");
+        }
+        assert!(reason.contains("not supported by the paint layer"));
+    }
+
+    #[test]
+    fn malformed_transform_values_warn_and_drop() {
+        for declaration in [
+            "transform: translate(10px, 5px, 1px);",
+            "transform: scale(10px);",
+            "transform: translateX();",
+            "transform: translate(1em, 0);",
+            "transform: rotate(1deg) scaleX(nope);",
+        ] {
+            let parsed = parse_declarations(declaration);
+            assert!(parsed.declarations.is_empty(), "`{declaration}` must drop: {parsed:?}");
+            assert_eq!(parsed.warnings.len(), 1, "`{declaration}` must warn: {parsed:?}");
+            assert_eq!(parsed.warnings[0].property, "transform");
+        }
+    }
+
+    #[test]
+    fn transform_origin_parses_keywords_lengths_and_defaults() {
+        let parsed = parse_declarations(
+            "transform-origin: left top; transform-origin: right bottom; \
+             transform-origin: 10px 20%; transform-origin: center; \
+             transform-origin: bottom; transform-origin: top right;",
+        );
+        assert!(parsed.warnings.is_empty(), "unexpected warnings: {:?}", parsed.warnings);
+        assert_eq!(parsed.declarations.len(), 6);
+        let origin = |index: usize| match &parsed.declarations[index].value {
+            DeclarationValue::Typed(Value::TransformOrigin(origin)) => *origin,
+            other => panic!("expected a transform-origin at {index}, got {other:?}"),
+        };
+        assert_eq!(
+            origin(0),
+            TransformOrigin {
+                x: LengthValue::Percent(0.0),
+                y: LengthValue::Percent(0.0)
+            }
+        );
+        assert_eq!(
+            origin(1),
+            TransformOrigin {
+                x: LengthValue::Percent(100.0),
+                y: LengthValue::Percent(100.0)
+            }
+        );
+        assert_eq!(
+            origin(2),
+            TransformOrigin {
+                x: LengthValue::Px(10.0),
+                y: LengthValue::Percent(20.0)
+            }
+        );
+        assert_eq!(origin(3), TransformOrigin::default());
+        assert_eq!(
+            origin(4),
+            TransformOrigin {
+                x: LengthValue::Percent(50.0),
+                y: LengthValue::Percent(100.0)
+            }
+        );
+        assert_eq!(
+            origin(5),
+            TransformOrigin {
+                x: LengthValue::Percent(100.0),
+                y: LengthValue::Percent(0.0)
+            }
+        );
+        assert_eq!(TransformOrigin::default().css_string(), "50% 50%");
+        let invalid = parse_declarations(
+            "transform-origin: left right; transform-origin: top 10px; transform-origin: 1px 2px 3px;",
+        );
+        assert!(invalid.declarations.is_empty(), "{invalid:?}");
+        assert_eq!(invalid.warnings.len(), 3);
+    }
+
+    #[test]
+    fn transform_css_string_round_trips_supported_functions() {
+        let parsed = parse_declarations("transform: translate(10px, 5px) scale(2);");
+        assert!(parsed.warnings.is_empty(), "unexpected warnings: {:?}", parsed.warnings);
+        match &parsed.declarations[0].value {
+            DeclarationValue::Typed(Value::Transform(transform)) => {
+                assert_eq!(transform.css_string(), "translate(10px, 5px) scale(2)");
+            }
+            other => panic!("expected a transform, got {other:?}"),
+        }
+        let non_uniform = parse_declarations("transform: scale(1.5, 2) translateX(4px);");
+        match &non_uniform.declarations[0].value {
+            DeclarationValue::Typed(Value::Transform(transform)) => {
+                assert_eq!(transform.css_string(), "scale(1.5, 2) translate(4px, 0px)");
+            }
+            other => panic!("expected a transform, got {other:?}"),
+        }
+        let none = parse_declarations("transform: none;");
+        match &none.declarations[0].value {
+            DeclarationValue::Typed(Value::Transform(transform)) => assert_eq!(transform.css_string(), "none"),
+            other => panic!("expected a transform, got {other:?}"),
+        }
     }
 }

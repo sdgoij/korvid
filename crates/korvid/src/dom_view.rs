@@ -1415,4 +1415,81 @@ export default async function main(app) {
         drop(visual);
         cx.run_until_parked();
     }
+
+    #[gpui::test]
+    fn dom_window_paints_transformed_scaled_text_through_the_host_paint_list(cx: &mut TestAppContext) {
+        let source = r##"
+import { domView } from "korvid/dom";
+
+function App() {
+  return domView();
+}
+
+export default async function main(app) {
+  const style = document.createElement("style");
+  style.textContent = [
+    "html, body { margin: 0; }",
+    "#box { width: 100px; height: 100px; background-color: red; font-size: 20px;",
+    "  transform: translate(20px, 10px) scale(2); transform-origin: 0 0; }",
+  ].join("\n");
+  document.head.appendChild(style);
+  const box = document.createElement("div");
+  box.id = "box";
+  box.textContent = "hi";
+  document.body.appendChild(box);
+  globalThis.__domTransformState = function () {
+    const rect = box.getBoundingClientRect();
+    const paint = JSON.parse(globalThis.__korvid.domPaintList());
+    const text = paint.items.find((item) => item.kind === "text");
+    return JSON.stringify({
+      rect: [rect.x, rect.y, rect.width, rect.height],
+      offsetWidth: box.offsetWidth,
+      fontSize: text ? text.style.fontSize : null,
+      lineHeight: text ? text.style.lineHeight : null,
+      hit: document.elementFromPoint(60, 20) === box,
+      miss: document.elementFromPoint(10, 5) === document.body,
+    });
+  };
+  await app.openWindow({ title: "DOM", width: 400, height: 300 }, App);
+}
+"##;
+        let (shared, mut visual) = open_app(cx, source);
+        redraw(&mut visual);
+        let text = call_string(&shared, "__domTransformState");
+        let state: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(error) => panic!("bad transform state JSON: {error}: {text}"),
+        };
+        let numbers: Vec<f64> = state["rect"]
+            .as_array()
+            .map(|values| values.iter().filter_map(serde_json::Value::as_f64).collect())
+            .unwrap_or_default();
+        assert_eq!(numbers.len(), 4, "rect: {state}");
+        for (actual, expected, label) in [
+            (numbers[0], 20.0, "x"),
+            (numbers[1], 10.0, "y"),
+            (numbers[2], 200.0, "width"),
+            (numbers[3], 200.0, "height"),
+        ] {
+            assert!(
+                (actual - expected).abs() < 0.01,
+                "transformed box {label}: expected {expected}, got {actual} in {state}"
+            );
+        }
+        assert_eq!(state["offsetWidth"].as_f64(), Some(100.0), "layout width: {state}");
+        assert_eq!(state["fontSize"].as_f64(), Some(40.0), "scaled font size: {state}");
+        assert_eq!(
+            state["lineHeight"],
+            serde_json::Value::Null,
+            "normal line height: {state}"
+        );
+        assert_eq!(state["hit"], serde_json::Value::Bool(true), "hit test: {state}");
+        assert_eq!(
+            state["miss"],
+            serde_json::Value::Bool(true),
+            "vacated area hits body: {state}"
+        );
+        drop(visual);
+        cx.run_until_parked();
+    }
 }

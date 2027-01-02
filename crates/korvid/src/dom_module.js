@@ -765,12 +765,18 @@ class Element extends Node {
     return domRect(bounds.x, bounds.y, bounds.width, bounds.height);
   }
 
+  // `offsetWidth`/`offsetHeight` are layout metrics: transforms of the
+  // element and its ancestors do not change them, unlike `getBoundingClientRect`.
   get offsetWidth() {
-    return this.getBoundingClientRect().width;
+    const bounds = call("domLayoutBounds", this._handle()).bounds;
+    scheduleResizeDrainIfObserved();
+    return bounds === null || bounds === undefined ? 0 : bounds.width;
   }
 
   get offsetHeight() {
-    return this.getBoundingClientRect().height;
+    const bounds = call("domLayoutBounds", this._handle()).bounds;
+    scheduleResizeDrainIfObserved();
+    return bounds === null || bounds === undefined ? 0 : bounds.height;
   }
 
   get offsetLeft() {
@@ -796,11 +802,14 @@ class Element extends Node {
   }
 
   _clientSize(axis, borderStart, borderEnd) {
-    const rect = this.getBoundingClientRect();
+    // The client box is a layout metric (unaffected by transforms).
+    const bounds = call("domLayoutBounds", this._handle()).bounds;
+    scheduleResizeDrainIfObserved();
+    const size = bounds === null || bounds === undefined ? 0 : bounds[axis];
     const style = getComputedStyle(this);
     return Math.max(
       0,
-      rect[axis] - pxValue(style.getPropertyValue(borderStart)) - pxValue(style.getPropertyValue(borderEnd)),
+      size - pxValue(style.getPropertyValue(borderStart)) - pxValue(style.getPropertyValue(borderEnd)),
     );
   }
 

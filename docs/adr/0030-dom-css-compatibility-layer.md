@@ -360,3 +360,58 @@ flowchart LR
     per frame (warning logged, leftovers next frame). Once the host drives
     delivery the module suppresses microtask drains. Importing `"korvid/dom"`
     replaces the prelude's descriptor `ResizeObserver` in that realm.
+- 2027-01-02: phase 2 slice 3 (`docs/dom-layer.md` "Phase 2") landed axis-
+  aligned `transform`/`transform-origin` and a simplified `z-index` stacking
+  order, completing phase 2. GPUI 0.3 paints only axis-aligned quads, clipped
+  masks and glyphs at an origin (`PaintQuad` has no rotation or affine
+  transform), so the transform subset is scoped to what that layer can draw
+  honestly and the rest is refused rather than approximated. Decisions
+  settled:
+  - **Parsing.** `transform` accepts a left-to-right list (CSS matrix order,
+    `M = F1 · F2 · …`) of `translate(x[, y])`/`translateX`/`translateY` (px or
+    `%` against the element's own border box width/height) and
+    `scale(s)`/`scale(sx, sy)`/`scaleX`/`scaleY` (unitless) plus `none`;
+    `transform-origin` accepts one or two keywords/px/`%` values (default
+    `50% 50%`, no z offset). Any unsupported function (`rotate`, `skew`,
+    `matrix`, 3D functions, `perspective`) makes the whole declaration invalid
+    per CSS and drops it with a named `StyleParseWarning` listing every
+    offending function; rotation is never faked. `Transform`/`TransformOrigin`
+    are typed on `ComputedStyle`, non-inherited, and go through the existing
+    `var()` substitution. `getComputedStyle` serializes `transform` (`none` or
+    the function list) and `transform-origin` (`<x> <y>`).
+  - **Resolution and painting.** Percentage translates and the default origin
+    need the border box, so transforms resolve at paint/bounds time into an
+    accumulated axis-aligned map (`Affine2D`: `x' = sx*x + tx`, `y' = sy*y +
+    ty`, no rotation/shear fields) built as `translate(origin) · ops ·
+    translate(-origin)` and composed parent-outermost down the subtree. Paint
+    transforms every item in the subtree (fills, borders, texts, clips); a
+    transformed element's own overflow clip is its transformed padding box.
+    Border radii scale by `min(|sx|, |sy|)` and border widths by their axis
+    factor. Uniform scale is exact for rects and text; a non-uniform
+    `scale(sx, sy)` scales the text box by both axes but the font size (and an
+    explicit `line-height`) by `|sy|` only, because GPUI cannot stretch glyphs
+    horizontally (recorded approximation). Transforms are paint-only: layout
+    and `offsetWidth`/`offsetHeight`/`clientWidth`/`clientHeight` stay
+    untransformed while `getBoundingClientRect` returns the transformed border
+    box including ancestors (`translated_bounds` composes scroll offsets and
+    ancestor transforms). Scroll offsets move the scrolled content in the
+    scroller's local space and the scroller's transform then applies to it
+    (scroll first, then the ancestor transform).
+  - **Hit testing.** `paint::build` and `paint::hit_test` share one ordering
+    walk over an internal ordered-entry list (drawable items plus element hit
+    records emitted at the element's own painting stage); hit testing scans it
+    in reverse against transformed border boxes and transformed clips, so it
+    matches what is painted.
+  - **Stacking order.** A documented simplification of the CSS model: the
+    root and every positioned (`relative`/`absolute`) element with a numeric
+    `z-index` form a stacking context. Within a context the walk paints the
+    context element's own background/border, then negative-z descendant
+    contexts ascending (`z-index`; document order on ties; each as its own
+    context), then in-flow content in document order (non-positioned and
+    `z-index: auto` positioned elements, with a `z-index: 0` context painted
+    atomically where it appears), then positive-z descendant contexts
+    ascending. A nested context is collected by its nearest ancestor context
+    only. `z-index` on a non-positioned element is ignored; `opacity` and
+    `transform` do not create stacking contexts in this layer (`opacity`
+    remains unapplied); `position: fixed` does not exist; there are no
+    transitions/animations.

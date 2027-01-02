@@ -30,9 +30,10 @@
 
 use std::collections::HashMap;
 
-use crate::dom::{Dom, DomId};
+use crate::dom::{Dom, DomId, NodeKind};
 use crate::layout::{LayoutEngine, Rect};
 use crate::style::{ComputedStyle, Edges, LengthValue, Overflow, StyleEngine};
+use crate::transform::{Affine2D, element_transform};
 
 /// A stored scroll offset in px.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -357,7 +358,10 @@ pub fn ancestor_scroll_translation(
 }
 
 /// The border box of `node` in viewport coordinates with its ancestors' scroll
-/// offsets applied — the box `getBoundingClientRect` returns and paint draws.
+/// offsets and transforms (and its own transform) applied — the box
+/// `getBoundingClientRect` returns and paint draws. Transform origins and
+/// percentage translations resolve against the element's own laid-out border
+/// box, so the walk composes the ancestor chain top-down.
 pub fn translated_bounds(
     dom: &Dom,
     styles: &mut StyleEngine,
@@ -365,11 +369,46 @@ pub fn translated_bounds(
     scroll: &ScrollState,
     node: DomId,
 ) -> Option<Rect> {
-    let mut rect = layout.bounds(dom, node)?;
-    let (dx, dy) = ancestor_scroll_translation(dom, styles, layout, scroll, node);
-    rect.x += dx;
-    rect.y += dy;
-    Some(rect)
+    let mut chain = Vec::new();
+    let mut current = Some(node);
+    while let Some(id) = current {
+        chain.push(id);
+        current = dom.parent(id);
+    }
+    chain.reverse();
+    let last = *chain.last()?;
+    let mut transform = Affine2D::identity();
+    let mut scroll_x = 0.0f32;
+    let mut scroll_y = 0.0f32;
+    for &id in &chain {
+        let layout_rect = layout.bounds(dom, id)?;
+        let effective = Rect {
+            x: layout_rect.x + scroll_x,
+            y: layout_rect.y + scroll_y,
+            ..layout_rect
+        };
+        let is_element = matches!(dom.kind(id), Some(NodeKind::Element { .. }));
+        let (own, overflow_x, overflow_y, border_width) = {
+            let style = styles.computed(dom, id)?;
+            let own = if is_element {
+                element_transform(style, effective)
+            } else {
+                Affine2D::identity()
+            };
+            (own, style.overflow_x, style.overflow_y, style.border_width)
+        };
+        let node_transform = Affine2D::compose(transform, own);
+        if id == last {
+            return Some(node_transform.transform_rect(effective));
+        }
+        if is_element && (scrolls_programmatically(overflow_x) || scrolls_programmatically(overflow_y)) {
+            let offset = effective_offset(dom, layout, scroll, id, overflow_x, overflow_y, border_width);
+            scroll_x -= offset.left;
+            scroll_y -= offset.top;
+        }
+        transform = node_transform;
+    }
+    None
 }
 
 /// Minimal `Element.scrollIntoView()`: walks `node`'s ancestors from nearest to

@@ -12,6 +12,7 @@
 //! - [`style`]: colours, computed styles, UA defaults and the cascade engine.
 //! - [`layout`]: DOM-to-Taffy mapping, dirty tracking and viewport bounds.
 //! - [`scroll`]: per-node scroll offsets, content extent and scroll classification.
+//! - [`transform`]: axis-aligned 2D transform resolution for paint/bounds.
 //! - [`paint`]: the paint display list built from a flushed layout.
 
 pub mod css;
@@ -20,6 +21,7 @@ pub mod layout;
 pub mod paint;
 pub mod scroll;
 pub mod style;
+pub mod transform;
 
 pub use crate::css::{
     Combinator, CompoundSelector, Declaration, DeclarationValue, ParsedDeclarations, ParsedStylesheet, Property,
@@ -37,5 +39,7 @@ pub use crate::scroll::{
 pub use crate::style::{
     AddedRule, AlignItems, AlignSelf, BorderStyle, BoxSizing, ComputedStyle, Display, Edges, FlexDirection, FlexWrap,
     FontSizeValue, JustifyContent, LengthValue, LineHeight, Overflow, Position, ROOT_FONT_SIZE_PX, Rgba, RuleId,
-    SizeValue, StyleEngine, TextAlign, Visibility, WhiteSpace, user_agent_style,
+    SizeValue, StyleEngine, TextAlign, Transform, TransformOp, TransformOrigin, Visibility, WhiteSpace,
+    user_agent_style,
 };
+pub use crate::transform::{Affine2D, element_transform};

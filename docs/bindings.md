@@ -619,7 +619,10 @@ routing) are implemented. Phase 2 slice 1 is implemented too: CSS custom
 properties with `var()` substitution, scrollable overflow with `scrollTop`/
 `scrollLeft`/`scrollTo`/`scrollBy`/`scrollIntoView`, wheel and `scroll` events,
 and `NodeList`/`HTMLCollection` with `item`. Phase 2 slice 2 adds
-`MutationObserver` and `ResizeObserver`.
+`MutationObserver` and `ResizeObserver`. Phase 2 slice 3 adds axis-aligned
+`transform`/`transform-origin` (`translate*`/`scale*`), a simplified `z-index`
+stacking order and transformed `getBoundingClientRect`/hit testing, completing
+phase 2.
 
 Phase-1/2 slice-1 supported subset (the first entry in the ADR 030
 compatibility matrix):
@@ -645,10 +648,12 @@ compatibility matrix):
   the `style` attribute; custom property names keep their case),
   `querySelector`/`querySelectorAll`/`matches`/`getElementsByTagName`,
   `getBoundingClientRect` (a `DOMRect`-shaped object reflecting ancestor scroll
-  offsets, matching paint), `offsetWidth`/`offsetHeight`, `offsetLeft`/
-  `offsetTop` (the un-scrolled layout box, viewport-relative; no
-  `offsetParent`), `clientWidth`/`clientHeight` (the padding box: border box
-  minus computed border widths; no scrollbar gutter), `scrollTop`/`scrollLeft`
+  offsets and transforms of self and ancestors, matching paint),
+  `offsetWidth`/`offsetHeight`, `offsetLeft`/`offsetTop` (the un-scrolled,
+  untransformed layout box, viewport-relative; no `offsetParent`),
+  `clientWidth`/`clientHeight` (the layout padding box: border box minus
+  computed border widths, untransformed; no scrollbar gutter),
+  `scrollTop`/`scrollLeft`
   (clamped getters/setters), `scrollWidth`/`scrollHeight`, `scrollTo`/
   `scrollBy` (x/y or `{ left?, top?, behavior? }`, `behavior` ignored,
   non-finite numbers throw `TypeError`) and minimal `scrollIntoView`.
@@ -669,7 +674,9 @@ compatibility matrix):
   supported property set (colours `rgb()`/`rgba()` with rounded 8-bit
   channels, lengths `<n>px`/`<n>%`/`auto`, lowercase keywords, numeric
   `font-weight`) plus the element's resolved custom properties under their
-  exact `--name` keys. **Custom properties:** `--name` declarations keep their
+  exact `--name` keys. `transform` serializes as `none` or the supported
+  function list (`translate(10px, 5px) scale(2)`), `transform-origin` as
+  `<x> <y>`, and `z-index` as `auto` or the number. **Custom properties:** `--name` declarations keep their
   case and raw token text (`--x:;` is a valid empty value; `--` alone is
   reserved); they inherit and `var(--name)` / `var(--name, fallback)` substitute
   lazily with nested fallbacks, cycles (including fallback references) become
@@ -685,11 +692,38 @@ compatibility matrix):
   least the client size). Paint, hit testing and `getBoundingClientRect`
   translate descendants by `-scrollLeft`/`-scrollTop` and clip to the
   scroller's padding box. A `wheel` event (bubbling, cancelable, `deltaX`/
+  (bubbling, cancelable, `deltaX`/
   `deltaY` in CSS px with `Lines` at 20 px/line, `clientX`/`clientY`) targets
   the hit node; unless `preventDefault()` was called the host scrolls the
   nearest wheel-scrollable ancestor-or-self and dispatches a non-bubbling
   `scroll` event on it. `scroll` is also fired synchronously by offset
   setters; no scrollbars are drawn.
+- **Transforms and stacking order.** `transform` supports the axis-aligned
+  translate/scale families GPUI can paint: `translate(x[, y])` (px or `%` of the
+  element's own border box), `translateX`/`translateY`, `scale(s)`,
+  `scale(sx, sy)`, `scaleX`/`scaleY` and `none`; `transform-origin` is one or
+  two keywords/px/`%` values (default `50% 50%`). Any other function
+  (`rotate`, `skew`, `matrix`, 3D functions, `perspective`) invalidates the
+  whole declaration with a named parse warning listing the unsupported
+  function names; rotation is not faked. The accumulated axis-aligned map
+  transforms painted rects, borders, border radii/widths, text and clip
+  rects; a transformed element's overflow clip is its transformed padding box.
+  Text scales its font size (and explicit line-height) by the accumulated
+  vertical factor, so uniform scale is exact and a non-uniform `scale(sx, sy)`
+  scales the text box on both axes without horizontally stretching glyphs
+  (recorded approximation). Transforms are paint-only (layout stays put) and
+  compose after ancestor scroll offsets (scrolled content is moved first, then
+  transformed). `getBoundingClientRect` returns the transformed box;
+  `offsetWidth`/`offsetHeight`/`clientWidth`/`clientHeight` stay layout
+  metrics. `z-index` on positioned (`relative`/`absolute`) elements orders a
+  simplified CSS stacking model: the root and every positioned element with a
+  numeric `z-index` form a stacking context; within one, the context
+  element's own background/border paints first, then negative-z descendant
+  contexts ascending (`z-index`, document order on ties), then in-flow
+  content in document order (`z-index: 0` contexts paint atomically in place),
+  then positive-z contexts ascending. `z-index` on static elements is ignored;
+  `opacity` and `transform` do not create stacking contexts and `opacity`
+  remains unapplied. Paint and hit testing share one ordering walk.
 - **Observers.** `MutationObserver` is recorded in JS right after each wrapper
   mutation succeeds and delivered in one microtask flush (`observe`/
   `disconnect`/`takeRecords`; `childList`/`attributes`/`characterData`,
@@ -740,8 +774,10 @@ compatibility matrix):
 
 Not supported yet (omitted rather than stubbed): `innerText`, `tabIndex`
 accessors, HTML parsing/`innerHTML`/`document.write`, CSSOM stylesheet
-mutation, `@media`/animations/transforms/`box-shadow`, scrollbar drawing,
-pointer capture, DPI scaling, `contenteditable`/IME and 2D canvas.
+mutation, `@media`/animations/`box-shadow`, `rotate`/`skew`/`matrix`/3D
+transforms, `perspective`, `position: fixed`, `opacity` application,
+scrollbar drawing, pointer capture, DPI scaling, `contenteditable`/IME and
+2D canvas.
 
 ### Host bridge surface
 

@@ -1214,15 +1214,16 @@ impl DomHost {
 /// `border-bottom-color`, `border-left-color`, `border-radius`, `box-sizing`,
 /// `overflow-x`, `overflow-y`, `flex-direction`, `flex-wrap`, `flex-grow`,
 /// `flex-shrink`, `flex-basis`, `justify-content`, `align-items`, `align-self`,
-/// `row-gap`, `column-gap`, `z-index`, `opacity`, `color`, `background-color`,
-/// `font-size`, `font-weight`, `font-family`, `line-height`, `text-align`,
-/// `white-space`, `visibility`.
+/// `row-gap`, `column-gap`, `z-index`, `opacity`, `transform`,
+/// `transform-origin`, `color`, `background-color`, `font-size`, `font-weight`,
+/// `font-family`, `line-height`, `text-align`, `white-space`, `visibility`.
 ///
 /// Colours are `rgb(r, g, b)` / `rgba(r, g, b, a)` with 8-bit rounded channels
 /// and an alpha rounded to three decimals; lengths are `<n>px` / `<n>%` /
 /// `auto`; enums are lowercase CSS keywords; `font-weight` is numeric;
 /// `line-height` is `normal`, a unitless number or `<n>px`; an unset
-/// `font-family` is the empty string.
+/// `font-family` is the empty string; `transform` is `none` or the supported
+/// `translate()`/`scale()` functions and `transform-origin` is `<x> <y>`.
 fn computed_style_json(style: &ComputedStyle) -> Json {
     let mut map = Map::new();
     let mut put = |name: &str, value: String| {
@@ -1369,6 +1370,8 @@ fn computed_style_json(style: &ComputedStyle) -> Json {
         },
     );
     put("opacity", number_css(style.opacity));
+    put("transform", style.transform.css_string());
+    put("transform-origin", style.transform_origin.css_string());
     put("color", color_css(style.color));
     put("background-color", color_css(style.background_color));
     put("font-size", px_css(style.font_size));
